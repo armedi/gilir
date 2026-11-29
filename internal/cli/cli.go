@@ -2,10 +2,23 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
 )
+
+// ResultError reports a failed command that still has a result to show. A
+// self-update refusal is the reason it exists: the outcome (and its hint) is
+// meaningful, but the command did not do what was asked, so it exits non-zero.
+type ResultError struct {
+	Result any
+	Err    error
+}
+
+func (e *ResultError) Error() string { return e.Err.Error() }
+
+func (e *ResultError) Unwrap() error { return e.Err }
 
 func Run(ctx context.Context, argv []string, stdout, stderr io.Writer, defaultActor string, execute func(context.Context, string, string, map[string]any) (any, error)) int {
 	inv, err := parseArguments(argv)
@@ -78,6 +91,22 @@ func Run(ctx context.Context, argv []string, stdout, stderr io.Writer, defaultAc
 
 	result, err := execute(ctx, spec.wire, actor, args)
 	if err != nil {
+		// A ResultError still carries a result: a refusal, such as a
+		// self-update on a build that cannot replace itself, has the
+		// documented result shape but did not do what was asked. JSON callers
+		// get that shape on stdout and exit 1; a human gets the explanation on
+		// stderr, so neither stream repeats the other.
+		var refused *ResultError
+		if errors.As(err, &refused) && !spec.silent && inv.json {
+			if encodeErr := writeJSON(stdout, refused.Result); encodeErr != nil {
+				writeFailure(stderr, true, "encode result: "+encodeErr.Error())
+				return 1
+			}
+			// The result is still a failure: keep stderr machine-readable too,
+			// so a caller that only reads stderr sees the reason.
+			writeFailure(stderr, true, err.Error())
+			return 1
+		}
 		writeFailure(stderr, inv.json, err.Error())
 		return 1
 	}

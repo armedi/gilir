@@ -18,6 +18,7 @@ var flagDescriptions = map[string]string{
 	"host":     "HTTP host to bind (default: 127.0.0.1)",
 	"port":     "HTTP port to bind (default: 44547)",
 	"db":       "SQLite database path (default: the Gilir data directory)",
+	"check":    "Only report whether a newer release exists",
 }
 
 var flagPlaceholders = map[string]string{
@@ -126,7 +127,7 @@ func groupHelp(group string) string {
 func (c command) helpText() string {
 	var builder strings.Builder
 	fmt.Fprintf(&builder, "Usage:\n  %s\n\n%s\n", c.usage, c.summary)
-	if len(c.flags) > 0 {
+	if len(c.flags)+len(c.boolFlags) > 0 {
 		builder.WriteString("\nOptions:\n")
 		for _, flag := range c.flags {
 			label := "--" + flag
@@ -138,6 +139,9 @@ func (c command) helpText() string {
 				description += " (required)"
 			}
 			fmt.Fprintf(&builder, "  %-27s %s\n", label, description)
+		}
+		for _, flag := range c.boolFlags {
+			fmt.Fprintf(&builder, "  %-27s %s\n", "--"+flag, flagDescriptions[flag])
 		}
 	}
 	builder.WriteString("\nGlobal options:\n")

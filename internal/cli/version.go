@@ -33,6 +33,13 @@ func currentVersion() string {
 	return resolveVersion(version, info, ok)
 }
 
+// BuildVersion returns the display version and the linker-stamped release
+// version. The stamp is empty for `go build`, `go run`, and `go install`
+// builds, and self-update uses that to tell a release binary from a local one.
+func BuildVersion() (display, stamped string) {
+	return currentVersion(), strings.TrimPrefix(version, "v")
+}
+
 // resolveVersion prefers the linker-stamped version, then the module version
 // the toolchain recorded for a `go install` build, then devVersion. A leading
 // "v" is removed so the output matches package.json and install.sh's
