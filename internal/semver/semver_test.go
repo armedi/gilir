@@ -13,7 +13,6 @@ func TestParseAcceptsReleaseVersions(t *testing.T) {
 		build string
 	}{
 		{input: "0.3.5", want: "0.3.5", major: 0, minor: 3, patch: 5},
-		{input: "v0.3.5", want: "0.3.5", major: 0, minor: 3, patch: 5},
 		{input: "1.0.0-alpha", want: "1.0.0-alpha", major: 1, pre: []string{"alpha"}},
 		{input: "1.0.0-alpha.1", want: "1.0.0-alpha.1", major: 1, pre: []string{"alpha", "1"}},
 		{input: "1.0.0-0.3.7", want: "1.0.0-0.3.7", major: 1, pre: []string{"0", "3", "7"}},
@@ -22,6 +21,7 @@ func TestParseAcceptsReleaseVersions(t *testing.T) {
 		{input: "1.0.0-beta+exp.sha.5114f85", want: "1.0.0-beta+exp.sha.5114f85", major: 1, pre: []string{"beta"}, build: "exp.sha.5114f85"},
 		{input: "18446744073709551615.0.0", want: "18446744073709551615.0.0", major: 18446744073709551615},
 		{input: "0.3.3-0.20261128120000-803e23255e1a+dirty", want: "0.3.3-0.20261128120000-803e23255e1a+dirty", major: 0, minor: 3, patch: 3, pre: []string{"0", "20261128120000-803e23255e1a"}, build: "dirty"},
+		{input: "1.2.3+vendor", want: "1.2.3+vendor", major: 1, minor: 2, patch: 3, build: "vendor"},
 	}
 	for _, test := range tests {
 		t.Run(test.input, func(t *testing.T) {
@@ -69,6 +69,8 @@ func TestParseRejectsInvalidVersions(t *testing.T) {
 		"1.2.3+",
 		"1.2.3+build+extra",
 		"1.2.3+build_extra",
+		"1.1.0-01",
+		"vv1.2.3",
 		"dev",
 		"99999999999999999999.0.0",
 	} {
@@ -155,7 +157,9 @@ func TestNewer(t *testing.T) {
 		{candidate: "0.3.6", current: "0.3.5", want: true},
 		{candidate: "0.3.5", current: "0.3.5", want: false},
 		{candidate: "0.3.4", current: "0.3.5", want: false},
-		{candidate: "v0.4.0", current: "0.3.5", want: true},
+		// Callers strip a release tag's "v" exactly once; a version that still
+		// carries one is not parsed, so it never looks newer than anything.
+		{candidate: "v0.4.0", current: "0.3.5", want: false},
 		{candidate: "1.0.0", current: "1.0.0-rc.1", want: true},
 		{candidate: "dev", current: "0.3.5", want: false},
 		{candidate: "0.3.6", current: "dev", want: false},

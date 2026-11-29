@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -11,7 +12,14 @@ import (
 // TestNPMLauncherSetsSelfUpdateMarker runs the real npm launcher against a stub
 // downloader to prove the child process carries GILIR_NPM_LAUNCHER, which is
 // how `gilir self-update` recognizes an npm-managed binary.
+//
+// The test is unix-only: it spawns a shell-script stand-in for the cached
+// binary, and on Windows the launcher would need a .cmd plus a shell, which
+// tests a different code path than the one that matters here.
 func TestNPMLauncherSetsSelfUpdateMarker(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("npm launcher fixture uses a shell script")
+	}
 	node, err := exec.LookPath("node")
 	if err != nil {
 		t.Skip("node not on PATH")

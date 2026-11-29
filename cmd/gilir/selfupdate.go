@@ -185,14 +185,15 @@ func releaseArch(goarch string) string {
 }
 
 // releaseVersion returns the version of a linker-stamped release build. A
-// stamped pseudo-version or a +dirty build is still a local build: publishing
-// it would make the release wheels turn backwards.
+// stamped pseudo-version, or one whose build metadata marks a dirty working
+// tree, is still a local build: publishing it would make the release wheels
+// turn backwards. Other build metadata, such as +vendor, still names a release.
 func releaseVersion(stamped string) (semver.Version, bool) {
 	if stamped == "" {
 		return semver.Version{}, false
 	}
-	version, ok := semver.Parse(stamped)
-	if !ok || version.Build != "" || semver.IsPseudo(version) {
+	version, ok := semver.Parse(strings.TrimPrefix(stamped, "v"))
+	if !ok || semver.IsDirty(version) || semver.IsPseudo(version) {
 		return semver.Version{}, false
 	}
 	return version, true
@@ -272,6 +273,7 @@ func isLowerHex(value string, length int) bool {
 func runSelfUpdate(ctx context.Context, deps selfUpdateDeps, args map[string]any) (any, error) {
 	check, _ := args["check"].(bool)
 	requested, _ := args["version"].(string)
+	requested = strings.TrimPrefix(requested, "v")
 	if requested != "" {
 		// Defense in depth: the CLI validates the target before it reaches the
 		// executor, and the executor validates it again because it builds URLs
@@ -298,6 +300,13 @@ func runSelfUpdate(ctx context.Context, deps selfUpdateDeps, args map[string]any
 			// Compare only when both sides are real releases; a local build has
 			// no place in the ordering, so its hint explains the answer instead.
 			result.UpdateAvailable = semver.Compare(versionOf(latest), current) > 0
+		} else {
+			// The hint explains why this build cannot be ordered against a
+			// release, so --check never guesses.
+			result.CanSelfUpdate = false
+			if result.Hint == "" {
+				result.Hint = fmt.Sprintf("this build reports %q, which is not a release version; --check cannot tell whether %s is newer. Reinstall with install.sh.", result.Current, latest)
+			}
 		}
 		return result, nil
 	}
@@ -318,7 +327,10 @@ func runSelfUpdate(ctx context.Context, deps selfUpdateDeps, args map[string]any
 		target = latest
 	}
 	result.Target = target
-	if target == result.Current {
+	if semver.Equal(target, result.Current) {
+		// Same precedence, so there is nothing to do. Comparing precedence
+		// rather than strings treats a rebuild that only changes build metadata
+		// as the same release.
 		return result, nil
 	}
 	result.UpdateAvailable = semver.Newer(target, result.Current)
@@ -326,6 +338,32 @@ func runSelfUpdate(ctx context.Context, deps selfUpdateDeps, args map[string]any
 		// The latest release is not newer than this binary: never downgrade
 		// implicitly, for example when a local build runs ahead of Releases.
 		return result, nil
+	}
+
+	// Serialize updates of this binary. Without it, two overlapping runs can
+	// each decide from their own startup version and the slower one silently
+	// reinstalls an older release. The lock lives in the temp directory so the
+	// install directory keeps only the binary.
+	lock, err := lockFile(selfUpdateLockPath(state.Path))
+	if errors.Is(err, errLocked) {
+		return nil, errors.New("another gilir self-update is already running")
+	}
+	if err != nil {
+		return nil, fmt.Errorf("lock self-update: %w", err)
+	}
+	defer lock.Close()
+
+	// Re-read the installed version under the lock. If another run replaced the
+	// binary while this one was choosing a target, the decision must be made
+	// against what is on disk now, not against this process's startup version.
+	if installed, ok := installedVersion(ctx, deps, state.Path); ok {
+		result.Current = installed
+		if requested == "" && !semver.Newer(target, installed) {
+			return result, nil
+		}
+		if semver.Equal(target, installed) {
+			return result, nil
+		}
 	}
 
 	checksum, err := fetchChecksum(ctx, deps.Client, deps.Origin.Base, target, state.Asset)
@@ -356,10 +394,59 @@ func runSelfUpdate(ctx context.Context, deps selfUpdateDeps, args map[string]any
 	return result, nil
 }
 
+// boundedBuffer collects at most limit bytes and silently drops the rest, so a
+// smoke test cannot be made to allocate without bound.
+type boundedBuffer struct {
+	buffer strings.Builder
+	limit  int
+}
+
+func (b *boundedBuffer) Write(p []byte) (int, error) {
+	if b.limit == 0 {
+		b.limit = 4 << 10
+	}
+	if remaining := b.limit - b.buffer.Len(); remaining > 0 {
+		if len(p) > remaining {
+			p = p[:remaining]
+		}
+		b.buffer.Write(p)
+	}
+	// Report the full length so the child never blocks on a short write.
+	return len(p), nil
+}
+
+func (b *boundedBuffer) String() string { return b.buffer.String() }
+
+// selfUpdateLockPath names the lock file that serializes updates of one
+// installed binary. It lives in the temp directory because the install
+// directory may be shared and should keep only the binary.
+func selfUpdateLockPath(target string) string {
+	sum := sha256.Sum256([]byte(target))
+	return filepath.Join(os.TempDir(), "gilir-self-update-"+hex.EncodeToString(sum[:8])+".lock")
+}
+
+// installedVersion asks the binary on disk which version it reports, so a
+// decision made under the update lock reflects the file that would actually be
+// replaced. A binary that does not answer is treated as unknown.
+func installedVersion(ctx context.Context, deps selfUpdateDeps, path string) (string, bool) {
+	reported, err := deps.SmokeTest(ctx, path)
+	if err != nil {
+		return "", false
+	}
+	version, found := strings.CutPrefix(reported, "gilir ")
+	if !found {
+		return "", false
+	}
+	if _, ok := semver.Parse(strings.TrimPrefix(version, "v")); !ok {
+		return "", false
+	}
+	return strings.TrimPrefix(version, "v"), true
+}
+
 // versionOf parses a resolved release version, ignoring build metadata. The
 // caller has already validated it, so an unparsable value sorts as zero.
 func versionOf(value string) semver.Version {
-	version, _ := semver.Parse(value)
+	version, _ := semver.Parse(strings.TrimPrefix(value, "v"))
 	return version
 }
 
@@ -379,9 +466,13 @@ func smokeTestVersion(ctx context.Context, path string) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, smokeTestTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, path, "--version")
-	var stdout strings.Builder
+	// Bound both the captured output and the wait: a staged binary that never
+	// exits, or that leaves a child holding the pipe open, must not hang the
+	// update. WaitDelay closes the pipes and then kills the process.
+	var stdout boundedBuffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = io.Discard
+	cmd.WaitDelay = 2 * time.Second
 	if err := cmd.Run(); err != nil {
 		return "", err
 	}
@@ -397,8 +488,8 @@ func stageBinary(ctx context.Context, client *http.Client, base, version, asset,
 		return "", "", err
 	}
 	defer body.Close()
-	// One byte of slack: an asset of exactly maxAssetBytes must pass, and
-	// anything larger still fails on the read after the limit.
+	// Read one byte beyond the cap so an oversized body is detected rather
+	// than silently truncated: exactly maxAssetBytes is allowed.
 	source := &limitedReader{ReadCloser: body, remaining: maxAssetBytes + 1}
 
 	dir, err := os.MkdirTemp(filepath.Dir(targetPath), ".gilir-self-update-*")
@@ -413,13 +504,16 @@ func stageBinary(ctx context.Context, client *http.Client, base, version, asset,
 	}
 
 	hasher := sha256.New()
-	_, copyErr := io.Copy(io.MultiWriter(file, hasher), source)
+	written, copyErr := io.Copy(io.MultiWriter(file, hasher), source)
 	syncErr := file.Sync()
 	closeErr := file.Close()
 	switch {
 	case copyErr != nil:
 		os.RemoveAll(dir)
 		return "", "", fmt.Errorf("download %s: %w", asset, copyErr)
+	case written > maxAssetBytes:
+		os.RemoveAll(dir)
+		return "", "", fmt.Errorf("download %s: release asset is larger than %d bytes", asset, int64(maxAssetBytes))
 	case syncErr != nil:
 		os.RemoveAll(dir)
 		return "", "", fmt.Errorf("write staged binary: %w", syncErr)

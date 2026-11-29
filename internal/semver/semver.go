@@ -7,7 +7,6 @@
 package semver
 
 import (
-	"strconv"
 	"strings"
 )
 
@@ -21,10 +20,13 @@ type Version struct {
 	Build      string
 }
 
-// Parse reads a version string. A single leading "v" is accepted because
-// GitHub tags and `gilir version` may either include it or not.
+// Parse reads a bare semantic version such as 0.3.5 or 1.0.0-rc.1+build.7.
+//
+// A leading "v" is deliberately rejected: release tags carry one and the
+// linker stamp does not, so each caller strips its own tag prefix exactly once.
+// Accepting it here as well would let "vv1.2.3" through, which then builds a
+// URL for a tag that does not exist.
 func Parse(value string) (Version, bool) {
-	value = strings.TrimPrefix(value, "v")
 	if value == "" {
 		return Version{}, false
 	}
@@ -33,13 +35,8 @@ func Parse(value string) (Version, bool) {
 	var build string
 	if index := strings.IndexByte(core, '+'); index >= 0 {
 		core, build = core[:index], core[index+1:]
-		if build == "" {
+		if !validIdentifiers(build, false) {
 			return Version{}, false
-		}
-		for _, identifier := range strings.Split(build, ".") {
-			if identifier == "" || !validIdentifier(identifier) {
-				return Version{}, false
-			}
 		}
 	}
 
@@ -50,6 +47,11 @@ func Parse(value string) (Version, bool) {
 			if identifier == "" || !validIdentifier(identifier) {
 				return Version{}, false
 			}
+			// A numeric prerelease identifier must not contain leading zeroes,
+			// so "1.1.0-01" is not a version rather than an alias for -1.
+			if isDigits(identifier) && len(identifier) > 1 && identifier[0] == '0' {
+				return Version{}, false
+			}
 		}
 	}
 
@@ -57,7 +59,7 @@ func Parse(value string) (Version, bool) {
 	if len(parts) != 3 {
 		return Version{}, false
 	}
-	numbers := make([]uint64, 3)
+	var numbers [3]uint64
 	for i, part := range parts {
 		number, ok := parseNumeric(part)
 		if !ok {
@@ -75,18 +77,55 @@ func Parse(value string) (Version, bool) {
 	}, true
 }
 
-// parseNumeric reads a numeric identifier without leading zeros. The
+// validIdentifiers reports whether value is a dot-separated identifier list.
+func validIdentifiers(value string, allowLeadingZeroes bool) bool {
+	if value == "" {
+		return false
+	}
+	for _, identifier := range strings.Split(value, ".") {
+		if identifier == "" || !validIdentifier(identifier) {
+			return false
+		}
+		if !allowLeadingZeroes && isDigits(identifier) && len(identifier) > 1 && identifier[0] == '0' {
+			return false
+		}
+	}
+	return true
+}
+
+// parseNumeric reads a numeric core identifier without leading zeros. The
 // specification forbids "01", which would otherwise compare equal to "1" and
 // make two distinct releases indistinguishable.
 func parseNumeric(value string) (uint64, bool) {
-	if value == "" || (len(value) > 1 && value[0] == '0') {
+	if !isDigits(value) {
 		return 0, false
 	}
-	number, err := strconv.ParseUint(value, 10, 64)
-	if err != nil {
+	if len(value) > 1 && value[0] == '0' {
 		return 0, false
+	}
+	var number uint64
+	for _, r := range value {
+		digit := uint64(r - '0')
+		if number > (^uint64(0)-digit)/10 {
+			// Digits beyond uint64 are not representable; refusing them keeps
+			// two versions from comparing equal by saturation.
+			return 0, false
+		}
+		number = number*10 + digit
 	}
 	return number, true
+}
+
+func isDigits(value string) bool {
+	if value == "" {
+		return false
+	}
+	for _, r := range value {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 func validIdentifier(value string) bool {
@@ -106,11 +145,11 @@ func validIdentifier(value string) bool {
 // String renders the version without a leading "v".
 func (v Version) String() string {
 	var builder strings.Builder
-	builder.WriteString(strconv.FormatUint(v.Major, 10))
+	builder.WriteString(itoa(v.Major))
 	builder.WriteByte('.')
-	builder.WriteString(strconv.FormatUint(v.Minor, 10))
+	builder.WriteString(itoa(v.Minor))
 	builder.WriteByte('.')
-	builder.WriteString(strconv.FormatUint(v.Patch, 10))
+	builder.WriteString(itoa(v.Patch))
 	if len(v.Prerelease) > 0 {
 		builder.WriteByte('-')
 		builder.WriteString(strings.Join(v.Prerelease, "."))
@@ -120,6 +159,21 @@ func (v Version) String() string {
 		builder.WriteString(v.Build)
 	}
 	return builder.String()
+}
+
+// itoa formats a uint64 without importing strconv for one call.
+func itoa(value uint64) string {
+	if value == 0 {
+		return "0"
+	}
+	var digits [20]byte
+	index := len(digits)
+	for value > 0 {
+		index--
+		digits[index] = byte('0' + value%10)
+		value /= 10
+	}
+	return string(digits[index:])
 }
 
 // Compare orders two versions: -1 when a sorts before b, 0 when they have the
@@ -165,19 +219,50 @@ func comparePrerelease(a, b []string) int {
 			return c
 		}
 	}
-	return compareNumbers(uint64(len(a)), uint64(len(b)))
+	switch {
+	case len(a) < len(b):
+		return -1
+	case len(a) > len(b):
+		return 1
+	default:
+		return 0
+	}
 }
 
+// compareIdentifier orders two prerelease identifiers. Numeric identifiers sort
+// below alphanumeric ones and compare by magnitude; comparing digit strings by
+// length first keeps arbitrarily long numbers correct without overflow.
 func compareIdentifier(a, b string) int {
-	aNumber, aErr := strconv.ParseUint(a, 10, 64)
-	bNumber, bErr := strconv.ParseUint(b, 10, 64)
+	aNumeric, bNumeric := isDigits(a), isDigits(b)
 	switch {
-	case aErr == nil && bErr == nil:
-		return compareNumbers(aNumber, bNumber)
-	case aErr == nil:
+	case aNumeric && bNumeric:
+		if c := compareDigitStrings(a, b); c != 0 {
+			return c
+		}
+		return 0
+	case aNumeric:
 		return -1
-	case bErr == nil:
+	case bNumeric:
 		return 1
+	case a < b:
+		return -1
+	case a > b:
+		return 1
+	default:
+		return 0
+	}
+}
+
+// compareDigitStrings compares two digit-only strings by magnitude. Parsing
+// rejects leading zeroes, so equal lengths compare lexically.
+func compareDigitStrings(a, b string) int {
+	if len(a) != len(b) {
+		if len(a) < len(b) {
+			return -1
+		}
+		return 1
+	}
+	switch {
 	case a < b:
 		return -1
 	case a > b:
@@ -194,6 +279,14 @@ func Newer(candidate, current string) bool {
 	return okA && okB && Compare(a, b) > 0
 }
 
+// Equal reports whether two version strings have the same precedence, which
+// treats build metadata as presentational.
+func Equal(a, b string) bool {
+	left, okA := Parse(a)
+	right, okB := Parse(b)
+	return okA && okB && Compare(left, right) == 0
+}
+
 // IsPseudo reports whether v looks like a Go pseudo-version. Its last
 // prerelease identifier is `<14-digit UTC timestamp>-<revision>`, which names a
 // commit rather than a published release.
@@ -203,7 +296,7 @@ func IsPseudo(v Version) bool {
 	}
 	last := v.Prerelease[len(v.Prerelease)-1]
 	timestamp, revision, found := strings.Cut(last, "-")
-	if !found || len(timestamp) != 14 || !allDigits(timestamp) {
+	if !found || len(timestamp) != 14 || !isDigits(timestamp) {
 		return false
 	}
 	if len(revision) < 12 {
@@ -212,18 +305,21 @@ func IsPseudo(v Version) bool {
 	return isLowerHex(revision)
 }
 
+// IsDirty reports whether build metadata marks a working tree as modified.
+// Git's `go build` records it as the `dirty` identifier; other metadata such as
+// `+vendor` names the same release and stays eligible.
+func IsDirty(v Version) bool {
+	for _, identifier := range strings.Split(v.Build, ".") {
+		if strings.EqualFold(identifier, "dirty") {
+			return true
+		}
+	}
+	return false
+}
+
 func isLowerHex(value string) bool {
 	for _, r := range value {
 		if !(r >= '0' && r <= '9') && !(r >= 'a' && r <= 'f') {
-			return false
-		}
-	}
-	return true
-}
-
-func allDigits(value string) bool {
-	for _, r := range value {
-		if r < '0' || r > '9' {
 			return false
 		}
 	}

@@ -13,10 +13,12 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"github.com/armedi/gilir/internal/cli"
 )
@@ -32,7 +34,12 @@ func main() {
 		}
 		return
 	}
-	os.Exit(cli.Run(context.Background(), os.Args[1:], os.Stdout, os.Stderr, strings.TrimSpace(os.Getenv("GILIR_ACTOR")), execute))
+	// A local command that stages files (self-update) must unwind and clean up
+	// on Ctrl-C. Commands that own their own shutdown (serve) use the same
+	// context, and a cancelled context is what they already handle.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	os.Exit(cli.Run(ctx, os.Args[1:], os.Stdout, os.Stderr, strings.TrimSpace(os.Getenv("GILIR_ACTOR")), execute))
 }
 
 // execute routes one parsed CLI command. `serve` runs in-process; service

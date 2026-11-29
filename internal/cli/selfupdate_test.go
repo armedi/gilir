@@ -29,7 +29,9 @@ func TestRunSelfUpdateArguments(t *testing.T) {
 		{name: "duplicate check", argv: []string{"self-update", "--check", "--check"}, wantErr: "duplicate flag --check"},
 		{name: "extra positional", argv: []string{"self-update", "1.2.3", "2.0.0"}, wantErr: "unexpected argument"},
 		{name: "bare v", argv: []string{"self-update", "v"}, wantErr: "invalid version"},
+		{name: "double v", argv: []string{"self-update", "vv1.2.3"}, wantErr: "invalid version"},
 		{name: "incomplete version", argv: []string{"self-update", "1.2"}, wantErr: "invalid version"},
+		{name: "leading zero prerelease", argv: []string{"self-update", "1.1.0-01"}, wantErr: "invalid version"},
 		{name: "invalid characters", argv: []string{"self-update", "1.2.3/../evil"}, wantErr: "invalid version"},
 		{name: "check on another command", argv: []string{"list", "--check"}, wantErr: "flag --check is not valid"},
 	}

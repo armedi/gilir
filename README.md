@@ -45,7 +45,7 @@ Once installed, `gilir` can update itself in place:
 ```sh
 gilir self-update              # latest release, upgrades only
 gilir self-update --check      # report only; changes nothing
-gilir self-update 0.3.4        # pin or roll back to one release
+gilir self-update 0.3.5        # pin or roll back to one release
 ```
 
 `self-update` downloads the matching release asset, verifies it against the
@@ -53,7 +53,9 @@ release's `SHA256SUMS`, runs it once to confirm it works, and replaces the
 binary atomically. It never stops or restarts the service: if one is running it
 reminds you to run `gilir service restart`. It refuses on Windows, on
 non-release builds (`go build`, `go install`, `dev`), and on npm-managed
-installs, pointing at the right command instead.
+installs, pointing at the right command instead. It is a human-only maintenance
+command: it replaces the binary under a running service, so coding agents should
+not run it unprompted.
 
 Windows is not covered by this script. Use npm below, or download
 `gilir-win32-<arch>.exe` and `SHA256SUMS` from the release and compare

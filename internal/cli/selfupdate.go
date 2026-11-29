@@ -11,7 +11,8 @@ import (
 
 // SelfUpdateResult is the outcome of `gilir self-update`, shared with the
 // executor in cmd/gilir so both the JSON contract and the human formatter read
-// one shape.
+// one shape. ServiceRunning is omitted unless an update happened, because only
+// then can the running service be holding the old binary.
 type SelfUpdateResult struct {
 	Current         string `json:"current"`
 	Target          string `json:"target"`
@@ -31,6 +32,8 @@ func buildSelfUpdate(positionals []string, flags map[string]string) (map[string]
 	target := ""
 	hasTarget := len(positionals) > 0
 	if hasTarget {
+		// Strip the release tag's optional "v" exactly once, before validation,
+		// so "vv1.2.3" fails rather than becoming a tag that does not exist.
 		target = strings.TrimPrefix(positionals[0], "v")
 	}
 	if check && hasTarget {
@@ -38,7 +41,7 @@ func buildSelfUpdate(positionals []string, flags map[string]string) (map[string]
 	}
 	args := map[string]any{"check": check}
 	if hasTarget {
-		if err := validateVersion(target); err != nil {
+		if err := validateVersion(positionals[0], target); err != nil {
 			return nil, err
 		}
 		args["version"] = target
@@ -47,10 +50,11 @@ func buildSelfUpdate(positionals []string, flags map[string]string) (map[string]
 }
 
 // validateVersion accepts a release version: non-empty, printable in the same
-// character set install.sh allows, and a valid semantic version.
-func validateVersion(value string) error {
+// character set install.sh allows, and a valid semantic version once the single
+// leading "v" is removed.
+func validateVersion(input, value string) error {
 	if value == "" {
-		return fmt.Errorf("invalid version %q: must not be empty", value)
+		return fmt.Errorf("invalid version %q: must not be empty", input)
 	}
 	for _, r := range value {
 		switch {
@@ -59,11 +63,11 @@ func validateVersion(value string) error {
 		case r >= 'a' && r <= 'z':
 		case r == '.', r == '+', r == '-':
 		default:
-			return fmt.Errorf("invalid version %q: only letters, digits, '.', '+' and '-' are allowed", value)
+			return fmt.Errorf("invalid version %q: only letters, digits, '.', '+' and '-' are allowed", input)
 		}
 	}
 	if _, ok := semver.Parse(value); !ok {
-		return fmt.Errorf("invalid version %q: expected a release such as 0.3.5", value)
+		return fmt.Errorf("invalid version %q: expected a release such as 0.3.5", input)
 	}
 	return nil
 }

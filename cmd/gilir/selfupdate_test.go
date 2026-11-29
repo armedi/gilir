@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -31,6 +32,32 @@ type releaseFixture struct {
 	assetStatus int
 	sumsStatus  int
 	requests    atomic.Int64
+	// paths records every request path, so a read-only --check can assert it
+	// never asked for a binary.
+	mu    sync.Mutex
+	paths []string
+}
+
+func (f *releaseFixture) record(path string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.paths = append(f.paths, path)
+}
+
+func (f *releaseFixture) requested() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.paths...)
+}
+
+// requireReplacementSupport skips tests that install a shell-script asset:
+// they exercise the real unix rename-and-exec path, which Windows does not
+// have (self-update is ineligible there).
+func requireReplacementSupport(t *testing.T) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("self-update replacement is unix-only")
+	}
 }
 
 func newReleaseFixture(t *testing.T, version, scriptSuffix string) (*releaseFixture, *httptest.Server) {
@@ -43,6 +70,7 @@ func newReleaseFixture(t *testing.T, version, scriptSuffix string) (*releaseFixt
 	fixture.sums = checksumLine(fixture.body, fixture.asset)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		fixture.requests.Add(1)
+		fixture.record(r.URL.Path)
 		switch {
 		case r.URL.Path == "/latest":
 			http.Redirect(w, r, "/tag/v"+fixture.version, http.StatusFound)
@@ -127,6 +155,24 @@ func stagingLeftovers(t *testing.T, dir string) []string {
 	return leftovers
 }
 
+// canonicalPath resolves a temp path the way the installer does, so an
+// assertion still holds when the temp root is a symlink (macOS /var).
+func canonicalPath(t *testing.T, path string) string {
+	t.Helper()
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return resolved
+}
+
+func writeTarget(t *testing.T, path, body string) {
+	t.Helper()
+	if err := os.WriteFile(path, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func readTarget(t *testing.T, path string) string {
 	t.Helper()
 	data, err := os.ReadFile(path)
@@ -137,6 +183,7 @@ func readTarget(t *testing.T, path string) string {
 }
 
 func TestSelfUpdateReplacesBinaryAtomically(t *testing.T) {
+	requireReplacementSupport(t)
 	dir, path := installTarget(t)
 	fixture, server := newReleaseFixture(t, "0.3.5", "")
 	deps := selfUpdateTestDeps(t, path, server)
@@ -149,8 +196,8 @@ func TestSelfUpdateReplacesBinaryAtomically(t *testing.T) {
 	if !result.Updated || !result.UpdateAvailable || !result.CanSelfUpdate {
 		t.Fatalf("result = %+v, want an update", result)
 	}
-	if result.Path != path {
-		t.Fatalf("path = %q, want %q", result.Path, path)
+	if want := canonicalPath(t, path); result.Path != want {
+		t.Fatalf("path = %q, want %q", result.Path, want)
 	}
 	if result.Target != fixture.version {
 		t.Fatalf("target = %q, want %q", result.Target, fixture.version)
@@ -171,6 +218,7 @@ func TestSelfUpdateReplacesBinaryAtomically(t *testing.T) {
 }
 
 func TestSelfUpdateUpToDateIsANoOp(t *testing.T) {
+	requireReplacementSupport(t)
 	dir, path := installTarget(t)
 	before := readTarget(t, path)
 	_, server := newReleaseFixture(t, "0.3.4", "")
@@ -193,6 +241,7 @@ func TestSelfUpdateUpToDateIsANoOp(t *testing.T) {
 }
 
 func TestSelfUpdateNeverDowngradesImplicitly(t *testing.T) {
+	requireReplacementSupport(t)
 	dir, path := installTarget(t)
 	before := readTarget(t, path)
 	_, server := newReleaseFixture(t, "0.3.4", "")
@@ -218,7 +267,38 @@ func TestSelfUpdateNeverDowngradesImplicitly(t *testing.T) {
 	}
 }
 
+func TestSelfUpdateRechecksTheInstalledBinaryUnderTheLock(t *testing.T) {
+	requireReplacementSupport(t)
+	dir, path := installTarget(t)
+	// The running process still thinks it is 0.3.4, but the file on disk has
+	// already been replaced with a newer release by an earlier run. The second
+	// run must read the file, not its own startup version, and not downgrade.
+	writeTarget(t, path, "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'gilir 0.3.6'; fi\n")
+	before := readTarget(t, path)
+	_, server := newReleaseFixture(t, "0.3.5", "")
+	deps := selfUpdateTestDeps(t, path, server)
+
+	value, err := runSelfUpdate(context.Background(), deps, map[string]any{"check": false})
+	if err != nil {
+		t.Fatalf("self-update: %v", err)
+	}
+	result := value.(cli.SelfUpdateResult)
+	if result.Updated {
+		t.Fatalf("result = %+v, want the already-newer file kept", result)
+	}
+	if result.Current != "0.3.6" {
+		t.Fatalf("current = %q, want the version read from disk", result.Current)
+	}
+	if got := readTarget(t, path); got != before {
+		t.Fatalf("binary was downgraded to: %q", got)
+	}
+	if leftovers := stagingLeftovers(t, dir); len(leftovers) != 0 {
+		t.Fatalf("staging leftovers = %v, want none", leftovers)
+	}
+}
+
 func TestSelfUpdateExplicitVersionAllowsRollback(t *testing.T) {
+	requireReplacementSupport(t)
 	dir, path := installTarget(t)
 	fixture, server := newReleaseFixture(t, "0.3.3", "")
 	deps := selfUpdateTestDeps(t, path, server)
@@ -243,6 +323,7 @@ func TestSelfUpdateExplicitVersionAllowsRollback(t *testing.T) {
 }
 
 func TestSelfUpdateExplicitSameVersionIsANoOp(t *testing.T) {
+	requireReplacementSupport(t)
 	dir, path := installTarget(t)
 	before := readTarget(t, path)
 	_, server := newReleaseFixture(t, "0.3.4", "")
@@ -284,6 +365,7 @@ func TestSelfUpdateRequiresSHA256SUMS(t *testing.T) {
 }
 
 func TestSelfUpdateRejectsChecksumMismatch(t *testing.T) {
+	requireReplacementSupport(t)
 	dir, path := installTarget(t)
 	before := readTarget(t, path)
 	fixture, server := newReleaseFixture(t, "0.3.5", "")
@@ -303,6 +385,7 @@ func TestSelfUpdateRejectsChecksumMismatch(t *testing.T) {
 }
 
 func TestSelfUpdateRejectsMissingChecksumEntry(t *testing.T) {
+	requireReplacementSupport(t)
 	_, path := installTarget(t)
 	fixture, server := newReleaseFixture(t, "0.3.5", "")
 	fixture.sums = strings.Repeat("a", 64) + "  some-other-asset\n"
@@ -315,6 +398,7 @@ func TestSelfUpdateRejectsMissingChecksumEntry(t *testing.T) {
 }
 
 func TestSelfUpdateRejectsSmokeTestFailure(t *testing.T) {
+	requireReplacementSupport(t)
 	tests := []struct {
 		name    string
 		body    string
@@ -351,6 +435,33 @@ func TestSelfUpdateRejectsSmokeTestFailure(t *testing.T) {
 				t.Fatalf("staging leftovers = %v, want none", leftovers)
 			}
 		})
+	}
+}
+
+func TestSelfUpdateSerializesConcurrentRuns(t *testing.T) {
+	requireReplacementSupport(t)
+	dir, path := installTarget(t)
+	before := readTarget(t, path)
+	_, server := newReleaseFixture(t, "0.3.5", "")
+	deps := selfUpdateTestDeps(t, path, server)
+
+	// Hold the same lock a second process would take, then prove a run refuses
+	// instead of deciding from its own startup version and racing the rename.
+	lock, err := lockFile(selfUpdateLockPath(canonicalPath(t, path)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+
+	_, err = runSelfUpdate(context.Background(), deps, map[string]any{"check": false})
+	if err == nil || !strings.Contains(err.Error(), "already running") {
+		t.Fatalf("error = %v, want a concurrency refusal", err)
+	}
+	if got := readTarget(t, path); got != before {
+		t.Fatalf("binary changed: %q", got)
+	}
+	if leftovers := stagingLeftovers(t, dir); len(leftovers) != 0 {
+		t.Fatalf("staging leftovers = %v, want none", leftovers)
 	}
 }
 
@@ -446,8 +557,8 @@ func TestSelfUpdateRefusesReadOnlyAndSymlinkedTargets(t *testing.T) {
 	if !state.CanSelfUpdate {
 		t.Fatalf("state = %+v, want the writable target accepted through its symlink", state)
 	}
-	if state.Path != target {
-		t.Fatalf("path = %q, want the resolved %q", state.Path, target)
+	if state.Path != canonicalPath(t, target) {
+		t.Fatalf("path = %q, want the resolved %q", state.Path, canonicalPath(t, target))
 	}
 
 	if os.Geteuid() == 0 {
@@ -515,7 +626,7 @@ func TestCheckIsPermissiveAndReadOnly(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			_, server := newReleaseFixture(t, "0.3.5", "")
+			fixture, server := newReleaseFixture(t, "0.3.5", "")
 			deps := selfUpdateTestDeps(t, path, server)
 			if test.mutate != nil {
 				test.mutate(&deps)
@@ -543,6 +654,13 @@ func TestCheckIsPermissiveAndReadOnly(t *testing.T) {
 			if got := readTarget(t, path); got != before {
 				t.Fatalf("binary changed: %q", got)
 			}
+			// A read-only check resolves metadata only: it must never fetch the
+			// asset or SHA256SUMS.
+			for _, path := range fixture.requested() {
+				if strings.Contains(path, "/download/") {
+					t.Fatalf("--check requested %q, want metadata only", path)
+				}
+			}
 			afterEntries, err := os.ReadDir(dir)
 			if err != nil {
 				t.Fatal(err)
@@ -555,6 +673,7 @@ func TestCheckIsPermissiveAndReadOnly(t *testing.T) {
 }
 
 func TestSelfUpdateServiceRunningHint(t *testing.T) {
+	requireReplacementSupport(t)
 	dir, path := installTarget(t)
 	_, server := newReleaseFixture(t, "0.3.5", "")
 	deps := selfUpdateTestDeps(t, path, server)

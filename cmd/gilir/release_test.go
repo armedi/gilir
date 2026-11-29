@@ -1,6 +1,7 @@
 package main
 
 import (
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -76,6 +77,13 @@ func TestClassifyInstall(t *testing.T) {
 			wantHint: "install.sh",
 		},
 		{
+			name:      "vendor build metadata still names a release",
+			mutate:    func(e *selfUpdateEnv) { e.Stamped = "0.3.4+vendor" },
+			wantOK:    true,
+			wantPath:  standalone,
+			wantAsset: "gilir-" + runtime.GOOS + "-" + releaseArch(runtime.GOARCH),
+		},
+		{
 			name:     "dirty build",
 			mutate:   func(e *selfUpdateEnv) { e.Stamped = "0.3.5+dirty"; e.Display = "0.3.5+dirty" },
 			wantHint: "install.sh",
@@ -128,8 +136,8 @@ func TestClassifyInstall(t *testing.T) {
 				t.Fatalf("hint = %q, want substring %q", state.Hint, test.wantHint)
 			}
 			if state.CanSelfUpdate {
-				if state.Path != test.wantPath {
-					t.Fatalf("path = %q, want %q", state.Path, test.wantPath)
+				if want := resolvedPath(t, test.wantPath); state.Path != want {
+					t.Fatalf("path = %q, want %q", state.Path, want)
 				}
 				if state.Asset != test.wantAsset {
 					t.Fatalf("asset = %q, want %q", state.Asset, test.wantAsset)
@@ -137,6 +145,17 @@ func TestClassifyInstall(t *testing.T) {
 			}
 		})
 	}
+}
+
+// resolvedPath resolves a fixture path so the comparison does not depend on
+// whether the temp root is itself a symlink.
+func resolvedPath(t *testing.T, path string) string {
+	t.Helper()
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return resolved
 }
 
 func TestReleaseArch(t *testing.T) {
@@ -178,6 +197,9 @@ func TestReleaseOriginFromEnv(t *testing.T) {
 		{name: "unset uses the default origin", wantBase: defaultReleasesURL, httpsOnly: true},
 		{name: "default origin with a trailing slash", value: defaultReleasesURL + "/", wantBase: defaultReleasesURL, httpsOnly: true},
 		{name: "plain http spelling of the default origin is canonicalized", value: "http://github.com/armedi/gilir/releases", wantBase: defaultReleasesURL, httpsOnly: true},
+		{name: "host case does not defeat canonicalization", value: "https://GitHub.com/armedi/gilir/releases", wantBase: defaultReleasesURL, httpsOnly: true},
+		{name: "explicit default port is canonicalized", value: "https://github.com:443/armedi/gilir/releases", wantBase: defaultReleasesURL, httpsOnly: true},
+		{name: "a lookalike path is still a mirror", value: "https://github.com/armedi/gilir/releases-copy", wantBase: "https://github.com/armedi/gilir/releases-copy"},
 		{name: "mirror is not forced to https", value: "http://mirror.internal/gilir", wantBase: "http://mirror.internal/gilir"},
 		{name: "mirror trailing slashes are trimmed", value: "http://127.0.0.1:1/releases//", wantBase: "http://127.0.0.1:1/releases"},
 	}
@@ -257,6 +279,34 @@ func TestResolveLatestRejectsForeignRedirect(t *testing.T) {
 	_, err := resolveLatest(t.Context(), newReleaseClient(releaseOrigin{Base: server.URL}, nil), server.URL)
 	if err == nil || !strings.Contains(err.Error(), "could not determine the latest release") {
 		t.Fatalf("error = %v, want a latest-resolution failure", err)
+	}
+}
+
+func TestLimitedReaderRejectsOversizedBodies(t *testing.T) {
+	source := strings.NewReader(strings.Repeat("x", 100))
+	reader := &limitedReader{ReadCloser: readCloser{source}, remaining: 10}
+
+	buf := make([]byte, 64)
+	n, err := reader.Read(buf)
+	if err != nil || n != 10 {
+		t.Fatalf("first read = (%d, %v), want (10, nil)", n, err)
+	}
+	if _, err := reader.Read(buf); err == nil {
+		t.Fatal("read past the cap succeeded")
+	}
+}
+
+// readCloser adapts a reader for the limit test.
+type readCloser struct{ io.Reader }
+
+func (readCloser) Close() error { return nil }
+
+func TestParseSHA256SUMSRejectsOversizedManifests(t *testing.T) {
+	// A manifest larger than the cap must be refused, not truncated into a
+	// matching prefix line.
+	body := strings.Repeat("# filler\n", maxChecksumBytes/8)
+	if _, err := parseSHA256SUMS(strings.NewReader(body+strings.Repeat("a", 64)+"  gilir-linux-x64\n"), "gilir-linux-x64"); err == nil {
+		t.Fatal("oversized SHA256SUMS was accepted")
 	}
 }
 

@@ -35,11 +35,24 @@ func TestSelfUpdateSubprocessEndToEnd(t *testing.T) {
 
 	dir := t.TempDir()
 
-	// The replacement asset is a real stamped binary, so `--version` goes
-	// through the same code path a published release would.
+	// Build the CLI the release would have shipped: stamped 0.4.0 so the
+	// installed binary's smoke test reports the target version. It is built
+	// before the server starts, so the handler reads immutable data.
 	asset := "gilir-" + runtime.GOOS + "-" + releaseArch(runtime.GOARCH)
-	var newBody []byte
-	var sums string
+	releaseBinary := filepath.Join(dir, "release-gilir")
+	build := exec.Command(goTool, "build", "-trimpath",
+		"-ldflags=-X github.com/armedi/gilir/internal/cli.version=0.4.0",
+		"-o", releaseBinary, "./cmd/gilir")
+	build.Dir = repoRoot(t)
+	if output, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build stamped binary: %v\n%s", err, output)
+	}
+	newBody, err := os.ReadFile(releaseBinary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(newBody)
+	sums := hex.EncodeToString(sum[:]) + "  " + asset + "\n"
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -56,24 +69,6 @@ func TestSelfUpdateSubprocessEndToEnd(t *testing.T) {
 		}
 	}))
 	defer server.Close()
-
-	// Build the CLI the release would have shipped: stamped 0.4.0 so the
-	// installed binary's smoke test reports the target version.
-	releaseBinary := filepath.Join(dir, "release-gilir")
-	build := exec.Command(goTool, "build", "-trimpath",
-		"-ldflags=-X github.com/armedi/gilir/internal/cli.version=0.4.0",
-		"-o", releaseBinary, "./cmd/gilir")
-	build.Dir = repoRoot(t)
-	if output, err := build.CombinedOutput(); err != nil {
-		t.Fatalf("build stamped binary: %v\n%s", err, output)
-	}
-	data, err := os.ReadFile(releaseBinary)
-	if err != nil {
-		t.Fatal(err)
-	}
-	newBody = data
-	sum := sha256.Sum256(newBody)
-	sums = hex.EncodeToString(sum[:]) + "  " + asset + "\n"
 
 	env := []string{
 		"GILIR_RELEASES_URL=" + server.URL,
@@ -133,11 +128,14 @@ func TestSelfUpdateSubprocessEndToEnd(t *testing.T) {
 	if !result.Updated || result.Target != "0.4.0" || result.Current != "0.3.9" {
 		t.Fatalf("result = %+v, want an update to 0.4.0", result)
 	}
-	if result.Path != installed {
-		t.Fatalf("path = %q, want %q", result.Path, installed)
+	if want := resolvedPath(t, installed); result.Path != want {
+		t.Fatalf("path = %q, want %q", result.Path, want)
 	}
 	if entries := stagingLeftovers(t, filepath.Dir(installed)); len(entries) != 0 {
 		t.Fatalf("staging leftovers = %v, want none", entries)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "gilir.sqlite")); !os.IsNotExist(err) {
+		t.Fatalf("self-update opened the database: %v", err)
 	}
 
 	// The replaced file runs and reports the new version.
