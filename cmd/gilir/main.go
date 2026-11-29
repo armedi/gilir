@@ -93,6 +93,11 @@ func execute(ctx context.Context, command, actor string, args map[string]any) (a
 		return updateServiceQueue(ctx, actor, map[string]any{"paused": false}, "resume")
 	case "service.concurrency":
 		return updateServiceQueue(ctx, actor, map[string]any{"max_concurrency": args["max_concurrency"]}, "concurrency")
+	case "self.update":
+		// Local: self-update reads GitHub Releases and replaces the running
+		// binary. It must never reach the service, which would if this case
+		// were missing.
+		return runSelfUpdate(ctx, newSelfUpdateDeps(), args)
 	}
 	return postCommand(ctx, command, actor, args)
 }
