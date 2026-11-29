@@ -4,14 +4,13 @@ import "testing"
 
 func TestParseAcceptsReleaseVersions(t *testing.T) {
 	tests := []struct {
-		input   string
-		want    string
-		major   uint64
-		minor   uint64
-		patch   uint64
-		pre     []string
-		build   string
-		ordered bool
+		input string
+		want  string
+		major uint64
+		minor uint64
+		patch uint64
+		pre   []string
+		build string
 	}{
 		{input: "0.3.5", want: "0.3.5", major: 0, minor: 3, patch: 5},
 		{input: "v0.3.5", want: "0.3.5", major: 0, minor: 3, patch: 5},
@@ -121,6 +120,29 @@ func TestCompareIgnoresBuildMetadata(t *testing.T) {
 	c, _ := Parse("1.2.3")
 	if got := Compare(a, c); got != 0 {
 		t.Fatalf("Compare with and without build metadata = %d, want 0", got)
+	}
+}
+
+func TestIsPseudo(t *testing.T) {
+	tests := []struct {
+		version string
+		want    bool
+	}{
+		{version: "0.3.3-0.20261128120000-803e23255e1a", want: true},
+		{version: "0.3.3-0.20261128120000-803e23255e1a+dirty", want: true},
+		{version: "0.3.3-rc.1", want: false},
+		{version: "0.3.3", want: false},
+		{version: "0.3.3-20261128120000", want: false},
+		{version: "0.3.3-0.2026112812000-803e23255e1a", want: false},
+	}
+	for _, test := range tests {
+		version, ok := Parse(test.version)
+		if !ok {
+			t.Fatalf("Parse(%q) failed", test.version)
+		}
+		if got := IsPseudo(version); got != test.want {
+			t.Errorf("IsPseudo(%q) = %v, want %v", test.version, got, test.want)
+		}
 	}
 }
 

@@ -193,3 +193,39 @@ func Newer(candidate, current string) bool {
 	b, okB := Parse(current)
 	return okA && okB && Compare(a, b) > 0
 }
+
+// IsPseudo reports whether v looks like a Go pseudo-version. Its last
+// prerelease identifier is `<14-digit UTC timestamp>-<revision>`, which names a
+// commit rather than a published release.
+func IsPseudo(v Version) bool {
+	if len(v.Prerelease) == 0 {
+		return false
+	}
+	last := v.Prerelease[len(v.Prerelease)-1]
+	timestamp, revision, found := strings.Cut(last, "-")
+	if !found || len(timestamp) != 14 || !allDigits(timestamp) {
+		return false
+	}
+	if len(revision) < 12 {
+		return false
+	}
+	return isLowerHex(revision)
+}
+
+func isLowerHex(value string) bool {
+	for _, r := range value {
+		if !(r >= '0' && r <= '9') && !(r >= 'a' && r <= 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+func allDigits(value string) bool {
+	for _, r := range value {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
+}
