@@ -6,7 +6,11 @@ const { getBinary } = require('./download.cjs');
 
 async function main() {
   const binary = await getBinary();
-  const child = spawn(binary, process.argv.slice(2), { stdio: 'inherit' });
+  // The launcher owns this cached binary's updates. Marking the child lets
+  // `gilir self-update` refuse and point at npm instead of overwriting a file
+  // that `npm install` will replace on the next version bump.
+  const env = { ...process.env, GILIR_NPM_LAUNCHER: '1' };
+  const child = spawn(binary, process.argv.slice(2), { stdio: 'inherit', env });
   process.on('SIGINT', () => {
     // On Windows the child receives Ctrl+C from the console directly.
     if (process.platform !== 'win32') child.kill('SIGINT');
