@@ -57,10 +57,12 @@ fn decision_for(
     None =>
       FailAttempt(attempt_id=attempt.id, detail="OpenCode session vanished")
     Some(item) => {
+      // Only an exact waiting leaf has a clock that can expire. A running or
+      // settling task must never be timed out from here.
       let expired = item.wait_elapsed &&
         (
-          attempt.task_status.is_within(Waiting(Input)) ||
-          attempt.task_status.is_within(Blocked(Timeout(Input)))
+          attempt.task_status == Waiting(Input) ||
+          attempt.task_status == Blocked(Timeout(Input))
         )
       if item.failed {
         FailAttempt(

@@ -214,6 +214,27 @@ async fn start_service(
     lock.close()
     raise @protocol.Internal("service exited during startup; see \{log}")
   }
+  // Wait until the RPC surface answers, so `service start` followed by
+  // `service status` cannot race the listener coming up.
+  let mut ready = false
+  let mut tries = 0
+  while !ready && tries < 100 {
+    let probe = try {
+      let (response, _) = @http.get(record.url + "/api/v1/health")
+      response.code == 200
+    } catch {
+      _ => false
+    }
+    ready = probe
+    if !ready {
+      @async.sleep(50)
+    }
+    tries = tries + 1
+  }
+  if !ready {
+    lock.close()
+    raise @protocol.Internal("service did not become ready; see \{log}")
+  }
   lock.close()
 }
 

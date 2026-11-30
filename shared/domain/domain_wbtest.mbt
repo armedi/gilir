@@ -325,6 +325,8 @@ test "a pending input expires into a timeout" {
         failure_detail: None,
         settle_elapsed: false,
         wait_elapsed: false,
+        idle_at: None,
+        outcome: None,
       },
     ],
   }
@@ -347,6 +349,8 @@ test "a pending input expires into a timeout" {
         failure_detail: None,
         settle_elapsed: false,
         wait_elapsed: true,
+        idle_at: None,
+        outcome: None,
       },
     ],
   }
@@ -406,4 +410,77 @@ test "status filters distinguish groups from exact leaves" {
   assert_false(Blocked(Timeout(Idle)).matches_filter(Blocked(Timeout(Input))))
   assert_true(Done.matches_filter(Done))
   assert_false(InReview.matches_filter(Done))
+}
+
+///|
+test "a running task is never timed out by a stale wait clock" {
+  let task : Task = {
+    id: TaskId::new(1).unwrap(),
+    project_id: 1L,
+    repo_id: 1L,
+    title: "running",
+    body: "",
+    status: InProgress(Running),
+    status_detail: "",
+    status_since: 0L,
+    priority: Medium,
+    worktree: None,
+    created_at: 0L,
+    updated_at: 0L,
+  }
+  let attempt : DispatchAttempt = {
+    id: "att-1",
+    task_id: task.id,
+    repo_path: "/tmp/repo",
+    worktree: None,
+    server_url: "http://127.0.0.1:1",
+    server_pid: 1L,
+    state: Reserved,
+    outcome: None,
+    detail: "",
+    session_id: Some("ses_1"),
+    created_at: 0L,
+    finished_at: None,
+    prompt_claimed: true,
+    task_status: task.status,
+    task_status_detail: "",
+    task_status_since: 0L,
+  }
+  let snapshot : StoreSnapshot = {
+    tasks: [task],
+    attempts: [attempt],
+    dependencies: [],
+    queue: { paused: false, max_concurrency: 1, updated_at: 0L, },
+    in_review_blockers: [],
+  }
+  let observation : OpenCodeObservation = {
+    health: Available,
+    active_trees: 1,
+    attempts: [
+      {
+        attempt_id: "att-1",
+        tree_active: true,
+        pending_input: false,
+        quiet: false,
+        failed: false,
+        session_id: Some("ses_1"),
+        session_url: None,
+        failure_detail: None,
+        settle_elapsed: true,
+        wait_elapsed: true,
+        idle_at: None,
+        outcome: None,
+      },
+    ],
+  }
+  let plan = reconcile(snapshot, observation, 0L)
+  for decision in plan.decisions {
+    match decision {
+      WaitFor(attempt_id~, trigger~) => {
+        assert_false(trigger == WaitTimeout)
+        assert_eq(trigger, TreeActive)
+      }
+      _ => fail("a running task must only see TreeActive")
+    }
+  }
 }

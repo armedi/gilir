@@ -1,0 +1,103 @@
+///|
+/// Passive observation: turn raw OpenCode state into the domain's
+/// `OpenCodeObservation`. This module never writes; the watcher decides what,
+/// if anything, to do with the result.
+using @domain {
+  type DispatchAttempt,
+  type OpenCodeObservation,
+  type AttemptObservation,
+}
+
+///|
+/// Observe every open attempt as a whole session tree: the root Gilir created
+/// plus its descendants (found by walking `parentID`), the background shells in
+/// the attempt's worktree, and the forms and permissions its sessions wait on.
+pub async fn observe(
+  client : Client,
+  attempts : Array[DispatchAttempt],
+) -> OpenCodeObservation raise @protocol.AppError {
+  let active = client.active_trees()
+  let mut active_trees = 0
+  for entry in active.trees {
+    let _ = entry
+    active_trees = active_trees + 1
+  }
+  let observations : Array[AttemptObservation] = []
+  let now = @async.now()
+  for attempt in attempts {
+    let directory = attempt.worktree.unwrap_or(attempt.repo_path)
+    // Pending work is only meaningful while the task is scheduler-owned.
+    let watch_pending = attempt.task_status.scheduler_owned()
+    let forms = if watch_pending {
+      client.location_forms(directory) catch {
+        _ => []
+      }
+    } else {
+      []
+    }
+    let permissions = if watch_pending {
+      client.location_permissions(directory) catch {
+        _ => []
+      }
+    } else {
+      []
+    }
+    let shells = client.running_shells(directory) catch { _ => [] }
+    let sessions = attempt.session_id.unwrap_or("")
+    // A tree is active while any of its sessions runs.
+    let tree_running = if sessions.length() > 0 {
+      match active.trees.get(sessions) {
+        Some(members) => members.length() > 0
+        None => false
+      }
+    } else {
+      false
+    }
+    let tree_active = tree_running || shells.length() > 0
+    let session_info = if sessions.length() > 0 {
+      active.sessions.get(sessions)
+    } else {
+      None
+    }
+    let idle_at = match session_info {
+      Some(info) => info.idle_at
+      None => None
+    }
+    let outcome = match session_info {
+      Some(info) => info.outcome
+      None => None
+    }
+    let failed = match outcome {
+      Some("failed") | Some("interrupted") => true
+      _ => false
+    }
+    let pending_input = forms.length() > 0 || permissions.length() > 0
+    let elapsed = now - attempt.task_status_since
+    observations.push({
+      attempt_id: attempt.id,
+      tree_active,
+      pending_input,
+      quiet: !tree_active && !pending_input,
+      failed,
+      session_id: if sessions.length() > 0 {
+        Some(sessions)
+      } else {
+        None
+      },
+      session_url: if sessions.length() > 0 {
+        Some(client.link(sessions))
+      } else {
+        None
+      },
+      failure_detail: match outcome {
+        Some(value) => Some("OpenCode session " + value)
+        None => None
+      },
+      settle_elapsed: elapsed >= SETTLE_TIMEOUT_MS,
+      wait_elapsed: elapsed >= WAIT_TIMEOUT_MS,
+      idle_at,
+      outcome,
+    })
+  }
+  { health: @domain.Available, active_trees, attempts: observations, }
+}

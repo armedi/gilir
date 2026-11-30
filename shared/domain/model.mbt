@@ -261,6 +261,10 @@ pub(all) struct AttemptObservation {
   settle_elapsed : Bool
   /// The task has waited for a person longer than WaitTimeout.
   wait_elapsed : Bool
+  /// When OpenCode last saw the session go idle, if reported.
+  idle_at : Int64?
+  /// The session's terminal outcome (`succeeded`, `failed`, `interrupted`).
+  outcome : String?
   session_id : String?
   session_url : String?
   /// Human-readable failure detail supplied by the OpenCode observation.

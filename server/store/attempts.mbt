@@ -422,3 +422,12 @@ pub fn Store::finish_attempt(
     Store::finalize(stmt)
   })
 }
+
+///|
+/// The worktree recorded for a task, if any. Worktrees are stable per task.
+pub fn Store::task_worktree(
+  self : Store,
+  id : TaskId,
+) -> String? raise AppError {
+  self.task_by_id(id).worktree
+}

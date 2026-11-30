@@ -1,15 +1,12 @@
-///|
-/// OpenCode V2 client and service discovery.
+/// OpenCode V2 client and managed-service discovery.
 ///
-/// Discovery never starts OpenCode. It reads the managed service state from
-/// `opencode service status` / `service get password`, or from
-/// `GILIR_OPENCODE_URL` + `OPENCODE_PASSWORD` for an external server.
-using @domain {
-  type OpenCodeObservation,
-  type ObservationHealth,
-  type AttemptObservation,
-  type DispatchAttempt,
-}
+/// Discovery never starts OpenCode: it reads `opencode service status` /
+/// `service get password`, or `GILIR_OPENCODE_URL` + `OPENCODE_PASSWORD`.
+///
+/// Every write except worktree creation is idempotent by construction: Gilir
+/// chooses the session and message IDs, and OpenCode returns the existing row
+/// when it already has that ID. A retried bootstrap therefore cannot create a
+/// second session or duplicate the first prompt.
 
 ///|
 /// A quiet session tree must idle for this long before it counts as settled.
@@ -21,6 +18,8 @@ pub const SETTLE_TIMEOUT_MS : Int64 = 10_000L
 pub const WAIT_TIMEOUT_MS : Int64 = 900_000L
 
 ///|
+/// Base64 (standard alphabet, padded). The web UI link encodes the origin this
+/// way, so the encoding must be exact.
 fn base64_encode(text : String) -> String {
   let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
   let bytes : Array[Int32] = []
@@ -55,12 +54,71 @@ fn base64_encode(text : String) -> String {
 }
 
 ///|
+/// Percent-encode one query value (RFC 3986 unreserved characters stay bare).
+fn encode_query(text : String) -> String {
+  let out = StringBuilder::new()
+  for i = 0; i < text.length(); i = i + 1 {
+    let ch = text.get_char(i).unwrap()
+    let bare = (ch >= 'a' && ch <= 'z') ||
+      (ch >= 'A' && ch <= 'Z') ||
+      (ch >= '0' && ch <= '9') ||
+      ch == '-' ||
+      ch == '_' ||
+      ch == '.' ||
+      ch == '~'
+    if bare {
+      out.write_char(ch)
+    } else {
+      let value = ch.to_int()
+      let digits = "0123456789ABCDEF"
+      out.write_char('%')
+      out.write_char(digits.get_char((value >> 4) & 0xF).unwrap())
+      out.write_char(digits.get_char(value & 0xF).unwrap())
+    }
+  }
+  out.to_string()
+}
+
+///|
+/// Percent-encode one path segment, additionally keeping `/` bare so absolute
+/// directories survive.
+fn encode_path(text : String) -> String {
+  let out = StringBuilder::new()
+  for i = 0; i < text.length(); i = i + 1 {
+    let ch = text.get_char(i).unwrap()
+    if ch == '/' {
+      out.write_char(ch)
+    } else {
+      let bare = (ch >= 'a' && ch <= 'z') ||
+        (ch >= 'A' && ch <= 'Z') ||
+        (ch >= '0' && ch <= '9') ||
+        ch == '-' ||
+        ch == '_' ||
+        ch == '.' ||
+        ch == '~'
+      if bare {
+        out.write_char(ch)
+      } else {
+        let value = ch.to_int()
+        let digits = "0123456789ABCDEF"
+        out.write_char('%')
+        out.write_char(digits.get_char((value >> 4) & 0xF).unwrap())
+        out.write_char(digits.get_char(value & 0xF).unwrap())
+      }
+    }
+  }
+  out.to_string()
+}
+
+///|
 pub(all) struct Discovery {
   url : String
   password : String
 }
 
 ///|
+/// The loopback origin of the managed or external service. Credentials never
+/// appear here.
 fn first_http_line(text : String) -> String? {
   for line in text.split("\n") {
     let trimmed = line.trim().to_string()
@@ -82,21 +140,30 @@ pub async fn discover() -> Discovery raise @protocol.AppError {
       let (code, stdout, stderr) = @process.collect_output("opencode", [
         "service", "status",
       ]) catch {
-        _ => raise @protocol.Internal("opencode CLI is not installed")
+        _ =>
+          raise @protocol.Internal(
+            "the opencode CLI is not installed: install OpenCode or set GILIR_OPENCODE_URL and OPENCODE_PASSWORD",
+          )
       }
       let output = stdout.text() catch { _ => "" }
       let errors = stderr.text() catch { _ => "" }
       let url = match first_http_line(output) {
         Some(value) => value
-        None => {
+        None =>
           if output.contains("stopped") || output.contains("not running") {
             raise @protocol.Conflict(
               "OpenCode is not running: start it with \"opencode service start\"",
             )
+          } else {
+            let detail = if errors.trim().length() > 0 {
+              errors
+            } else {
+              output
+            }
+            raise @protocol.Internal(
+              "opencode service status failed (exit \{code}): \{detail}",
+            )
           }
-          let detail = if errors.trim().length() > 0 { errors } else { output }
-          raise @protocol.Internal("opencode service status failed: \{detail}")
-        }
       }
       let (password_code, password_out, _) = @process.collect_output(
         "opencode",
@@ -104,8 +171,13 @@ pub async fn discover() -> Discovery raise @protocol.AppError {
       ) catch {
         _ => raise @protocol.Internal("opencode service password unavailable")
       }
-      let password = password_out.text() catch { _ => "" }
-      { url, password: password.trim().to_string(), }
+      let password = (password_out.text() catch { _ => "" }).trim().to_string()
+      if password_code != 0 || password.length() == 0 {
+        raise @protocol.Internal(
+          "opencode service get password returned no password (exit \{password_code})",
+        )
+      }
+      { url, password, }
     }
   }
 }
@@ -122,8 +194,36 @@ pub fn Client::new(discovery : Discovery) -> Client {
 }
 
 ///|
+/// The service origin, without credentials or a trailing slash.
 pub fn Client::url(self : Client) -> String {
-  self.base
+  // Strip the scheme, then cut at the first `/` after the authority so
+  // `http://host:1/` keeps its origin instead of collapsing to `http:`.
+  let start = if self.base.has_prefix("https://") {
+    8
+  } else if self.base.has_prefix("http://") {
+    7
+  } else {
+    0
+  }
+  let mut end = self.base.length()
+  for i = start; i < self.base.length(); i = i + 1 {
+    if self.base.get_char(i).unwrap() == '/' {
+      end = i
+      break
+    }
+  }
+  self.base.substring(end~)
+}
+
+///|
+/// The web UI link for a session: `<origin>/server/<base64(origin)>/session/<id>`.
+pub fn Client::link(self : Client, session_id : String) -> String {
+  let origin = self.url()
+  origin +
+  "/server/" +
+  base64_encode(origin) +
+  "/session/" +
+  encode_path(session_id)
 }
 
 ///|
@@ -138,38 +238,43 @@ fn Client::headers(self : Client) -> Map[@http.CaseInsensitiveString, String] {
 }
 
 ///|
-pub async fn Client::get_json(
+async fn Client::request(
   self : Client,
+  method : @http.RequestMethod,
   path : String,
+  payload : @json.Json?,
 ) -> @json.Json raise @protocol.AppError {
-  let (response, body) = @http.get(self.base + path, headers=self.headers()) catch {
+  let headers = self.headers()
+  // `@http.request` writes a `Json` body as empty; send the serialized string
+  // so OpenCode actually receives the payload.
+  let body : String = match payload {
+    Some(value) => value.stringify()
+    None => ""
+  }
+  headers[@http.CaseInsensitiveString("content-type")] = "application/json"
+  // The HTTP client only writes a body when Content-Length is supplied; without
+  // it the request goes out empty and OpenCode creates a blank session.
+  headers[@http.CaseInsensitiveString("content-length")] = body
+    .length()
+    .to_string()
+  let (response, data) = @http.request(self.url() + path, method, headers, body) catch {
     _ => raise @protocol.Internal("OpenCode is not reachable")
   }
-  if response.code < 200 || response.code >= 300 {
-    raise @protocol.Internal("OpenCode GET \{path}: HTTP \{response.code}")
-  }
-  let text = body.text() catch { _ => "{}" }
-  @json.parse(text) catch {
-    _ => @json.null
-  }
-}
-
-///|
-pub async fn Client::post_json(
-  self : Client,
-  path : String,
-  payload : @json.Json,
-) -> @json.Json raise @protocol.AppError {
-  let body = payload.stringify()
-  let (response, data) = @http.post(
-    self.base + path,
-    body,
-    headers=self.headers(),
-  ) catch {
-    _ => raise @protocol.Internal("OpenCode is not reachable")
+  if response.code == 401 || response.code == 403 {
+    raise @protocol.Internal(
+      "cannot authenticate to OpenCode: check OPENCODE_PASSWORD or the managed service password",
+    )
   }
   if response.code < 200 || response.code >= 300 {
-    raise @protocol.Internal("OpenCode POST \{path}: HTTP \{response.code}")
+    let text = data.text() catch { _ => "" }
+    let detail = if text.trim().length() > 0 {
+      " — " + truncate(text.trim().to_string(), 200)
+    } else {
+      ""
+    }
+    raise @protocol.Internal(
+      "OpenCode \{method_name(method)} \{path}: HTTP \{response.code}\{detail}",
+    )
   }
   let text = data.text() catch { _ => "{}" }
   @json.parse(text) catch {
@@ -178,186 +283,235 @@ pub async fn Client::post_json(
 }
 
 ///|
-fn json_string(value : @json.Json, key : String) -> String? {
+fn method_name(method : @http.RequestMethod) -> String {
+  match method {
+    @http.RequestMethod::Get => "GET"
+    @http.RequestMethod::Post => "POST"
+    @http.RequestMethod::Put => "PUT"
+    @http.RequestMethod::Patch => "PATCH"
+    @http.RequestMethod::Delete => "DELETE"
+    @http.RequestMethod::Head => "HEAD"
+    @http.RequestMethod::Options => "OPTIONS"
+    @http.RequestMethod::Connect => "CONNECT"
+    @http.RequestMethod::Trace => "TRACE"
+  }
+}
+
+///|
+fn truncate(text : String, limit : Int32) -> String {
+  if text.length() <= limit {
+    text
+  } else {
+    text.substring(end=limit) + "…"
+  }
+}
+
+///|
+fn field(value : @json.Json, name : String) -> @json.Json? {
   match value {
-    @json.Json::Object(fields) =>
-      match fields.get(key) {
-        Some(@json.Json::String(text)) => Some(text)
-        _ => None
-      }
+    @json.Json::Object(fields) => fields.get(name)
     _ => None
   }
 }
 
 ///|
-pub async fn Client::server_pid(
-  self : Client,
-) -> Int64 raise @protocol.AppError {
-  let info = self.get_json("/api/info")
-  match json_string(info, "pid") {
-    Some(text) => {
-      let value = @string.parse_int(text) catch { _ => 0 }
-      value.to_int64()
-    }
-    None => 0L
+/// Unwrap `{ "data": ... }`, the envelope every V2 object response uses.
+fn data_of(value : @json.Json) -> @json.Json {
+  field(value, "data").unwrap_or(value)
+}
+
+///|
+fn json_string(value : @json.Json, name : String) -> String? {
+  match field(value, name) {
+    Some(@json.Json::String(text)) => Some(text)
+    _ => None
   }
 }
 
 ///|
-pub struct ActiveSession {
-  id : String
-  directory : String
-  parent_id : String?
+fn json_int(value : @json.Json, name : String) -> Int64? {
+  match field(value, name) {
+    Some(@json.Json::Number(number, ..)) => Some(number.to_int64())
+    _ => None
+  }
+}
+
+///|
+/// The process ID reported by `GET /api/info`.
+pub async fn Client::server_pid(
+  self : Client,
+) -> Int64 raise @protocol.AppError {
+  let info = self.request(@http.RequestMethod::Get, "/api/info", None)
+  match json_int(data_of(info), "pid") {
+    Some(value) =>
+      if value <= 0L {
+        raise @protocol.Internal("OpenCode /api/info returned an invalid pid")
+      } else {
+        value
+      }
+    None => raise @protocol.Internal("OpenCode /api/info is missing pid")
+  }
+}
+
+///|
+/// Active sessions keyed by ID, as reported by `GET /api/session/active`. The
+/// response is `{"data": {"<sessionID>": {"type": "running"}}}`.
+pub(all) struct ActiveSessions {
+  ids : Array[String]
 }
 
 ///|
 pub async fn Client::active_sessions(
   self : Client,
-) -> Array[ActiveSession] raise @protocol.AppError {
-  let value = self.get_json("/api/session/active")
-  let items : Array[ActiveSession] = []
-  match value {
-    @json.Json::Array(entries) =>
+) -> ActiveSessions raise @protocol.AppError {
+  let value = self.request(
+    @http.RequestMethod::Get,
+    "/api/session/active",
+    None,
+  )
+  let ids : Array[String] = []
+  match field(value, "data") {
+    None =>
+      raise @protocol.Internal("OpenCode /api/session/active is missing data")
+    Some(@json.Json::Object(entries)) =>
       for entry in entries {
-        let id = json_string(entry, "id").unwrap_or("")
-        let directory = json_string(entry, "directory").unwrap_or("")
-        let parent_id = json_string(entry, "parentID")
-        if id.length() > 0 {
-          items.push({ id, directory, parent_id, })
+        let (id, state) = entry
+        if !id.has_prefix("ses") {
+          raise @protocol.Internal(
+            "OpenCode active session \{id} has an invalid id",
+          )
+        }
+        match json_string(state, "type") {
+          Some("running") => ids.push(id)
+          Some(other) =>
+            raise @protocol.Internal(
+              "OpenCode active session \{id} has unknown state \{other}",
+            )
+          None =>
+            raise @protocol.Internal(
+              "OpenCode active session \{id} has no state",
+            )
         }
       }
-    @json.Json::Object(fields) =>
-      match fields.get("sessions") {
-        Some(@json.Json::Array(entries)) =>
-          for entry in entries {
-            let id = json_string(entry, "id").unwrap_or("")
-            let directory = json_string(entry, "directory").unwrap_or("")
-            let parent_id = json_string(entry, "parentID")
-            if id.length() > 0 {
-              items.push({ id, directory, parent_id, })
-            }
-          }
-        _ => ()
-      }
-    _ => ()
+    Some(_) =>
+      raise @protocol.Internal(
+        "OpenCode /api/session/active data is not an object",
+      )
   }
-  items
+  ids.sort()
+  { ids, }
 }
 
 ///|
-pub async fn Client::create_session(
-  self : Client,
-  directory : String,
-  title : String,
-) -> String raise @protocol.AppError {
-  let payload = @json.Json::object({
-    "title": @json.Json::string(title),
-    "directory": @json.Json::string(directory),
-  })
-  let response = self.post_json("/api/session", payload)
-  json_string(response, "id").unwrap_or("")
+pub(all) struct SessionInfo {
+  id : String
+  directory : String
+  parent_id : String?
+  idle_at : Int64?
+  outcome : String?
 }
 
 ///|
-pub async fn Client::prompt(
+fn session_from(value : @json.Json) -> SessionInfo raise @protocol.AppError {
+  let id = match json_string(value, "id") {
+    Some(id) => id
+    None => raise @protocol.Internal("OpenCode session has no id")
+  }
+  if !id.has_prefix("ses") {
+    raise @protocol.Internal("OpenCode session \{id} has an invalid id")
+  }
+  {
+    id,
+    directory: json_string(value, "directory").unwrap_or(""),
+    parent_id: json_string(value, "parentID"),
+    idle_at: json_int(value, "idleAt"),
+    outcome: json_string(value, "outcome"),
+  }
+}
+
+///|
+/// `GET /api/session/<id>`. A missing session is a `NotFound` so the watcher
+/// can distinguish a vanished session from an unreadable server.
+pub async fn Client::session(
   self : Client,
   session_id : String,
-  message_id : String,
-  text : String,
-) -> Unit raise @protocol.AppError {
-  let payload = @json.Json::object({
-    "messageID": @json.Json::string(message_id),
-    "text": @json.Json::string(text),
-  })
-  let _ = self.post_json("/api/session/\{session_id}/prompt", payload)
+) -> SessionInfo raise @protocol.AppError {
+  if !session_id.has_prefix("ses") {
+    raise @protocol.Invalid("invalid OpenCode session id")
+  }
+  let value = self.request(
+    @http.RequestMethod::Get,
+    "/api/session/" + encode_path(session_id),
+    None,
+  )
+  session_from(data_of(value))
 }
 
 ///|
-/// Passive observation. The watcher never creates sessions or prompts except
-/// when applying a reservation; this call only reads service state.
-pub async fn observe(
-  client : Client,
-  attempts : Array[DispatchAttempt],
-) -> OpenCodeObservation raise @protocol.AppError {
-  let sessions = client.active_sessions() catch {
-    error =>
-      return {
-        health: @domain.Unavailable(message=error.message()),
-        active_trees: 0,
-        attempts: [],
+/// The root of a session tree by walking `parentID` upward. A cycle or an
+/// over-deep chain fails closed rather than looping.
+pub async fn Client::session_root(
+  self : Client,
+  session_id : String,
+  cache : Map[String, SessionInfo],
+) -> String raise @protocol.AppError {
+  let mut current = session_id
+  let mut depth = 0
+  while depth < 64 {
+    let info = match cache.get(current) {
+      Some(cached) => cached
+      None => {
+        let fetched = self.session(current)
+        cache[current] = fetched
+        fetched
       }
+    }
+    match info.parent_id {
+      None => return info.id
+      Some(parent) => {
+        current = parent
+        depth = depth + 1
+      }
+    }
   }
-  let observations : Array[AttemptObservation] = []
-  let mut active_trees = 0
-  for session in sessions {
-    if session.parent_id == None {
-      active_trees = active_trees + 1
-    }
-  }
-  for attempt in attempts {
-    let mut found = None
-    for session in sessions {
-      let matches = match attempt.session_id {
-        Some(id) => session.id == id
-        None => session.directory == attempt.worktree.unwrap_or("")
-      }
-      if matches {
-        found = Some(session)
-        break
-      }
-    }
-    let directory = attempt.worktree.unwrap_or(attempt.repo_path)
-    let pending_forms = if attempt.task_status.scheduler_owned() {
-      client.location_forms(directory) catch {
-        _ => []
-      }
-    } else {
-      []
-    }
-    let pending_permissions = if attempt.task_status.scheduler_owned() {
-      client.location_permissions(directory) catch {
-        _ => []
-      }
-    } else {
-      []
-    }
-    let shells = client.running_shells(directory) catch { _ => [] }
-    let pending_input = pending_forms.length() > 0 ||
-      pending_permissions.length() > 0
-    let running = shells.length() > 0
-    let since = @async.now() - attempt.task_status_since
-    let observation : AttemptObservation = {
-      attempt_id: attempt.id,
-      tree_active: (match found {
-        Some(_) => true
-        None => false
-      }) ||
-      running,
-      pending_input,
-      quiet: match found {
-        Some(_) => false
-        None => true
-      },
-      failed: false,
-      session_id: match found {
-        Some(session) => Some(session.id)
-        None => None
-      },
-      session_url: match found {
-        Some(session) => Some(client.base + "/server/" + session.id)
-        None => None
-      },
-      failure_detail: None,
-      settle_elapsed: since >= SETTLE_TIMEOUT_MS,
-      wait_elapsed: since >= WAIT_TIMEOUT_MS,
-    }
-    observations.push(observation)
-  }
-  { health: @domain.Available, active_trees, attempts: observations, }
+  raise @protocol.Internal("OpenCode session \{session_id} has a parent cycle")
 }
 
 ///|
-/// A pending form (or MCP elicitation) a session waits on.
+/// Active session trees as root -> active members, plus every session fetched
+/// on the way. A stale active entry that is already gone contributes nothing
+/// instead of failing the whole tick.
+pub(all) struct ActiveTrees {
+  trees : Map[String, Array[String]]
+  sessions : Map[String, SessionInfo]
+}
+
+///|
+pub async fn Client::active_trees(
+  self : Client,
+) -> ActiveTrees raise @protocol.AppError {
+  let active = self.active_sessions()
+  let sessions : Map[String, SessionInfo] = Map::new()
+  let trees : Map[String, Array[String]] = Map::new()
+  for id in active.ids {
+    let root = self.session_root(id, sessions) catch {
+      (error : @protocol.AppError) =>
+        match error {
+          NotFound(_) => continue
+          _ => raise error
+        }
+    }
+    let members = trees.get(root).unwrap_or([])
+    let next = members.copy()
+    next.push(id)
+    trees[root] = next
+  }
+  { trees, sessions, }
+}
+
+///|
+/// Pending forms in a directory (`GET /api/form`). A location OpenCode does
+/// not know has no pending items.
 pub(all) struct PendingForm {
   id : String
   session_id : String
@@ -365,7 +519,62 @@ pub(all) struct PendingForm {
 }
 
 ///|
-/// A pending permission request a session waits on.
+pub fn location_data(
+  value : @json.Json,
+) -> Array[@json.Json] raise @protocol.AppError {
+  match field(value, "data") {
+    Some(@json.Json::Array(items)) => items
+    None =>
+      raise @protocol.Internal("OpenCode location response is missing data")
+    Some(_) =>
+      raise @protocol.Internal("OpenCode location data is not an array")
+  }
+}
+
+///|
+async fn Client::location(
+  self : Client,
+  endpoint : String,
+  directory : String,
+) -> Array[@json.Json] raise @protocol.AppError {
+  if !directory.has_prefix("/") {
+    raise @protocol.Invalid("OpenCode location directory must be absolute")
+  }
+  let value = self.request(
+    @http.RequestMethod::Get,
+    endpoint + "?location%5Bdirectory%5D=" + encode_query(directory),
+    None,
+  )
+  location_data(value)
+}
+
+///|
+pub async fn Client::location_forms(
+  self : Client,
+  directory : String,
+) -> Array[PendingForm] raise @protocol.AppError {
+  let items : Array[PendingForm] = []
+  for entry in self.location("/api/form", directory) {
+    let id = json_string(entry, "id").unwrap_or("")
+    let session_id = json_string(entry, "sessionID").unwrap_or("")
+    if !id.has_prefix("frm_") {
+      raise @protocol.Internal("OpenCode form \{id} has an invalid id")
+    }
+    // Forms with a non-session owner (MCP elicitations use "global") are not
+    // owned by any session tree, so no task waits on them.
+    if !session_id.has_prefix("ses") {
+      continue
+    }
+    items.push({
+      id,
+      session_id,
+      title: json_string(entry, "title").unwrap_or(""),
+    })
+  }
+  items
+}
+
+///|
 pub(all) struct PendingPermission {
   id : String
   session_id : String
@@ -374,113 +583,267 @@ pub(all) struct PendingPermission {
 }
 
 ///|
-fn location_items(value : @json.Json) -> Array[@json.Json] {
-  match value {
-    @json.Json::Array(items) => items
-    @json.Json::Object(fields) =>
-      match fields.get("data") {
-        Some(@json.Json::Array(items)) => items
-        _ => []
-      }
-    _ => []
-  }
-}
-
-///|
-/// Pending forms in a directory. A location OpenCode does not know has no
-/// pending items.
-pub async fn Client::location_forms(
-  self : Client,
-  directory : String,
-) -> Array[PendingForm] raise @protocol.AppError {
-  let encoded = encode_query(directory)
-  let value = self.get_json("/api/form?location%5Bdirectory%5D=" + encoded)
-  let items : Array[PendingForm] = []
-  for entry in location_items(value) {
-    let id = json_string(entry, "id").unwrap_or("")
-    let session_id = json_string(entry, "sessionID").unwrap_or("")
-    if id.has_prefix("frm_") && session_id.has_prefix("ses") {
-      items.push({
-        id,
-        session_id,
-        title: json_string(entry, "title").unwrap_or(""),
-      })
-    }
-  }
-  items
-}
-
-///|
-/// Pending permission requests in a directory.
 pub async fn Client::location_permissions(
   self : Client,
   directory : String,
 ) -> Array[PendingPermission] raise @protocol.AppError {
-  let encoded = encode_query(directory)
-  let value = self.get_json(
-    "/api/permission/request?location%5Bdirectory%5D=" + encoded,
-  )
   let items : Array[PendingPermission] = []
-  for entry in location_items(value) {
+  for entry in self.location("/api/permission/request", directory) {
     let id = json_string(entry, "id").unwrap_or("")
     let session_id = json_string(entry, "sessionID").unwrap_or("")
     let action = json_string(entry, "action").unwrap_or("")
-    if id.has_prefix("per") &&
-      session_id.has_prefix("ses") &&
-      action.length() > 0 {
-      items.push({
-        id,
-        session_id,
-        action,
-        message: json_string(entry, "message").unwrap_or(""),
-      })
+    if !id.has_prefix("per") {
+      raise @protocol.Internal("OpenCode permission \{id} has an invalid id")
     }
+    if !session_id.has_prefix("ses") {
+      raise @protocol.Internal(
+        "OpenCode permission \{id} has an invalid session id",
+      )
+    }
+    if action.length() == 0 {
+      raise @protocol.Internal("OpenCode permission \{id} has no action")
+    }
+    items.push({
+      id,
+      session_id,
+      action,
+      message: json_string(entry, "message").unwrap_or(""),
+    })
   }
   items
 }
 
 ///|
-/// Background shells still running in a directory. Exited commands are never
-/// reported.
+/// Background shells still running in a directory (`GET /api/shell`).
 pub async fn Client::running_shells(
   self : Client,
   directory : String,
 ) -> Array[String] raise @protocol.AppError {
-  let encoded = encode_query(directory)
-  let value = self.get_json("/api/shell?location%5Bdirectory%5D=" + encoded)
   let items : Array[String] = []
-  for entry in location_items(value) {
+  for entry in self.location("/api/shell", directory) {
     let id = json_string(entry, "id").unwrap_or("")
     let status_ = json_string(entry, "status").unwrap_or("")
-    if id.has_prefix("sh_") && status_ == "running" {
-      items.push(id)
+    if !id.has_prefix("sh_") {
+      raise @protocol.Internal("OpenCode shell \{id} has an invalid id")
+    }
+    match status_ {
+      "running" => items.push(id)
+      "exited" | "timeout" | "killed" => ()
+      other =>
+        raise @protocol.Internal(
+          "OpenCode shell \{id} has unknown status \{other}",
+        )
     }
   }
   items
 }
 
 ///|
-/// Percent-encode a directory for a query-string parameter.
-fn encode_query(text : String) -> String {
-  let out = StringBuilder::new()
-  for i = 0; i < text.length(); i = i + 1 {
-    let ch = text.get_char(i).unwrap()
-    if (ch >= 'a' && ch <= 'z') ||
-      (ch >= 'A' && ch <= 'Z') ||
-      (ch >= '0' && ch <= '9') ||
-      ch == '-' ||
-      ch == '_' ||
-      ch == '.' ||
-      ch == '~' ||
-      ch == '/' {
-      out.write_char(ch)
-    } else {
-      let value = ch.to_int()
-      let digits = "0123456789ABCDEF"
-      out.write_char('%')
-      out.write_char(digits.get_char((value >> 4) & 0xF).unwrap())
-      out.write_char(digits.get_char(value & 0xF).unwrap())
+/// The inbox IDs queued for a session and not yet delivered.
+pub async fn Client::inbox(
+  self : Client,
+  session_id : String,
+) -> Array[String] raise @protocol.AppError {
+  let value = self.request(
+    @http.RequestMethod::Get,
+    "/api/session/" + encode_path(session_id) + "/inbox",
+    None,
+  )
+  let ids : Array[String] = []
+  for entry in location_data(value) {
+    let id = json_string(entry, "id").unwrap_or("")
+    if !id.has_prefix("msg_") {
+      raise @protocol.Internal("OpenCode inbox entry \{id} has an invalid id")
     }
+    ids.push(id)
   }
-  out.to_string()
+  ids
+}
+
+///|
+/// The OpenCode project that owns `directory` (`GET /api/location`).
+pub async fn Client::project_id(
+  self : Client,
+  directory : String,
+) -> String raise @protocol.AppError {
+  if !directory.has_prefix("/") {
+    raise @protocol.Invalid("OpenCode location directory must be absolute")
+  }
+  let value = self.request(
+    @http.RequestMethod::Get,
+    "/api/location?location%5Bdirectory%5D=" + encode_query(directory),
+    None,
+  )
+  let resolved = match json_string(value, "directory") {
+    Some(path) => path
+    None => raise @protocol.Internal("OpenCode /api/location has no directory")
+  }
+  if resolved != directory {
+    raise @protocol.Internal(
+      "OpenCode resolved \{resolved}, expected \{directory}",
+    )
+  }
+  match field(value, "project") {
+    Some(project) =>
+      match json_string(project, "id") {
+        Some(id) if id.length() > 0 => id
+        _ =>
+          raise @protocol.Internal(
+            "OpenCode /api/location is missing the project id",
+          )
+      }
+    None =>
+      raise @protocol.Internal("OpenCode /api/location is missing the project")
+  }
+}
+
+///|
+pub(all) struct Worktree {
+  directory : String
+  strategy : String
+}
+
+///|
+fn worktree_from(value : @json.Json) -> Worktree raise @protocol.AppError {
+  match json_string(value, "directory") {
+    Some(directory) =>
+      if !directory.has_prefix("/") {
+        raise @protocol.Internal(
+          "OpenCode worktree directory \{directory} is not absolute",
+        )
+      } else {
+        { directory, strategy: json_string(value, "strategy").unwrap_or(""), }
+      }
+    None => raise @protocol.Internal("OpenCode worktree has no directory")
+  }
+}
+
+///|
+/// The project's worktrees, including the main checkout.
+pub async fn Client::list_worktrees(
+  self : Client,
+  project_id : String,
+) -> Array[Worktree] raise @protocol.AppError {
+  if project_id.trim().length() == 0 {
+    raise @protocol.Invalid("OpenCode worktree list requires a project ID")
+  }
+  let value = self.request(
+    @http.RequestMethod::Get,
+    "/api/worktree?projectID=" + encode_query(project_id),
+    None,
+  )
+  let items : Array[Worktree] = []
+  match value {
+    @json.Json::Array(entries) =>
+      for entry in entries {
+        items.push(worktree_from(entry))
+      }
+    _ => raise @protocol.Internal("OpenCode /api/worktree is not an array")
+  }
+  items
+}
+
+///|
+/// Create a sandbox worktree for the project. `name` selects the directory
+/// slug so a retry can find an earlier creation through `list_worktrees`;
+/// OpenCode itself suffixes duplicates rather than being idempotent.
+pub async fn Client::create_worktree(
+  self : Client,
+  project_id : String,
+  name : String,
+) -> Worktree raise @protocol.AppError {
+  if project_id.trim().length() == 0 {
+    raise @protocol.Invalid("OpenCode worktree creation requires a project ID")
+  }
+  if name.trim().length() == 0 {
+    raise @protocol.Invalid("OpenCode worktree creation requires a name")
+  }
+  let value = self.request(
+    @http.RequestMethod::Post,
+    "/api/worktree",
+    Some(
+      @json.Json::object({
+        "projectID": @json.Json::string(project_id),
+        "name": @json.Json::string(name),
+      }),
+    ),
+  )
+  worktree_from(value)
+}
+
+///|
+/// Create a root session with a caller-chosen ID. OpenCode returns the existing
+/// session for a repeated ID, so retries are safe.
+pub async fn Client::create_session(
+  self : Client,
+  id : String,
+  title : String,
+  directory : String,
+) -> SessionInfo raise @protocol.AppError {
+  if !id.has_prefix("ses") {
+    raise @protocol.Invalid("invalid OpenCode session id")
+  }
+  if !directory.has_prefix("/") {
+    raise @protocol.Invalid("OpenCode session directory must be absolute")
+  }
+  let value = self.request(
+    @http.RequestMethod::Post,
+    "/api/session",
+    Some(
+      @json.Json::object({
+        "id": @json.Json::string(id),
+        "title": @json.Json::string(title),
+        "location": @json.Json::object({
+          "directory": @json.Json::string(directory),
+        }),
+      }),
+    ),
+  )
+  let session = session_from(data_of(value))
+  if session.id != id {
+    raise @protocol.Internal(
+      "OpenCode created session \{session.id}, expected \{id}",
+    )
+  }
+  if session.parent_id != None {
+    raise @protocol.Internal(
+      "OpenCode created a child session, expected a root",
+    )
+  }
+  session
+}
+
+///|
+/// Send text as a user message with a caller-chosen ID. Resending the same ID
+/// returns the original message, so retries are safe.
+pub async fn Client::prompt(
+  self : Client,
+  session_id : String,
+  message_id : String,
+  text : String,
+) -> Unit raise @protocol.AppError {
+  if !session_id.has_prefix("ses") {
+    raise @protocol.Invalid("invalid OpenCode session id")
+  }
+  if !message_id.has_prefix("msg_") {
+    raise @protocol.Invalid("invalid OpenCode message id")
+  }
+  let value = self.request(
+    @http.RequestMethod::Post,
+    "/api/session/" + encode_path(session_id) + "/prompt",
+    Some(
+      @json.Json::object({
+        "id": @json.Json::string(message_id),
+        "text": @json.Json::string(text),
+      }),
+    ),
+  )
+  let confirmed = data_of(value)
+  if json_string(confirmed, "id") != Some(message_id) ||
+    json_string(confirmed, "sessionID") != Some(session_id) ||
+    json_string(confirmed, "type") != Some("user") {
+    raise @protocol.Internal(
+      "OpenCode did not confirm user message \{message_id}",
+    )
+  }
 }
