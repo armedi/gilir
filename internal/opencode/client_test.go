@@ -158,6 +158,211 @@ func TestActiveParentsFailsClosed(t *testing.T) {
 	}
 }
 
+func TestActiveTreesGroupsDescendantsUnderTheirRoot(t *testing.T) {
+	c, reqs, _ := fixture(t, "", map[string]reply{
+		// The root paused its turn for a subagent, so only descendants run.
+		"GET /api/session/active": {200, `{"data":{` +
+			`"ses_child":{"type":"running"},"ses_grand":{"type":"running"},"ses_other":{"type":"running"}}}`},
+		"GET /api/session/ses_root":  {200, sessionJSON("ses_root", "", "succeeded")},
+		"GET /api/session/ses_child": {200, sessionJSON("ses_child", "ses_root", "")},
+		"GET /api/session/ses_grand": {200, sessionJSON("ses_grand", "ses_child", "")},
+		"GET /api/session/ses_other": {200, sessionJSON("ses_other", "", "")},
+	})
+	trees, sessions, err := c.ActiveTrees(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string][]string{"ses_root": {"ses_child", "ses_grand"}, "ses_other": {"ses_other"}}
+	if !reflect.DeepEqual(trees, want) {
+		t.Fatalf("ActiveTrees = %v, want %v", trees, want)
+	}
+	if len(sessions) != 4 || sessions["ses_root"].Outcome != "succeeded" || sessions["ses_grand"].ParentID != "ses_child" {
+		t.Fatalf("session cache = %+v", sessions)
+	}
+	// Each session is fetched once even though two walks pass ses_child.
+	lookups := map[string]int{}
+	for _, r := range *reqs {
+		lookups[r.Path]++
+	}
+	for _, id := range []string{"ses_root", "ses_child", "ses_grand", "ses_other"} {
+		if lookups["/api/session/"+id] != 1 {
+			t.Fatalf("lookups = %v, want each session once", lookups)
+		}
+	}
+}
+
+func TestActiveTreesFailsClosed(t *testing.T) {
+	active := `{"data":{"ses_a":{"type":"running"}}}`
+	cases := map[string]map[string]reply{
+		"unknown state": {"GET /api/session/active": {200, `{"data":{"ses_a":{"type":"paused"}}}`}},
+		"bad id":        {"GET /api/session/active": {200, `{"data":{"xyz":{"type":"running"}}}`}},
+		"missing data":  {"GET /api/session/active": {200, `{}`}},
+		"active error":  {"GET /api/session/active": {500, `{}`}},
+		"lookup 404":    {"GET /api/session/active": {200, active}},
+		"lookup error": {
+			"GET /api/session/active": {200, active},
+			"GET /api/session/ses_a":  {502, `{}`},
+		},
+		"missing ancestor": {
+			"GET /api/session/active": {200, active},
+			"GET /api/session/ses_a":  {200, sessionJSON("ses_a", "ses_gone", "")},
+		},
+		"parent cycle": {
+			"GET /api/session/active": {200, active},
+			"GET /api/session/ses_a":  {200, sessionJSON("ses_a", "ses_b", "")},
+			"GET /api/session/ses_b":  {200, sessionJSON("ses_b", "ses_a", "")},
+		},
+		"self parent": {
+			"GET /api/session/active": {200, active},
+			"GET /api/session/ses_a":  {200, sessionJSON("ses_a", "ses_a", "")},
+		},
+	}
+	for name, routes := range cases {
+		c, _, _ := fixture(t, "", routes)
+		if trees, _, err := c.ActiveTrees(context.Background()); err == nil {
+			t.Errorf("%s: ActiveTrees = %v, want error", name, trees)
+		}
+	}
+}
+
+func TestSessionRootWalksAndMemoizes(t *testing.T) {
+	c, reqs, _ := fixture(t, "", map[string]reply{
+		"GET /api/session/ses_root":  {200, sessionJSON("ses_root", "", "")},
+		"GET /api/session/ses_child": {200, sessionJSON("ses_child", "ses_root", "")},
+	})
+	cache := map[string]Session{}
+	for range 2 {
+		root, err := c.SessionRoot(context.Background(), "ses_child", cache)
+		if err != nil || root != "ses_root" {
+			t.Fatalf("SessionRoot = %q, %v; want ses_root", root, err)
+		}
+	}
+	if len(*reqs) != 2 {
+		t.Fatalf("requests = %d, want the two lookups memoized", len(*reqs))
+	}
+	if root, err := c.SessionRoot(context.Background(), "ses_root", nil); err != nil || root != "ses_root" {
+		t.Fatalf("SessionRoot(root) = %q, %v", root, err)
+	}
+	if _, err := c.SessionRoot(context.Background(), "ses_missing", nil); !IsNotFound(err) {
+		t.Fatalf("SessionRoot(missing) error = %v, want 404", err)
+	}
+}
+
+func TestLocationListsParseAndScopeToDirectory(t *testing.T) {
+	c, reqs, _ := fixture(t, "", map[string]reply{
+		"GET /api/form": {200, `{"location":{"directory":"/work/tree"},"data":[` +
+			`{"id":"frm_1","sessionID":"ses_a","title":"Pick a database","fields":[{"key":"db","type":"string"}]},` +
+			`{"id":"frm_2","sessionID":"global","title":"MCP login","fields":[{"key":"x","type":"string"}]}]}`},
+		"GET /api/permission/request": {200, `{"location":{"directory":"/work/tree"},"data":[` +
+			`{"id":"per_1","sessionID":"ses_b","action":"bash","resources":["rm -rf build"],"message":"Run it?"}]}`},
+		"GET /api/shell": {200, `{"location":{"directory":"/work/tree"},"data":[` +
+			`{"id":"sh_1","status":"running","command":"go test ./...","cwd":"/work/tree","shell":"bash","file":"/f","metadata":{},"time":{"started":1}},` +
+			`{"id":"sh_2","status":"exited","command":"ls","cwd":"/work/tree","shell":"bash","file":"/f","metadata":{},"time":{"started":1}}]}`},
+	})
+	ctx := context.Background()
+	forms, err := c.LocationForms(ctx, "/work/tree/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []PendingForm{{ID: "frm_1", SessionID: "ses_a", Title: "Pick a database"}}; !reflect.DeepEqual(forms, want) {
+		t.Fatalf("forms = %+v, want %+v (the global form skipped)", forms, want)
+	}
+	permissions, err := c.LocationPermissions(ctx, "/work/tree")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []PendingPermission{{ID: "per_1", SessionID: "ses_b", Action: "bash",
+		Resources: []string{"rm -rf build"}, Message: "Run it?"}}; !reflect.DeepEqual(permissions, want) {
+		t.Fatalf("permissions = %+v, want %+v", permissions, want)
+	}
+	shells, err := c.RunningShells(ctx, "/work/tree")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []RunningShell{{ID: "sh_1", Command: "go test ./...", Status: "running", Cwd: "/work/tree"}}; !reflect.DeepEqual(shells, want) {
+		t.Fatalf("shells = %+v, want only the running one %+v", shells, want)
+	}
+	for _, r := range *reqs {
+		if r.Method != http.MethodGet || r.Query != "location%5Bdirectory%5D=%2Fwork%2Ftree" {
+			t.Fatalf("request = %+v, want a GET scoped to the cleaned directory", r)
+		}
+	}
+	if _, err := c.RunningShells(ctx, "relative"); err == nil {
+		t.Fatal("relative directory accepted")
+	}
+}
+
+func TestLocationListsUnknownLocationIsEmpty(t *testing.T) {
+	notFound := reply{404, `{"_tag":"LocationNotFoundError","message":"no such directory"}`}
+	c, _, _ := fixture(t, "", map[string]reply{
+		"GET /api/form": notFound, "GET /api/permission/request": notFound, "GET /api/shell": notFound,
+	})
+	ctx := context.Background()
+	forms, err := c.LocationForms(ctx, "/gone")
+	if err != nil || forms == nil || len(forms) != 0 {
+		t.Fatalf("forms = %v, %v; want empty", forms, err)
+	}
+	permissions, err := c.LocationPermissions(ctx, "/gone")
+	if err != nil || permissions == nil || len(permissions) != 0 {
+		t.Fatalf("permissions = %v, %v; want empty", permissions, err)
+	}
+	shells, err := c.RunningShells(ctx, "/gone")
+	if err != nil || shells == nil || len(shells) != 0 {
+		t.Fatalf("shells = %v, %v; want empty", shells, err)
+	}
+	if !IsLocationNotFound(&StatusError{StatusCode: 404, Tag: "LocationNotFoundError"}) ||
+		IsLocationNotFound(&StatusError{StatusCode: 404, Tag: "RouteNotFound"}) {
+		t.Fatal("IsLocationNotFound does not match only the tagged 404")
+	}
+}
+
+func TestLocationListsRejectMalformedResponses(t *testing.T) {
+	cases := map[string]struct {
+		route string
+		reply reply
+		call  func(*Client) error
+	}{}
+	forms := func(c *Client) error { _, err := c.LocationForms(context.Background(), "/w"); return err }
+	permissions := func(c *Client) error { _, err := c.LocationPermissions(context.Background(), "/w"); return err }
+	shells := func(c *Client) error { _, err := c.RunningShells(context.Background(), "/w"); return err }
+	for name, tc := range map[string]struct {
+		route string
+		body  string
+		call  func(*Client) error
+	}{
+		"form missing data":       {"/api/form", `{"location":{}}`, forms},
+		"form bad id":             {"/api/form", `{"data":[{"id":"x","sessionID":"ses_a","title":"t"}]}`, forms},
+		"form not array":          {"/api/form", `{"data":{}}`, forms},
+		"permission bad session":  {"/api/permission/request", `{"data":[{"id":"per_1","sessionID":"x","action":"a"}]}`, permissions},
+		"permission no action":    {"/api/permission/request", `{"data":[{"id":"per_1","sessionID":"ses_a"}]}`, permissions},
+		"permission bad id":       {"/api/permission/request", `{"data":[{"id":"x","sessionID":"ses_a","action":"a"}]}`, permissions},
+		"shell unknown status":    {"/api/shell", `{"data":[{"id":"sh_1","status":"paused"}]}`, shells},
+		"shell bad id":            {"/api/shell", `{"data":[{"id":"x","status":"running"}]}`, shells},
+		"shell missing data":      {"/api/shell", `{"data":null}`, shells},
+		"shell server error":      {"/api/shell", ``, shells},
+		"form untagged not found": {"/api/form", ``, forms},
+	} {
+		status := 200
+		switch name {
+		case "shell server error":
+			status = 500
+		case "form untagged not found":
+			status = 404
+		}
+		cases[name] = struct {
+			route string
+			reply reply
+			call  func(*Client) error
+		}{tc.route, reply{status, tc.body}, tc.call}
+	}
+	for name, tc := range cases {
+		c, _, _ := fixture(t, "", map[string]reply{"GET " + tc.route: tc.reply})
+		if err := tc.call(c); err == nil {
+			t.Errorf("%s: succeeded, want error", name)
+		}
+	}
+}
+
 func TestCreateSendsStableIDAndVerifiesResult(t *testing.T) {
 	c, reqs, _ := fixture(t, "", map[string]reply{
 		"POST /api/session": {200, sessionJSON("ses_new", "", "")},
