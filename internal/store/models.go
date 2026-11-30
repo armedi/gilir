@@ -369,6 +369,9 @@ type DispatchAttempt struct {
 	SessionID  *string        `json:"session_id,omitempty"`
 	CreatedAt  time.Time      `json:"created_at"`
 	FinishedAt *time.Time     `json:"finished_at"`
+	// PromptClaimed reports that the attempt's first prompt was claimed by a
+	// bootstrap, so it may already be in flight.
+	PromptClaimed bool `json:"prompt_claimed,omitempty"`
 
 	TaskStatus       Status    `json:"task_status"`
 	TaskStatusDetail string    `json:"task_status_detail,omitempty"`

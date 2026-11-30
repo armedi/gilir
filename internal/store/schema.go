@@ -74,6 +74,7 @@ var schemaStatements = []string{
 		detail TEXT NOT NULL DEFAULT '',
 		created_at TEXT NOT NULL,
 		finished_at TEXT,
+		prompt_claimed_at TEXT,
 		FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE RESTRICT
 	) STRICT`,
 

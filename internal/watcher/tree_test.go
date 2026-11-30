@@ -451,3 +451,129 @@ func TestBootstrapNeverPromptsARunningSession(t *testing.T) {
 	}
 	wantNoSteering(t, e)
 }
+
+// A timed-out running task must never be wedged: its waiting clock only starts
+// once it actually enters a waiting leaf.
+func TestLongRunIsNotTimedOutBeforeItWaits(t *testing.T) {
+	e := setup(t, 1, 1)
+	w := e.watcher()
+	sid := dispatched(t, e, w)
+	for range 3 {
+		e.advance(WaitTimeout)
+		e.tick(t, w)
+		if got := e.status(t, 0); got != store.StatusInProgressRunning {
+			t.Fatalf("long run = %s, want in-progress.running", got)
+		}
+	}
+	// It only starts waiting when it asks, and only then does the clock run.
+	e.oc.addForm(e.oc.dirOf(sid), "frm_1", sid, "Proceed?")
+	e.tick(t, w)
+	if got := e.status(t, 0); got != store.StatusWaitingInput {
+		t.Fatalf("waiting task = %s, want waiting.input", got)
+	}
+	e.advance(WaitTimeout + time.Second)
+	e.tick(t, w)
+	if got := e.status(t, 0); got != store.StatusBlockedTimeoutInput {
+		t.Fatalf("expired wait = %s, want blocked.timeout_input", got)
+	}
+}
+
+// A pending question that appears as the idle wait expires must block as input,
+// not as idle: unblock is then refused, because the session still waits.
+func TestQuestionAtExpiryBlocksAsInput(t *testing.T) {
+	e := setup(t, 1, 1)
+	w := e.watcher()
+	sid := dispatched(t, e, w)
+	e.oc.settle(sid, "succeeded")
+	e.tick(t, w)
+	e.advance(SettleTimeout + time.Second)
+	e.tick(t, w)
+	if got := e.status(t, 0); got != store.StatusWaitingIdle {
+		t.Fatalf("idle task = %s, want waiting.idle", got)
+	}
+	e.advance(WaitTimeout - time.Second)
+	e.oc.addForm(e.oc.dirOf(sid), "frm_late", sid, "Late question?")
+	e.advance(2 * time.Second)
+	// The question arrives as the idle wait expires: the task enters the input
+	// subtype (keeping the shared clock), then the expired clock blocks it on
+	// the next tick as an input timeout, not an idle one.
+	e.tick(t, w)
+	if got := e.status(t, 0); got != store.StatusWaitingInput {
+		t.Fatalf("late question = %s, want waiting.input", got)
+	}
+	e.tick(t, w)
+	if got := e.status(t, 0); got != store.StatusBlockedTimeoutInput {
+		t.Fatalf("expired wait with a question = %s, want blocked.timeout_input", got)
+	}
+	if _, err := e.st.Unblock(e.ctx, "alice", e.tasks[0], ""); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("Unblock while the question is pending = %v, want a conflict", err)
+	}
+}
+
+// A block that lands while the prompt is being sent must not close an attempt
+// whose prompt OpenCode already accepted.
+func TestBlockDuringPromptDoesNotAbandonLiveWork(t *testing.T) {
+	e := setup(t, 1, 1)
+	// A prompt is sent, and a block commits from the prompt callback, exactly
+	// as a person (or agent) could while the POST is in flight.
+	e.oc.onPrompt = func(string) {
+		if _, err := e.st.Block(e.ctx, "alice", e.tasks[0], "stop"); err != nil {
+			t.Errorf("Block: %v", err)
+		}
+	}
+	e.tick(t, e.watcher())
+	sid := e.sessionOf(t, 0)
+	e.oc.deliver(sid)
+
+	open, err := e.st.ListOpenAttempts(e.ctx)
+	if err != nil || len(open) != 1 {
+		t.Fatalf("open attempts = %v, %v; want the prompted attempt kept", open, err)
+	}
+	if got := e.status(t, 0); got != store.StatusBlockedManual {
+		t.Fatalf("task = %s, want blocked.manual", got)
+	}
+	// The live session is observed and closed; the task stays blocked.
+	e.oc.settle(sid, "succeeded")
+	e.tick(t, e.watcher())
+	detail := e.task(t, 0)
+	if detail.Task.Status != store.StatusBlockedManual || detail.Attempt != nil {
+		t.Fatalf("task = %s attempt %v, want blocked.manual and closed", detail.Task.Status, detail.Attempt != nil)
+	}
+	wantNoSteering(t, e)
+}
+
+// Success observed from a stale snapshot must not close an attempt after a
+// person unblocked the task back into a live run.
+func TestUnblockDuringQuietFinalizeKeepsTheAttempt(t *testing.T) {
+	e := setup(t, 1, 1)
+	w := e.watcher()
+	sid := dispatched(t, e, w)
+	if _, err := e.st.Block(e.ctx, "alice", e.tasks[0], "hold"); err != nil {
+		t.Fatal(err)
+	}
+	e.oc.settle(sid, "succeeded")
+
+	// The watcher decides the quiet session is done, then Unblock resumes the
+	// still-open attempt before the close lands.
+	closed, err := e.st.FinishAttemptLeavingTask(e.ctx, attemptOf(t, e, 0), store.OutcomeSuccess,
+		"OpenCode session finished", store.StatusInProgressRunning)
+	if err != nil {
+		t.Fatalf("FinishAttemptLeavingTask: %v", err)
+	}
+	if closed {
+		t.Fatal("success closed an attempt whose task still runs")
+	}
+	if open, err := e.st.ListOpenAttempts(e.ctx); err != nil || len(open) != 1 {
+		t.Fatalf("open attempts = %v, %v; want it kept", open, err)
+	}
+}
+
+// attemptOf returns the open attempt ID for task i.
+func attemptOf(t *testing.T, e *env, i int) string {
+	t.Helper()
+	d := e.task(t, i)
+	if d.Attempt == nil {
+		t.Fatalf("task %s has no open attempt", e.tasks[i])
+	}
+	return d.Attempt.ID
+}

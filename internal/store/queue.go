@@ -274,7 +274,7 @@ func nullableTextValue(value sql.NullString) string {
 func (s *Store) ListOpenAttempts(ctx context.Context) ([]DispatchAttempt, error) {
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT a.id, a.task_id, a.repo_path, t.worktree, a.server_url, a.server_pid, a.state, a.outcome,
-			a.detail, a.created_at, a.finished_at,
+			a.detail, a.created_at, a.finished_at, a.prompt_claimed_at,
 			(SELECT s.id FROM sessions s WHERE s.attempt_id = a.id ORDER BY s.seq LIMIT 1),
 			t.status, t.status_detail, t.status_since
 		FROM dispatch_attempts a
@@ -304,7 +304,7 @@ func (s *Store) attemptByID(ctx context.Context, tx *transaction, attemptID stri
 	var seq int64
 	attempt, err := scanAttempt(tx.QueryRowContext(ctx, `
 		SELECT a.id, a.task_id, a.repo_path, t.worktree, a.server_url, a.server_pid, a.state,
-			a.outcome, a.detail, a.created_at, a.finished_at,
+			a.outcome, a.detail, a.created_at, a.finished_at, a.prompt_claimed_at,
 			(SELECT s.id FROM sessions s WHERE s.attempt_id = a.id ORDER BY s.seq LIMIT 1),
 			t.status, t.status_detail, t.status_since, a.seq
 		FROM dispatch_attempts a
@@ -334,16 +334,18 @@ func scanAttempt(sc scanner, extra ...any) (DispatchAttempt, error) {
 		sessionID   sql.NullString
 		taskStatus  string
 		statusSince string
+		claimedAt   sql.NullString
 	)
 	dest := []any{
 		&attempt.ID, &attempt.TaskID, &attempt.RepoPath, &worktree, &attempt.ServerURL,
-		&attempt.ServerPID, &state, &outcome, &detail, &created, &finished, &sessionID,
+		&attempt.ServerPID, &state, &outcome, &detail, &created, &finished, &claimedAt, &sessionID,
 		&taskStatus, &attempt.TaskStatusDetail, &statusSince,
 	}
 	if err := sc.Scan(append(dest, extra...)...); err != nil {
 		return DispatchAttempt{}, err
 	}
 	attempt.Worktree = nullableTextValue(worktree)
+	attempt.PromptClaimed = claimedAt.Valid
 	attempt.State = AttemptState(state)
 	if outcome.Valid {
 		attempt.Outcome = AttemptOutcome(outcome.String)
@@ -378,9 +380,10 @@ func scanAttempt(sc scanner, extra ...any) (DispatchAttempt, error) {
 
 // openAttempt is a task's reserved attempt and its first linked session.
 type openAttempt struct {
-	ID         string
-	SessionID  string
-	SessionURL string
+	ID            string
+	SessionID     string
+	SessionURL    string
+	PromptClaimed bool
 }
 
 // openAttemptOf returns the task's reserved attempt, or nil when it has none.
@@ -390,8 +393,9 @@ func openAttemptOf(ctx context.Context, tx *transaction, taskID string) (*openAt
 		sessionID  sql.NullString
 		sessionURL sql.NullString
 	)
+	var claimed sql.NullString
 	err := tx.QueryRowContext(ctx, `
-		SELECT a.id, s.id, s.url
+		SELECT a.id, s.id, s.url, a.prompt_claimed_at
 		FROM dispatch_attempts a
 		LEFT JOIN sessions s ON s.seq = (
 			SELECT min(seq) FROM sessions WHERE attempt_id = a.id
@@ -399,7 +403,7 @@ func openAttemptOf(ctx context.Context, tx *transaction, taskID string) (*openAt
 		WHERE a.task_id = ? AND a.state = 'reserved'
 		ORDER BY a.seq
 		LIMIT 1`, taskID,
-	).Scan(&open.ID, &sessionID, &sessionURL)
+	).Scan(&open.ID, &sessionID, &sessionURL, &claimed)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -408,6 +412,7 @@ func openAttemptOf(ctx context.Context, tx *transaction, taskID string) (*openAt
 	}
 	open.SessionID = sessionID.String
 	open.SessionURL = sessionURL.String
+	open.PromptClaimed = claimed.Valid
 	return &open, nil
 }
 
@@ -688,6 +693,115 @@ func finishAttemptTx(ctx context.Context, tx *transaction, task Task, attemptID 
 		},
 	})
 	return err
+}
+
+// ClaimPrompt reserves the right to send an attempt's first prompt. It returns
+// true exactly once per attempt. Claiming before the POST lets a concurrent
+// block or move see that a prompt may already be in flight: once claimed, its
+// attempt is never abandoned as if nothing had been sent, and a blocked task
+// keeps that attempt open for the session to be observed and closed.
+func (s *Store) ClaimPrompt(ctx context.Context, attemptID string) (bool, error) {
+	attemptID = strings.TrimSpace(attemptID)
+	if attemptID == "" {
+		return false, fmt.Errorf("%w: attempt ID is required", ErrInvalid)
+	}
+	var claimed bool
+	err := s.withTx(ctx, func(tx *transaction) error {
+		result, err := tx.ExecContext(ctx, `
+			UPDATE dispatch_attempts
+			SET prompt_claimed_at = ?
+			WHERE id = ? AND state = 'reserved' AND prompt_claimed_at IS NULL`,
+			formatTime(nowUTC()), attemptID,
+		)
+		if err != nil {
+			return fmt.Errorf("store: claim prompt for attempt %s: %w", attemptID, err)
+		}
+		affected, err := result.RowsAffected()
+		if err != nil {
+			return fmt.Errorf("store: claim prompt for attempt %s: %w", attemptID, err)
+		}
+		claimed = affected == 1
+		if !claimed {
+			// Distinguish an already-claimed attempt from a missing one.
+			var exists bool
+			if err := tx.QueryRowContext(ctx,
+				`SELECT EXISTS (SELECT 1 FROM dispatch_attempts WHERE id = ?)`, attemptID,
+			).Scan(&exists); err != nil {
+				return fmt.Errorf("store: load dispatch attempt %s: %w", attemptID, err)
+			}
+			if !exists {
+				return fmt.Errorf("%w: dispatch attempt %s", ErrNotFound, attemptID)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return false, err
+	}
+	return claimed, nil
+}
+
+// ReleasePrompt undoes a claim whose prompt was definitely not sent. It never
+// reopens an attempt that a concurrent write already finished.
+func (s *Store) ReleasePrompt(ctx context.Context, attemptID string) error {
+	return s.withTx(ctx, func(tx *transaction) error {
+		_, err := tx.ExecContext(ctx, `
+			UPDATE dispatch_attempts SET prompt_claimed_at = NULL
+			WHERE id = ? AND state = 'reserved' AND prompt_claimed_at IS NOT NULL`, attemptID)
+		if err != nil {
+			return fmt.Errorf("store: release prompt for attempt %s: %w", attemptID, err)
+		}
+		return nil
+	})
+}
+
+// FinishAttemptLeavingTask closes an attempt without changing the task when the
+// task is still in one of the expected states, which is the state the scheduler
+// decided on when it observed the session settle. It reports false, changing
+// nothing, when the task has since moved on: a person can Unblock a quiet task
+// back into in-progress between the observation and this write, and closing the
+// attempt then would strand a running task with no attempt to reconcile.
+func (s *Store) FinishAttemptLeavingTask(ctx context.Context, attemptID string, outcome AttemptOutcome, detail string, expected ...Status) (bool, error) {
+	attemptID = strings.TrimSpace(attemptID)
+	if attemptID == "" {
+		return false, fmt.Errorf("%w: attempt ID is required", ErrInvalid)
+	}
+	if !outcome.Valid() {
+		return false, fmt.Errorf("%w: unsupported attempt outcome %q", ErrInvalid, outcome)
+	}
+	var closed bool
+	err := s.withTx(ctx, func(tx *transaction) error {
+		attempt, _, err := s.attemptByID(ctx, tx, attemptID)
+		if err != nil {
+			return err
+		}
+		if attempt.State != AttemptStateReserved {
+			return fmt.Errorf("%w: attempt %s is already finished", ErrConflict, attemptID)
+		}
+		task, err := taskByID(ctx, tx, attempt.TaskID)
+		if err != nil {
+			return err
+		}
+		matched := false
+		for _, status := range expected {
+			if task.Status == status {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return nil
+		}
+		if err := finishAttemptTx(ctx, tx, task, attemptID, outcome, detail, nowUTC()); err != nil {
+			return err
+		}
+		closed = true
+		return nil
+	})
+	if err != nil {
+		return false, err
+	}
+	return closed, nil
 }
 
 // TransitionAttempt fires one scheduler trigger for the task of an open

@@ -424,17 +424,13 @@ func (w *Watcher) observe(ctx context.Context, oc *opencode.Client, a store.Disp
 
 	case pending:
 		switch t.status {
-		case store.StatusInProgressRunning, store.StatusInProgressSettling, store.StatusWaitingIdle, store.StatusBlockedTimeoutIdle:
-			// The shared waiting clock is measured from the waiting superstate,
-			// so an already-expired wait must block now rather than switch to
-			// the input subtype and keep the task alive for another tick. A
-			// form and an idle session alternating each tick would otherwise
-			// never reach the timeout.
-			if elapsed >= WaitTimeout {
-				err = w.transition(ctx, a, &t, store.TriggerWaitTimeout, work.waitingFor)
-			} else {
-				err = w.transition(ctx, a, &t, store.TriggerPendingInput, work.waitingFor)
-			}
+		case store.StatusInProgressRunning, store.StatusInProgressSettling,
+			store.StatusWaitingIdle, store.StatusBlockedTimeoutIdle:
+			// Enter the input subtype first. Its wait is measured from the
+			// waiting superstate, so the deadline is applied below once the
+			// task is waiting.input; a running or settling task has no waiting
+			// clock to expire and must never be timed out from here.
+			err = w.transition(ctx, a, &t, store.TriggerPendingInput, work.waitingFor)
 		case store.StatusWaitingInput:
 			if elapsed >= WaitTimeout {
 				err = w.transition(ctx, a, &t, store.TriggerWaitTimeout, work.waitingFor)
@@ -445,9 +441,22 @@ func (w *Watcher) observe(ctx context.Context, oc *opencode.Client, a store.Disp
 		switch {
 		case !t.status.SchedulerOwned():
 			// The task already left the run: the agent moved it to review or
-			// blocked it, or a person moved it. The session is done.
-			return finished, w.finish(ctx, a, store.OutcomeSuccess, "OpenCode session finished")
-		case (t.status == store.StatusWaitingInput || t.status == store.StatusBlockedTimeoutInput) && elapsed >= WaitTimeout:
+			// blocked it, or a person moved it. The session is done, but only
+			// close the attempt if the task is still where it was observed: an
+			// Unblock can move a quiet blocked.manual task back into a runtime
+			// state between that observation and this write, and closing the
+			// attempt then would strand a running task with no attempt.
+			closed, err := w.store.FinishAttemptLeavingTask(ctx, a.ID, store.OutcomeSuccess,
+				"OpenCode session finished", t.status)
+			if err != nil {
+				return 0, err
+			}
+			if !closed {
+				return parked, nil
+			}
+			delete(w.uncertain, a.ID)
+			return finished, nil
+		case t.status == store.StatusWaitingInput && elapsed >= WaitTimeout:
 			// The shared waiting clock already expired: block instead of
 			// merely switching subtype, so alternating input and idle cannot
 			// keep the task alive forever.
@@ -647,7 +656,9 @@ func (w *Watcher) bootstrap(ctx context.Context, oc *opencode.Client, a store.Di
 	if busy(trees, sid) {
 		// Someone started the session (or OpenCode recovered it) before the
 		// prompt was sent. Never send a new message into a running session:
-		// the next tick observes it and follows the run instead.
+		// the next tick observes it and follows the run instead. Report it as
+		// resolved so the caller stops considering it, but the attempt stays
+		// open and its own slot is counted by the observation pass.
 		return true, nil
 	}
 	worktree, done, err := w.worktree(ctx, oc, a)
@@ -686,7 +697,27 @@ func (w *Watcher) bootstrap(ctx context.Context, oc *opencode.Client, a store.Di
 	if w.running(ctx, oc, sid) {
 		return true, nil
 	}
+	// Claim the prompt before sending it. A concurrent block, move or another
+	// tick that already claimed it must win: sending a second prompt into a
+	// session the task no longer owns would steer someone else's run.
+	claimed, err := w.store.ClaimPrompt(ctx, a.ID)
+	if err != nil {
+		return false, err
+	}
+	if !claimed {
+		return true, nil
+	}
+	release := func() {
+		// The prompt definitely did not reach OpenCode, so the claim can be
+		// given back for a later retry.
+		_ = w.store.ReleasePrompt(ctx, a.ID)
+	}
 	if err := oc.Prompt(ctx, sid, mid, dispatchPrompt(detail, a.ID)); err != nil {
+		// The prompt ID is deterministic and resending it returns the original
+		// message, so a retry is safe. Release the claim so the next tick can
+		// retry; a concurrent block may then take the attempt instead, which is
+		// correct because nothing was accepted.
+		release()
 		done, err := w.rejected(ctx, a, "send prompt", err)
 		if !done {
 			// No definitive answer: hold the slot until the same message ID

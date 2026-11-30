@@ -574,12 +574,11 @@ func settleAttemptAfterMove(ctx context.Context, tx *transaction, before, after 
 		return nil
 	}
 	switch {
-	case before.Status == StatusInProgressStarting && !after.Status.In(StatusInProgress):
-		// The attempt was still starting. The watcher only records a prompt as
-		// accepted after OpenCode confirms it, so leaving the attempt open
-		// would let a blocked task be prompted anyway. Abandoning it is safe
-		// because a prompt that had in fact been accepted belongs to a session
-		// the task left; the next reference to the task starts fresh work.
+	case before.Status == StatusInProgressStarting && !after.Status.In(StatusInProgress) && !open.PromptClaimed:
+		// The attempt was still starting and no prompt was claimed for it, so
+		// nothing can be on the wire. Abandoning it keeps a blocked task from
+		// being prompted afterwards. A claimed prompt is left for the watcher
+		// to observe and close instead.
 		return finishAttemptTx(ctx, tx, after, open.ID, OutcomeAbandoned,
 			fmt.Sprintf("task moved to %s before the prompt was accepted", after.Status), now)
 	case (before.Status == StatusInProgressSettling ||
@@ -769,6 +768,12 @@ func (s *Store) AbandonAttemptBeforePrompt(ctx context.Context, attemptID string
 			return err
 		}
 		if task.Status.SchedulerOwned() {
+			return nil
+		}
+		if attempt.PromptClaimed {
+			// A prompt may already be on the wire: abandoning this attempt
+			// would leave live work attached to a closed attempt. Leave it for
+			// the watcher, which observes the session and closes it.
 			return nil
 		}
 		reason := fmt.Sprintf("task moved to %s before the prompt was sent", task.Status)
