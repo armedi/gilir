@@ -25,12 +25,15 @@ var (
 	ErrConflict = errors.New("store: conflict")
 )
 
-// schemaVersion 6 stores the task text field as tasks.body. Version 5 added the
+// schemaVersion 7 replaces the status and task_markings model with one
+// hierarchical leaf state per task (tasks.status, status_detail and
+// status_since) and drops task_markings. Version 6 stored the task text field
+// as tasks.body. Version 5 added the
 // durable per-database ID used to namespace external resources such as OpenCode
 // worktrees, and version 4 added the per-task worktree directory. The schema is
 // never migrated: a database from any other version is rejected at Open so the
 // caller deletes the file and recreates it.
-const schemaVersion = 6
+const schemaVersion = 7
 
 const databaseBusyTimeout = "5000"
 

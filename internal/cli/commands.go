@@ -178,9 +178,9 @@ var commandSpecs = []command{
 	{
 		path:    "list",
 		wire:    "task.list",
-		usage:   "gilir list [--project <id>] [--repo <id>] [--status <status>] [--priority <priority>] [--marking <marking>]",
+		usage:   "gilir list [--project <id>] [--repo <id>] [--status <status>] [--priority <priority>]",
 		summary: "List tasks.",
-		flags:   []string{"project", "repo", "status", "priority", "marking"},
+		flags:   []string{"project", "repo", "status", "priority"},
 		build: func(_ []string, flags map[string]string) (map[string]any, error) {
 			args := map[string]any{}
 			if err := addIDFlag(args, flags, "project", "project_id", "project id"); err != nil {
@@ -191,7 +191,6 @@ var commandSpecs = []command{
 			}
 			addStringFlag(args, flags, "status", "status")
 			addStringFlag(args, flags, "priority", "priority")
-			addStringFlag(args, flags, "marking", "marking")
 			return args, nil
 		},
 	},
@@ -275,30 +274,10 @@ var commandSpecs = []command{
 		},
 	},
 	{
-		path:        "mark",
-		wire:        "task.mark",
-		usage:       "gilir mark <task-id> <marking>",
-		summary:     "Add a marking to a task.",
-		positionals: []string{"<task-id>", "<marking>"},
-		build: func(positionals []string, _ map[string]string) (map[string]any, error) {
-			return buildMark(positionals, true)
-		},
-	},
-	{
-		path:        "unmark",
-		wire:        "task.mark",
-		usage:       "gilir unmark <task-id> <marking>",
-		summary:     "Remove a marking from a task.",
-		positionals: []string{"<task-id>", "<marking>"},
-		build: func(positionals []string, _ map[string]string) (map[string]any, error) {
-			return buildMark(positionals, false)
-		},
-	},
-	{
 		path:        "block",
 		wire:        "task.block",
 		usage:       "gilir block <task-id> --message <markdown>",
-		summary:     "Mark a task blocked with a required message so it is not dispatched.",
+		summary:     "Block a todo, in-progress or waiting task with a required message so it is not dispatched.",
 		positionals: []string{"<task-id>"},
 		flags:       []string{"message"},
 		required:    []string{"message"},
@@ -310,7 +289,7 @@ var commandSpecs = []command{
 		path:        "unblock",
 		wire:        "task.unblock",
 		usage:       "gilir unblock <task-id> [--message <markdown>]",
-		summary:     "Clear a block, optionally with a message, and re-queue the task.",
+		summary:     "Clear a manual or idle timeout block, optionally with a message: resume the open session or re-queue the task.",
 		positionals: []string{"<task-id>"},
 		flags:       []string{"message"},
 		build: func(positionals []string, flags map[string]string) (map[string]any, error) {
@@ -595,14 +574,6 @@ func (c *command) validate(positionals []string, inv *arguments) error {
 		}
 	}
 	return nil
-}
-
-func buildMark(positionals []string, present bool) (map[string]any, error) {
-	id, err := parseTaskID(positionals[0])
-	if err != nil {
-		return nil, err
-	}
-	return map[string]any{"id": id, "marking": positionals[1], "present": present}, nil
 }
 
 func buildDependency(positionals []string, present bool) (map[string]any, error) {

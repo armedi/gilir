@@ -341,39 +341,6 @@ func (c *Client) createWorktree(ctx context.Context, projectID, name, from strin
 	return Worktree{Directory: filepath.Clean(*body.Directory), Strategy: body.Strategy}, nil
 }
 
-// ActiveParents returns the IDs of running root sessions (no parentID). Any
-// malformed entry or failed lookup fails the whole call.
-func (c *Client) ActiveParents(ctx context.Context) (map[string]struct{}, error) {
-	var body struct {
-		Data *map[string]struct {
-			Type string `json:"type"`
-		} `json:"data"`
-	}
-	if err := c.do(ctx, http.MethodGet, "/api/session/active", nil, &body); err != nil {
-		return nil, err
-	}
-	if body.Data == nil {
-		return nil, errors.New("opencode: GET /api/session/active: missing data")
-	}
-	parents := make(map[string]struct{})
-	for id, state := range *body.Data {
-		if !strings.HasPrefix(id, "ses") {
-			return nil, fmt.Errorf("opencode: active session has invalid id %q", id)
-		}
-		if state.Type != "running" {
-			return nil, fmt.Errorf("opencode: active session %s has unknown state %q", id, state.Type)
-		}
-		s, err := c.Get(ctx, id)
-		if err != nil {
-			return nil, err
-		}
-		if s.ParentID == "" {
-			parents[id] = struct{}{}
-		}
-	}
-	return parents, nil
-}
-
 // ActiveTrees groups the running sessions reported by GET /api/session/active
 // by the root of their session tree, walking parentID upward. A subagent
 // session keeps its root's tree active even while the root itself paused its

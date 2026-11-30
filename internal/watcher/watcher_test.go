@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/armedi/gilir/internal/opencode"
 	"github.com/armedi/gilir/internal/store"
@@ -49,6 +50,15 @@ type fakeOC struct {
 	promptFault string
 	onCreate    func(id string)
 	onPrompt    func(sid string)
+
+	// Location-scoped state keyed by directory: running background shells,
+	// pending forms and pending permission requests.
+	shells      map[string][]map[string]any
+	forms       map[string][]map[string]any
+	permissions map[string][]map[string]any
+	// writes records every non-GET request, so tests can prove the watcher
+	// never steers a running session.
+	writes []string
 }
 
 // worktreeDirectories lists the directory strings the fake returns for the
@@ -73,7 +83,10 @@ type fakeSession struct {
 }
 
 func newFakeOC() *fakeOC {
-	return &fakeOC{pid: 100, clock: 1_700_000_000_000, sessions: map[string]*fakeSession{}, active: map[string]bool{}}
+	return &fakeOC{
+		pid: 100, clock: 1_700_000_000_000, sessions: map[string]*fakeSession{}, active: map[string]bool{},
+		shells: map[string][]map[string]any{}, forms: map[string][]map[string]any{}, permissions: map[string][]map[string]any{},
+	}
 }
 
 func (f *fakeOC) tick() int64 { f.clock += 10; return f.clock }
@@ -96,7 +109,25 @@ func (f *fakeOC) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 
+	if r.Method != "GET" {
+		f.writes = append(f.writes, r.Method+" "+r.URL.Path)
+	}
+	locationList := func(items map[string][]map[string]any) {
+		directory := r.URL.Query().Get("location[directory]")
+		list := []any{}
+		for _, item := range items[directory] {
+			list = append(list, item)
+		}
+		reply(200, map[string]any{"location": map[string]any{"directory": directory}, "data": list})
+	}
+
 	switch {
+	case r.Method == "GET" && r.URL.Path == "/api/shell":
+		locationList(f.shells)
+	case r.Method == "GET" && r.URL.Path == "/api/form":
+		locationList(f.forms)
+	case r.Method == "GET" && r.URL.Path == "/api/permission/request":
+		locationList(f.permissions)
 	case r.Method == "GET" && r.URL.Path == "/api/info":
 		reply(200, map[string]any{"pid": f.pid})
 	case r.Method == "GET" && r.URL.Path == "/api/location":
@@ -286,6 +317,82 @@ func (f *fakeOC) settle(sid, outcome string) {
 	s.outcome, s.idle = outcome, f.tick()
 }
 
+// child adds a subagent session under parent in the parent's directory.
+func (f *fakeOC) child(parent, id string, running bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.sessions[id] = &fakeSession{id: id, parent: parent, dir: f.sessions[parent].dir, delivered: map[string]int64{}}
+	f.active[id] = running
+	if !running {
+		delete(f.active, id)
+	}
+}
+
+// wake starts another turn in an existing session.
+func (f *fakeOC) wake(sid string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.active[sid] = true
+}
+
+// dirOf returns the directory a session runs in.
+func (f *fakeOC) dirOf(sid string) string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.sessions[sid].dir
+}
+
+func (f *fakeOC) addShell(directory, id, command string) {
+	f.set(func(f *fakeOC) {
+		f.shells[directory] = append(f.shells[directory], map[string]any{
+			"id": id, "status": "running", "command": command, "cwd": directory, "shell": "bash",
+			"file": "/tmp/out", "metadata": map[string]any{}, "time": map[string]any{"started": f.clock},
+		})
+	})
+}
+
+func (f *fakeOC) addForm(directory, id, sid, title string) {
+	f.set(func(f *fakeOC) {
+		f.forms[directory] = append(f.forms[directory], map[string]any{
+			"id": id, "sessionID": sid, "title": title, "fields": []any{map[string]any{"key": "answer", "type": "string"}},
+		})
+	})
+}
+
+func (f *fakeOC) addPermission(directory, id, sid, action string, resources ...string) {
+	f.set(func(f *fakeOC) {
+		f.permissions[directory] = append(f.permissions[directory], map[string]any{
+			"id": id, "sessionID": sid, "action": action, "resources": resources,
+		})
+	})
+}
+
+// clearLocation drops every shell, form and permission in directory.
+func (f *fakeOC) clearLocation(directory string) {
+	f.set(func(f *fakeOC) {
+		delete(f.shells, directory)
+		delete(f.forms, directory)
+		delete(f.permissions, directory)
+	})
+}
+
+// sessionWrites lists the non-GET requests that targeted existing sessions
+// other than the creation and first prompt of an attempt.
+func (f *fakeOC) steering() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var steering []string
+	for _, write := range f.writes {
+		switch {
+		case write == "POST /api/session", write == "POST /api/worktree",
+			strings.HasPrefix(write, "POST /api/session/") && strings.HasSuffix(write, "/prompt"):
+		default:
+			steering = append(steering, write)
+		}
+	}
+	return steering
+}
+
 func (f *fakeOC) set(fn func(f *fakeOC)) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -312,6 +419,9 @@ type env struct {
 	url    string
 	repo   string
 	tasks  []string
+	// offset moves the watcher clock ahead of the wall clock the store stamps
+	// state changes with, so timer tests need not sleep.
+	offset time.Duration
 }
 
 func setup(t *testing.T, tasks, maxConcurrency int) *env {
@@ -364,7 +474,14 @@ func setup(t *testing.T, tasks, maxConcurrency int) *env {
 	return e
 }
 
-func (e *env) watcher() *Watcher { return New(e.st, e.client, e.url) }
+func (e *env) watcher() *Watcher {
+	w := New(e.st, e.client, e.url)
+	w.now = func() time.Time { return time.Now().Add(e.offset) }
+	return w
+}
+
+// advance moves the watcher clock forward.
+func (e *env) advance(d time.Duration) { e.offset += d }
 
 func (e *env) tick(t *testing.T, w *Watcher) {
 	t.Helper()
@@ -383,6 +500,15 @@ func (e *env) task(t *testing.T, i int) store.TaskDetail {
 }
 
 func (e *env) status(t *testing.T, i int) store.Status { t.Helper(); return e.task(t, i).Task.Status }
+
+// agentReviews plays the agent's explicit hand-off: it moves task i to review
+// with its own session actor.
+func (e *env) agentReviews(t *testing.T, i int, sid string) {
+	t.Helper()
+	if _, err := e.st.UpdateTask(e.ctx, "agent:"+sid, e.tasks[i], store.TaskPatch{Status: statusPointer(store.StatusInReview)}); err != nil {
+		t.Fatalf("agent moves %s to review: %v", e.tasks[i], err)
+	}
+}
 
 // sessionOf returns the deterministic session ID linked to task i.
 func (e *env) sessionOf(t *testing.T, i int) string {
@@ -409,7 +535,7 @@ func wantActive(t *testing.T, w *Watcher, want int) {
 	}
 }
 
-func TestCapCountsExternalParentsIgnoresChildrenAndLinksBeforePrompt(t *testing.T) {
+func TestCapCountsExternalTreesWithTheirChildrenAndLinksBeforePrompt(t *testing.T) {
 	e := setup(t, 2, 1)
 	w := e.watcher()
 	e.oc.external("ses_ext", "", true)
@@ -425,13 +551,21 @@ func TestCapCountsExternalParentsIgnoresChildrenAndLinksBeforePrompt(t *testing.
 
 	e.tick(t, w)
 	wantActive(t, w, 1)
-	if got := e.status(t, 0); got != store.StatusTodo {
+	if got := e.status(t, 0); got != store.StatusTodoQueued {
 		t.Fatalf("task dispatched past a full cap: status %s", got)
 	}
 
-	// Only a child of the external parent keeps running; it does not count.
+	// Only a child of the external parent keeps running: its tree is still
+	// active and still fills the cap.
 	e.oc.external("ses_ext", "", false)
 	e.oc.external("ses_ext_child", "ses_ext", true)
+	e.tick(t, w)
+	wantActive(t, w, 1)
+	if got := e.status(t, 0); got != store.StatusTodoQueued {
+		t.Fatalf("task dispatched while an external subagent runs: status %s", got)
+	}
+
+	e.oc.external("ses_ext_child", "ses_ext", false)
 	var linkedAtPrompt []store.Session
 	e.oc.onPrompt = func(string) { linkedAtPrompt = e.task(t, 0).Sessions }
 	e.tick(t, w)
@@ -442,7 +576,10 @@ func TestCapCountsExternalParentsIgnoresChildrenAndLinksBeforePrompt(t *testing.
 		t.Fatalf("prompts = %v, want one", prompts)
 	}
 	attemptID := strings.TrimPrefix(sid, "ses_gilir_")
-	wantText := fmt.Sprintf("Work on %s. Run `gilir skill` before starting.\n\n<task id=%q>\n<title>secret title 0</title>\n<body>\nsecret body\n</body>\n</task>", e.tasks[0], e.tasks[0])
+	wantText := fmt.Sprintf("Work on %s. Run `gilir skill` before starting.\n\n<task id=%q>\n<title>secret title 0</title>\n<body>\nsecret body\n</body>\n</task>"+
+		"\n\nWhen the work is ready for review, you must run `gilir update %s --status in-review --actor \"agent:%s\"`; Gilir does not move the task for you. "+
+		"If you cannot continue without a person, run `gilir block %s --message \"<why>\" --actor \"agent:%s\"` instead.",
+		e.tasks[0], e.tasks[0], e.tasks[0], sid, e.tasks[0], sid)
 	if want := map[string]any{"id": "msg_gilir_" + attemptID, "text": wantText}; fmt.Sprint(prompts[0]) != fmt.Sprint(want) {
 		t.Fatalf("prompt = %v, want %v", prompts[0], want)
 	}
@@ -470,7 +607,10 @@ func TestCapCountsExternalParentsIgnoresChildrenAndLinksBeforePrompt(t *testing.
 	// The bootstrap is queued but not running: it still fills the cap.
 	e.tick(t, w)
 	wantActive(t, w, 0)
-	if got := e.status(t, 1); got != store.StatusTodo {
+	if got := e.status(t, 0); got != store.StatusInProgressRunning {
+		t.Fatalf("bootstrapped task status = %s, want in-progress.running", got)
+	}
+	if got := e.status(t, 1); got != store.StatusTodoQueued {
 		t.Fatalf("second task dispatched while bootstrap queued: status %s", got)
 	}
 	if n := len(e.oc.promptBodies()); n != 1 {
@@ -517,25 +657,34 @@ func TestRecreatedWatcherRestoresRunAndSettlesWhilePaused(t *testing.T) {
 	e.setPaused(t, true)
 	e.tick(t, w)
 	wantActive(t, w, 1)
-	if got := e.status(t, 0); got != store.StatusInProgress {
+	if got := e.status(t, 0); got != store.StatusInProgressRunning {
 		t.Fatalf("running task status = %s", got)
 	}
 
+	// The agent reports the work ready, then its session goes idle.
+	if _, err := e.st.UpdateTask(e.ctx, "agent:"+sid, e.tasks[0], store.TaskPatch{Status: statusPointer(store.StatusInReview)}); err != nil {
+		t.Fatal(err)
+	}
 	e.oc.settle(sid, "succeeded")
 	e.tick(t, w)
 	wantActive(t, w, 0)
-	if got, next := e.status(t, 0), e.status(t, 1); got != store.StatusInReview || next != store.StatusTodo {
-		t.Fatalf("after success while paused: task 0 %s, task 1 %s; want in-review, todo", got, next)
+	if got, next := e.status(t, 0), e.status(t, 1); got != store.StatusInReview || next != store.StatusTodoQueued {
+		t.Fatalf("after success while paused: task 0 %s, task 1 %s; want in-review, todo.queued", got, next)
+	}
+	if open, err := e.st.ListOpenAttempts(e.ctx); err != nil || len(open) != 0 {
+		t.Fatalf("open attempts = %v, %v; want the finished run closed", open, err)
 	}
 
 	e.setPaused(t, false)
 	e.tick(t, w)
-	if got := e.status(t, 1); got != store.StatusInProgress {
+	if got := e.status(t, 1); !got.In(store.StatusInProgress) {
 		t.Fatalf("freed slot not reused: task 1 %s", got)
 	}
 }
 
-func TestTerminalFailuresMarkErrorAndFreeSlot(t *testing.T) {
+func statusPointer(status store.Status) *store.Status { return &status }
+
+func TestTerminalFailuresFailTaskAndFreeSlot(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
 		after func(f *fakeOC, sid string)
@@ -561,11 +710,11 @@ func TestTerminalFailuresMarkErrorAndFreeSlot(t *testing.T) {
 				e.tick(t, w)
 			}
 			d := e.task(t, 0)
-			if d.Task.Status != store.StatusInProgress || !slices.Contains(d.Task.Markings, store.MarkingError) {
-				t.Fatalf("task 0 = %s %v, want in-progress with error", d.Task.Status, d.Task.Markings)
+			if d.Task.Status != store.StatusFailed || d.Task.StatusDetail == "" {
+				t.Fatalf("task 0 = %s %q, want failed with a detail", d.Task.Status, d.Task.StatusDetail)
 			}
 			e.tick(t, w)
-			if got := e.status(t, 1); got != store.StatusInProgress {
+			if got := e.status(t, 1); !got.In(store.StatusInProgress) {
 				t.Fatalf("slot not freed: task 1 %s", got)
 			}
 		})
@@ -585,8 +734,8 @@ func TestManualStatusChangeBeforePromptAbandons(t *testing.T) {
 		t.Fatalf("prompts = %d, want none for a task moved away", n)
 	}
 	d := e.task(t, 0)
-	if d.Task.Status != store.StatusBacklog || slices.Contains(d.Task.Markings, store.MarkingError) {
-		t.Fatalf("task = %s %v, want untouched backlog", d.Task.Status, d.Task.Markings)
+	if d.Task.Status != store.StatusBacklog {
+		t.Fatalf("task = %s, want untouched backlog", d.Task.Status)
 	}
 	if open, err := e.st.ListOpenAttempts(e.ctx); err != nil || len(open) != 0 {
 		t.Fatalf("open attempts = %v, %v; want abandoned", open, err)
@@ -628,8 +777,8 @@ func TestUncertainPromptRetryReusesMessageID(t *testing.T) {
 					t.Errorf("inbox = %v, want exactly one message", got)
 				}
 			})
-			if first, second := e.status(t, 0), e.status(t, 1); first != store.StatusInProgress || second != store.StatusTodo {
-				t.Fatalf("tasks = %s, %s; want in-progress, todo", first, second)
+			if first, second := e.status(t, 0), e.status(t, 1); first != store.StatusInProgressRunning || second != store.StatusTodoQueued {
+				t.Fatalf("tasks = %s, %s; want in-progress.running, todo.queued", first, second)
 			}
 		})
 	}
@@ -637,13 +786,12 @@ func TestUncertainPromptRetryReusesMessageID(t *testing.T) {
 
 func TestServerRestartSettlesUnpromptedReservationWhilePaused(t *testing.T) {
 	for _, tc := range []struct {
-		name    string
-		moved   bool
-		want    store.Status
-		wantErr bool
+		name  string
+		moved bool
+		want  store.Status
 	}{
-		{"still in progress", false, store.StatusInProgress, true},
-		{"moved before prompt", true, store.StatusBacklog, false},
+		{"still in progress", false, store.StatusFailed},
+		{"moved before prompt", true, store.StatusBacklog},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			e := setup(t, 1, 1)
@@ -662,9 +810,8 @@ func TestServerRestartSettlesUnpromptedReservationWhilePaused(t *testing.T) {
 			if open, err := e.st.ListOpenAttempts(e.ctx); err != nil || len(open) != 0 {
 				t.Fatalf("open attempts = %v, %v; want settled while paused", open, err)
 			}
-			d := e.task(t, 0)
-			if d.Task.Status != tc.want || slices.Contains(d.Task.Markings, store.MarkingError) != tc.wantErr {
-				t.Fatalf("task = %s %v, want %s with error=%v", d.Task.Status, d.Task.Markings, tc.want, tc.wantErr)
+			if d := e.task(t, 0); d.Task.Status != tc.want {
+				t.Fatalf("task = %s, want %s", d.Task.Status, tc.want)
 			}
 			if n := e.oc.createCount(); n != 0 {
 				t.Fatalf("creates = %d, want none", n)
@@ -752,6 +899,7 @@ func TestWorktreeCreationIsPersistedBeforeSessionAndReusedOnResume(t *testing.T)
 	// worktree and never ask OpenCode for another one.
 	sid := e.sessionOf(t, 0)
 	e.oc.deliver(sid)
+	e.agentReviews(t, 0, sid)
 	e.oc.settle(sid, "succeeded")
 	e.tick(t, w)
 	if got := e.status(t, 0); got != store.StatusInReview {
@@ -852,6 +1000,7 @@ func TestMissingWorktreeOnResumeFailsClosed(t *testing.T) {
 	e.tick(t, w)
 	sid := e.sessionOf(t, 0)
 	e.oc.deliver(sid)
+	e.agentReviews(t, 0, sid)
 	e.oc.settle(sid, "succeeded")
 	e.tick(t, w)
 	if _, err := e.st.Review(e.ctx, "alice", e.tasks[0], store.ReviewRequestChanges, "add tests"); err != nil {
@@ -864,8 +1013,8 @@ func TestMissingWorktreeOnResumeFailsClosed(t *testing.T) {
 
 	e.tick(t, w)
 	detail := e.task(t, 0)
-	if detail.Task.Status != store.StatusInProgress || !slices.Contains(detail.Task.Markings, store.MarkingError) {
-		t.Fatalf("task = %s %v, want in-progress with error", detail.Task.Status, detail.Task.Markings)
+	if detail.Task.Status != store.StatusFailed || !strings.Contains(detail.Task.StatusDetail, worktree) {
+		t.Fatalf("task = %s %q, want failed naming the worktree", detail.Task.Status, detail.Task.StatusDetail)
 	}
 	if n := len(e.worktreeCreates()); n != 1 {
 		t.Fatalf("worktree creates = %d, want no replacement worktree", n)
@@ -892,8 +1041,8 @@ func TestWorktreeCreateRefusalFailsTheAttempt(t *testing.T) {
 	e.oc.set(func(f *fakeOC) { f.worktreeFault = "400" })
 	e.tick(t, e.watcher())
 	d := e.task(t, 0)
-	if d.Task.Status != store.StatusInProgress || !slices.Contains(d.Task.Markings, store.MarkingError) {
-		t.Fatalf("task = %s %v, want in-progress with error", d.Task.Status, d.Task.Markings)
+	if d.Task.Status != store.StatusFailed {
+		t.Fatalf("task = %s, want failed", d.Task.Status)
 	}
 	if n := e.oc.createCount(); n != 0 {
 		t.Fatalf("sessions created = %d, want 0", n)
@@ -934,7 +1083,7 @@ func TestBlockedTaskIsNeverDispatched(t *testing.T) {
 	}
 	// The other task still dispatches (and is the only session created).
 	second := e.task(t, 1)
-	if second.Task.Status != store.StatusInProgress || len(second.Sessions) != 1 {
+	if !second.Task.Status.In(store.StatusInProgress) || len(second.Sessions) != 1 {
 		t.Fatalf("second task = %s with %d sessions, want in-progress with one", second.Task.Status, len(second.Sessions))
 	}
 	if n := e.oc.createCount(); n != 1 {
@@ -984,6 +1133,7 @@ func TestInaccessibleRecordedWorktreeFailsClosed(t *testing.T) {
 	e.tick(t, w)
 	sid := e.sessionOf(t, 0)
 	e.oc.deliver(sid)
+	e.agentReviews(t, 0, sid)
 	e.oc.settle(sid, "succeeded")
 	e.tick(t, w)
 	if _, err := e.st.Review(e.ctx, "alice", e.tasks[0], store.ReviewRequestChanges, "again"); err != nil {
@@ -1001,8 +1151,8 @@ func TestInaccessibleRecordedWorktreeFailsClosed(t *testing.T) {
 
 	e.tick(t, w)
 	d := e.task(t, 0)
-	if d.Task.Status != store.StatusInProgress || !slices.Contains(d.Task.Markings, store.MarkingError) {
-		t.Fatalf("task = %s %v, want in-progress with error", d.Task.Status, d.Task.Markings)
+	if d.Task.Status != store.StatusFailed {
+		t.Fatalf("task = %s, want failed", d.Task.Status)
 	}
 	if open, err := e.st.ListOpenAttempts(e.ctx); err != nil || len(open) != 0 {
 		t.Fatalf("open attempts = %v, %v; want settled", open, err)
@@ -1018,8 +1168,8 @@ func TestUnknownRepositoryLocationFailsClosed(t *testing.T) {
 	e.oc.set(func(f *fakeOC) { f.projectRoot = "/somewhere/else" })
 	e.tick(t, e.watcher())
 	d := e.task(t, 0)
-	if d.Task.Status != store.StatusInProgress || !slices.Contains(d.Task.Markings, store.MarkingError) {
-		t.Fatalf("task = %s %v, want in-progress with error", d.Task.Status, d.Task.Markings)
+	if d.Task.Status != store.StatusFailed {
+		t.Fatalf("task = %s, want failed", d.Task.Status)
 	}
 	if open, err := e.st.ListOpenAttempts(e.ctx); err != nil || len(open) != 0 {
 		t.Fatalf("open attempts = %v, %v; want settled so the queue moves on", open, err)
@@ -1060,11 +1210,12 @@ func TestPreExistingSessionInAnotherDirectoryFailsClosed(t *testing.T) {
 	}
 }
 
-func TestUnblockDuringWaitingDispatchLeavesTaskQueuedNotStranded(t *testing.T) {
+func TestBlockAndUnblockBeforePromptRequeuesWithAFreshAttempt(t *testing.T) {
 	e := setup(t, 2, 1)
-	// Reserve, block, then unblock while the reservation is still open. The
-	// atomic abandonment check must see the unblocked in-progress task as
-	// running and leave it alone, so the next tick does not abandon it.
+	// Reserve, block, then unblock while nothing was prompted. The block
+	// abandons the unprompted attempt in the same transaction, so the unblock
+	// re-queues the task and the next tick dispatches it afresh, ahead of its
+	// priority peer.
 	stranded, err := e.st.Reserve(e.ctx, e.url, 100)
 	if err != nil || stranded == nil {
 		t.Fatalf("Reserve = %+v, %v", stranded, err)
@@ -1072,16 +1223,19 @@ func TestUnblockDuringWaitingDispatchLeavesTaskQueuedNotStranded(t *testing.T) {
 	if _, err := e.st.Block(e.ctx, "alice", stranded.TaskID, "hold"); err != nil {
 		t.Fatalf("Block: %v", err)
 	}
-	if _, err := e.st.Unblock(e.ctx, "alice", stranded.TaskID, "go"); err != nil {
-		t.Fatalf("Unblock: %v", err)
+	if unblocked, err := e.st.Unblock(e.ctx, "alice", stranded.TaskID, "go"); err != nil || unblocked.Status != store.StatusTodoUnblocked {
+		t.Fatalf("Unblock = (%+v, %v), want todo.unblocked", unblocked, err)
 	}
-	// OpenCode reports the same server PID, so the attempt is still its own.
 	e.tick(t, e.watcher())
-	if open, err := e.st.ListOpenAttempts(e.ctx); err != nil || len(open) != 1 || open[0].ID != stranded.ID {
-		t.Fatalf("open attempts = %v, %v; want the reserved attempt kept", open, err)
+	open, err := e.st.ListOpenAttempts(e.ctx)
+	if err != nil || len(open) != 1 || open[0].ID == stranded.ID || open[0].TaskID != stranded.TaskID {
+		t.Fatalf("open attempts = %v, %v; want one fresh attempt for %s", open, err, stranded.TaskID)
 	}
-	if got := e.status(t, 0); got != store.StatusInProgress {
-		t.Fatalf("task = %s, want in-progress", got)
+	if got := e.status(t, 0); got != store.StatusInProgressRunning {
+		t.Fatalf("task = %s, want in-progress.running", got)
+	}
+	if n := len(e.oc.promptBodies()); n != 1 {
+		t.Fatalf("prompts = %d, want 1", n)
 	}
 }
 

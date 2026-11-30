@@ -123,41 +123,6 @@ func TestGetRejectsMalformedSessions(t *testing.T) {
 	}
 }
 
-func TestActiveParentsFiltersChildSessions(t *testing.T) {
-	c, _, _ := fixture(t, "", map[string]reply{
-		"GET /api/session/active":    {200, `{"data":{"ses_root":{"type":"running"},"ses_child":{"type":"running"}}}`},
-		"GET /api/session/ses_root":  {200, sessionJSON("ses_root", "", "")},
-		"GET /api/session/ses_child": {200, sessionJSON("ses_child", "ses_root", "")},
-	})
-	got, err := c.ActiveParents(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if want := map[string]struct{}{"ses_root": {}}; !reflect.DeepEqual(got, want) {
-		t.Fatalf("ActiveParents = %v, want %v", got, want)
-	}
-}
-
-func TestActiveParentsFailsClosed(t *testing.T) {
-	cases := map[string]map[string]reply{
-		"unknown state": {"GET /api/session/active": {200, `{"data":{"ses_a":{"type":"paused"}}}`}},
-		"bad id":        {"GET /api/session/active": {200, `{"data":{"xyz":{"type":"running"}}}`}},
-		"missing data":  {"GET /api/session/active": {200, `{}`}},
-		"active error":  {"GET /api/session/active": {500, `{}`}},
-		"lookup 404":    {"GET /api/session/active": {200, `{"data":{"ses_a":{"type":"running"}}}`}},
-		"lookup error": {
-			"GET /api/session/active": {200, `{"data":{"ses_a":{"type":"running"}}}`},
-			"GET /api/session/ses_a":  {502, `{}`},
-		},
-	}
-	for name, routes := range cases {
-		c, _, _ := fixture(t, "", routes)
-		if got, err := c.ActiveParents(context.Background()); err == nil {
-			t.Errorf("%s: ActiveParents = %v, want error", name, got)
-		}
-	}
-}
-
 func TestActiveTreesGroupsDescendantsUnderTheirRoot(t *testing.T) {
 	c, reqs, _ := fixture(t, "", map[string]reply{
 		// The root paused its turn for a subagent, so only descendants run.

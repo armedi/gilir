@@ -45,7 +45,6 @@ var defaultEvents = []string{
 	"task.updated",
 	"task.deleted",
 	"task.status_changed",
-	"task.marking_changed",
 	"task.commented",
 	"task.claimed",
 	"task.worktree_recorded",

@@ -29,7 +29,16 @@ var schemaStatements = []string{
 		title TEXT NOT NULL CHECK (length(trim(title)) > 0),
 		body TEXT NOT NULL DEFAULT '',
 		status TEXT NOT NULL DEFAULT 'backlog'
-			CHECK (status IN ('backlog', 'todo', 'in-progress', 'in-review', 'done')),
+			CHECK (status IN (
+				'backlog',
+				'todo.queued', 'todo.changes_requested', 'todo.unblocked',
+				'in-progress.starting', 'in-progress.running', 'in-progress.settling',
+				'waiting.input', 'waiting.idle',
+				'blocked.manual', 'blocked.timeout_input', 'blocked.timeout_idle',
+				'failed', 'in-review', 'done'
+			)),
+		status_detail TEXT NOT NULL DEFAULT '',
+		status_since TEXT NOT NULL,
 		priority TEXT NOT NULL DEFAULT 'medium'
 			CHECK (priority IN ('low', 'medium', 'high', 'urgent')),
 		worktree TEXT CHECK (worktree IS NULL OR length(trim(worktree)) > 0),
@@ -38,14 +47,6 @@ var schemaStatements = []string{
 		UNIQUE (id, project_id),
 		FOREIGN KEY (project_id, repo_id)
 			REFERENCES project_repos(project_id, repo_id) ON DELETE RESTRICT
-	) STRICT`,
-
-	`CREATE TABLE task_markings (
-		task_id TEXT NOT NULL,
-		marking TEXT NOT NULL CHECK (length(trim(marking)) > 0),
-		created_at TEXT NOT NULL,
-		PRIMARY KEY (task_id, marking),
-		FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE
 	) STRICT`,
 
 	`CREATE TABLE task_dependencies (
@@ -121,7 +122,6 @@ var schemaStatements = []string{
 	`CREATE INDEX idx_tasks_repo ON tasks (repo_id)`,
 	`CREATE INDEX idx_tasks_status ON tasks (status)`,
 	`CREATE INDEX idx_tasks_priority ON tasks (priority)`,
-	`CREATE INDEX idx_task_markings_marking ON task_markings (marking, task_id)`,
 	`CREATE INDEX idx_dependencies_blocker ON task_dependencies (depends_on_id)`,
 	`CREATE INDEX idx_attempts_task ON dispatch_attempts (task_id, state)`,
 	`CREATE UNIQUE INDEX idx_attempts_one_reserved_per_task

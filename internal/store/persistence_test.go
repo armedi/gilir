@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"path/filepath"
 	"testing"
 )
@@ -24,9 +25,6 @@ func TestStateSurvivesCloseAndReopen(t *testing.T) {
 		ProjectID: project.ID, RepoID: repo.ID, Title: "persisted task", Body: "body",
 		Status: StatusTodo, Priority: PriorityUrgent,
 	})
-	if _, err := s.SetMarking(ctx, "alice", task.ID, "docs", true); err != nil {
-		t.Fatalf("SetMarking: %v", err)
-	}
 	blocker := mustCreateTask(t, s, CreateTaskParams{
 		ProjectID: project.ID, RepoID: repo.ID, Title: "blocker", Status: StatusInReview,
 	})
@@ -43,6 +41,8 @@ func TestStateSurvivesCloseAndReopen(t *testing.T) {
 	if err := s.LinkSession(ctx, attempt.ID, sessionID, "http://127.0.0.1:4096/session/persisted", worktree); err != nil {
 		t.Fatalf("LinkSession: %v", err)
 	}
+	mustTransition(t, s, attempt.ID, TriggerPromptAccepted, "")
+	waiting, _ := mustTransition(t, s, attempt.ID, TriggerPendingInput, "Waiting on question: Which region?")
 	paused := true
 	maxConcurrency := 3
 	if _, err := s.UpdateQueueSettings(ctx, "alice", QueueSettingsPatch{
@@ -81,11 +81,9 @@ func TestStateSurvivesCloseAndReopen(t *testing.T) {
 	}
 	detail := mustShow(t, s, task.ID)
 	if detail.Task.Title != "persisted task" || detail.Task.Body != "body" ||
-		detail.Task.Status != StatusInProgress || detail.Task.Priority != PriorityUrgent {
+		detail.Task.Status != StatusWaitingInput || detail.Task.Priority != PriorityUrgent ||
+		detail.Task.StatusDetail != "Waiting on question: Which region?" || !detail.Task.StatusSince.Equal(waiting.StatusSince) {
 		t.Fatalf("task after reopen = %+v", detail.Task)
-	}
-	if len(detail.Task.Markings) != 1 || detail.Task.Markings[0] != "docs" {
-		t.Fatalf("markings after reopen = %+v", detail.Task.Markings)
 	}
 	if len(detail.Blockers) != 1 || detail.Blockers[0] != blocker.ID {
 		t.Fatalf("blockers after reopen = %+v", detail.Blockers)
@@ -109,6 +107,10 @@ func TestStateSurvivesCloseAndReopen(t *testing.T) {
 	}
 	if restored.SessionID == nil || *restored.SessionID != sessionID {
 		t.Fatalf("attempt session after reopen = %+v", restored.SessionID)
+	}
+	if restored.TaskStatus != StatusWaitingInput || !restored.TaskStatusSince.Equal(waiting.StatusSince) ||
+		restored.TaskStatusDetail != waiting.StatusDetail {
+		t.Fatalf("attempt task state after reopen = %s %s %q", restored.TaskStatus, restored.TaskStatusSince, restored.TaskStatusDetail)
 	}
 
 	settings, err := s.QueueSettings(ctx)
@@ -137,6 +139,13 @@ func TestStateSurvivesCloseAndReopen(t *testing.T) {
 	unpaused := false
 	if _, err := s.UpdateQueueSettings(ctx, "bob", QueueSettingsPatch{Paused: &unpaused}); err != nil {
 		t.Fatalf("unpause after reopen: %v", err)
+	}
+	if _, err := s.UpdateTask(ctx, "agent:"+sessionID, task.ID, TaskPatch{Status: statusPointer(StatusInReview)}); !errors.Is(err, ErrConflict) {
+		t.Fatalf("review while waiting for input error = %v, want ErrConflict", err)
+	}
+	mustTransition(t, s, restored.ID, TriggerTreeActive, "")
+	if _, err := s.UpdateTask(ctx, "agent:"+sessionID, task.ID, TaskPatch{Status: statusPointer(StatusInReview)}); err != nil {
+		t.Fatalf("agent moves task to review: %v", err)
 	}
 	if err := s.FinishAttempt(ctx, restored.ID, OutcomeSuccess, "resumed"); err != nil {
 		t.Fatalf("FinishAttempt after reopen: %v", err)

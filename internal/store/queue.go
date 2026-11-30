@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 // QueueSettings returns the persisted dispatch queue settings.
@@ -111,11 +112,12 @@ func boolInt(value bool) int {
 	return 0
 }
 
-// Reserve atomically selects and claims one eligible todo task. Eligibility
-// requires the queue to be unpaused, the task to have no unresolved attempt,
-// the task to not be blocked, and every direct blocker to be in-review or done.
-// Candidates are ordered by strict priority (urgent, high, medium, low), then
-// changes-requested or just-unblocked tasks, fewer blockers currently in
+// Reserve atomically selects and claims one eligible todo task and moves it to
+// in-progress.starting through the state machine. Eligibility requires the
+// queue to be unpaused, the task to be in a todo state, to have no unresolved
+// attempt, and every direct blocker to be in-review or done. Candidates are
+// ordered by strict priority (urgent, high, medium, low), then
+// todo.changes_requested or todo.unblocked tasks, fewer blockers currently in
 // review, then task ID. Capacity and external service health are scheduler
 // concerns; this method only persists the reservation.
 //
@@ -153,11 +155,7 @@ func (s *Store) Reserve(ctx context.Context, serverURL string, serverPID int64) 
 			SELECT t.id, r.path, t.worktree
 			FROM tasks t
 			JOIN repos r ON r.id = t.repo_id
-			WHERE t.status = 'todo'
-				AND NOT EXISTS (
-					SELECT 1 FROM task_markings m
-					WHERE m.task_id = t.id AND m.marking = 'blocked'
-				)
+			WHERE t.status IN ('todo.queued', 'todo.changes_requested', 'todo.unblocked')
 				AND NOT EXISTS (
 					SELECT 1 FROM dispatch_attempts a
 					WHERE a.task_id = t.id AND a.state = 'reserved'
@@ -177,10 +175,7 @@ func (s *Store) Reserve(ctx context.Context, serverURL string, serverPID int64) 
 					WHEN 'low' THEN 3
 					ELSE 4
 				END,
-				CASE WHEN EXISTS (
-					SELECT 1 FROM task_markings m
-					WHERE m.task_id = t.id AND m.marking IN ('changes-requested', 'unblocked')
-				) THEN 0 ELSE 1 END,
+				CASE WHEN t.status IN ('todo.changes_requested', 'todo.unblocked') THEN 0 ELSE 1 END,
 				(
 					SELECT count(*)
 					FROM task_dependencies d
@@ -222,14 +217,7 @@ func (s *Store) Reserve(ctx context.Context, serverURL string, serverPID int64) 
 			return errors.New("store: could not allocate a unique dispatch attempt ID")
 		}
 
-		if _, err := tx.ExecContext(ctx,
-			`UPDATE tasks SET status = 'in-progress', updated_at = ? WHERE id = ?`,
-			formatTime(now), taskID,
-		); err != nil {
-			return fmt.Errorf("store: mark task %s in progress: %w", taskID, err)
-		}
-
-		projectID, err := requireTask(ctx, tx, taskID)
+		task, err := taskByID(ctx, tx, taskID)
 		if err != nil {
 			return err
 		}
@@ -237,7 +225,7 @@ func (s *Store) Reserve(ctx context.Context, serverURL string, serverPID int64) 
 			Type:      ActivityTaskClaimed,
 			Actor:     actor,
 			TaskID:    stringPointer(taskID),
-			ProjectID: int64Pointer(projectID),
+			ProjectID: int64Pointer(task.ProjectID),
 			Timestamp: now,
 			Data: map[string]any{
 				"attempt_id": attemptID,
@@ -246,23 +234,10 @@ func (s *Store) Reserve(ctx context.Context, serverURL string, serverPID int64) 
 		}); err != nil {
 			return err
 		}
-		if _, err := appendActivity(ctx, tx, activityInput{
-			Type:      ActivityTaskStatusChanged,
-			Actor:     actor,
-			TaskID:    stringPointer(taskID),
-			ProjectID: int64Pointer(projectID),
-			Timestamp: now,
-			Data: map[string]any{
-				"old": string(StatusTodo),
-				"new": string(StatusInProgress),
-			},
-		}); err != nil {
+		task, _, err = applyTransition(ctx, tx, actor, task, TriggerReserve, fireArgs{HasOpenAttempt: true}, now,
+			map[string]any{"attempt_id": attemptID})
+		if err != nil {
 			return err
-		}
-		for _, marking := range []string{MarkingChangesRequested, MarkingError, MarkingUnblocked} {
-			if _, err := setMarkingTx(ctx, tx, actor, taskID, marking, false, now); err != nil {
-				return err
-			}
 		}
 
 		reserved = &DispatchAttempt{
@@ -274,6 +249,10 @@ func (s *Store) Reserve(ctx context.Context, serverURL string, serverPID int64) 
 			ServerPID: serverPID,
 			State:     AttemptStateReserved,
 			CreatedAt: now,
+
+			TaskStatus:       task.Status,
+			TaskStatusDetail: task.StatusDetail,
+			TaskStatusSince:  task.StatusSince,
 		}
 		return nil
 	})
@@ -296,7 +275,8 @@ func (s *Store) ListOpenAttempts(ctx context.Context) ([]DispatchAttempt, error)
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT a.id, a.task_id, a.repo_path, t.worktree, a.server_url, a.server_pid, a.state, a.outcome,
 			a.detail, a.created_at, a.finished_at,
-			(SELECT s.id FROM sessions s WHERE s.attempt_id = a.id ORDER BY s.seq LIMIT 1)
+			(SELECT s.id FROM sessions s WHERE s.attempt_id = a.id ORDER BY s.seq LIMIT 1),
+			t.status, t.status_detail, t.status_since
 		FROM dispatch_attempts a
 		JOIN tasks t ON t.id = a.task_id
 		WHERE a.state = 'reserved'
@@ -321,73 +301,46 @@ func (s *Store) ListOpenAttempts(ctx context.Context) ([]DispatchAttempt, error)
 }
 
 func (s *Store) attemptByID(ctx context.Context, tx *transaction, attemptID string) (DispatchAttempt, int64, error) {
-	var (
-		attempt   DispatchAttempt
-		seq       int64
-		worktree  sql.NullString
-		state     string
-		outcome   sql.NullString
-		detail    sql.NullString
-		created   string
-		finished  sql.NullString
-		sessionID sql.NullString
-	)
-	err := tx.QueryRowContext(ctx, `
-		SELECT a.seq, a.id, a.task_id, a.repo_path, t.worktree, a.server_url, a.server_pid, a.state,
+	var seq int64
+	attempt, err := scanAttempt(tx.QueryRowContext(ctx, `
+		SELECT a.id, a.task_id, a.repo_path, t.worktree, a.server_url, a.server_pid, a.state,
 			a.outcome, a.detail, a.created_at, a.finished_at,
-			(SELECT s.id FROM sessions s WHERE s.attempt_id = a.id ORDER BY s.seq LIMIT 1)
+			(SELECT s.id FROM sessions s WHERE s.attempt_id = a.id ORDER BY s.seq LIMIT 1),
+			t.status, t.status_detail, t.status_since, a.seq
 		FROM dispatch_attempts a
 		JOIN tasks t ON t.id = a.task_id
 		WHERE a.id = ?`, attemptID,
-	).Scan(
-		&seq, &attempt.ID, &attempt.TaskID, &attempt.RepoPath, &worktree, &attempt.ServerURL,
-		&attempt.ServerPID, &state, &outcome, &detail, &created, &finished, &sessionID,
-	)
+	), &seq)
 	if errors.Is(err, sql.ErrNoRows) {
 		return DispatchAttempt{}, 0, fmt.Errorf("%w: dispatch attempt %s", ErrNotFound, attemptID)
 	}
 	if err != nil {
 		return DispatchAttempt{}, 0, fmt.Errorf("store: load dispatch attempt %s: %w", attemptID, err)
 	}
-	attempt.Worktree = nullableTextValue(worktree)
-	attempt.State = AttemptState(state)
-	if outcome.Valid {
-		attempt.Outcome = AttemptOutcome(outcome.String)
-	}
-	attempt.Detail = detail.String
-	if sessionID.Valid {
-		id := sessionID.String
-		attempt.SessionID = &id
-	}
-	attempt.CreatedAt, err = parseTime(created)
-	if err != nil {
-		return DispatchAttempt{}, 0, fmt.Errorf("store: dispatch attempt created_at: %w", err)
-	}
-	if finished.Valid {
-		finishedAt, err := parseTime(finished.String)
-		if err != nil {
-			return DispatchAttempt{}, 0, fmt.Errorf("store: dispatch attempt finished_at: %w", err)
-		}
-		attempt.FinishedAt = &finishedAt
-	}
 	return attempt, seq, nil
 }
 
-func scanAttempt(sc scanner) (DispatchAttempt, error) {
+// scanAttempt reads one attempt row joined with its task's state. Extra
+// destinations, such as the attempt seq, are scanned after the fixed columns.
+func scanAttempt(sc scanner, extra ...any) (DispatchAttempt, error) {
 	var (
-		attempt   DispatchAttempt
-		worktree  sql.NullString
-		state     string
-		outcome   sql.NullString
-		detail    sql.NullString
-		created   string
-		finished  sql.NullString
-		sessionID sql.NullString
+		attempt     DispatchAttempt
+		worktree    sql.NullString
+		state       string
+		outcome     sql.NullString
+		detail      sql.NullString
+		created     string
+		finished    sql.NullString
+		sessionID   sql.NullString
+		taskStatus  string
+		statusSince string
 	)
-	if err := sc.Scan(
+	dest := []any{
 		&attempt.ID, &attempt.TaskID, &attempt.RepoPath, &worktree, &attempt.ServerURL,
 		&attempt.ServerPID, &state, &outcome, &detail, &created, &finished, &sessionID,
-	); err != nil {
+		&taskStatus, &attempt.TaskStatusDetail, &statusSince,
+	}
+	if err := sc.Scan(append(dest, extra...)...); err != nil {
 		return DispatchAttempt{}, err
 	}
 	attempt.Worktree = nullableTextValue(worktree)
@@ -400,7 +353,15 @@ func scanAttempt(sc scanner) (DispatchAttempt, error) {
 		id := sessionID.String
 		attempt.SessionID = &id
 	}
+	attempt.TaskStatus = Status(taskStatus)
+	if !attempt.TaskStatus.IsLeaf() {
+		return DispatchAttempt{}, fmt.Errorf("dispatch attempt %s: task %s has unsupported status %q", attempt.ID, attempt.TaskID, taskStatus)
+	}
 	var err error
+	attempt.TaskStatusSince, err = parseTime(statusSince)
+	if err != nil {
+		return DispatchAttempt{}, fmt.Errorf("dispatch attempt task status_since: %w", err)
+	}
 	attempt.CreatedAt, err = parseTime(created)
 	if err != nil {
 		return DispatchAttempt{}, fmt.Errorf("dispatch attempt created_at: %w", err)
@@ -413,6 +374,41 @@ func scanAttempt(sc scanner) (DispatchAttempt, error) {
 		attempt.FinishedAt = &finishedAt
 	}
 	return attempt, nil
+}
+
+// openAttempt is a task's reserved attempt and its first linked session.
+type openAttempt struct {
+	ID         string
+	SessionID  string
+	SessionURL string
+}
+
+// openAttemptOf returns the task's reserved attempt, or nil when it has none.
+func openAttemptOf(ctx context.Context, tx *transaction, taskID string) (*openAttempt, error) {
+	var (
+		open       openAttempt
+		sessionID  sql.NullString
+		sessionURL sql.NullString
+	)
+	err := tx.QueryRowContext(ctx, `
+		SELECT a.id, s.id, s.url
+		FROM dispatch_attempts a
+		LEFT JOIN sessions s ON s.seq = (
+			SELECT min(seq) FROM sessions WHERE attempt_id = a.id
+		)
+		WHERE a.task_id = ? AND a.state = 'reserved'
+		ORDER BY a.seq
+		LIMIT 1`, taskID,
+	).Scan(&open.ID, &sessionID, &sessionURL)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("store: load open attempt for task %s: %w", taskID, err)
+	}
+	open.SessionID = sessionID.String
+	open.SessionURL = sessionURL.String
+	return &open, nil
 }
 
 // SetTaskWorktree records the OpenCode worktree directory reserved for a
@@ -579,16 +575,17 @@ func (s *Store) LinkSession(ctx context.Context, attemptID, sessionID, url, work
 	})
 }
 
-// FinishAttempt terminalizes a reserved attempt exactly once. The outcome is
-// always audited, even if the task was edited manually. Only a success or
-// failure whose attempt is still the task's latest attempt and whose task is
-// still in progress mutates the task: success moves it to in-review and clears
-// the error marking, unless the task is blocked, in which case it stays in
-// progress so its dependents stay held. A blocked task finishes with a clear
-// error marking too: the run succeeded. Failure leaves it in progress and
-// applies the error marking. An abandoned outcome never changes task state or
-// markings; it is used when a reserved task was manually moved away before a
-// prompt.
+// FinishAttempt terminalizes a reserved attempt exactly once and always audits
+// the outcome. It never moves a task to in-review: review is an explicit human
+// or agent decision.
+//
+//   - OutcomeSuccess only closes the attempt; the scheduler calls it once the
+//     task has already left the runtime states (in-review, done, blocked.manual
+//     or a human move) and its session tree went quiet.
+//   - OutcomeFailure also fails the task (failed, with detail as its status
+//     detail) when the attempt is the task's latest and the task is still in a
+//     scheduler-owned runtime state. A manual block stays in place.
+//   - OutcomeAbandoned never changes task state.
 func (s *Store) FinishAttempt(ctx context.Context, attemptID string, outcome AttemptOutcome, detail string) error {
 	attemptID = strings.TrimSpace(attemptID)
 	if attemptID == "" {
@@ -597,7 +594,6 @@ func (s *Store) FinishAttempt(ctx context.Context, attemptID string, outcome Att
 	if !outcome.Valid() {
 		return fmt.Errorf("%w: unsupported attempt outcome %q", ErrInvalid, outcome)
 	}
-	actor := ActorSystem
 
 	return s.withTx(ctx, func(tx *transaction) error {
 		attempt, seq, err := s.attemptByID(ctx, tx, attemptID)
@@ -611,30 +607,6 @@ func (s *Store) FinishAttempt(ctx context.Context, attemptID string, outcome Att
 		if err != nil {
 			return err
 		}
-
-		now := nowUTC()
-		result, err := tx.ExecContext(ctx, `
-			UPDATE dispatch_attempts
-			SET state = ?, outcome = ?, detail = ?, finished_at = ?
-			WHERE id = ? AND state = 'reserved'`,
-			string(outcome), string(outcome), detail, formatTime(now), attemptID,
-		)
-		if err != nil {
-			return fmt.Errorf("store: finish dispatch attempt %s: %w", attemptID, err)
-		}
-		affected, err := result.RowsAffected()
-		if err != nil {
-			return fmt.Errorf("store: finish dispatch attempt %s: %w", attemptID, err)
-		}
-		if affected != 1 {
-			return fmt.Errorf("%w: attempt %s is already finished", ErrConflict, attemptID)
-		}
-		if _, err := tx.ExecContext(ctx,
-			`UPDATE sessions SET state = ? WHERE attempt_id = ?`, string(outcome), attemptID,
-		); err != nil {
-			return fmt.Errorf("store: update session state: %w", err)
-		}
-
 		var latestSeq int64
 		if err := tx.QueryRowContext(ctx,
 			`SELECT max(seq) FROM dispatch_attempts WHERE task_id = ?`, attempt.TaskID,
@@ -642,81 +614,175 @@ func (s *Store) FinishAttempt(ctx context.Context, attemptID string, outcome Att
 			return fmt.Errorf("store: load latest attempt: %w", err)
 		}
 
-		mutable := task.Status == StatusInProgress && latestSeq == seq
-		switch outcome {
-		case OutcomeSuccess:
-			if mutable {
-				blocked := hasMarking(task.Markings, MarkingBlocked)
-				if !blocked {
-					if _, err := tx.ExecContext(ctx,
-						`UPDATE tasks SET status = 'in-review', updated_at = ? WHERE id = ?`,
-						formatTime(now), task.ID,
-					); err != nil {
-						return fmt.Errorf("store: complete task %s: %w", task.ID, err)
-					}
-					if _, err := appendActivity(ctx, tx, activityInput{
-						Type:      ActivityTaskStatusChanged,
-						Actor:     actor,
-						TaskID:    stringPointer(task.ID),
-						ProjectID: int64Pointer(task.ProjectID),
-						Timestamp: now,
-						Data: map[string]any{
-							"old":    string(task.Status),
-							"new":    string(StatusInReview),
-							"reason": "dispatch_success",
-						},
-					}); err != nil {
-						return err
-					}
-				}
-				if _, err := setMarkingTx(ctx, tx, actor, task.ID, MarkingError, false, now); err != nil {
-					return err
-				}
-			}
-		case OutcomeFailure:
-			if mutable {
-				if _, err := setMarkingTx(ctx, tx, actor, task.ID, MarkingError, true, now); err != nil {
-					return err
-				}
-			}
-		case OutcomeAbandoned:
-			// Deliberately no task state or marking mutation.
+		now := nowUTC()
+		if err := finishAttemptTx(ctx, tx, task, attemptID, outcome, detail, now); err != nil {
+			return err
 		}
+		if outcome == OutcomeFailure && latestSeq == seq && task.Status.SchedulerOwned() {
+			if _, _, err := applyTransition(ctx, tx, ActorSystem, task, TriggerSessionFailed,
+				fireArgs{Detail: detail}, now, map[string]any{"attempt_id": attemptID}); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
 
-		sessionIDs := []string{}
-		sessionRows, err := tx.QueryContext(ctx,
-			`SELECT id FROM sessions WHERE attempt_id = ? ORDER BY seq`, attemptID,
-		)
-		if err != nil {
-			return fmt.Errorf("store: list attempt sessions: %w", err)
-		}
-		for sessionRows.Next() {
-			var sessionID string
-			if err := sessionRows.Scan(&sessionID); err != nil {
-				sessionRows.Close()
-				return fmt.Errorf("store: scan attempt session: %w", err)
-			}
-			sessionIDs = append(sessionIDs, sessionID)
-		}
-		if err := sessionRows.Err(); err != nil {
+// finishAttemptTx closes a reserved attempt and its sessions with outcome and
+// appends the session.outcome event. It never touches task state.
+func finishAttemptTx(ctx context.Context, tx *transaction, task Task, attemptID string, outcome AttemptOutcome, detail string, now time.Time) error {
+	result, err := tx.ExecContext(ctx, `
+		UPDATE dispatch_attempts
+		SET state = ?, outcome = ?, detail = ?, finished_at = ?
+		WHERE id = ? AND state = 'reserved'`,
+		string(outcome), string(outcome), detail, formatTime(now), attemptID,
+	)
+	if err != nil {
+		return fmt.Errorf("store: finish dispatch attempt %s: %w", attemptID, err)
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("store: finish dispatch attempt %s: %w", attemptID, err)
+	}
+	if affected != 1 {
+		return fmt.Errorf("%w: attempt %s is already finished", ErrConflict, attemptID)
+	}
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE sessions SET state = ? WHERE attempt_id = ?`, string(outcome), attemptID,
+	); err != nil {
+		return fmt.Errorf("store: update session state: %w", err)
+	}
+
+	sessionIDs := []string{}
+	sessionRows, err := tx.QueryContext(ctx,
+		`SELECT id FROM sessions WHERE attempt_id = ? ORDER BY seq`, attemptID,
+	)
+	if err != nil {
+		return fmt.Errorf("store: list attempt sessions: %w", err)
+	}
+	for sessionRows.Next() {
+		var sessionID string
+		if err := sessionRows.Scan(&sessionID); err != nil {
 			sessionRows.Close()
-			return fmt.Errorf("store: list attempt sessions: %w", err)
+			return fmt.Errorf("store: scan attempt session: %w", err)
 		}
+		sessionIDs = append(sessionIDs, sessionID)
+	}
+	if err := sessionRows.Err(); err != nil {
 		sessionRows.Close()
+		return fmt.Errorf("store: list attempt sessions: %w", err)
+	}
+	sessionRows.Close()
 
+	_, err = appendActivity(ctx, tx, activityInput{
+		Type:      ActivitySessionOutcome,
+		Actor:     ActorSystem,
+		TaskID:    stringPointer(task.ID),
+		ProjectID: int64Pointer(task.ProjectID),
+		Timestamp: now,
+		Data: map[string]any{
+			"attempt_id":  attemptID,
+			"outcome":     string(outcome),
+			"detail":      detail,
+			"session_ids": sessionIDs,
+		},
+	})
+	return err
+}
+
+// TransitionAttempt fires one scheduler trigger for the task of an open
+// attempt, in one transaction with loading both, and returns the task. It is
+// idempotent: a trigger the machine ignores in the current state (the same
+// observation repeated) writes nothing and reports changed false. A trigger
+// the machine does not permit, for example because a human moved the task
+// since the scheduler last read it, is an ErrConflict; so is a finished
+// attempt.
+//
+// observedAt is when the scheduler observed the condition; it stamps the new
+// status_since and the activity so the scheduler's settle and wait timers are
+// measured on its own clock. A zero observedAt means now.
+//
+// WAIT_TIMEOUT also appends a task.commented record from the scheduler that
+// explains what OpenCode is waiting on, that the session was left running,
+// and how to resume. A TREE_ACTIVE that lifts a timeout block is recorded with
+// reason auto_unblocked.
+func (s *Store) TransitionAttempt(ctx context.Context, attemptID string, trigger Trigger, detail string, observedAt time.Time) (Task, bool, error) {
+	attemptID = strings.TrimSpace(attemptID)
+	if attemptID == "" {
+		return Task{}, false, fmt.Errorf("%w: attempt ID is required", ErrInvalid)
+	}
+	switch trigger {
+	case TriggerPromptAccepted, TriggerTreeActive, TriggerTreeQuiet, TriggerSettleElapsed,
+		TriggerPendingInput, TriggerWaitTimeout:
+	default:
+		return Task{}, false, fmt.Errorf("%w: %s is not a scheduler attempt trigger", ErrInvalid, trigger)
+	}
+
+	var (
+		task    Task
+		changed bool
+	)
+	err := s.withTx(ctx, func(tx *transaction) error {
+		attempt, _, err := s.attemptByID(ctx, tx, attemptID)
+		if err != nil {
+			return err
+		}
+		if attempt.State != AttemptStateReserved {
+			return fmt.Errorf("%w: attempt %s is already finished", ErrConflict, attemptID)
+		}
+		current, err := taskByID(ctx, tx, attempt.TaskID)
+		if err != nil {
+			return err
+		}
+		now := nowUTC()
+		if !observedAt.IsZero() {
+			now = observedAt.UTC().Truncate(time.Microsecond)
+		}
+		task, changed, err = applyTransition(ctx, tx, ActorSystem, current, trigger,
+			fireArgs{Detail: detail, HasOpenAttempt: true}, now, map[string]any{"attempt_id": attemptID})
+		if err != nil || !changed || trigger != TriggerWaitTimeout {
+			return err
+		}
+		open, err := openAttemptOf(ctx, tx, task.ID)
+		if err != nil {
+			return err
+		}
 		_, err = appendActivity(ctx, tx, activityInput{
-			Type:      ActivitySessionOutcome,
-			Actor:     actor,
+			Type:      ActivityTaskCommented,
+			Actor:     ActorSystem,
 			TaskID:    stringPointer(task.ID),
 			ProjectID: int64Pointer(task.ProjectID),
 			Timestamp: now,
-			Data: map[string]any{
-				"attempt_id":  attemptID,
-				"outcome":     string(outcome),
-				"detail":      detail,
-				"session_ids": sessionIDs,
-			},
+			Data:      map[string]any{"message": waitTimeoutComment(current, task, open, now)},
 		})
 		return err
 	})
+	if err != nil {
+		return Task{}, false, err
+	}
+	return task, changed, nil
+}
+
+// waitTimeoutComment explains a WAIT_TIMEOUT block to the people reading the
+// task: what OpenCode waits on, that its session keeps running, and how to
+// resume.
+func waitTimeoutComment(before, after Task, open *openAttempt, now time.Time) string {
+	waited := now.Sub(before.StatusSince).Round(time.Minute)
+	session := "Its OpenCode session"
+	if open != nil && open.SessionID != "" {
+		session = "OpenCode session " + open.SessionID
+		if open.SessionURL != "" {
+			session += " (" + open.SessionURL + ")"
+		}
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "Gilir stopped counting this task against the concurrency limit after waiting %s: %s.\n\n",
+		waited, strings.TrimSuffix(after.StatusDetail, "."))
+	fmt.Fprintf(&b, "%s was left running and was not interrupted. ", session)
+	if after.Status == StatusBlockedTimeoutInput {
+		b.WriteString("Answer the pending question or permission in OpenCode and the task resumes automatically.")
+	} else {
+		b.WriteString("Continue the session in OpenCode to resume automatically, move the task to in-review if the work is done, or unblock it for a fresh attempt.")
+	}
+	return b.String()
 }

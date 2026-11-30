@@ -39,8 +39,8 @@ func TestCreateTaskDefaultsJSONAndDetailArrays(t *testing.T) {
 	if task.Status != StatusBacklog || task.Priority != PriorityMedium {
 		t.Fatalf("defaults = status %q priority %q, want backlog/medium", task.Status, task.Priority)
 	}
-	if task.Markings == nil || len(task.Markings) != 0 {
-		t.Fatalf("markings = %#v, want empty non-nil", task.Markings)
+	if task.StatusDetail != "" || task.StatusSince.IsZero() || !task.StatusSince.Equal(task.CreatedAt) {
+		t.Fatalf("state = %q since %s, want no detail and the creation time", task.StatusDetail, task.StatusSince)
 	}
 	if task.ID != "GILIR-1" || task.CreatedAt.IsZero() || task.UpdatedAt.IsZero() {
 		t.Fatalf("task = %+v", task)
@@ -56,7 +56,7 @@ func TestCreateTaskDefaultsJSONAndDetailArrays(t *testing.T) {
 	}
 	for _, key := range []string{
 		"id", "project_id", "repo_id", "title", "body", "status",
-		"priority", "created_at", "updated_at", "markings",
+		"priority", "created_at", "updated_at", "status_since",
 	} {
 		if _, ok := object[key]; !ok {
 			t.Fatalf("task JSON missing %q: %s", key, encoded)
@@ -65,11 +65,8 @@ func TestCreateTaskDefaultsJSONAndDetailArrays(t *testing.T) {
 	if len(object) != 10 {
 		t.Fatalf("task JSON has extra keys: %s", encoded)
 	}
-	if markings, ok := object["markings"].([]any); !ok || len(markings) != 0 {
-		t.Fatalf("markings JSON = %#v, want []", object["markings"])
-	}
-	if !strings.Contains(string(encoded), `"markings":[]`) {
-		t.Fatalf("empty markings not encoded as array: %s", encoded)
+	if _, present := object["status_detail"]; present {
+		t.Fatalf("empty status_detail encoded: %s", encoded)
 	}
 	created, ok := object["created_at"].(string)
 	if !ok || !strings.HasSuffix(created, "Z") {
@@ -189,19 +186,14 @@ func TestListTasksFilters(t *testing.T) {
 	})
 	progress := mustCreateTask(t, s, CreateTaskParams{
 		ProjectID: projectA.ID, RepoID: repoA.ID, Title: "progress",
-		Status: StatusInProgress, Priority: PriorityMedium,
+		Status: StatusTodo, Priority: PriorityMedium,
 	})
+	forceTaskState(t, s, progress.ID, StatusWaitingIdle, "idle", nowUTC())
 	other := mustCreateTask(t, s, CreateTaskParams{
 		ProjectID: projectB.ID, RepoID: repoB.ID, Title: "other",
 		Status: StatusTodo, Priority: PriorityHigh,
 	})
-
-	if _, err := s.SetMarking(ctx, "alice", backlog.ID, " docs ", true); err != nil {
-		t.Fatalf("SetMarking: %v", err)
-	}
-	if _, err := s.SetMarking(ctx, "alice", other.ID, "docs", true); err != nil {
-		t.Fatalf("SetMarking: %v", err)
-	}
+	forceTaskState(t, s, other.ID, StatusTodoChangesRequested, "", nowUTC())
 
 	cases := []struct {
 		name   string
@@ -210,10 +202,12 @@ func TestListTasksFilters(t *testing.T) {
 	}{
 		{"project", TaskFilter{ProjectID: projectA.ID}, []string{backlog.ID, urgent.ID, progress.ID}},
 		{"repo", TaskFilter{RepoID: repoB.ID}, []string{other.ID}},
-		{"status", TaskFilter{Status: StatusTodo}, []string{urgent.ID, other.ID}},
+		{"parent status", TaskFilter{Status: StatusTodo}, []string{urgent.ID, other.ID}},
+		{"leaf status", TaskFilter{Status: StatusTodoChangesRequested}, []string{other.ID}},
+		{"waiting parent", TaskFilter{Status: StatusWaiting}, []string{progress.ID}},
+		{"empty parent", TaskFilter{Status: StatusBlocked}, []string{}},
 		{"priority urgent", TaskFilter{Priority: PriorityUrgent}, []string{urgent.ID}},
-		{"marking normalized", TaskFilter{Marking: " docs "}, []string{backlog.ID, other.ID}},
-		{"combined", TaskFilter{ProjectID: projectA.ID, Status: StatusTodo, Marking: "docs"}, []string{}},
+		{"combined", TaskFilter{ProjectID: projectA.ID, Status: StatusTodo}, []string{urgent.ID}},
 		{"project and priority", TaskFilter{ProjectID: projectA.ID, Priority: PriorityLow}, []string{backlog.ID}},
 	}
 	for _, testCase := range cases {
@@ -239,9 +233,9 @@ func TestListTasksFilters(t *testing.T) {
 	for _, filter := range []TaskFilter{
 		{ProjectID: -1},
 		{RepoID: -1},
-		{Status: Status("blocked")},
+		{Status: Status("stalled")},
+		{Status: Status("todo.")},
 		{Priority: Priority("critical")},
-		{Marking: "   "},
 	} {
 		if _, err := s.ListTasks(ctx, filter); !errors.Is(err, ErrInvalid) {
 			t.Fatalf("ListTasks(%+v) error = %v, want ErrInvalid", filter, err)
@@ -261,9 +255,6 @@ func TestDeleteTaskPreservesAuditAndRemovesTerminalHistory(t *testing.T) {
 	})
 	if err := s.SetDependency(ctx, "alice", task.ID, blocker.ID, true); err != nil {
 		t.Fatalf("SetDependency: %v", err)
-	}
-	if _, err := s.SetMarking(ctx, "alice", task.ID, "docs", true); err != nil {
-		t.Fatalf("SetMarking: %v", err)
 	}
 	if _, err := s.Comment(ctx, "alice", task.ID, "prior audit"); err != nil {
 		t.Fatalf("Comment: %v", err)
@@ -298,7 +289,7 @@ func TestDeleteTaskPreservesAuditAndRemovesTerminalHistory(t *testing.T) {
 		t.Fatalf("Show blocker after delete: %v", err)
 	}
 
-	var attempts, sessions, markings, dependencies int
+	var attempts, sessions, dependencies int
 	if err := s.db.QueryRowContext(ctx,
 		`SELECT count(*) FROM dispatch_attempts WHERE task_id = ?`, task.ID,
 	).Scan(&attempts); err != nil {
@@ -310,18 +301,13 @@ func TestDeleteTaskPreservesAuditAndRemovesTerminalHistory(t *testing.T) {
 		t.Fatalf("count task sessions: %v", err)
 	}
 	if err := s.db.QueryRowContext(ctx,
-		`SELECT count(*) FROM task_markings WHERE task_id = ?`, task.ID,
-	).Scan(&markings); err != nil {
-		t.Fatalf("count task markings: %v", err)
-	}
-	if err := s.db.QueryRowContext(ctx,
 		`SELECT count(*) FROM task_dependencies WHERE task_id = ?`, task.ID,
 	).Scan(&dependencies); err != nil {
 		t.Fatalf("count task dependencies: %v", err)
 	}
-	if attempts != 0 || sessions != 0 || markings != 0 || dependencies != 0 {
-		t.Fatalf("delete left attempts=%d sessions=%d markings=%d dependencies=%d, want all zero",
-			attempts, sessions, markings, dependencies)
+	if attempts != 0 || sessions != 0 || dependencies != 0 {
+		t.Fatalf("delete left attempts=%d sessions=%d dependencies=%d, want all zero",
+			attempts, sessions, dependencies)
 	}
 
 	after, err := s.ActivityAfter(ctx, 0, 1000)
@@ -599,31 +585,20 @@ func TestUpdateTaskPatchNoOpAndAudit(t *testing.T) {
 	if err != nil {
 		t.Fatalf("return to todo: %v", err)
 	}
-	if task.Status != StatusTodo {
-		t.Fatalf("status = %q, want todo", task.Status)
-	}
-	foundMarking := false
-	for _, marking := range task.Markings {
-		if marking == MarkingChangesRequested {
-			foundMarking = true
-		}
-	}
-	if !foundMarking {
-		t.Fatalf("in-review -> todo did not apply changes-requested: %+v", task.Markings)
+	if task.Status != StatusTodoChangesRequested {
+		t.Fatalf("status = %q, want todo.changes_requested", task.Status)
 	}
 	detail = mustShow(t, s, task.ID)
-	var statusOld, statusNew any
+	var statusOld, statusNew, statusReason any
 	for _, activity := range detail.Activity {
-		if activity.Type == ActivityTaskStatusChanged && activity.Data["new"] == "todo" {
+		if activity.Type == ActivityTaskStatusChanged && activity.Data["new"] == string(StatusTodoChangesRequested) {
 			statusOld = activity.Data["old"]
 			statusNew = activity.Data["new"]
+			statusReason = activity.Data["reason"]
 		}
 	}
-	if statusOld != "in-review" || statusNew != "todo" {
-		t.Fatalf("status audit old/new = %#v / %#v", statusOld, statusNew)
-	}
-	if countActivityType(detail.Activity, ActivityTaskMarking) != 1 {
-		t.Fatalf("marking events = %v, want exactly the auto-applied one", activityTypes(detail.Activity))
+	if statusOld != "in-review" || statusNew != "todo.changes_requested" || statusReason != ReasonChangesRequested {
+		t.Fatalf("status audit old/new/reason = %#v / %#v / %#v", statusOld, statusNew, statusReason)
 	}
 	if countActivityType(detail.Activity, ActivityTaskCommented) != 1 {
 		t.Fatalf("review comment events = %v, want one", activityTypes(detail.Activity))
@@ -683,17 +658,8 @@ func TestReviewAndReworkTransitions(t *testing.T) {
 	if err != nil {
 		t.Fatalf("request changes: %v", err)
 	}
-	if changes.Status != StatusTodo {
-		t.Fatalf("changes status = %q, want todo", changes.Status)
-	}
-	found := false
-	for _, marking := range changes.Markings {
-		if marking == MarkingChangesRequested {
-			found = true
-		}
-	}
-	if !found {
-		t.Fatalf("changes-requested missing: %+v", changes.Markings)
+	if changes.Status != StatusTodoChangesRequested {
+		t.Fatalf("changes status = %q, want todo.changes_requested", changes.Status)
 	}
 	changesDetail := mustShow(t, s, changesTask.ID)
 	var sawReason, sawComment bool
@@ -713,7 +679,7 @@ func TestReviewAndReworkTransitions(t *testing.T) {
 	}
 }
 
-func TestMarkingCommentDependencyIdempotency(t *testing.T) {
+func TestCommentDependencyIdempotency(t *testing.T) {
 	s, _ := openTestStore(t)
 	ctx := context.Background()
 	project, repo := seedProjectRepo(t, s)
@@ -721,52 +687,6 @@ func TestMarkingCommentDependencyIdempotency(t *testing.T) {
 	taskB := mustCreateTask(t, s, CreateTaskParams{ProjectID: project.ID, RepoID: repo.ID, Title: "B"})
 	taskC := mustCreateTask(t, s, CreateTaskParams{ProjectID: project.ID, RepoID: repo.ID, Title: "C"})
 	taskD := mustCreateTask(t, s, CreateTaskParams{ProjectID: project.ID, RepoID: repo.ID, Title: "D"})
-
-	if _, err := s.SetMarking(ctx, "alice", taskA.ID, "  ", true); !errors.Is(err, ErrInvalid) {
-		t.Fatalf("blank marking error = %v, want ErrInvalid", err)
-	}
-	if _, err := s.SetMarking(ctx, "alice", "GILIR-99999", "docs", true); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("missing marking task error = %v, want ErrNotFound", err)
-	}
-	marked, err := s.SetMarking(ctx, "alice", taskA.ID, "docs", true)
-	if err != nil {
-		t.Fatalf("add marking: %v", err)
-	}
-	markedAt := marked.UpdatedAt
-	again, err := s.SetMarking(ctx, "alice", taskA.ID, "docs", true)
-	if err != nil {
-		t.Fatalf("duplicate marking: %v", err)
-	}
-	if !again.UpdatedAt.Equal(markedAt) {
-		t.Fatalf("duplicate marking changed updated_at")
-	}
-	detail := mustShow(t, s, taskA.ID)
-	if countActivityType(detail.Activity, ActivityTaskMarking) != 1 {
-		t.Fatalf("duplicate marking events = %v", activityTypes(detail.Activity))
-	}
-	var markingEvent Activity
-	for _, activity := range detail.Activity {
-		if activity.Type == ActivityTaskMarking {
-			markingEvent = activity
-		}
-	}
-	if markingEvent.Data["old"] != false || markingEvent.Data["new"] != true || markingEvent.Data["marking"] != "docs" {
-		t.Fatalf("marking event data = %+v", markingEvent.Data)
-	}
-	if _, err := s.SetMarking(ctx, "alice", taskA.ID, "docs", false); err != nil {
-		t.Fatalf("remove marking: %v", err)
-	}
-	afterRemove := mustShow(t, s, taskA.ID)
-	if _, err := s.SetMarking(ctx, "alice", taskA.ID, "docs", false); err != nil {
-		t.Fatalf("duplicate remove marking: %v", err)
-	}
-	afterDuplicateRemove := mustShow(t, s, taskA.ID)
-	if len(afterRemove.Activity) != len(afterDuplicateRemove.Activity) {
-		t.Fatalf("duplicate marking removal wrote activity: %v", activityTypes(afterDuplicateRemove.Activity))
-	}
-	if countActivityType(afterRemove.Activity, ActivityTaskMarking) != 2 {
-		t.Fatalf("marking add/remove events = %v", activityTypes(afterRemove.Activity))
-	}
 
 	if _, err := s.Comment(ctx, "alice", taskA.ID, "  "); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("blank comment error = %v, want ErrInvalid", err)
@@ -874,7 +794,8 @@ func TestBlankActorsRejectedEverywhere(t *testing.T) {
 			return err
 		}},
 		{"DeleteTask", func() error { return s.DeleteTask(ctx, " ", task.ID) }},
-		{"SetMarking", func() error { _, err := s.SetMarking(ctx, " ", task.ID, "x", true); return err }},
+		{"Block", func() error { _, err := s.Block(ctx, " ", task.ID, "x"); return err }},
+		{"Unblock", func() error { _, err := s.Unblock(ctx, " ", task.ID, ""); return err }},
 		{"SetDependency", func() error { return s.SetDependency(ctx, " ", task.ID, "GILIR-99999", true) }},
 		{"Comment", func() error { _, err := s.Comment(ctx, " ", task.ID, "x"); return err }},
 		{"EditComment", func() error { _, err := s.EditComment(ctx, " ", task.ID, 1, "x"); return err }},

@@ -29,15 +29,16 @@ func writeTaskDetail(w io.Writer, value any) error {
 
 	var out strings.Builder
 	task := detail.Task
-	header := []string{task.ID, issueLabel(string(task.Status)), issueLabel(string(task.Priority)) + " priority"}
-	for _, marking := range task.Markings {
-		header = append(header, issueLabel(marking))
-	}
+	header := []string{task.ID, statusLabel(task.Status), issueLabel(string(task.Priority)) + " priority"}
 	writeText(&out, strings.Join(header, " · "))
 	writeText(&out, task.Title)
 	if task.Body != "" {
 		fmt.Fprintln(&out)
 		writeText(&out, task.Body)
+	}
+	if task.StatusDetail != "" {
+		fmt.Fprintf(&out, "\n%s\n", statusDetailHeading(task.Status))
+		writeText(&out, indentText(task.StatusDetail))
 	}
 
 	if len(detail.Blockers) > 0 {
@@ -68,6 +69,70 @@ func writeTaskDetail(w io.Writer, value any) error {
 	return err
 }
 
+// parentLabels name the top-level task states.
+var parentLabels = map[store.Status]string{
+	store.StatusBacklog:    "Backlog",
+	store.StatusTodo:       "Todo",
+	store.StatusInProgress: "In progress",
+	store.StatusWaiting:    "Waiting",
+	store.StatusBlocked:    "Blocked",
+	store.StatusFailed:     "Failed",
+	store.StatusInReview:   "In review",
+	store.StatusDone:       "Done",
+}
+
+// substateLabels describe the leaf inside a parent state when it tells the
+// reader something; the default leaves (todo.queued, blocked.manual) are
+// implied by the parent.
+var substateLabels = map[store.Status]string{
+	store.StatusTodoChangesRequested: "changes requested",
+	store.StatusTodoUnblocked:        "unblocked",
+	store.StatusInProgressStarting:   "starting",
+	store.StatusInProgressRunning:    "running",
+	store.StatusInProgressSettling:   "settling",
+	store.StatusWaitingInput:         "needs input",
+	store.StatusWaitingIdle:          "idle",
+	store.StatusBlockedTimeoutInput:  "timed out · input",
+	store.StatusBlockedTimeoutIdle:   "timed out · idle",
+}
+
+// statusLabel renders a leaf state as its parent with an informative
+// substate, such as "Blocked (timed out · input)" or "Todo (changes
+// requested)".
+func statusLabel(status store.Status) string {
+	label, ok := parentLabels[status.Parent()]
+	if !ok {
+		return issueLabel(string(status))
+	}
+	if sub := substateLabels[status]; sub != "" {
+		label += " (" + sub + ")"
+	}
+	return label
+}
+
+func statusDetailHeading(status store.Status) string {
+	switch status.Parent() {
+	case store.StatusWaiting:
+		return "Waiting for"
+	case store.StatusBlocked:
+		return "Blocked because"
+	case store.StatusFailed:
+		return "Failure"
+	default:
+		return "Status detail"
+	}
+}
+
+func indentText(text string) string {
+	lines := strings.Split(strings.TrimRight(text, "\n"), "\n")
+	for i, line := range lines {
+		if line != "" {
+			lines[i] = "  " + line
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
 func issueLabel(value string) string {
 	label := []rune(strings.NewReplacer("-", " ", "_", " ", ".", " ").Replace(value))
 	if len(label) > 0 {
@@ -95,25 +160,8 @@ func sessionState(state string) string {
 }
 
 func writeIssueActivity(out *strings.Builder, events []store.Activity) {
-	// Finishing a successful attempt writes both events with the same actor
-	// and timestamp, sometimes with a marking change between them.
-	type eventMoment struct {
-		timestamp time.Time
-		actor     string
-	}
-	reviewMoves := make(map[eventMoment]bool)
-	for _, event := range events {
-		if event.Type == store.ActivityTaskStatusChanged && event.Data["reason"] == "dispatch_success" {
-			reviewMoves[eventMoment{event.Timestamp, event.Actor}] = true
-		}
-	}
-
 	heading := "\nActivity"
 	for _, event := range events {
-		if event.Type == store.ActivitySessionOutcome && event.Data["outcome"] == string(store.OutcomeSuccess) &&
-			reviewMoves[eventMoment{event.Timestamp, event.Actor}] {
-			continue
-		}
 		label, body := issueActivity(event)
 		if label == "" {
 			continue
@@ -145,17 +193,7 @@ func issueActivity(event store.Activity) (label, body string) {
 	case store.ActivityTaskUpdated:
 		return "Updated task", ""
 	case store.ActivityTaskStatusChanged:
-		status := issueLabel(text("new"))
-		if text("reason") == "dispatch_success" {
-			return "Session succeeded; moved to " + status, ""
-		}
-		return "Moved to " + status, ""
-	case store.ActivityTaskMarking:
-		marking := issueLabel(text("marking"))
-		if event.Data["new"] == true {
-			return "Marked: " + marking, ""
-		}
-		return "Cleared marking: " + marking, ""
+		return statusChange(store.Status(text("old")), store.Status(text("new")), text("reason"), text("detail"))
 	case store.ActivityTaskCommented:
 		return fmt.Sprintf("Comment #%d", event.ID), text("message")
 	case store.ActivityTaskCommentEdited:
@@ -171,4 +209,35 @@ func issueActivity(event store.Activity) (label, body string) {
 	default:
 		return issueLabel(event.Type), ""
 	}
+}
+
+// statusChange renders a task.status_changed event. The scheduler's own
+// bookkeeping inside in-progress (prompt accepted, the settle debounce) is
+// left out: the task is simply in progress throughout.
+func statusChange(old, next store.Status, reason, detail string) (label, body string) {
+	if old.In(store.StatusInProgress) && next.In(store.StatusInProgress) {
+		return "", ""
+	}
+	status := statusLabel(next)
+	switch reason {
+	case store.ReasonBlocked:
+		return "Blocked", ""
+	case store.ReasonUnblocked:
+		return "Unblocked; moved to " + status, ""
+	case store.ReasonAutoUnblocked:
+		return "OpenCode session resumed; moved to " + status, ""
+	case store.ReasonWaitTimeout:
+		return "Timed out waiting; moved to " + status, detail
+	case store.ReasonPendingInput, store.ReasonSettleElapsed:
+		return "Moved to " + status, detail
+	case store.ReasonSessionFailed:
+		return "Session failed; moved to " + status, detail
+	case store.ReasonChangesRequested:
+		return "Changes requested; moved to " + status, ""
+	case store.ReasonReviewApproved:
+		return "Approved; moved to " + status, ""
+	case store.ReasonReserve:
+		return "Dispatched; moved to " + status, ""
+	}
+	return "Moved to " + status, ""
 }

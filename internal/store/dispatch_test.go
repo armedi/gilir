@@ -27,16 +27,12 @@ func TestReservePriorityOrderingWithUrgent(t *testing.T) {
 		ProjectID: project.ID, RepoID: repo.ID, Title: "medium changes",
 		Status: StatusTodo, Priority: PriorityMedium,
 	})
-	if _, err := s.SetMarking(ctx, "alice", mediumChanges.ID, MarkingChangesRequested, true); err != nil {
-		t.Fatalf("mark medium changes: %v", err)
-	}
+	forceTaskState(t, s, mediumChanges.ID, StatusTodoChangesRequested, "", nowUTC())
 	highChanges := mustCreateTask(t, s, CreateTaskParams{
 		ProjectID: project.ID, RepoID: repo.ID, Title: "high changes",
 		Status: StatusTodo, Priority: PriorityHigh,
 	})
-	if _, err := s.SetMarking(ctx, "alice", highChanges.ID, MarkingChangesRequested, true); err != nil {
-		t.Fatalf("mark high changes: %v", err)
-	}
+	forceTaskState(t, s, highChanges.ID, StatusTodoUnblocked, "", nowUTC())
 	urgent := mustCreateTask(t, s, CreateTaskParams{
 		ProjectID: project.ID, RepoID: repo.ID, Title: "urgent",
 		Status: StatusTodo, Priority: PriorityUrgent,
@@ -82,10 +78,11 @@ func TestReservePriorityOrderingWithUrgent(t *testing.T) {
 		t.Fatalf("open attempts = %#v, want non-nil empty", open)
 	}
 
+	// A successful attempt never promotes a task to review by itself.
 	for _, wantTaskID := range wantOrder {
 		task := mustShow(t, s, wantTaskID).Task
-		if task.Status != StatusInReview {
-			t.Fatalf("task %s status = %q, want in-review", task.ID, task.Status)
+		if task.Status != StatusInProgressStarting {
+			t.Fatalf("task %s status = %q, want in-progress.starting", task.ID, task.Status)
 		}
 	}
 }
@@ -216,9 +213,7 @@ func TestReserveDependencyEligibilityAndReblock(t *testing.T) {
 	if fourth.TaskID != blocker.ID {
 		t.Fatalf("selected %s, want changes-requested blocker %s", fourth.TaskID, blocker.ID)
 	}
-	if err := s.FinishAttempt(ctx, fourth.ID, OutcomeSuccess, ""); err != nil {
-		t.Fatalf("finish blocker: %v", err)
-	}
+	completeAttempt(t, s, fourth)
 	if approved, err := s.Review(ctx, "alice", blocker.ID, ReviewApprove, ""); err != nil || approved.Status != StatusDone {
 		t.Fatalf("approve blocker = %q, %v; want done", approved.Status, err)
 	}
@@ -264,7 +259,7 @@ func TestReservePausedQueueAndNoCandidate(t *testing.T) {
 	if attempt != nil {
 		t.Fatalf("paused queue reserved %+v", attempt)
 	}
-	if got := mustShow(t, s, task.ID).Task.Status; got != StatusTodo {
+	if got := mustShow(t, s, task.ID).Task.Status; got != StatusTodoQueued {
 		t.Fatalf("paused reserve changed status to %q", got)
 	}
 	if open := mustListOpen(t, s); len(open) != 0 {
@@ -336,11 +331,7 @@ func TestReserveClaimDetailsAndRepoEditGuard(t *testing.T) {
 	task := mustCreateTask(t, s, CreateTaskParams{
 		ProjectID: project.ID, RepoID: repo.ID, Title: "claim me", Status: StatusTodo,
 	})
-	for _, marking := range []string{MarkingChangesRequested, MarkingError} {
-		if _, err := s.SetMarking(ctx, "alice", task.ID, marking, true); err != nil {
-			t.Fatalf("SetMarking(%s): %v", marking, err)
-		}
-	}
+	forceTaskState(t, s, task.ID, StatusTodoChangesRequested, "", nowUTC())
 
 	attempt, err := s.Reserve(ctx, "http://127.0.0.1:4096", 4242)
 	if err != nil {
@@ -350,17 +341,16 @@ func TestReserveClaimDetailsAndRepoEditGuard(t *testing.T) {
 		t.Fatalf("attempt = %+v", attempt)
 	}
 	detail := mustShow(t, s, task.ID)
-	if detail.Task.Status != StatusInProgress {
-		t.Fatalf("task status = %q, want in-progress", detail.Task.Status)
-	}
-	if len(detail.Task.Markings) != 0 {
-		t.Fatalf("claim did not consume markings: %+v", detail.Task.Markings)
+	if detail.Task.Status != StatusInProgressStarting || attempt.TaskStatus != StatusInProgressStarting {
+		t.Fatalf("task status = %q (attempt %q), want in-progress.starting", detail.Task.Status, attempt.TaskStatus)
 	}
 	if countActivityType(detail.Activity, ActivityTaskClaimed) != 1 {
 		t.Fatalf("task.claimed count = %d", countActivityType(detail.Activity, ActivityTaskClaimed))
 	}
-	if countActivityType(detail.Activity, ActivityTaskMarking) != 4 {
-		t.Fatalf("marking events = %d, want 4 (2 add, 2 consume)", countActivityType(detail.Activity, ActivityTaskMarking))
+	if last := detail.Activity[len(detail.Activity)-1]; last.Type != ActivityTaskStatusChanged ||
+		last.Data["old"] != string(StatusTodoChangesRequested) || last.Data["new"] != string(StatusInProgressStarting) ||
+		last.Data["reason"] != ReasonReserve || last.Data["attempt_id"] != attempt.ID {
+		t.Fatalf("reserve status event = %+v", last)
 	}
 	var claimed Activity
 	for _, activity := range detail.Activity {
@@ -424,10 +414,9 @@ func TestReservePreventsSecondUnresolvedAttemptEvenWhenTodo(t *testing.T) {
 	); err == nil {
 		t.Fatal("second reserved attempt insert succeeded; partial unique index missing")
 	}
-	todo := StatusTodo
-	if _, err := s.UpdateTask(ctx, "alice", task.ID, TaskPatch{Status: &todo}); err != nil {
-		t.Fatalf("manually return to todo: %v", err)
-	}
+	// Even a task that is somehow back in todo is not reserved twice while an
+	// attempt is unresolved.
+	forceTaskState(t, s, task.ID, StatusTodoQueued, "", nowUTC())
 	second, err := s.Reserve(ctx, "http://127.0.0.1:4096", 100)
 	if err != nil {
 		t.Fatalf("Reserve with unresolved attempt: %v", err)
@@ -443,11 +432,8 @@ func TestReservePreventsSecondUnresolvedAttemptEvenWhenTodo(t *testing.T) {
 		t.Fatalf("abandon: %v", err)
 	}
 	afterAbandon := mustShow(t, s, task.ID)
-	if afterAbandon.Task.Status != StatusTodo {
+	if afterAbandon.Task.Status != StatusTodoQueued {
 		t.Fatalf("abandon changed task status to %q", afterAbandon.Task.Status)
-	}
-	if len(afterAbandon.Task.Markings) != 0 {
-		t.Fatalf("abandon changed markings: %+v", afterAbandon.Task.Markings)
 	}
 	if countActivityType(afterAbandon.Activity, ActivitySessionOutcome) != 1 {
 		t.Fatalf("abandon outcome events = %v", activityTypes(afterAbandon.Activity))
@@ -555,8 +541,8 @@ func TestLinkSessionAndFinishOutcome(t *testing.T) {
 		t.Fatalf("finish success: %v", err)
 	}
 	finished := mustShow(t, s, task.ID)
-	if finished.Task.Status != StatusInReview {
-		t.Fatalf("task status after success = %q, want in-review", finished.Task.Status)
+	if finished.Task.Status != StatusInProgressStarting {
+		t.Fatalf("task status after success = %q, want it unchanged", finished.Task.Status)
 	}
 	for _, session := range finished.Sessions {
 		if session.State != "success" {
@@ -639,6 +625,20 @@ func TestSetTaskWorktreeIsWriteOnce(t *testing.T) {
 	}
 }
 
+// completeAttempt plays the agent's side of a successful run: the prompt is
+// accepted, the agent moves the task to review, and the session finishes.
+func completeAttempt(t *testing.T, s *Store, attempt *DispatchAttempt) {
+	t.Helper()
+	ctx := context.Background()
+	mustTransition(t, s, attempt.ID, TriggerPromptAccepted, "")
+	if _, err := s.UpdateTask(ctx, "agent:ses_test", attempt.TaskID, TaskPatch{Status: statusPointer(StatusInReview)}); err != nil {
+		t.Fatalf("agent moves %s to review: %v", attempt.TaskID, err)
+	}
+	if err := s.FinishAttempt(ctx, attempt.ID, OutcomeSuccess, "OpenCode session finished"); err != nil {
+		t.Fatalf("FinishAttempt success: %v", err)
+	}
+}
+
 func TestFinishFailureAndReworkHistory(t *testing.T) {
 	s, _ := openTestStore(t)
 	ctx := context.Background()
@@ -646,29 +646,25 @@ func TestFinishFailureAndReworkHistory(t *testing.T) {
 	task := mustCreateTask(t, s, CreateTaskParams{
 		ProjectID: project.ID, RepoID: repo.ID, Title: "rework", Status: StatusTodo,
 	})
-	if _, err := s.SetMarking(ctx, "alice", task.ID, MarkingChangesRequested, true); err != nil {
-		t.Fatalf("mark changes requested: %v", err)
-	}
+	forceTaskState(t, s, task.ID, StatusTodoChangesRequested, "", nowUTC())
 
 	first := mustReserve(t, s, "http://127.0.0.1:4096", 100)
+	mustTransition(t, s, first.ID, TriggerPromptAccepted, "")
 	if err := s.FinishAttempt(ctx, first.ID, OutcomeFailure, "tests failed"); err != nil {
 		t.Fatalf("finish failure: %v", err)
 	}
 	failed := mustShow(t, s, task.ID)
-	if failed.Task.Status != StatusInProgress {
-		t.Fatalf("failure status = %q, want in-progress", failed.Task.Status)
-	}
-	if len(failed.Task.Markings) != 1 || failed.Task.Markings[0] != MarkingError {
-		t.Fatalf("failure markings = %+v, want error", failed.Task.Markings)
+	if failed.Task.Status != StatusFailed || failed.Task.StatusDetail != "tests failed" {
+		t.Fatalf("failure task = %+v, want failed with the failure detail", failed.Task)
 	}
 	if countActivityType(failed.Activity, ActivitySessionOutcome) != 1 {
 		t.Fatalf("failure outcome events = %v", activityTypes(failed.Activity))
 	}
-	if countActivityType(failed.Activity, ActivityTaskMarking) != 3 {
-		t.Fatalf("failure marking events = %v, want add changes-requested, consume, and add error", activityTypes(failed.Activity))
-	}
 	if err := s.FinishAttempt(ctx, first.ID, OutcomeFailure, "again"); !errors.Is(err, ErrConflict) {
 		t.Fatalf("second failure error = %v, want ErrConflict", err)
+	}
+	if second, err := s.Reserve(ctx, "http://127.0.0.1:4096", 100); err != nil || second != nil {
+		t.Fatalf("Reserve with a failed task = (%+v, %v), want nil", second, err)
 	}
 
 	todo := StatusTodo
@@ -679,31 +675,20 @@ func TestFinishFailureAndReworkHistory(t *testing.T) {
 	if second.TaskID != task.ID {
 		t.Fatalf("retry task = %s, want %s", second.TaskID, task.ID)
 	}
-	retried := mustShow(t, s, task.ID)
-	if len(retried.Task.Markings) != 0 {
-		t.Fatalf("retry did not clear error marking: %+v", retried.Task.Markings)
-	}
-	if countActivityType(retried.Activity, ActivityTaskMarking) != 4 {
-		t.Fatalf("retry marking events = %v, want error removal as fourth", activityTypes(retried.Activity))
-	}
-	if err := s.FinishAttempt(ctx, second.ID, OutcomeSuccess, "fixed"); err != nil {
-		t.Fatalf("finish retry success: %v", err)
-	}
+	completeAttempt(t, s, second)
 
 	changes, err := s.Review(ctx, "carol", task.ID, ReviewRequestChanges, "more coverage")
 	if err != nil {
 		t.Fatalf("request changes: %v", err)
 	}
-	if changes.Status != StatusTodo {
+	if changes.Status != StatusTodoChangesRequested {
 		t.Fatalf("request changes status = %q", changes.Status)
 	}
 	third := mustReserve(t, s, "http://127.0.0.1:4096", 100)
 	if third.TaskID != task.ID {
 		t.Fatalf("rework reservation task = %s, want %s", third.TaskID, task.ID)
 	}
-	if err := s.FinishAttempt(ctx, third.ID, OutcomeSuccess, "addressed"); err != nil {
-		t.Fatalf("finish rework: %v", err)
-	}
+	completeAttempt(t, s, third)
 	done, err := s.Review(ctx, "carol", task.ID, ReviewApprove, "ship it")
 	if err != nil {
 		t.Fatalf("approve: %v", err)
@@ -739,73 +724,53 @@ func TestFinishAfterManualEditsAndAbandoned(t *testing.T) {
 	})
 	todo := StatusTodo
 
+	// Moving an unprompted task back to todo abandons its attempt in the same
+	// transaction, so a later outcome cannot apply to it.
 	first := mustReserve(t, s, "http://127.0.0.1:4096", 100)
 	if _, err := s.UpdateTask(ctx, "alice", task.ID, TaskPatch{Status: &todo}); err != nil {
 		t.Fatalf("manual return to todo: %v", err)
 	}
-	if err := s.FinishAttempt(ctx, first.ID, OutcomeSuccess, "finished after edit"); err != nil {
-		t.Fatalf("finish after edit: %v", err)
-	}
 	edited := mustShow(t, s, task.ID)
-	if edited.Task.Status != StatusTodo {
-		t.Fatalf("finish after manual edit changed status to %q", edited.Task.Status)
+	if edited.Task.Status != StatusTodoQueued || edited.Attempt != nil {
+		t.Fatalf("manual return = %+v attempt %+v, want todo.queued without an attempt", edited.Task, edited.Attempt)
 	}
-	if countActivityType(edited.Activity, ActivitySessionOutcome) != 1 {
-		t.Fatalf("outcome not logged after manual edit: %v", activityTypes(edited.Activity))
+	if state, outcome, detail, _ := readAttemptRow(t, s, first.ID); state != string(AttemptStateAbandoned) ||
+		outcome != string(OutcomeAbandoned) || detail == "" {
+		t.Fatalf("abandoned attempt = %s/%s/%q", state, outcome, detail)
+	}
+	if err := s.FinishAttempt(ctx, first.ID, OutcomeSuccess, "late"); !errors.Is(err, ErrConflict) {
+		t.Fatalf("finish after abandon error = %v, want ErrConflict", err)
 	}
 
+	// Once a human or agent decided the task's state, a late failure is
+	// audited but leaves that decision alone.
 	second := mustReserve(t, s, "http://127.0.0.1:4096", 101)
 	if second.TaskID != task.ID {
 		t.Fatalf("task not reservable after terminal attempt: %s", second.TaskID)
 	}
-	if _, err := s.SetMarking(ctx, "alice", task.ID, "keep", true); err != nil {
-		t.Fatalf("set keep marking: %v", err)
+	mustTransition(t, s, second.ID, TriggerPromptAccepted, "")
+	if _, err := s.UpdateTask(ctx, "alice", task.ID, TaskPatch{Status: statusPointer(StatusInReview)}); err != nil {
+		t.Fatalf("move running task to review: %v", err)
 	}
-	if _, err := s.UpdateTask(ctx, "alice", task.ID, TaskPatch{Status: &todo}); err != nil {
-		t.Fatalf("manual return again: %v", err)
+	if err := s.FinishAttempt(ctx, second.ID, OutcomeFailure, "late failure"); err != nil {
+		t.Fatalf("finish failure after edit: %v", err)
 	}
-	if err := s.FinishAttempt(ctx, second.ID, OutcomeAbandoned, "moved away before prompt"); err != nil {
-		t.Fatalf("finish abandoned: %v", err)
-	}
-	abandoned := mustShow(t, s, task.ID)
-	if abandoned.Task.Status != StatusTodo {
-		t.Fatalf("abandoned changed status to %q", abandoned.Task.Status)
-	}
-	if len(abandoned.Task.Markings) != 1 || abandoned.Task.Markings[0] != "keep" {
-		t.Fatalf("abandoned changed markings: %+v", abandoned.Task.Markings)
+	failedAfterEdit := mustShow(t, s, task.ID)
+	if failedAfterEdit.Task.Status != StatusInReview {
+		t.Fatalf("late failure changed status to %q", failedAfterEdit.Task.Status)
 	}
 	outcomeFound := false
-	for _, activity := range abandoned.Activity {
-		if activity.Type == ActivitySessionOutcome && activity.Data["outcome"] == "abandoned" &&
-			activity.Data["detail"] == "moved away before prompt" {
+	for _, activity := range failedAfterEdit.Activity {
+		if activity.Type == ActivitySessionOutcome && activity.Data["outcome"] == "failure" &&
+			activity.Data["detail"] == "late failure" {
 			outcomeFound = true
 		}
 	}
 	if !outcomeFound {
-		t.Fatalf("abandoned outcome missing: %+v", abandoned.Activity)
+		t.Fatalf("late failure outcome missing: %+v", failedAfterEdit.Activity)
 	}
 	if open := mustListOpen(t, s); len(open) != 0 {
-		t.Fatalf("abandoned attempt open: %+v", open)
-	}
-
-	third := mustReserve(t, s, "http://127.0.0.1:4096", 102)
-	if third.TaskID != task.ID {
-		t.Fatalf("reserve after abandoned = %s", third.TaskID)
-	}
-	if _, err := s.UpdateTask(ctx, "alice", task.ID, TaskPatch{Status: &todo}); err != nil {
-		t.Fatalf("manual return before failed outcome: %v", err)
-	}
-	if err := s.FinishAttempt(ctx, third.ID, OutcomeFailure, "late failure"); err != nil {
-		t.Fatalf("finish failure after edit: %v", err)
-	}
-	failedAfterEdit := mustShow(t, s, task.ID)
-	if failedAfterEdit.Task.Status != StatusTodo {
-		t.Fatalf("late failure changed status to %q", failedAfterEdit.Task.Status)
-	}
-	for _, marking := range failedAfterEdit.Task.Markings {
-		if marking == MarkingError {
-			t.Fatalf("late failure applied error marking: %+v", failedAfterEdit.Task.Markings)
-		}
+		t.Fatalf("finished attempt open: %+v", open)
 	}
 }
 
