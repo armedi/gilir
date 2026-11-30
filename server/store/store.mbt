@@ -509,33 +509,45 @@ pub fn Store::activity_after(
   after : Int64,
   limit : Int32,
 ) -> Array[Activity] raise AppError {
+  // Hooks and SSE share one ordered feed: the `events` table. Its ids are the
+  // only cursor space, so a hook cursor can never be compared with an
+  // unrelated activity sequence.
   let stmt = self.prepare(
-    "SELECT id, type, actor, task_id, project_id, timestamp, data FROM activity WHERE id > ? ORDER BY id LIMIT ?",
+    "SELECT id, timestamp, actor, type, data FROM events WHERE id > ? ORDER BY id LIMIT ?",
   )
   bind_int(stmt, 1, after)
   bind_int(stmt, 2, limit.to_int64())
   let items : Array[Activity] = []
   let failure = try {
     while stmt.step() {
-      let task_value = column_opt_int64(stmt, 3)
-      let data_text = column_text(stmt, 6)
+      let kind = column_text(stmt, 3)
+      let data_text = column_text(stmt, 4)
       let data = @json.parse(data_text) catch { _ => @json.null }
+      let payload = match data {
+        @json.Json::Object(fields) => fields.get("data").unwrap_or(@json.null)
+        _ => @json.null
+      }
+      let task_id = match payload {
+        @json.Json::Object(fields) =>
+          match fields.get("task_id") {
+            Some(@json.Json::String(text)) => @domain.TaskId::parse(text)
+            _ => None
+          }
+        _ => None
+      }
       items.push({
         id: column_int64(stmt, 0),
-        kind: column_text(stmt, 1),
+        kind,
         actor: column_text(stmt, 2),
-        task_id: match task_value {
-          Some(value) => @domain.TaskId::new(value.to_int())
-          None => None
-        },
-        project_id: column_opt_int64(stmt, 4),
-        timestamp: column_int64(stmt, 5),
-        data,
+        task_id,
+        project_id: None,
+        timestamp: column_int64(stmt, 1),
+        data: payload,
       })
     }
     None
   } catch {
-    _ => Some("sqlite: activity read failed")
+    _ => Some("sqlite: event read failed")
   }
   Store::finalize(stmt)
   match failure {
