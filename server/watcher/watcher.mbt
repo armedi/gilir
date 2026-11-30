@@ -88,7 +88,7 @@ pub async fn tick(
     Some(task_id) => {
       let pid = client.server_pid() catch { _ => 0L }
       let pid = if pid > 0L { pid } else { 1L }
-      match store.reserve(client.url(), pid) {
+      match store.reserve(client.url(), pid, task_id) {
         Some(attempt) => start_attempt(store, client, attempt, task_id)
         None => ()
       }

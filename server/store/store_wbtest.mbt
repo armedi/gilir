@@ -102,3 +102,49 @@ test "queue settings and events are durable" {
   assert_eq(cursor, 1L)
   store.close()
 }
+
+///|
+test "reserve only claims the planned task" {
+  let path = "/tmp/opencode/gilir-reserve-test-" +
+    @env.now().to_string() +
+    ".sqlite"
+  let store = test_store(path)
+  let project = store.create_project("user", "R")
+  let repo = store.add_repo(
+    "user",
+    Some(project.id),
+    "/tmp/opencode/reserve-repo",
+  )
+  let low = store.create_task("user", {
+    project_id: None,
+    repo_id: repo.id,
+    title: "low",
+    body: "",
+    status: Some(Todo(Queued)),
+    priority: Some(Low),
+  })
+  let urgent = store.create_task("user", {
+    project_id: None,
+    repo_id: repo.id,
+    title: "urgent",
+    body: "",
+    status: Some(Todo(Queued)),
+    priority: Some(Urgent),
+  })
+  // The planner chose the low task explicitly for this tick.
+  let attempt = store.reserve("http://127.0.0.1:1", 1L, low.id)
+  match attempt {
+    Some(attempt) => assert_eq(attempt.task_id, low.id)
+    None => fail("expected a reservation for the planned task")
+  }
+  // A second reservation for the same task is refused, not redirected.
+  match store.reserve("http://127.0.0.1:1", 1L, low.id) {
+    None => ()
+    Some(_) => fail("the same task must not be reserved twice")
+  }
+  match store.reserve("http://127.0.0.1:1", 1L, urgent.id) {
+    Some(attempt) => assert_eq(attempt.task_id, urgent.id)
+    None => fail("expected the urgent task to be reservable")
+  }
+  store.close()
+}

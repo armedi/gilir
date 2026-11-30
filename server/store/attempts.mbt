@@ -112,10 +112,15 @@ pub fn Store::sessions_for_task(
 ///|
 /// Reserve the best eligible task. Returns `None` when the queue is paused or
 /// no task is eligible.
+/// Reserve one specific task the planner already chose. The store re-checks
+/// eligibility under the write transaction so a stale plan cannot claim a task
+/// that became ineligible, but the ordering decision stays with the pure
+/// planner instead of being re-derived here with a different tie-break.
 pub fn Store::reserve(
   self : Store,
   server_url : String,
   server_pid : Int64,
+  task_id : TaskId,
 ) -> DispatchAttempt? raise AppError {
   if server_url.trim().length() == 0 {
     raise @protocol.Invalid("OpenCode server URL is required")
@@ -145,17 +150,10 @@ pub fn Store::reserve(
   let dependencies = self.load_all_dependencies()
   let mut candidate : Task? = None
   for task in tasks {
-    let eligible = @domain.dispatch_eligible(
-      dependencies, statuses, task, open_ids,
-    )
-    if eligible {
-      match candidate {
-        None => candidate = Some(task)
-        Some(current) =>
-          if task.priority.rank() < current.priority.rank() {
-            candidate = Some(task)
-          }
-      }
+    if task.id == task_id &&
+      @domain.dispatch_eligible(dependencies, statuses, task, open_ids) {
+      candidate = Some(task)
+      break
     }
   }
   match candidate {
