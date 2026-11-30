@@ -38,3 +38,10 @@ jobs:
         run: moon build server/cmd/main --target native --release
       - name: Build dashboard
         run: moon build client/app --target js --release
+      - name: End-to-end
+        run: |
+          ./scripts/e2e.sh
+          ./scripts/e2e-service.sh
+          ./scripts/e2e-selfupdate.sh
+          ./scripts/e2e-opencode.sh
+          ./scripts/e2e-recovery.sh

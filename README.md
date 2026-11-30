@@ -139,6 +139,16 @@ moon -C shared prove       # formal obligations
 moon fmt
 ```
 
+End-to-end scripts (also run by CI):
+
+```sh
+scripts/e2e.sh            # serve + CLI CRUD + RPC + Origin + SSE
+scripts/e2e-service.sh    # managed singleton, bind conflicts, SIGTERM
+scripts/e2e-selfupdate.sh # redirects, checksum, HTTPS, replacement
+scripts/e2e-opencode.sh   # V2 bootstrap, review feedback, non-ASCII titles
+scripts/e2e-recovery.sh   # resume a bootstrap interrupted by a restart
+```
+
 `moon.work` lists the three workspace members. `shared/domain` holds the pure
 state machine, DAG, watcher planner and hook cursor; `shared/protocol` holds
 the command/result surface. `server/` uses SQLite WAL with `STRICT` tables and
