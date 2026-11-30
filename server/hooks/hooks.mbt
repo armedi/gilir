@@ -4,6 +4,11 @@
 using @domain {type Activity, activity_json}
 
 ///|
+/// A hook that has not finished in this long is abandoned; the pump retries it
+/// on the next pass rather than blocking every other hook forever.
+pub const HOOK_TIMEOUT_MS : Int32 = 30_000
+
+///|
 pub struct HookConfig {
   name : String
   events : Array[String]
@@ -80,7 +85,41 @@ pub async fn load_configs(
       }
     _ => raise @protocol.Invalid("hooks file must be a JSON array")
   }
+  // Two configs sharing a name would share one cursor, so a failure in the
+  // first could be skipped by the second.
+  for i = 0; i < items.length(); i = i + 1 {
+    for j = i + 1; j < items.length(); j = j + 1 {
+      if items[i].name == items[j].name {
+        raise @protocol.Invalid("duplicate hook name \{items[i].name}")
+      }
+    }
+  }
   items
+}
+
+///|
+/// Variables that must never leak into a child hook process.
+fn is_secret_env(name : String) -> Bool {
+  name == "OPENCODE_PASSWORD" ||
+  name == "GILIR_PASSWORD" ||
+  name.contains("TOKEN") ||
+  name.contains("SECRET") ||
+  name.contains("API_KEY")
+}
+
+///|
+/// The environment for a command hook: the service environment minus secrets,
+/// plus the two variables hooks rely on.
+fn hook_environment(service_url : String, hook : String) -> Map[String, String] {
+  let env : Map[String, String] = Map::new()
+  for entry in @env.get_env_vars() {
+    if !is_secret_env(entry.0) {
+      env[entry.0] = entry.1
+    }
+  }
+  env["GILIR_URL"] = service_url
+  env["GILIR_HOOK"] = hook
+  env
 }
 
 ///|
@@ -148,20 +187,49 @@ pub async fn deliver(
       if argv.length() == 0 {
         return
       }
-      let extra : Map[String, String] = Map::new()
-      extra["GILIR_URL"] = service_url
-      extra["GILIR_HOOK"] = config.name
-      let (code, _, stderr) = @process.collect_output(
-        argv[0],
-        argv[1:],
-        extra_env=extra,
-        inherit_env=true,
-      ) catch {
+      // Inherit the caller's environment, but never hand a hook the OpenCode
+      // credential Gilir itself uses.
+      let extra = hook_environment(service_url, config.name)
+      // Command hooks receive the audit payload on stdin, exactly like a
+      // webhook body. A temp file backs stdin so a large payload cannot
+      // deadlock against a full pipe buffer.
+      let dir = @fs.tmpdir(prefix="gilir-hook-") catch {
+        _ =>
+          raise @protocol.Internal(
+            "hook \{config.name}: cannot create a staging directory",
+          )
+      }
+      let payload_path = dir + "/payload.json"
+      let staged = @fs.write_file(payload_path, payload) catch {
+        _ =>
+          raise @protocol.Internal(
+            "hook \{config.name}: cannot stage the payload",
+          )
+      }
+      let stdin = @process.redirect_from_file(payload_path) catch {
+        _ =>
+          raise @protocol.Internal(
+            "hook \{config.name}: cannot open the payload",
+          )
+      }
+      let (code, _, stderr) = @async.with_timeout(HOOK_TIMEOUT_MS, async fn() {
+        @process.collect_output(
+          argv[0],
+          argv[1:],
+          extra_env=extra,
+          inherit_env=false,
+          stdin~,
+        )
+      }) catch {
         _ =>
           raise @protocol.Internal(
             "hook \{config.name}: command could not start",
           )
       }
+      @fs.remove(payload_path, allow_missing=true) catch {
+        _ => ()
+      }
+      let _ = staged
       if code != 0 {
         let detail = stderr.text() catch { _ => "" }
         raise @protocol.Internal(

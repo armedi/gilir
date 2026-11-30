@@ -591,13 +591,15 @@ pub fn Store::hook_cursor(
 }
 
 ///|
+/// Persist a hook cursor. Cursors only move forward: a stale or duplicated
+/// delivery cannot rewind a hook and make it replay or skip events.
 pub fn Store::save_hook_cursor(
   self : Store,
   hook : String,
   cursor : Int64,
 ) -> Unit raise AppError {
   let stmt = self.prepare(
-    "INSERT INTO hook_cursors (hook, last_id, updated_at) VALUES (?, ?, ?) ON CONFLICT(hook) DO UPDATE SET last_id = excluded.last_id, updated_at = excluded.updated_at",
+    "INSERT INTO hook_cursors (hook, last_id, updated_at) VALUES (?, ?, ?) ON CONFLICT(hook) DO UPDATE SET last_id = max(hook_cursors.last_id, excluded.last_id), updated_at = excluded.updated_at",
   )
   bind_text(stmt, 1, hook)
   bind_int(stmt, 2, cursor)
