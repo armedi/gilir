@@ -72,8 +72,81 @@ fn record_json(record : ServiceRecord) -> @json.Json {
 }
 
 ///|
+/// The absolute path of the running gilir binary. `argv[0]` is often a bare
+/// name, which would not be resolvable from the detached child's directory.
+async fn current_executable_path() -> String raise @protocol.AppError {
+  match @env.args() {
+    [first, ..] => {
+      let path = first.to_string()
+      let resolved : String = if path.has_prefix("/") {
+        path
+      } else if path.contains_char('/') {
+        match @env.current_dir() {
+          Some(dir) => dir + "/" + path
+          None => path
+        }
+      } else {
+        match @env.get_env_var("PATH") {
+          Some(value) => {
+            for dir in value.split(":") {
+              let candidate = dir.to_string() + "/" + path
+              let found = file_exists(candidate) catch { _ => false }
+              if found {
+                return candidate
+              }
+            }
+            raise @protocol.Internal("cannot resolve \{path} on PATH")
+          }
+          None => raise @protocol.Internal("cannot determine executable path")
+        }
+      }
+      resolved
+    }
+    [] => raise @protocol.Internal("cannot determine executable path")
+  }
+}
+
+///|
+async fn file_exists(path : String) -> Bool {
+  let file = @fs.open(
+    path,
+    mode=@fs.Mode::ReadOnly,
+    create_mode=@fs.CreateMode::OpenExisting,
+  ) catch {
+    _ => return false
+  }
+  file.close()
+  true
+}
+
+///|
 fn alive(pid : Int32) -> Bool {
   @sys.signal_process(pid, 0)
+}
+
+///|
+/// True only when `pid` is still the gilir service this record describes. A
+/// bare liveness check could signal an unrelated process that reused the pid.
+async fn is_service(record : ServiceRecord) -> Bool noraise {
+  if !alive(record.pid) {
+    return false
+  }
+  let result = @process.collect_output("ps", [
+    "-o",
+    "command=",
+    "-p",
+    record.pid.to_string(),
+  ]) catch {
+    _ => return false
+  }
+  let (code, stdout, _) = result
+  if code != 0 {
+    return false
+  }
+  let command = stdout.text() catch { _ => "" }
+  command.contains(" serve ") &&
+  command.contains("--port " + record.port.to_string()) &&
+  command.contains(record.db)
 }
 
 ///|
@@ -92,7 +165,7 @@ async fn start_service(
   let lock = acquire_lock(lock_path)
   match read_service_record() {
     Some(record) =>
-      if alive(record.pid) {
+      if is_service(record) {
         lock.close()
         raise @protocol.Conflict(
           "service is already running (pid \{record.pid})",
@@ -100,10 +173,7 @@ async fn start_service(
       }
     None => ()
   }
-  let exe = match @env.args() {
-    [first, ..] => first
-    [] => raise @protocol.Internal("cannot determine executable path")
-  }
+  let exe = current_executable_path()
   let command = "nohup " +
     shell_quote(exe) +
     " serve --host " +
@@ -140,7 +210,7 @@ async fn start_service(
   }
   // Give the server a moment to bind, then verify it is alive.
   @async.sleep(300)
-  if !alive(record.pid) {
+  if !is_service(record) {
     lock.close()
     raise @protocol.Internal("service exited during startup; see \{log}")
   }
@@ -154,14 +224,14 @@ async fn stop_service() -> Unit raise @protocol.AppError {
   match read_service_record() {
     None => ()
     Some(record) => {
-      if alive(record.pid) {
+      if is_service(record) {
         let _ = @sys.signal_process(record.pid, @sys.SIGTERM)
         let mut waited = 0
         while waited < 50 && alive(record.pid) {
           @async.sleep(100)
           waited = waited + 1
         }
-        if alive(record.pid) {
+        if is_service(record) {
           let _ = @sys.signal_process(record.pid, @sys.SIGKILL)
         }
       }
@@ -203,7 +273,7 @@ async fn lifecycle_run(action : String) -> Unit raise @protocol.AppError {
     "status" =>
       match read_service_record() {
         Some(record) =>
-          if alive(record.pid) {
+          if is_service(record) {
             println(
               @json.Json::object({
                 "running": @json.Json::boolean(true),

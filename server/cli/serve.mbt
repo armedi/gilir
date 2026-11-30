@@ -36,6 +36,15 @@ async fn serve_run(options : Options) -> Unit raise @protocol.AppError {
     _ => []
   }
   let service_url = "http://" + host + ":" + port.to_string()
+  // Bind before announcing: a port conflict must fail loudly instead of
+  // printing "listening" and exiting 0 with no server.
+  let bound = @httpd.bind(app, store, host, port) catch {
+    (error : @protocol.AppError) => {
+      store.close()
+      lock.close()
+      raise error
+    }
+  }
   println(
     "gilir: service listening on \{host}:\{port}, local URL \{service_url} (database \{db}, OpenCode \{client.url()}, \{hooks_configs.length()} hooks)",
   )
@@ -45,7 +54,7 @@ async fn serve_run(options : Options) -> Unit raise @protocol.AppError {
   ]
   @signal.set_global_cancellation_signals(signals)
   @async.with_task_group(fn(group) {
-    group.spawn_bg(fn() { @httpd.serve(app, store, host, port) })
+    group.spawn_bg(fn() { bound.serve(app, store) })
     group.spawn_bg(fn() { @watcher.run(store, client, 500) })
     group.spawn_bg(fn() { @hooks.run(store, hooks_configs, service_url) })
     group.spawn_bg(fn() {

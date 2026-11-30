@@ -451,19 +451,50 @@ async fn handle(
 }
 
 ///|
+/// A bound but not yet running HTTP server. Binding is separated from serving
+/// so startup can fail before it announces readiness.
+pub struct BoundServer {
+  server : @http.Server
+}
+
+///|
+pub async fn bind(
+  app : App,
+  store : @store.Store,
+  host : String,
+  port : Int32,
+) -> BoundServer raise @protocol.AppError {
+  let _ = app
+  let _ = store
+  let addr = @socket.Addr::parse(host + ":" + port.to_string()) catch {
+    _ => raise @protocol.Invalid("invalid listen address \{host}:\{port}")
+  }
+  let server = @http.Server::Server(addr, reuse_addr=false) catch {
+    _ => raise @protocol.Internal("cannot bind \{host}:\{port}")
+  }
+  { server, }
+}
+
+///|
+pub async fn BoundServer::serve(
+  self : BoundServer,
+  app : App,
+  store : @store.Store,
+) -> Unit raise @protocol.AppError {
+  self.server.run_forever(fn(req, body, conn) {
+    handle(app, store, req, body, conn)
+  }) catch {
+    _ => raise @protocol.Internal("HTTP server stopped")
+  }
+}
+
+///|
 pub async fn serve(
   app : App,
   store : @store.Store,
   host : String,
   port : Int32,
 ) -> Unit raise @protocol.AppError {
-  let addr = @socket.Addr::parse(host + ":" + port.to_string()) catch {
-    _ => raise @protocol.Invalid("invalid listen address \{host}:\{port}")
-  }
-  let server = @http.Server::Server(addr, reuse_addr=true) catch {
-    _ => raise @protocol.Internal("cannot bind \{host}:\{port}")
-  }
-  server.run_forever(fn(req, body, conn) { handle(app, store, req, body, conn) }) catch {
-    _ => raise @protocol.Internal("HTTP server stopped")
-  }
+  let bound = bind(app, store, host, port)
+  bound.serve(app, store)
 }

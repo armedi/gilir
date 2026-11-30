@@ -129,6 +129,16 @@ async fn rpc(
   command : String,
   args : @json.Json,
 ) -> @json.Json raise @protocol.AppError {
+  rpc_at(base_url(), actor, command, args)
+}
+
+///|
+async fn rpc_at(
+  base : String,
+  actor : String,
+  command : String,
+  args : @json.Json,
+) -> @json.Json raise @protocol.AppError {
   let request = @json.Json::object({
     "id": @json.Json::string(@store.Store::now().to_string()),
     "command": @json.Json::string(command),
@@ -138,11 +148,11 @@ async fn rpc(
   let headers : Map[@http.CaseInsensitiveString, String] = Map::new()
   headers[@http.CaseInsensitiveString("content-type")] = "application/json"
   let (response, body) = @http.post(
-    base_url() + "/api/v1/rpc",
+    base + "/api/v1/rpc",
     request.stringify(),
     headers~,
   ) catch {
-    _ => raise @protocol.Internal("cannot reach Gilir at \{base_url()}")
+    _ => raise @protocol.Internal("cannot reach Gilir at \{base}")
   }
   let text = body.text() catch { _ => "{}" }
   let value = @json.parse(text) catch {
@@ -467,15 +477,68 @@ async fn execute(options : Options) -> Unit raise @protocol.AppError {
 }
 
 ///|
+/// The managed service is the singleton recorded under the data directory, so
+/// `service` controls talk to that instance. `GILIR_URL` still wins when set,
+/// which keeps a development server usable from the same CLI.
+fn service_url(default : String) -> String {
+  match @env.get_env_var("GILIR_URL") {
+    Some(value) if value.trim().length() > 0 => value.trim().to_string()
+    _ => default
+  }
+}
+
+///|
+async fn service_rpc(
+  actor : String,
+  command : String,
+  args : @json.Json,
+) -> @json.Json raise @protocol.AppError {
+  let default = match read_service_record() {
+    Some(record) => record.url
+    None => "http://127.0.0.1:44547"
+  }
+  rpc_at(service_url(default), actor, command, args)
+}
+
+///|
 async fn service_command(options : Options) -> Unit raise @protocol.AppError {
   let sub = require_positional(options, 1, "service command")
   match sub {
     "status" =>
-      print_result(options, rpc(options.actor, "service.status", object([])))
+      // Report a stopped service locally: there is no server to query once the
+      // managed instance is gone, and that is a normal state, not an error.
+      match @env.get_env_var("GILIR_URL") {
+        Some(value) if value.trim().length() > 0 =>
+          print_result(
+            options,
+            service_rpc(options.actor, "service.status", object([])),
+          )
+        _ => {
+          let running = match read_service_record() {
+            Some(record) => is_service(record)
+            None => false
+          }
+          if running {
+            print_result(
+              options,
+              service_rpc(options.actor, "service.status", object([])),
+            )
+          } else {
+            print_result(
+              options,
+              object([
+                ("running", @json.Json::boolean(false)),
+                ("paused", @json.Json::boolean(false)),
+                ("max_concurrency", num(1L)),
+              ]),
+            )
+          }
+        }
+      }
     "pause" =>
       print_result(
         options,
-        rpc(
+        service_rpc(
           options.actor,
           "service.update",
           object([("paused", @json.Json::boolean(true))]),
@@ -484,7 +547,7 @@ async fn service_command(options : Options) -> Unit raise @protocol.AppError {
     "resume" =>
       print_result(
         options,
-        rpc(
+        service_rpc(
           options.actor,
           "service.update",
           object([("paused", @json.Json::boolean(false))]),
@@ -494,7 +557,7 @@ async fn service_command(options : Options) -> Unit raise @protocol.AppError {
       let value = require_positional(options, 2, "max concurrency")
       print_result(
         options,
-        rpc(
+        service_rpc(
           options.actor,
           "service.update",
           object([("max_concurrency", num(id_arg(value, "max concurrency")))]),
