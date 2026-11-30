@@ -24,7 +24,8 @@ func dispatchPrompt(detail store.TaskDetail, attemptID string) string {
 	}
 
 	if slices.ContainsFunc(detail.Sessions, func(session store.Session) bool {
-		return session.AttemptID != attemptID && session.State != string(store.OutcomeAbandoned)
+		return session.AttemptID != attemptID && (session.State != string(store.OutcomeAbandoned) ||
+			abandonedAfterWork(detail.Activity, session.AttemptID))
 	}) {
 		fmt.Fprintf(&prompt, "\n\nContinue from the existing work in this worktree. Before editing, read `sessions` and `activity` in `gilir show %s` for the previous attempt’s handoff.", task.ID)
 	} else if slices.ContainsFunc(detail.Activity, func(event store.Activity) bool {
@@ -33,7 +34,24 @@ func dispatchPrompt(detail store.TaskDetail, attemptID string) string {
 	}) {
 		fmt.Fprintf(&prompt, "\n\nRead the task comments in `gilir show %s` before editing.", task.ID)
 	}
+	// Gilir never moves a task to review by itself: an idle session is only
+	// treated as waiting, and blocked after a while, so the agent must say so.
+	fmt.Fprintf(&prompt, "\n\nWhen the work is ready for review, you must run "+
+		"`gilir update %s --status in-review --actor \"agent:%s\"`; Gilir does not move the task for you. "+
+		"If you cannot continue without a person, run `gilir block %s --message \"<why>\" --actor \"agent:%s\"` instead.",
+		task.ID, SessionID(attemptID), task.ID, SessionID(attemptID))
 	return prompt.String()
+}
+
+// abandonedAfterWork reports whether an attempt was abandoned after its
+// session ran, which Unblock does to give an idle timed-out task a fresh
+// attempt. Such a session left work in the worktree; one abandoned before its
+// prompt did not.
+func abandonedAfterWork(activity []store.Activity, attemptID string) bool {
+	return slices.ContainsFunc(activity, func(event store.Activity) bool {
+		return event.Type == store.ActivitySessionOutcome && event.Data["attempt_id"] == attemptID &&
+			event.Data["detail"] == store.AbandonedForFreshAttempt
+	})
 }
 
 type attemptNote struct {
@@ -58,10 +76,10 @@ func dispatchNote(activity []store.Activity, attemptID string) *attemptNote {
 		case event.Type == store.ActivityTaskClaimed:
 			return nil
 		case event.Type == store.ActivityTaskStatusChanged &&
-			event.Data["old"] == string(store.StatusInReview) && event.Data["new"] == string(store.StatusTodo):
+			event.Data["new"] == string(store.StatusTodoChangesRequested):
 			tag = "changes_requested"
-		case event.Type == store.ActivityTaskMarking &&
-			event.Data["marking"] == store.MarkingBlocked && event.Data["new"] == false:
+		case event.Type == store.ActivityTaskStatusChanged &&
+			event.Data["new"] == string(store.StatusTodoUnblocked):
 			if comment.Data["purpose"] != store.CommentPurposeUnblock {
 				return nil
 			}

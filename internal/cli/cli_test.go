@@ -37,8 +37,10 @@ func taskDetailFixture() map[string]any {
 	return map[string]any{
 		"activity": []any{
 			map[string]any{"type": "task.claimed", "actor": "scheduler"},
-			map[string]any{"type": "task.status_changed", "actor": "scheduler", "timestamp": "2026-11-28T11:12:33Z", "data": map[string]any{"new": "in-review", "reason": "dispatch_success"}},
+			map[string]any{"type": "task.status_changed", "actor": "scheduler", "data": map[string]any{"old": "in-progress.starting", "new": "in-progress.running", "reason": "prompt_accepted"}},
+			map[string]any{"type": "task.status_changed", "actor": "agent:ses_1", "timestamp": "2026-11-28T11:12:33Z", "data": map[string]any{"old": "in-progress.running", "new": "in-review", "reason": "mark_in_review"}},
 			map[string]any{"type": "session.outcome", "actor": "scheduler", "timestamp": "2026-11-28T11:12:33Z", "data": map[string]any{"outcome": "success"}},
+			map[string]any{"type": "task.status_changed", "actor": "scheduler", "data": map[string]any{"old": "waiting.input", "new": "blocked.timeout_input", "reason": "wait_timeout", "detail": "Waiting on question: Which DB?"}},
 			map[string]any{"id": 2, "type": "task.commented", "actor": "agent:ses_1", "data": map[string]any{"message": "Progress\n\n- Ready for review"}},
 		},
 		"sessions": []any{
@@ -46,8 +48,8 @@ func taskDetailFixture() map[string]any {
 		},
 		"blockers": []any{"GILIR-1"},
 		"task": map[string]any{
-			"id": "GILIR-2", "title": "Ship", "body": "## Requirements\n\n- Run checks", "status": "in-progress", "priority": "high",
-			"markings": []any{"blocked"}, "worktree": "/work/gilir-2", "repo_id": 1, "project_id": 1,
+			"id": "GILIR-2", "title": "Ship", "body": "## Requirements\n\n- Run checks", "status": "blocked.timeout_input", "priority": "high",
+			"status_detail": "Waiting on question: Which DB?", "worktree": "/work/gilir-2", "repo_id": 1, "project_id": 1,
 		},
 	}
 }
@@ -66,10 +68,10 @@ func TestRunShowPrintsIssuePage(t *testing.T) {
 		t.Fatalf("exit code = %d (stderr %q)", code, stderr.String())
 	}
 	out := stdout.String()
-	if !strings.HasPrefix(out, "GILIR-2 · In progress · High priority · Blocked\nShip\n") {
+	if !strings.HasPrefix(out, "GILIR-2 · Blocked (timed out · input) · High priority\nShip\n") {
 		t.Fatalf("show output does not start with the task summary:\n%s", out)
 	}
-	order := []string{"\n## Requirements\n\n- Run checks\n", "\nBlockers\n", "\nSessions\n", "\nActivity\n"}
+	order := []string{"\n## Requirements\n\n- Run checks\n", "\nBlocked because\n  Waiting on question: Which DB?\n", "\nBlockers\n", "\nSessions\n", "\nActivity\n"}
 	last := -1
 	for _, section := range order {
 		index := strings.Index(out, section)
@@ -78,12 +80,13 @@ func TestRunShowPrintsIssuePage(t *testing.T) {
 		}
 		last = index
 	}
-	for _, want := range []string{"/work/gilir-2", "GILIR-1", "ses_gilir_1", "/work/gilir-1", "http://127.0.0.1:4096/session/x", "Session succeeded; moved to In review", "Comment #2 · agent:ses_1", "\nProgress\n\n- Ready for review\n"} {
+	for _, want := range []string{"/work/gilir-2", "GILIR-1", "ses_gilir_1", "/work/gilir-1", "http://127.0.0.1:4096/session/x", "Moved to In review · agent:ses_1", "Session: Succeeded · scheduler",
+		"Timed out waiting; moved to Blocked (timed out · input) · scheduler", "Comment #2 · agent:ses_1", "\nProgress\n\n- Ready for review\n"} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("show output missing %q:\n%s", want, out)
 		}
 	}
-	if strings.Count(out, "Session succeeded") != 1 || strings.Contains(out, "task.claimed") {
+	if strings.Contains(out, "In progress (running)") || strings.Contains(out, "task.claimed") {
 		t.Fatalf("show output includes redundant scheduler activity:\n%s", out)
 	}
 
@@ -407,14 +410,13 @@ func TestRunRepoAndTaskProjectOptionality(t *testing.T) {
 		},
 		{
 			name:        "list scoped with filters",
-			argv:        []string{"list", "--project", "3", "--repo", "2", "--status", "todo", "--priority", "high", "--marking", "error"},
+			argv:        []string{"list", "--project", "3", "--repo", "2", "--status", "blocked", "--priority", "high"},
 			wantCommand: "task.list",
 			wantArgs: map[string]any{
 				"project_id": int64(3),
 				"repo_id":    int64(2),
-				"status":     "todo",
+				"status":     "blocked",
 				"priority":   "high",
-				"marking":    "error",
 			},
 		},
 		{
@@ -481,6 +483,7 @@ func TestRunRejectsLinkAndOptionalIDArguments(t *testing.T) {
 		{name: "list invalid project", argv: []string{"list", "--project", "nope"}, want: "invalid project id"},
 		{name: "create invalid project", argv: []string{"create", "Title", "--repo", "1", "--project", "0"}, want: "invalid project id"},
 		{name: "repo add unexpected flag", argv: []string{"repo", "add", "/src", "--status", "todo"}, want: "flag --status is not valid"},
+		{name: "list marking filter removed", argv: []string{"list", "--marking", "error"}, want: "unknown flag --marking"},
 	}
 
 	for _, test := range tests {
@@ -553,6 +556,8 @@ func TestRunRejectsRequiredAndInvalidArguments(t *testing.T) {
 		{name: "invalid host", argv: []string{"service", "start", "--host", "example.com"}, want: "invalid host"},
 		{name: "blank host", argv: []string{"service", "restart", "--host", "  "}, want: "invalid host"},
 		{name: "daemon group removed", argv: []string{"daemon", "status"}, want: "unknown command"},
+		{name: "mark removed", argv: []string{"mark", "GILIR-1", "triage"}, want: "unknown command"},
+		{name: "unmark removed", argv: []string{"unmark", "GILIR-1", "triage"}, want: "unknown command"},
 		{name: "daemon run removed", argv: []string{"daemon", "run"}, want: "unknown command"},
 		{name: "daemon pause removed", argv: []string{"daemon", "pause"}, want: "unknown command"},
 		{name: "blank db on serve", argv: []string{"serve", "--db", "   "}, want: "flag --db requires a non-empty value"},

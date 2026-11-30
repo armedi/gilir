@@ -7,7 +7,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -146,11 +145,6 @@ func TestWebChangesWaitsForCommittedActivity(t *testing.T) {
 func TestOmittedBooleansDoNotMeanFalse(t *testing.T) {
 	f := newFixture(t, nil)
 
-	if _, err := f.run(t, "task.mark", map[string]any{"id": f.task, "marking": "triage"}); err == nil {
-		t.Fatal("task.mark without present was accepted")
-	} else {
-		requireInvalid(t, err)
-	}
 	blocker, err := f.run(t, "task.create", map[string]any{"repo_id": f.repo, "title": "Blocker"})
 	if err != nil {
 		t.Fatalf("create blocker: %v", err)
@@ -167,21 +161,6 @@ func TestOmittedBooleansDoNotMeanFalse(t *testing.T) {
 	}
 	_, err = f.run(t, "task.review", map[string]any{"id": f.task, "message": "Needs another pass"})
 	requireInvalid(t, err)
-
-	marked, err := f.run(t, "task.mark", map[string]any{"id": f.task, "marking": "triage", "present": true})
-	if err != nil {
-		t.Fatalf("mark present true: %v", err)
-	}
-	if got := marked.(store.Task).Markings; len(got) != 1 || got[0] != "triage" {
-		t.Fatalf("markings = %v, want [triage]", got)
-	}
-	marked, err = f.run(t, "task.mark", map[string]any{"id": f.task, "marking": "triage", "present": false})
-	if err != nil {
-		t.Fatalf("mark present false: %v", err)
-	}
-	if got := marked.(store.Task).Markings; len(got) != 0 {
-		t.Fatalf("markings = %v, want none", got)
-	}
 }
 
 func TestTaskListRepoFilterMustBePositiveWhenPresent(t *testing.T) {
@@ -228,18 +207,8 @@ func TestReviewFalseRequestsChanges(t *testing.T) {
 	if err != nil {
 		t.Fatalf("request changes: %v", err)
 	}
-	task := reviewed.(store.Task)
-	if task.Status != store.StatusTodo {
-		t.Fatalf("status = %q, want todo", task.Status)
-	}
-	found := false
-	for _, marking := range task.Markings {
-		if marking == store.MarkingChangesRequested {
-			found = true
-		}
-	}
-	if !found {
-		t.Fatalf("markings = %v, want changes-requested", task.Markings)
+	if task := reviewed.(store.Task); task.Status != store.StatusTodoChangesRequested {
+		t.Fatalf("status = %q, want todo.changes_requested", task.Status)
 	}
 }
 
@@ -263,8 +232,48 @@ func TestTaskUpdateRequestChangesRequiresMessage(t *testing.T) {
 	if err != nil {
 		t.Fatalf("in-review -> todo with message: %v", err)
 	}
-	if task := updated.(store.Task); task.Status != store.StatusTodo {
-		t.Fatalf("status = %q, want todo", task.Status)
+	if task := updated.(store.Task); task.Status != store.StatusTodoChangesRequested {
+		t.Fatalf("status = %q, want todo.changes_requested", task.Status)
+	}
+}
+
+func TestTaskStatusesAreHierarchicalOnTheWire(t *testing.T) {
+	f := newFixture(t, nil)
+
+	created, err := f.run(t, "task.create", map[string]any{"repo_id": f.repo, "title": "Queued", "status": "todo"})
+	if err != nil {
+		t.Fatalf("create todo: %v", err)
+	}
+	if task := created.(store.Task); task.Status != store.StatusTodoQueued || task.StatusSince.IsZero() {
+		t.Fatalf("created = %s since %s, want todo.queued", task.Status, task.StatusSince)
+	}
+	for _, status := range []string{"in-progress", "waiting.input", "blocked", "failed", "todo.unblocked"} {
+		if _, err := f.run(t, "task.create", map[string]any{"repo_id": f.repo, "title": "x", "status": status}); err == nil {
+			t.Fatalf("task.create accepted runtime status %q", status)
+		} else {
+			requireInvalid(t, err)
+		}
+	}
+	listed, err := f.run(t, "task.list", map[string]any{"status": "todo"})
+	if err != nil {
+		t.Fatalf("list todo: %v", err)
+	}
+	if tasks := listed.([]store.Task); len(tasks) != 1 || tasks[0].Status != store.StatusTodoQueued {
+		t.Fatalf("todo filter = %+v, want the queued task", tasks)
+	}
+	listed, err = f.run(t, "task.list", map[string]any{"status": "todo.queued"})
+	if err != nil || len(listed.([]store.Task)) != 1 {
+		t.Fatalf("leaf filter = %v, %v", listed, err)
+	}
+	if _, err := f.run(t, "task.list", map[string]any{"status": "stalled"}); err == nil {
+		t.Fatal("unknown status filter accepted")
+	} else {
+		requireInvalid(t, err)
+	}
+	if _, err := f.run(t, "task.list", map[string]any{"marking": "blocked"}); err == nil {
+		t.Fatal("removed marking filter accepted")
+	} else {
+		requireInvalid(t, err)
 	}
 }
 
@@ -295,7 +304,7 @@ func TestRejectsUnknownArgsAndRemovedCommands(t *testing.T) {
 	} else {
 		requireInvalid(t, err)
 	}
-	_, err := f.run(t, "task.mark", map[string]any{"id": f.task, "marking": "triage", "present": false, "extra": 1})
+	_, err := f.run(t, "task.mark", map[string]any{"id": f.task, "marking": "triage", "present": false})
 	requireInvalid(t, err)
 	if _, err := f.service.Execute(context.Background(), "service.run", "alice", mustJSON(t, map[string]any{})); err == nil {
 		t.Fatal("service.run was accepted")
@@ -1059,6 +1068,14 @@ func TestOptionalProjectIDRejectsExplicitZeroNegativeAndNull(t *testing.T) {
 func TestBlockAndUnblockWireCommands(t *testing.T) {
 	f := newFixture(t, nil)
 
+	// backlog is not queued, so it cannot be blocked.
+	if _, err := f.run(t, "task.block", map[string]any{"id": f.task, "message": "hold"}); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("block backlog error = %v, want ErrConflict", err)
+	}
+	if _, err := f.run(t, "task.update", map[string]any{"id": f.task, "status": "todo"}); err != nil {
+		t.Fatalf("queue task: %v", err)
+	}
+
 	if _, err := f.run(t, "task.block", map[string]any{"id": f.task}); err == nil {
 		t.Fatal("task.block without a message was accepted")
 	} else {
@@ -1075,8 +1092,8 @@ func TestBlockAndUnblockWireCommands(t *testing.T) {
 		t.Fatalf("task.block: %v", err)
 	}
 	task := blocked.(store.Task)
-	if !slices.Contains(task.Markings, store.MarkingBlocked) {
-		t.Fatalf("markings = %v, want blocked", task.Markings)
+	if task.Status != store.StatusBlockedManual || task.StatusDetail != "Waiting on **ledger**" {
+		t.Fatalf("blocked = %s %q, want blocked.manual with the message", task.Status, task.StatusDetail)
 	}
 	detail, err := f.service.Execute(context.Background(), "task.show", "alice", mustJSON(t, map[string]any{"id": f.task}))
 	if err != nil {
@@ -1100,14 +1117,13 @@ func TestBlockAndUnblockWireCommands(t *testing.T) {
 		t.Fatalf("double block error = %v, want ErrConflict", err)
 	}
 
-	// Unblock without a message is allowed and clears the marking.
+	// Unblock without a message is allowed and re-queues the task.
 	unblocked, err := f.run(t, "task.unblock", map[string]any{"id": f.task})
 	if err != nil {
 		t.Fatalf("task.unblock: %v", err)
 	}
-	task = unblocked.(store.Task)
-	if slices.Contains(task.Markings, store.MarkingBlocked) {
-		t.Fatalf("markings = %v, want blocked cleared", task.Markings)
+	if task = unblocked.(store.Task); task.Status != store.StatusTodoUnblocked {
+		t.Fatalf("unblocked = %s, want todo.unblocked", task.Status)
 	}
 	if _, err := f.run(t, "task.unblock", map[string]any{"id": f.task}); !errors.Is(err, store.ErrConflict) {
 		t.Fatalf("unblock when not blocked error = %v, want ErrConflict", err)

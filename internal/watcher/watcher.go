@@ -1,8 +1,22 @@
 // Package watcher is Gilir's passive queue scheduler. Each tick it observes
 // one OpenCode server, reconciles open dispatch attempts against it, and then
-// bootstraps at most one task with its brief when capacity
-// allows. It never steers or interrupts a session, and it fails closed: when
-// OpenCode state cannot be read or understood, it dispatches nothing.
+// bootstraps at most one task with its brief when capacity allows.
+//
+// An attempt is observed as a whole session tree: the root session Gilir
+// created plus every descendant (subagents) found through parentID, the
+// background shells running in the task worktree, and the forms and
+// permission requests its sessions wait on. The observation drives the task
+// state machine in the store: running work keeps a task in-progress.running,
+// a quiet tree settles for SettleTimeout before it counts as idle, and a task
+// that waits on a person for WaitTimeout is blocked so its slot is released.
+// Only an explicit status change by the agent or a person moves a task to
+// in-review.
+//
+// The watcher is a strictly passive observer of running sessions: it only
+// reads them, and never stops, aborts, interrupts, prompts or otherwise
+// steers one; the only writes it sends create the worktree, session and
+// first prompt of a new attempt. It fails closed: when OpenCode state cannot
+// be read or understood, it dispatches nothing.
 package watcher
 
 import (
@@ -12,6 +26,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -24,6 +39,18 @@ import (
 // Interval is the pause between ticks in Run.
 const Interval = time.Second
 
+const (
+	// SettleTimeout is how long a quiet session tree stays in
+	// in-progress.settling before it counts as idle. It bridges the gap between
+	// a subagent or background shell finishing and its parent waking up.
+	SettleTimeout = 10 * time.Second
+	// WaitTimeout is how long a task may wait for a person (a pending form or
+	// permission, or an idle session that never moved the task to review)
+	// before it is blocked and its slot is released. The session is left
+	// running and is never interrupted.
+	WaitTimeout = 15 * time.Minute
+)
+
 // Connection resolves the OpenCode client for one tick. Failed is called with
 // a tick error: it reports that credentials or the endpoint were refreshed, so
 // the tick should be retried immediately. Redact removes secrets from text.
@@ -35,11 +62,15 @@ type Connection interface {
 }
 
 // Snapshot is the watcher's latest view for the service. ActiveParents is the
-// number of root sessions observed running on the server, including ones Gilir
-// did not start; it is nil when the last tick could not establish it. Error is
-// the last tick's error, already redacted and phrased for humans.
+// number of active root session trees observed on the server (a tree is active
+// while any session in it runs), including ones Gilir did not start; Occupied
+// is the number of dispatch slots those trees and Gilir's own attempts use, the
+// value max_concurrency is compared with. Both are nil when the last tick could
+// not establish them. Error is the last tick's error, already redacted and
+// phrased for humans.
 type Snapshot struct {
 	ActiveParents *int
+	Occupied      *int
 	Error         string
 	Revision      uint64
 	Changed       <-chan struct{}
@@ -55,6 +86,9 @@ type Watcher struct {
 	// uncertain holds attempts whose prompt submission had no definitive
 	// answer and has not been observed since. They keep their slot.
 	uncertain map[string]bool
+
+	// now is the clock the settle and wait timers are measured with.
+	now func() time.Time
 
 	mu      sync.Mutex
 	snap    Snapshot
@@ -75,6 +109,7 @@ func NewWithConnection(st *store.Store, conn Connection) *Watcher {
 		store:     st,
 		conn:      conn,
 		uncertain: map[string]bool{},
+		now:       time.Now,
 		snap:      Snapshot{Error: "not yet polled"},
 		changed:   make(chan struct{}),
 	}
@@ -102,6 +137,10 @@ func (w *Watcher) Snapshot() Snapshot {
 		n := *s.ActiveParents
 		s.ActiveParents = &n
 	}
+	if s.Occupied != nil {
+		n := *s.Occupied
+		s.Occupied = &n
+	}
 	return s
 }
 
@@ -126,11 +165,11 @@ func (w *Watcher) Run(ctx context.Context) {
 func (w *Watcher) Tick(ctx context.Context) error {
 	w.tickMu.Lock()
 	defer w.tickMu.Unlock()
-	running, err := w.tick(ctx)
+	view, err := w.tick(ctx)
 	if err != nil && w.conn.Failed(err) {
-		running, err = w.tick(ctx)
+		view, err = w.tick(ctx)
 	}
-	next := Snapshot{ActiveParents: &running}
+	next := Snapshot{ActiveParents: &view.trees, Occupied: &view.occupied}
 	if err != nil {
 		message := w.conn.Redact(opencode.Describe(err))
 		next = Snapshot{Error: message}
@@ -140,8 +179,11 @@ func (w *Watcher) Tick(ctx context.Context) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	before, after := w.snap.ActiveParents, next.ActiveParents
+	beforeSlots, afterSlots := w.snap.Occupied, next.Occupied
 	if w.snap.Error != next.Error || (before == nil) != (after == nil) ||
-		(before != nil && after != nil && *before != *after) {
+		(before != nil && after != nil && *before != *after) ||
+		(beforeSlots == nil) != (afterSlots == nil) ||
+		(beforeSlots != nil && afterSlots != nil && *beforeSlots != *afterSlots) {
 		next.Revision = w.snap.Revision + 1
 		w.snap = next
 		close(w.changed)
@@ -154,43 +196,61 @@ type state int
 
 const (
 	finished   state = iota // attempt resolved this tick
-	running                 // counted by ActiveParents
-	pending                 // prompt accepted, not running or settled
+	occupying               // holds a dispatch slot
+	parked                  // open but holds no slot (timed out or quiet)
 	unprompted              // no prompt accepted; a bootstrap candidate
 )
 
-func (w *Watcher) tick(ctx context.Context) (int, error) {
+// tickView is what one tick observed and settled, reported through Snapshot.
+type tickView struct {
+	// trees is the number of active root session trees on the server.
+	trees int
+	// occupied is the number of dispatch slots in use, the value compared
+	// with max_concurrency.
+	occupied int
+}
+
+func (w *Watcher) tick(ctx context.Context) (tickView, error) {
 	oc, serverURL, err := w.conn.Client(ctx)
 	if err != nil {
-		return 0, err
+		return tickView{}, err
 	}
 	pid, err := oc.ServerPID(ctx)
 	if err != nil {
-		return 0, err
+		return tickView{}, err
 	}
-	active, err := oc.ActiveParents(ctx)
+	trees, sessions, err := oc.ActiveTrees(ctx)
 	if err != nil {
-		return 0, err
+		return tickView{}, err
 	}
 	attempts, err := w.store.ListOpenAttempts(ctx)
 	if err != nil {
-		return 0, err
+		return tickView{}, err
 	}
+	gilirRoots := map[string]bool{}
 	for _, a := range attempts {
 		if a.ServerURL != serverURL {
-			return 0, fmt.Errorf("watcher: attempt %s for task %s belongs to OpenCode server %s, not %s", a.ID, a.TaskID, a.ServerURL, serverURL)
+			return tickView{}, fmt.Errorf("watcher: attempt %s for task %s belongs to OpenCode server %s, not %s", a.ID, a.TaskID, a.ServerURL, serverURL)
 		}
+		gilirRoots[SessionID(a.ID)] = true
 	}
 
-	// Pass 1: observe every attempt and settle outcomes. Nothing is sent.
-	occupied := len(active)
+	// Pass 1: observe every attempt, drive its task state machine and settle
+	// outcomes. Nothing is sent to OpenCode. Every active tree Gilir did not
+	// start takes a slot; Gilir's own attempts are counted by their state.
+	occupied := 0
+	for root := range trees {
+		if !gilirRoots[root] {
+			occupied++
+		}
+	}
 	var candidates []store.DispatchAttempt
 	for _, a := range attempts {
-		st, err := w.observe(ctx, oc, a, active, pid)
+		st, err := w.observe(ctx, oc, a, trees, sessions, pid)
 		if err != nil {
-			return 0, err
+			return tickView{}, err
 		}
-		if st == pending || st == unprompted && w.uncertain[a.ID] {
+		if st == occupying || st == unprompted && w.uncertain[a.ID] {
 			occupied++
 		}
 		if st == unprompted {
@@ -200,9 +260,10 @@ func (w *Watcher) tick(ctx context.Context) (int, error) {
 
 	// Pass 2: with every slot counted, bootstrap the oldest candidate, or
 	// reserve a fresh task when no candidate remains.
+	view := tickView{trees: len(trees), occupied: occupied}
 	settings, err := w.store.QueueSettings(ctx)
 	if err != nil || settings.Paused {
-		return len(active), err
+		return view, err
 	}
 	// A candidate blocked by capacity is skipped, so a later uncertain one
 	// that already owns its slot can still retry its message ID.
@@ -216,21 +277,25 @@ func (w *Watcher) tick(ctx context.Context) (int, error) {
 			blocked = true
 			continue
 		}
-		done, err := w.bootstrap(ctx, oc, a, others)
+		done, err := w.bootstrap(ctx, oc, a, others, trees)
 		if err != nil || !done {
-			return len(active), err
+			view.occupied = others
+			return view, err
 		}
 		occupied = others
 	}
 	if blocked || occupied >= settings.MaxConcurrency {
-		return len(active), nil
+		view.occupied = occupied
+		return view, nil
 	}
 	a, err := w.store.Reserve(ctx, serverURL, pid)
 	if err != nil || a == nil {
-		return len(active), err
+		view.occupied = occupied
+		return view, err
 	}
-	_, err = w.bootstrap(ctx, oc, *a, occupied)
-	return len(active), err
+	_, err = w.bootstrap(ctx, oc, *a, occupied, trees)
+	view.occupied = occupied
+	return view, err
 }
 
 // SessionID is the deterministic OpenCode session ID for an attempt.
@@ -239,9 +304,23 @@ func SessionID(attemptID string) string { return "ses_gilir_" + attemptID }
 // MessageID is the deterministic bootstrap prompt ID for an attempt.
 func MessageID(attemptID string) string { return "msg_gilir_" + attemptID }
 
-// observe classifies one open attempt and terminalizes it when OpenCode shows
-// a durable outcome. Any read it cannot interpret is returned as an error.
-func (w *Watcher) observe(ctx context.Context, oc *opencode.Client, a store.DispatchAttempt, active map[string]struct{}, pid int64) (state, error) {
+// treeWork is what an attempt's session tree and worktree are doing now.
+type treeWork struct {
+	// active lists the running sessions of the tree.
+	active []string
+	// busy reports work that is not waiting on a person: a running shell in
+	// the worktree, an undelivered inbox item, or an active session that is
+	// not (and does not wait on a descendant that is) asking for input.
+	busy bool
+	// waitingFor describes pending forms and permissions in the tree, or is
+	// empty when nothing waits on a person.
+	waitingFor string
+}
+
+// observe classifies one open attempt, drives its task through the state
+// machine and terminalizes it when OpenCode shows a durable outcome. Any read
+// it cannot interpret is returned as an error. It never writes to OpenCode.
+func (w *Watcher) observe(ctx context.Context, oc *opencode.Client, a store.DispatchAttempt, trees map[string][]string, sessions map[string]opencode.Session, pid int64) (state, error) {
 	if a.SessionID == nil {
 		// Bootstrap order is create, link, prompt: unlinked means unprompted.
 		return w.unprompted(ctx, a, pid)
@@ -252,14 +331,13 @@ func (w *Watcher) observe(ctx context.Context, oc *opencode.Client, a store.Disp
 	}
 
 	missing := func() (state, error) {
+		// A worktree shell can outlive its session. If one is still running
+		// under the attempt, the work is not over: keep the slot until it ends
+		// rather than failing the task out from under it.
+		if w.shellsRunning(ctx, oc, a) {
+			return occupying, nil
+		}
 		return finished, w.finish(ctx, a, store.OutcomeFailure, "OpenCode session "+sid+" no longer exists")
-	}
-	s, err := oc.Get(ctx, sid)
-	if opencode.IsSessionNotFound(err) {
-		return missing()
-	}
-	if err != nil {
-		return 0, err
 	}
 	inbox, err := oc.Inbox(ctx, sid)
 	if opencode.IsSessionNotFound(err) {
@@ -268,10 +346,7 @@ func (w *Watcher) observe(ctx context.Context, oc *opencode.Client, a store.Disp
 	if err != nil {
 		return 0, err
 	}
-	queued := false
-	for _, id := range inbox {
-		queued = queued || id == mid
-	}
+	queued := slices.Contains(inbox, mid)
 	var deliveredAt int64
 	delivered := false
 	if !queued {
@@ -285,31 +360,271 @@ func (w *Watcher) observe(ctx context.Context, oc *opencode.Client, a store.Disp
 			return 0, err
 		}
 	}
-	accepted := queued || delivered
-	if accepted {
-		delete(w.uncertain, a.ID)
+	s, ok := sessions[sid]
+	if !ok {
+		var getErr error
+		s, getErr = oc.Get(ctx, sid)
+		if opencode.IsSessionNotFound(getErr) {
+			return missing()
+		}
+		if getErr != nil {
+			return 0, getErr
+		}
+		sessions[sid] = s
 	}
-	if _, ok := active[sid]; ok {
-		return running, nil
+	if !queued && !delivered {
+		switch {
+		case len(trees[sid]) > 0:
+			// Running without our prompt: it takes a slot but is not ours yet.
+			return occupying, nil
+		case s.Outcome == "failed" || s.Outcome == "interrupted":
+			// A run that ended before the bootstrap was delivered can only fail.
+			return finished, w.finish(ctx, a, store.OutcomeFailure,
+				"OpenCode session "+s.Outcome+" before the task prompt was delivered")
+		}
+		return w.unprompted(ctx, a, pid)
+	}
+	delete(w.uncertain, a.ID)
+
+	t := taskState{status: a.TaskStatus, since: a.TaskStatusSince}
+	if t.status == store.StatusInProgressStarting {
+		if err := w.transition(ctx, a, &t, store.TriggerPromptAccepted, ""); err != nil {
+			return 0, err
+		}
+	}
+
+	work, err := w.treeWork(ctx, oc, a, s, trees[sid], sessions)
+	if err != nil {
+		return 0, err
+	}
+	// A queued item is work the server will deliver, unless the server
+	// restarted under it: then only a running tree proves the run goes on.
+	work.busy = work.busy || len(inbox) > 0 && a.ServerPID == pid
+	pending := work.waitingFor != ""
+	ranAfterPrompt := !delivered || s.IdleAt >= deliveredAt
+	elapsed := w.now().Sub(t.since)
+
+	switch {
+	case !work.busy && ranAfterPrompt && (s.Outcome == "failed" || s.Outcome == "interrupted"):
+		// A failed or interrupted run is terminal even if it left a question
+		// or permission behind: the task is failed, not waiting on a person.
+		return finished, w.finish(ctx, a, store.OutcomeFailure, "OpenCode session "+s.Outcome)
+
+	case work.busy:
+		if t.status == store.StatusInProgressSettling || t.status.In(store.StatusWaiting) || t.status.In(store.StatusBlockedTimeout) {
+			err = w.transition(ctx, a, &t, store.TriggerTreeActive, "")
+		}
+
+	case a.ServerPID != pid:
+		// The server changed under this attempt and nothing in its tree is
+		// running: the run is gone. This must be settled before a leftover
+		// question, permission or recorded success is read as progress.
+		return finished, w.finish(ctx, a, store.OutcomeFailure,
+			fmt.Sprintf("OpenCode server restarted (pid %d -> %d) and the session is not running", a.ServerPID, pid))
+
+	case pending:
+		switch t.status {
+		case store.StatusInProgressRunning, store.StatusInProgressSettling,
+			store.StatusWaitingIdle, store.StatusBlockedTimeoutIdle:
+			// Enter the input subtype first. Its wait is measured from the
+			// waiting superstate, so the deadline is applied below once the
+			// task is waiting.input; a running or settling task has no waiting
+			// clock to expire and must never be timed out from here.
+			err = w.transition(ctx, a, &t, store.TriggerPendingInput, work.waitingFor)
+		case store.StatusWaitingInput:
+			if elapsed >= WaitTimeout {
+				err = w.transition(ctx, a, &t, store.TriggerWaitTimeout, work.waitingFor)
+			}
+		}
+
+	case delivered && s.Outcome == "succeeded" && s.IdleAt >= deliveredAt:
+		switch {
+		case !t.status.SchedulerOwned():
+			// The task already left the run: the agent moved it to review or
+			// blocked it, or a person moved it. The session is done, but only
+			// close the attempt if the task is still where it was observed: an
+			// Unblock can move a quiet blocked.manual task back into a runtime
+			// state between that observation and this write, and closing the
+			// attempt then would strand a running task with no attempt.
+			closed, err := w.store.FinishAttemptLeavingTask(ctx, a.ID, store.OutcomeSuccess,
+				"OpenCode session finished", t.status)
+			if err != nil {
+				return 0, err
+			}
+			if !closed {
+				return parked, nil
+			}
+			delete(w.uncertain, a.ID)
+			return finished, nil
+		case t.status == store.StatusWaitingInput && elapsed >= WaitTimeout:
+			// The shared waiting clock already expired: block instead of
+			// merely switching subtype, so alternating input and idle cannot
+			// keep the task alive forever.
+			err = w.transition(ctx, a, &t, store.TriggerWaitTimeout, "")
+		case t.status == store.StatusInProgressRunning, t.status == store.StatusWaitingInput,
+			t.status == store.StatusBlockedTimeoutInput:
+			err = w.transition(ctx, a, &t, store.TriggerTreeQuiet, "")
+		case t.status == store.StatusInProgressSettling && elapsed >= SettleTimeout:
+			err = w.transition(ctx, a, &t, store.TriggerSettleElapsed, store.DetailWaitingIdle)
+		case t.status == store.StatusWaitingIdle && elapsed >= WaitTimeout:
+			err = w.transition(ctx, a, &t, store.TriggerWaitTimeout, "")
+		}
+	}
+	if err != nil {
+		return 0, err
 	}
 
 	switch {
-	case delivered && s.Outcome != "" && s.IdleAt >= deliveredAt && len(inbox) == 0:
-		if s.Outcome == "succeeded" {
-			return finished, w.finish(ctx, a, store.OutcomeSuccess, "OpenCode session succeeded")
-		}
-		return finished, w.finish(ctx, a, store.OutcomeFailure, "OpenCode session "+s.Outcome)
-	case !delivered && (s.Outcome == "failed" || s.Outcome == "interrupted"):
-		// A run that ended before the bootstrap was delivered can only fail.
-		return finished, w.finish(ctx, a, store.OutcomeFailure,
-			"OpenCode session "+s.Outcome+" before the task prompt was delivered")
-	case accepted && a.ServerPID != pid:
-		return finished, w.finish(ctx, a, store.OutcomeFailure,
-			fmt.Sprintf("OpenCode server restarted (pid %d -> %d) and the session is not running", a.ServerPID, pid))
-	case accepted:
-		return pending, nil
+	case t.status.HoldsSlot():
+		return occupying, nil
+	case t.status.In(store.StatusBlockedTimeout):
+		// A timed-out wait never holds a slot, even while OpenCode still
+		// lists its paused session as active.
+		return parked, nil
+	case !t.status.SchedulerOwned() && !t.status.In(store.StatusBlocked):
+		// The task left the run entirely (review, done, backlog, todo). A live
+		// session here is a person's own work on a task Gilir no longer
+		// schedules, so it must not keep occupying a slot. blocked.manual is
+		// excluded on purpose: a manual block whose session still runs holds
+		// its slot until that session goes quiet.
+		return parked, nil
+	case len(work.active) > 0 || work.busy:
+		return occupying, nil
 	}
-	return w.unprompted(ctx, a, pid)
+	return parked, nil
+}
+
+// shellsRunning reports whether a background shell still runs in the attempt's
+// worktree. It is a cheap, conservative probe used when the root session has
+// vanished: an unreadable directory with shells unknown counts as running so a
+// live command is never cut off by a task failure.
+func (w *Watcher) shellsRunning(ctx context.Context, oc *opencode.Client, a store.DispatchAttempt) bool {
+	directory := a.Worktree
+	if directory == "" {
+		return false
+	}
+	shells, err := oc.RunningShells(ctx, directory)
+	if err != nil {
+		return true
+	}
+	return len(shells) > 0
+}
+
+// taskState is the observed task state an observation pass works on.
+type taskState struct {
+	status store.Status
+	since  time.Time
+}
+
+// transition fires a scheduler trigger and folds the result into t. A trigger
+// the machine refuses because a person moved the task since it was read is not
+// an error: the flow follows the task's current state, which the store returns
+// with the conflict.
+func (w *Watcher) transition(ctx context.Context, a store.DispatchAttempt, t *taskState, trigger store.Trigger, detail string) error {
+	task, _, err := w.store.TransitionAttempt(ctx, a.ID, trigger, detail, w.now())
+	if errors.Is(err, store.ErrConflict) {
+		// Reload the task so slot accounting uses what is persisted now, not
+		// the state this pass observed before a concurrent move.
+		detail, showErr := w.store.Show(ctx, a.TaskID)
+		if showErr != nil {
+			return showErr
+		}
+		t.status, t.since = detail.Task.Status, detail.Task.StatusSince
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	t.status, t.since = task.Status, task.StatusSince
+	return nil
+}
+
+// treeWork reads what the attempt's session tree is doing in its worktree:
+// running shells, and the pending forms and permissions owned by sessions of
+// this tree. Items owned by other trees in the same directory are ignored.
+func (w *Watcher) treeWork(ctx context.Context, oc *opencode.Client, a store.DispatchAttempt, s opencode.Session, active []string, sessions map[string]opencode.Session) (treeWork, error) {
+	work := treeWork{active: active}
+	directory := a.Worktree
+	if directory == "" {
+		directory = s.Directory
+	}
+	sid := s.ID
+	shells, err := oc.RunningShells(ctx, directory)
+	if err != nil {
+		return work, err
+	}
+	forms, err := oc.LocationForms(ctx, directory)
+	if err != nil {
+		return work, err
+	}
+	permissions, err := oc.LocationPermissions(ctx, directory)
+	if err != nil {
+		return work, err
+	}
+
+	inTree := func(sessionID string) (bool, error) {
+		root, err := oc.SessionRoot(ctx, sessionID, sessions)
+		if opencode.IsSessionNotFound(err) {
+			return false, nil
+		}
+		return root == sid, err
+	}
+	var waiting []string
+	asking := map[string]bool{}
+	for _, form := range forms {
+		ok, err := inTree(form.SessionID)
+		if err != nil {
+			return work, err
+		}
+		if ok {
+			waiting = append(waiting, "question: "+orUntitled(form.Title))
+			asking[form.SessionID] = true
+		}
+	}
+	for _, permission := range permissions {
+		ok, err := inTree(permission.SessionID)
+		if err != nil {
+			return work, err
+		}
+		if ok {
+			what := permission.Action
+			if len(permission.Resources) > 0 {
+				what += " " + strings.Join(permission.Resources, ", ")
+			}
+			waiting = append(waiting, "permission: "+what)
+			asking[permission.SessionID] = true
+		}
+	}
+	if len(waiting) > 0 {
+		work.waitingFor = "Waiting on " + waiting[0]
+		if len(waiting) > 1 {
+			work.waitingFor += fmt.Sprintf(" (and %d more)", len(waiting)-1)
+		}
+	}
+
+	// A session asking for input, and every ancestor waiting on it, is not
+	// working; anything else active in the tree is.
+	blocked := map[string]bool{}
+	for id := range asking {
+		for current, depth := id, 0; current != "" && depth < 64 && !blocked[current]; depth++ {
+			blocked[current] = true
+			current = sessions[current].ParentID
+		}
+	}
+	work.busy = len(shells) > 0
+	for _, id := range active {
+		if !blocked[id] {
+			work.busy = true
+		}
+	}
+	return work, nil
+}
+
+func orUntitled(title string) string {
+	if strings.TrimSpace(title) == "" {
+		return "untitled"
+	}
+	return title
 }
 
 // unprompted keeps an attempt with no accepted prompt as a candidate, unless
@@ -333,12 +648,23 @@ func (w *Watcher) unprompted(ctx context.Context, a store.DispatchAttempt, pid i
 // closed. The reserved worktree name and deterministic session and message IDs
 // let retries recover prior work. done reports that the attempt was resolved
 // without sending, so the caller may move on to the next one.
-func (w *Watcher) bootstrap(ctx context.Context, oc *opencode.Client, a store.DispatchAttempt, others int) (done bool, err error) {
+func (w *Watcher) bootstrap(ctx context.Context, oc *opencode.Client, a store.DispatchAttempt, others int, trees map[string][]string) (done bool, err error) {
 	sid, mid := SessionID(a.ID), MessageID(a.ID)
 	if proceed, done, err := w.ready(ctx, a, others); !proceed {
 		return done, err
 	}
+	if busy(trees, sid) {
+		// Someone started the session (or OpenCode recovered it) before the
+		// prompt was sent. Never send a new message into a running session:
+		// the next tick observes it and follows the run instead. Report it as
+		// resolved so the caller stops considering it, but the attempt stays
+		// open and its own slot is counted by the observation pass.
+		return true, nil
+	}
 	worktree, done, err := w.worktree(ctx, oc, a)
+	if err != nil && w.closedMeanwhile(ctx, a, err) {
+		return true, nil
+	}
 	if done || err != nil {
 		return done, err
 	}
@@ -353,6 +679,9 @@ func (w *Watcher) bootstrap(ctx context.Context, oc *opencode.Client, a store.Di
 		return w.rejected(ctx, a, "create session", err)
 	}
 	if err := w.store.LinkSession(ctx, a.ID, sid, oc.Link(sid), worktree); err != nil {
+		if w.closedMeanwhile(ctx, a, err) {
+			return true, nil
+		}
 		return false, err
 	}
 	detail, err := w.store.Show(ctx, a.TaskID)
@@ -362,7 +691,33 @@ func (w *Watcher) bootstrap(ctx context.Context, oc *opencode.Client, a store.Di
 	if proceed, done, err := w.ready(ctx, a, others); !proceed {
 		return done, err
 	}
+	// Recheck just before sending: the session may have started while the
+	// worktree was prepared. A running session must never be prompted. This
+	// reads the server again because minutes may have passed.
+	if w.running(ctx, oc, sid) {
+		return true, nil
+	}
+	// Claim the prompt before sending it. A concurrent block, move or another
+	// tick that already claimed it must win: sending a second prompt into a
+	// session the task no longer owns would steer someone else's run.
+	claimed, err := w.store.ClaimPrompt(ctx, a.ID)
+	if err != nil {
+		return false, err
+	}
+	if !claimed {
+		return true, nil
+	}
+	release := func() {
+		// The prompt definitely did not reach OpenCode, so the claim can be
+		// given back for a later retry.
+		_ = w.store.ReleasePrompt(ctx, a.ID)
+	}
 	if err := oc.Prompt(ctx, sid, mid, dispatchPrompt(detail, a.ID)); err != nil {
+		// The prompt ID is deterministic and resending it returns the original
+		// message, so a retry is safe. Release the claim so the next tick can
+		// retry; a concurrent block may then take the attempt instead, which is
+		// correct because nothing was accepted.
+		release()
 		done, err := w.rejected(ctx, a, "send prompt", err)
 		if !done {
 			// No definitive answer: hold the slot until the same message ID
@@ -372,7 +727,9 @@ func (w *Watcher) bootstrap(ctx context.Context, oc *opencode.Client, a store.Di
 		return done, err
 	}
 	delete(w.uncertain, a.ID)
-	return false, nil
+	// OpenCode accepted the message: the run has started from Gilir's side.
+	t := taskState{status: a.TaskStatus}
+	return false, w.transition(ctx, a, &t, store.TriggerPromptAccepted, "")
 }
 
 // worktree returns the directory the attempt must run in. A task that already
@@ -489,8 +846,8 @@ func (w *Watcher) legacyWorktreeName(ctx context.Context, a store.DispatchAttemp
 	return "gilir-" + databaseID + "-" + strings.TrimPrefix(a.TaskID, "GILIR-"), nil
 }
 
-// ready rereads state just before unprompted work. A task moved away from
-// in-progress is abandoned; a paused or full queue holds without progress.
+// ready rereads state just before unprompted work. A task that left the run is
+// abandoned; a paused or full queue holds without progress.
 func (w *Watcher) ready(ctx context.Context, a store.DispatchAttempt, others int) (proceed, done bool, err error) {
 	if stale, err := w.abandonIfMoved(ctx, a); stale || err != nil {
 		return false, stale, err
@@ -502,10 +859,44 @@ func (w *Watcher) ready(ctx context.Context, a store.DispatchAttempt, others int
 	return !settings.Paused && others < settings.MaxConcurrency, false, nil
 }
 
-// abandonIfMoved finishes an unprompted attempt as abandoned when its task is
-// no longer in progress or was blocked before a prompt was sent, in one
-// transaction with that check so it cannot race an Unblock that is re-queueing
-// the task. A blocked task must not start a new run.
+// busy reports whether this tick observed a running tree for sid.
+func busy(trees map[string][]string, sid string) bool {
+	_, active := trees[sid]
+	return active
+}
+
+// running reports whether a session tree for sid is active on the server now. A
+// bootstrap must never send a prompt into a tree that is already working: that
+// would steer a run Gilir does not own. A session the server does not know is
+// not running, and an unreadable server is treated as running so the attempt
+// waits rather than guessing.
+func (w *Watcher) running(ctx context.Context, oc *opencode.Client, sid string) bool {
+	trees, _, err := oc.ActiveTrees(ctx)
+	if err != nil {
+		return true
+	}
+	return busy(trees, sid)
+}
+
+// closedMeanwhile reports whether err is a store conflict because the attempt
+// was finished while it was being bootstrapped, as when a person moves an
+// unprompted task back to the queue and the store abandons its attempt. The
+// attempt is then simply done; nothing was prompted.
+func (w *Watcher) closedMeanwhile(ctx context.Context, a store.DispatchAttempt, err error) bool {
+	if !errors.Is(err, store.ErrConflict) {
+		return false
+	}
+	open, listErr := w.store.ListOpenAttempts(ctx)
+	if listErr != nil {
+		return false
+	}
+	return !slices.ContainsFunc(open, func(o store.DispatchAttempt) bool { return o.ID == a.ID })
+}
+
+// abandonIfMoved finishes an unprompted attempt as abandoned when its task
+// left the run (moved back to the queue, blocked, reviewed) before a prompt was
+// sent, in one transaction with that check so it cannot race a concurrent
+// move. A task that left the run must not start a new one.
 func (w *Watcher) abandonIfMoved(ctx context.Context, a store.DispatchAttempt) (bool, error) {
 	return w.store.AbandonAttemptBeforePrompt(ctx, a.ID)
 }

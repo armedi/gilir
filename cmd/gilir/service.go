@@ -154,6 +154,7 @@ type serviceStatus struct {
 	Paused         bool   `json:"paused"`
 	MaxConcurrency int    `json:"max_concurrency"`
 	ActiveParents  *int   `json:"active_parents"`
+	Occupied       *int   `json:"occupied"`
 	WatcherError   string `json:"watcher_error,omitempty"`
 }
 
@@ -165,6 +166,7 @@ type serviceStatusPayload struct {
 	Paused         bool   `json:"paused"`
 	MaxConcurrency int    `json:"max_concurrency"`
 	ActiveParents  *int   `json:"active_parents"`
+	Occupied       *int   `json:"occupied"`
 	WatcherError   string `json:"watcher_error"`
 	Instance       string `json:"instance"`
 }
@@ -668,6 +670,7 @@ func statusFrom(state serviceState, live serviceStatusPayload) serviceStatus {
 		Paused:         live.Paused,
 		MaxConcurrency: live.MaxConcurrency,
 		ActiveParents:  live.ActiveParents,
+		Occupied:       live.Occupied,
 		WatcherError:   live.WatcherError,
 	}
 }

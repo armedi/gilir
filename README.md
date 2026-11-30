@@ -338,35 +338,83 @@ GILIR_URL=http://127.0.0.1:9000 gilir list
 
 ## Queue semantics
 
+Every task is in exactly one state of a hierarchical state machine. `status` is
+always the exact leaf, such as `todo.changes_requested` or `waiting.input`, and
+`status_detail` says what a waiting, blocked or failed task is waiting on.
+`gilir list --status <parent>` matches every leaf below a parent state.
+
+| Parent | Leaves | Holds a slot |
+| --- | --- | --- |
+| `backlog` | `backlog` | no |
+| `todo` | `todo.queued`, `todo.changes_requested`, `todo.unblocked` | no |
+| `in-progress` | `in-progress.starting`, `in-progress.running`, `in-progress.settling` | yes (`starting` only while its prompt is unconfirmed) |
+| `waiting` | `waiting.input`, `waiting.idle` | yes |
+| `blocked` | `blocked.manual`, `blocked.timeout_input`, `blocked.timeout_idle` | only `blocked.manual` while its session still runs |
+| `failed` | `failed` | no |
+| `in-review` | `in-review` | no |
+| `done` | `done` | no |
+
 - Only `todo` tasks are dispatched. A task is ready when the queue is not
-  paused, the task is not `blocked`, the task has no open attempt, and every
-  task it depends on is `in-review` or `done`.
+  paused, the task has no open attempt, and every task it depends on is
+  `in-review` or `done`. Tasks are created as `backlog` (the default), `todo`,
+  `in-review` or `done`; the runtime states belong to the scheduler.
 - Ready tasks are ordered by priority (urgent, high, medium, low). Ties go first
-  to `changes-requested` and just-unblocked tasks, then to tasks with fewer
-  blockers still in review, then to the lowest ID.
-- `max_concurrency` (default 1) is compared with the parent (root) session
-  runs Gilir sees on the OpenCode server. That count includes sessions you
-  started by hand. Gilir only waits for free capacity. It never interrupts,
-  steers or prompts sessions it did not start. If it cannot read OpenCode
-  state, it dispatches nothing.
+  to `todo.changes_requested` and `todo.unblocked` tasks, then to tasks with
+  fewer blockers still in review, then to the lowest ID.
+- A dispatch moves the task to `in-progress.starting` and, once OpenCode accepts
+  the prompt, to `in-progress.running`. Gilir watches the whole session tree:
+  the root session plus every subagent session below it, the background shells
+  running in the task worktree, and the questions and permission requests its
+  sessions wait on. A parent that paused its turn for a subagent or a shell is
+  still running.
+- When the tree goes quiet after a clean turn, the task enters
+  `in-progress.settling` for 10 seconds, which bridges a subagent handing back
+  to its parent. If nothing resumes, it moves to `waiting.idle`. A pending
+  question or permission moves it to `waiting.input`. A waiting task keeps its
+  slot for up to 15 minutes, measured from when it started waiting, then moves
+  to `blocked.timeout_input` or `blocked.timeout_idle` and frees its slot, with
+  a comment explaining what OpenCode was waiting on. Gilir never interrupts,
+  aborts or prompts the session; when the session continues (the question is
+  answered, someone types into it), the task returns to
+  `in-progress.running` by itself.
+- Gilir never moves a task to `in-review`. The agent must run
+  `gilir update GILIR-<n> --status in-review --actor "agent:<session_id>"` when
+  the work is ready; the dispatch prompt and `gilir skill` say so. When the
+  tree then goes quiet, the attempt closes as a success and the slot frees.
+  Moving a `waiting.idle` or `blocked.timeout_idle` task to review closes its
+  idle attempt at once.
+- A failed, vanished or orphaned session (OpenCode error, interrupted run,
+  missing session, refused request, server restart) moves the task to `failed`
+  with the reason in `status_detail`. To retry, move it back to `todo`.
+- `max_concurrency` (default 1) is compared with the occupied slots: every
+  active session tree on the OpenCode server that Gilir did not start (including
+  sessions you started by hand), plus Gilir's own tasks in
+  `in-progress.running`, `in-progress.settling` or `waiting`, a reservation
+  whose prompt is unconfirmed, and a `blocked.manual` task whose session tree is
+  still active. A timed-out task never holds a slot, even while OpenCode still
+  lists its paused session. Gilir only waits for free capacity. If it cannot
+  read OpenCode state, it dispatches nothing.
 - Every dispatch gets its own OpenCode session inside the task's worktree.
   Sessions from earlier attempts and review cycles stay in the task's history.
   See [Worktrees](#worktrees).
-- A dispatched task moves to `in-progress`. A successful session moves it to
-  `in-review`, unless the task is `blocked`, in which case it stays
-  `in-progress` so its dependents remain held. A failed session leaves it
-  `in-progress` and marks it `error`. To retry, move it back to `todo`.
-- `block` requires a message, records it as a comment, and marks the task
-  `blocked`; it is refused for `in-review` and `done` tasks. `unblock` clears
-  the marking and optionally records a message. Unblocking an idle
-  `in-progress` task moves it back to `todo` and re-queues it ahead of other
-  tasks at the same priority; an actively running task keeps running.
+- `block` requires a message, records it as a comment and as the status
+  detail, and moves a `todo`, `in-progress` or `waiting` task to
+  `blocked.manual`; `backlog` is not queued, so it cannot be blocked. A manual
+  block is never lifted by OpenCode activity and keeps the task out of review
+  and dispatch, so its dependents stay held. `unblock` optionally records a
+  message. It resumes `in-progress.running` when the task's session is still
+  open, and otherwise re-queues the task as `todo.unblocked`. Unblocking
+  `blocked.timeout_idle` closes the idle attempt and re-queues the task for a
+  fresh attempt. `blocked.timeout_input` refuses `unblock`, `in-review` and
+  `done` and names the OpenCode session to answer instead.
 - `approve` moves an `in-review` task to `done`. `request-changes` requires a
-  message, moves the task to `todo`, marks it `changes-requested`, and records
-  the message as a comment. The same message requirement applies to
-  `gilir update GILIR-<n> --status todo --message "..."` from `in-review`, because it
-  applies the same marking. The store enforces both paths, so CLI and HTTP
-  callers cannot request changes without a message.
+  message, moves the task to `todo.changes_requested`, and records the message
+  as a comment. The same message requirement applies to
+  `gilir update GILIR-<n> --status todo --message "..."` from `in-review`. The
+  store enforces both paths, so CLI and HTTP callers cannot request changes
+  without a message.
+- `gilir service status` reports `active_parents`, the number of active root
+  session trees on the OpenCode server.
 
 ## Worktrees
 

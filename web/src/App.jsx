@@ -19,20 +19,13 @@ import {
   repoLinkedTo,
   reposForProject,
   sortTasks,
-  uniqueMarkings,
 } from './utils';
+import { CREATABLE_STATUSES } from './constants';
 import Filters from './components/Filters';
 import Header from './components/Header';
 import TaskInspectorPanel from './components/TaskInspectorPanel';
 import TaskListPanel from './components/TaskListPanel';
 import { PATHS, ShellContext, canonicalTaskId } from './shell';
-
-function addMarkings(previous, additions) {
-  const merged = new Set(previous);
-  for (const marking of additions) merged.add(marking);
-  if (merged.size === previous.length) return previous;
-  return [...merged].sort((left, right) => left.localeCompare(right));
-}
 
 function readStoredNumber(key, fallback, min, max) {
   try {
@@ -52,7 +45,7 @@ function writeStoredValue(key, value) {
   }
 }
 
-const EMPTY_FILTERS = { project: '', repo: '', status: '', priority: '', marking: '' };
+const EMPTY_FILTERS = { project: '', repo: '', status: '', priority: '' };
 const LEFT_MIN = 250;
 const LEFT_MAX = 460;
 const RIGHT_MIN = 250;
@@ -126,8 +119,6 @@ export default function App(props) {
   const [blockerReload, setBlockerReload] = createSignal(0);
 
   const [filters, setFilters] = createStore({ ...EMPTY_FILTERS });
-  const [markingInput, setMarkingInput] = createSignal('');
-  const [knownMarkings, setKnownMarkings] = createSignal([]);
 
   const [leftOpen, setLeftOpen] = createSignal(true);
   const [rightOpen, setRightOpen] = createSignal(true);
@@ -176,9 +167,7 @@ export default function App(props) {
 
   const hasRepos = createMemo(() => repos().length > 0);
   const hasFilters = createMemo(() =>
-    Boolean(
-      filters.project || filters.repo || filters.status || filters.priority || filters.marking,
-    ),
+    Boolean(filters.project || filters.repo || filters.status || filters.priority),
   );
 
   const showInspector = createMemo(
@@ -442,20 +431,18 @@ export default function App(props) {
       const repo = filters.repo;
       const status = filters.status;
       const priority = filters.priority;
-      const marking = filters.marking;
       taskReload();
-      return { project, repo, status, priority, marking, ready: liveReady() };
+      return { project, repo, status, priority, ready: liveReady() };
     },
-    ({ project, repo, status, priority, marking, ready }) => {
+    ({ project, repo, status, priority, ready }) => {
       if (!ready) return;
       const args = {};
       if (project) args.project_id = Number(project);
       if (repo) args.repo_id = Number(repo);
       if (status) args.status = status;
       if (priority) args.priority = priority;
-      if (marking) args.marking = marking;
 
-      const query = JSON.stringify([project, repo, status, priority, marking]);
+      const query = JSON.stringify([project, repo, status, priority]);
       if (query !== lastTaskQuery) {
         lastTaskQuery = query;
         setTasks([]);
@@ -478,10 +465,6 @@ export default function App(props) {
           );
           setTasks((previous) => mergeTasks(previous, list));
           setTasksError(null);
-          const discovered = uniqueMarkings(list);
-          if (discovered.length > 0) {
-            setKnownMarkings((previous) => addMarkings(previous, discovered));
-          }
         } catch (error) {
           if (cancelled || isAbortError(error)) return;
           setTasksError(errorText(error));
@@ -497,18 +480,6 @@ export default function App(props) {
       };
     },
   );
-
-  createEffect(markingInput, (value) => {
-    const markingTimer = setTimeout(() => {
-      const next = value.trim();
-      if (filters.marking !== next) {
-        setFilters((draft) => {
-          draft.marking = next;
-        });
-      }
-    }, 300);
-    return () => clearTimeout(markingTimer);
-  });
 
   createEffect(() => [serviceReload(), liveReady()], ([, ready]) => {
     if (!ready) return;
@@ -642,16 +613,6 @@ export default function App(props) {
     },
   );
 
-  createEffect(
-    () => [currentDetail()?.task, tasks()],
-    ([current, list]) => {
-      const discovered = new Set(uniqueMarkings(current ? [current] : []));
-      for (const marking of uniqueMarkings(list)) discovered.add(marking);
-      if (discovered.size === 0) return;
-      setKnownMarkings((previous) => addMarkings(previous, [...discovered]));
-    },
-  );
-
   function refreshService() {
     setServiceReload((value) => value + 1);
   }
@@ -776,7 +737,6 @@ export default function App(props) {
     setFilters((draft) => {
       Object.assign(draft, EMPTY_FILTERS);
     });
-    setMarkingInput('');
   }
 
   const newTaskDefaults = createMemo(() => {
@@ -785,7 +745,7 @@ export default function App(props) {
       scoped.find((repo) => String(repo.id) === String(filters.repo)) || scoped[0] || null;
     return {
       repo_id: selectedRepo ? String(selectedRepo.id) : '',
-      status: filters.status || 'todo',
+      status: CREATABLE_STATUSES.includes(filters.status) ? filters.status : 'todo',
       priority: filters.priority || 'medium',
     };
   });
@@ -911,9 +871,6 @@ export default function App(props) {
                 taskCount={tasks().length}
                 loading={tasksLoading()}
                 onChange={updateFilter}
-                markingInput={markingInput()}
-                onMarkingInput={setMarkingInput}
-                knownMarkings={knownMarkings()}
                 hasFilters={hasFilters()}
                 onReset={clearFilters}
               />

@@ -511,11 +511,15 @@ func TestProjectRepoSchemaConstraints(t *testing.T) {
 	); err == nil {
 		t.Fatal("deleting a project_repos row used by a task succeeded; RESTRICT missing")
 	}
+	// status_since is supplied so the insert reaches the composite foreign key
+	// rather than failing on a NOT NULL column first.
 	if _, err := s.db.ExecContext(ctx, `
-		INSERT INTO tasks (project_id, repo_id, title, body, status, priority, created_at, updated_at)
-		VALUES (?, ?, 'raw', '', 'backlog', 'medium', ?, ?)`,
-		projectB.ID, repo.ID, formatTime(nowUTC()), formatTime(nowUTC()),
+		INSERT INTO tasks (project_id, repo_id, title, body, status, status_since, priority, created_at, updated_at)
+		VALUES (?, ?, 'raw', '', 'backlog', ?, 'medium', ?, ?)`,
+		projectB.ID, repo.ID, formatTime(nowUTC()), formatTime(nowUTC()), formatTime(nowUTC()),
 	); err == nil {
 		t.Fatal("direct insert of an unlinked task pair succeeded")
+	} else if !strings.Contains(err.Error(), "FOREIGN KEY") {
+		t.Fatalf("unlinked task insert error = %v, want a foreign key violation", err)
 	}
 }

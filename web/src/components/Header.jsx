@@ -96,8 +96,16 @@ export default function Header(props) {
 
   const status = () => props.service;
   const state = () => stateOf(status());
-  const activeNum = () =>
-    typeof status()?.active_parents === 'number' ? status().active_parents : null;
+  // occupied counts the dispatch slots in use (Gilir's own attempts in a
+  // running or waiting state plus session trees Gilir did not start), which is
+  // the value max_concurrency is compared with. active_parents counts active
+  // root session trees and is only a fallback for an older service.
+  const activeNum = () => {
+    const current = status();
+    if (typeof current?.occupied === 'number') return current.occupied;
+    if (typeof current?.active_parents === 'number') return current.active_parents;
+    return null;
+  };
   const maxNum = () =>
     typeof status()?.max_concurrency === 'number' ? status().max_concurrency : null;
   const activeCount = () => (activeNum() == null ? '-' : String(activeNum()));
@@ -187,7 +195,7 @@ export default function Header(props) {
 
             <span
               class="service-segment service-meter"
-              title="Active OpenCode parent runs / max concurrency"
+              title="Dispatch slots in use / max concurrency"
             >
               <Show when={slotIndicators().length > 0}>
                 <span class="service-slots" aria-hidden="true">
@@ -200,7 +208,7 @@ export default function Header(props) {
                 {activeCount()}/{maxCount()}
               </span>
               <span class="sr-only">
-                {`${activeCount()} of ${maxCount()} OpenCode parent runs active`}
+                {`${activeCount()} of ${maxCount()} dispatch slots in use`}
               </span>
             </span>
 

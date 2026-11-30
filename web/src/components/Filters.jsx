@@ -20,8 +20,6 @@ export default function Filters(props) {
   const statusId = createUniqueId();
   const repoId = createUniqueId();
   const priorityId = createUniqueId();
-  const markingId = createUniqueId();
-  const markingListId = createUniqueId();
 
   const [moreOpen, setMoreOpen] = createSignal(false);
 
@@ -35,7 +33,6 @@ export default function Filters(props) {
     let count = 0;
     if (props.filters.repo) count += 1;
     if (props.filters.priority) count += 1;
-    if (props.filters.marking) count += 1;
     return count;
   });
 
@@ -160,25 +157,6 @@ export default function Filters(props) {
           </div>
 
           <div class="extra-filters-foot">
-            <div class="marking-filter">
-              <label class="sr-only" for={markingId}>
-                Marking
-              </label>
-              <input
-                id={markingId}
-                class="input filter-control"
-                type="search"
-                value={props.markingInput}
-                onInput={(event) => props.onMarkingInput(event.currentTarget.value)}
-                placeholder="Filter by marking…"
-                autocomplete="off"
-                list={markingListId}
-              />
-              <datalist id={markingListId}>
-                <For each={props.knownMarkings}>{(marking) => <option value={marking} />}</For>
-              </datalist>
-            </div>
-
             <Show when={props.hasFilters}>
               <button class="btn btn-ghost btn-sm" type="button" onClick={props.onReset}>
                 Reset

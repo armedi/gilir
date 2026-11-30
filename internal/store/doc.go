@@ -22,8 +22,8 @@
 // projects through project_repos. Tasks target a linked (project, repository)
 // pair through a composite foreign key, so every task's repository belongs to
 // its project, while task dependencies use composite foreign keys to prove both
-// ends belong to the same project. Referencing tables (markings, dependencies,
-// attempts, activity) store the text task ID. Self-dependencies and dependency cycles are
+// ends belong to the same project. Referencing tables (dependencies, attempts,
+// activity) store the text task ID. Self-dependencies and dependency cycles are
 // rejected inside the writing transaction using a recursive CTE.
 //
 // All domain mutations execute in one transaction and append an immutable
@@ -37,9 +37,16 @@
 // repository with tasks cannot be removed, and a repository link cannot be
 // removed while a task in that project targets it. A task with a reserved
 // dispatch attempt or an incoming dependency cannot be deleted. Deleting a task
-// removes its outgoing dependencies, terminal dispatch attempts and their local
-// sessions, and markings, while the append-only activity history records the
+// removes its outgoing dependencies and terminal dispatch attempts and their
+// local sessions, while the append-only activity history records the
 // deletion and is never discarded. This keeps the audit trail complete.
+//
+// Every task is always in exactly one leaf state of a hierarchical state
+// machine (see statemachine.go and TaskStateMachineGraph). Every status change,
+// whether requested by a person, an agent or the scheduler, is validated and
+// applied by that one machine inside the same transaction as its side effects,
+// so there is no second copy of the transition rules in SQL or in callers.
+//
 // Queue dispatch reservations are persisted before any external effect so the
 // scheduler can recover after a restart. Attempt IDs are random 128-bit
 // identifiers that are unique across independent Gilir databases; session and

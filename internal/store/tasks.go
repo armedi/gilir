@@ -13,25 +13,26 @@ import (
 	"github.com/armedi/gilir/internal/taskid"
 )
 
-const taskColumns = `id, project_id, repo_id, title, body, status, priority, worktree, created_at, updated_at`
+const taskColumns = `id, project_id, repo_id, title, body, status, status_detail, status_since, priority, worktree, created_at, updated_at`
 
 func scanTask(sc scanner) (Task, error) {
 	var (
-		task      Task
-		status    string
-		priority  string
-		worktree  sql.NullString
-		createdAt string
-		updatedAt string
+		task        Task
+		status      string
+		statusSince string
+		priority    string
+		worktree    sql.NullString
+		createdAt   string
+		updatedAt   string
 	)
 	if err := sc.Scan(
 		&task.ID, &task.ProjectID, &task.RepoID, &task.Title, &task.Body,
-		&status, &priority, &worktree, &createdAt, &updatedAt,
+		&status, &task.StatusDetail, &statusSince, &priority, &worktree, &createdAt, &updatedAt,
 	); err != nil {
 		return Task{}, err
 	}
 	task.Status = Status(status)
-	if !task.Status.Valid() {
+	if !task.Status.IsLeaf() {
 		return Task{}, fmt.Errorf("store: task %s has unsupported status %q", task.ID, status)
 	}
 	task.Priority = Priority(priority)
@@ -40,6 +41,10 @@ func scanTask(sc scanner) (Task, error) {
 	}
 	task.Worktree = nullableText(worktree)
 	var err error
+	task.StatusSince, err = parseTime(statusSince)
+	if err != nil {
+		return Task{}, fmt.Errorf("store: task %s status_since: %w", task.ID, err)
+	}
 	task.CreatedAt, err = parseTime(createdAt)
 	if err != nil {
 		return Task{}, fmt.Errorf("store: task %s created_at: %w", task.ID, err)
@@ -48,7 +53,6 @@ func scanTask(sc scanner) (Task, error) {
 	if err != nil {
 		return Task{}, fmt.Errorf("store: task %s updated_at: %w", task.ID, err)
 	}
-	task.Markings = []string{}
 	return task, nil
 }
 
@@ -61,29 +65,6 @@ func nullableText(value sql.NullString) *string {
 	return stringPointer(value.String)
 }
 
-func loadMarkings(ctx context.Context, tx *transaction, taskID string) ([]string, error) {
-	rows, err := tx.QueryContext(ctx,
-		`SELECT marking FROM task_markings WHERE task_id = ? ORDER BY marking`, taskID,
-	)
-	if err != nil {
-		return nil, fmt.Errorf("store: list task markings: %w", err)
-	}
-	defer rows.Close()
-
-	markings := []string{}
-	for rows.Next() {
-		var marking string
-		if err := rows.Scan(&marking); err != nil {
-			return nil, fmt.Errorf("store: scan task marking: %w", err)
-		}
-		markings = append(markings, marking)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("store: list task markings: %w", err)
-	}
-	return markings, nil
-}
-
 func taskByID(ctx context.Context, tx *transaction, taskID string) (Task, error) {
 	task, err := scanTask(tx.QueryRowContext(ctx, `SELECT `+taskColumns+` FROM tasks WHERE id = ?`, taskID))
 	if errors.Is(err, sql.ErrNoRows) {
@@ -92,84 +73,28 @@ func taskByID(ctx context.Context, tx *transaction, taskID string) (Task, error)
 	if err != nil {
 		return Task{}, fmt.Errorf("store: load task %s: %w", taskID, err)
 	}
-	task.Markings, err = loadMarkings(ctx, tx, taskID)
-	if err != nil {
-		return Task{}, err
-	}
 	return task, nil
 }
 
-func normalizeMarking(marking string) (string, error) {
-	marking = strings.TrimSpace(marking)
-	if marking == "" {
-		return "", fmt.Errorf("%w: marking is required", ErrInvalid)
+// creatableStatus maps a requested creation status to the leaf a new task
+// starts in. Only human-owned entry states are accepted; every runtime state
+// is reached through the state machine.
+func creatableStatus(status Status) (Status, error) {
+	switch status {
+	case "", StatusBacklog:
+		return StatusBacklog, nil
+	case StatusTodo, StatusTodoQueued:
+		return StatusTodoQueued, nil
+	case StatusInReview, StatusDone:
+		return status, nil
+	default:
+		return "", fmt.Errorf("%w: a task cannot be created as %q; use backlog, todo, in-review or done", ErrInvalid, status)
 	}
-	return marking, nil
-}
-
-// setMarkingTx adds or removes a marking inside an existing transaction. It
-// returns false without writing an event when the requested state already
-// holds.
-func setMarkingTx(ctx context.Context, tx *transaction, actor string, taskID string, marking string, present bool, at time.Time) (bool, error) {
-	marking, err := normalizeMarking(marking)
-	if err != nil {
-		return false, err
-	}
-	var marker int
-	err = tx.QueryRowContext(ctx,
-		`SELECT 1 FROM task_markings WHERE task_id = ? AND marking = ?`, taskID, marking,
-	).Scan(&marker)
-	current := err == nil
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return false, fmt.Errorf("store: load task marking: %w", err)
-	}
-	if current == present {
-		return false, nil
-	}
-
-	if present {
-		if _, err := tx.ExecContext(ctx,
-			`INSERT INTO task_markings (task_id, marking, created_at) VALUES (?, ?, ?)`,
-			taskID, marking, formatTime(at),
-		); err != nil {
-			return false, fmt.Errorf("store: add task marking: %w", err)
-		}
-	} else {
-		if _, err := tx.ExecContext(ctx,
-			`DELETE FROM task_markings WHERE task_id = ? AND marking = ?`, taskID, marking,
-		); err != nil {
-			return false, fmt.Errorf("store: remove task marking: %w", err)
-		}
-	}
-	if _, err := tx.ExecContext(ctx,
-		`UPDATE tasks SET updated_at = ? WHERE id = ?`, formatTime(at), taskID,
-	); err != nil {
-		return false, fmt.Errorf("store: touch task after marking change: %w", err)
-	}
-	projectID, err := requireTask(ctx, tx, taskID)
-	if err != nil {
-		return false, err
-	}
-	_, err = appendActivity(ctx, tx, activityInput{
-		Type:      ActivityTaskMarking,
-		Actor:     actor,
-		TaskID:    stringPointer(taskID),
-		ProjectID: int64Pointer(projectID),
-		Timestamp: at,
-		Data: map[string]any{
-			"marking": marking,
-			"old":     current,
-			"new":     present,
-		},
-	})
-	if err != nil {
-		return false, err
-	}
-	return true, nil
 }
 
 // CreateTask creates a task targeting one repository in its project. A blank
-// status defaults to backlog and a blank priority defaults to medium.
+// status defaults to backlog, todo means todo.queued, and a blank priority
+// defaults to medium.
 func (s *Store) CreateTask(ctx context.Context, actor string, in CreateTaskParams) (Task, error) {
 	actor, err := normalizeActor(actor)
 	if err != nil {
@@ -185,12 +110,9 @@ func (s *Store) CreateTask(ctx context.Context, actor string, in CreateTaskParam
 	if title == "" {
 		return Task{}, fmt.Errorf("%w: task title is required", ErrInvalid)
 	}
-	status := in.Status
-	if status == "" {
-		status = StatusBacklog
-	}
-	if !status.Valid() {
-		return Task{}, fmt.Errorf("%w: unsupported task status %q", ErrInvalid, status)
+	status, err := creatableStatus(in.Status)
+	if err != nil {
+		return Task{}, err
 	}
 	priority := in.Priority
 	if priority == "" {
@@ -234,9 +156,9 @@ func (s *Store) CreateTask(ctx context.Context, actor string, in CreateTaskParam
 
 		now := nowUTC()
 		result, err := tx.ExecContext(ctx, `
-			INSERT INTO tasks (project_id, repo_id, title, body, status, priority, created_at, updated_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-			projectID, in.RepoID, title, in.Body, string(status), string(priority),
+			INSERT INTO tasks (project_id, repo_id, title, body, status, status_since, priority, created_at, updated_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			projectID, in.RepoID, title, in.Body, string(status), formatTime(now), string(priority),
 			formatTime(now), formatTime(now),
 		)
 		if err != nil {
@@ -248,16 +170,16 @@ func (s *Store) CreateTask(ctx context.Context, actor string, in CreateTaskParam
 		}
 		id := taskid.Format(seq)
 		created = Task{
-			ID:        id,
-			ProjectID: projectID,
-			RepoID:    in.RepoID,
-			Title:     title,
-			Body:      in.Body,
-			Status:    status,
-			Priority:  priority,
-			CreatedAt: now,
-			UpdatedAt: now,
-			Markings:  []string{},
+			ID:          id,
+			ProjectID:   projectID,
+			RepoID:      in.RepoID,
+			Title:       title,
+			Body:        in.Body,
+			Status:      status,
+			StatusSince: now,
+			Priority:    priority,
+			CreatedAt:   now,
+			UpdatedAt:   now,
 		}
 		_, err = appendActivity(ctx, tx, activityInput{
 			Type:      ActivityTaskCreated,
@@ -282,8 +204,8 @@ func (s *Store) CreateTask(ctx context.Context, actor string, in CreateTaskParam
 
 // DeleteTask removes a task and its local dispatch history. A task with a
 // reserved dispatch attempt or an incoming dependency cannot be deleted.
-// Outgoing dependencies, terminal attempts and their sessions, and markings are
-// removed in the same transaction that appends the task.deleted audit event;
+// Outgoing dependencies and terminal attempts and their sessions are removed in
+// the same transaction that appends the task.deleted audit event;
 // the append-only activity history is never discarded.
 func (s *Store) DeleteTask(ctx context.Context, actor string, taskID string) error {
 	actor, err := normalizeActor(actor)
@@ -380,8 +302,19 @@ func (s *Store) DeleteTask(ctx context.Context, actor string, taskID string) err
 }
 
 // UpdateTask applies a partial edit. Nil patch fields are unchanged. A no-op
-// patch writes no audit event. Moving a task from in-review back to todo adds
-// the changes-requested marking in the same transaction.
+// patch writes no audit event. A status change is resolved to one state
+// machine trigger:
+//
+//   - todo (or todo.queued) queues the task; from in-review it requests
+//     changes, which requires Message and lands in todo.changes_requested;
+//   - backlog unqueues it;
+//   - in-review and done record a human or agent decision. Moving an idle
+//     task (waiting.idle, blocked.timeout_idle) closes its open attempt as a
+//     success in the same transaction.
+//
+// Moving an unprompted in-progress.starting task back to todo or backlog
+// abandons its attempt. Runtime states (in-progress.*, waiting.*, blocked.*,
+// failed) and the machine-owned todo substates cannot be requested directly.
 func (s *Store) UpdateTask(ctx context.Context, actor string, taskID string, patch TaskPatch) (Task, error) {
 	actor, err := normalizeActor(actor)
 	if err != nil {
@@ -401,13 +334,17 @@ func (s *Store) UpdateTask(ctx context.Context, actor string, taskID string, pat
 	if patch.Priority != nil && !patch.Priority.Valid() {
 		return Task{}, fmt.Errorf("%w: unsupported task priority %q", ErrInvalid, *patch.Priority)
 	}
-	if patch.Status != nil && !patch.Status.Valid() {
+	if patch.Status != nil && !patch.Status.ValidFilter() {
 		return Task{}, fmt.Errorf("%w: unsupported task status %q", ErrInvalid, *patch.Status)
 	}
 	if patch.RepoID != nil {
 		if err := validateID("repository", *patch.RepoID); err != nil {
 			return Task{}, err
 		}
+	}
+	message := ""
+	if patch.Message != nil {
+		message = strings.TrimSpace(*patch.Message)
 	}
 
 	var updated Task
@@ -417,11 +354,27 @@ func (s *Store) UpdateTask(ctx context.Context, actor string, taskID string, pat
 			return err
 		}
 
+		trigger, statusChanged, err := updateTrigger(old.Status, patch.Status)
+		if err != nil {
+			return fmt.Errorf("task %s: %w", taskID, err)
+		}
+		if trigger == TriggerRequestChanges {
+			if message == "" {
+				return fmt.Errorf("%w: a message is required when requesting changes", ErrInvalid)
+			}
+		} else if message != "" {
+			return fmt.Errorf("%w: a message is only valid when requesting changes", ErrInvalid)
+		}
+		if statusChanged {
+			if err := explainRefusedUpdate(ctx, tx, old, trigger, *patch.Status); err != nil {
+				return err
+			}
+		}
+
 		newTitle := old.Title
 		newBody := old.Body
 		newPriority := old.Priority
 		newRepoID := old.RepoID
-		newStatus := old.Status
 		if patch.Title != nil {
 			newTitle = *patch.Title
 		}
@@ -434,9 +387,6 @@ func (s *Store) UpdateTask(ctx context.Context, actor string, taskID string, pat
 		if patch.RepoID != nil {
 			newRepoID = *patch.RepoID
 		}
-		if patch.Status != nil {
-			newStatus = *patch.Status
-		}
 
 		repoChanged := newRepoID != old.RepoID
 		if repoChanged {
@@ -444,14 +394,11 @@ func (s *Store) UpdateTask(ctx context.Context, actor string, taskID string, pat
 				return fmt.Errorf("%w: task %s already has worktree %s; its repository cannot change",
 					ErrConflict, taskID, *old.Worktree)
 			}
-			var openAttempts int64
-			if err := tx.QueryRowContext(ctx,
-				`SELECT count(*) FROM dispatch_attempts WHERE task_id = ? AND state = 'reserved'`,
-				taskID,
-			).Scan(&openAttempts); err != nil {
-				return fmt.Errorf("store: count open task attempts: %w", err)
+			open, err := hasOpenAttempt(ctx, tx, taskID)
+			if err != nil {
+				return err
 			}
-			if openAttempts > 0 {
+			if open {
 				return fmt.Errorf("%w: task %s has an outstanding dispatch attempt", ErrConflict, taskID)
 			}
 			linked, err := projectRepoLinked(ctx, tx, old.ProjectID, newRepoID)
@@ -466,30 +413,9 @@ func (s *Store) UpdateTask(ctx context.Context, actor string, taskID string, pat
 			}
 		}
 
-		statusChanged := newStatus != old.Status
 		titleChanged := newTitle != old.Title
 		bodyChanged := newBody != old.Body
 		priorityChanged := newPriority != old.Priority
-
-		// A blocked task waits for a human decision, so it must not be moved to
-		// a state that would let it leave the queue or be reviewed.
-		if statusChanged && hasMarking(old.Markings, MarkingBlocked) && !blockable(newStatus) {
-			return fmt.Errorf("%w: task %s is blocked; unblock it before moving it to %s",
-				ErrConflict, taskID, newStatus)
-		}
-
-		requestingChanges := old.Status == StatusInReview && newStatus == StatusTodo
-		message := ""
-		if requestingChanges {
-			if patch.Message != nil {
-				message = strings.TrimSpace(*patch.Message)
-			}
-			if message == "" {
-				return fmt.Errorf("%w: a message is required when requesting changes", ErrInvalid)
-			}
-		} else if patch.Message != nil && strings.TrimSpace(*patch.Message) != "" {
-			return fmt.Errorf("%w: a message is only valid when requesting changes", ErrInvalid)
-		}
 
 		if !statusChanged && !titleChanged && !bodyChanged && !priorityChanged && !repoChanged {
 			updated = old
@@ -497,16 +423,15 @@ func (s *Store) UpdateTask(ctx context.Context, actor string, taskID string, pat
 		}
 
 		now := nowUTC()
-		if _, err := tx.ExecContext(ctx, `
-			UPDATE tasks
-			SET title = ?, body = ?, priority = ?, repo_id = ?, status = ?, updated_at = ?
-			WHERE id = ?`,
-			newTitle, newBody, string(newPriority), newRepoID, string(newStatus), formatTime(now), taskID,
-		); err != nil {
-			return fmt.Errorf("store: update task %s: %w", taskID, err)
-		}
-
 		if titleChanged || bodyChanged || priorityChanged || repoChanged {
+			if _, err := tx.ExecContext(ctx, `
+				UPDATE tasks
+				SET title = ?, body = ?, priority = ?, repo_id = ?, updated_at = ?
+				WHERE id = ?`,
+				newTitle, newBody, string(newPriority), newRepoID, formatTime(now), taskID,
+			); err != nil {
+				return fmt.Errorf("store: update task %s: %w", taskID, err)
+			}
 			oldFields := map[string]any{}
 			newFields := map[string]any{}
 			if titleChanged {
@@ -538,7 +463,7 @@ func (s *Store) UpdateTask(ctx context.Context, actor string, taskID string, pat
 		}
 
 		if statusChanged {
-			if requestingChanges {
+			if trigger == TriggerRequestChanges {
 				if _, err := appendActivity(ctx, tx, activityInput{
 					Type:      ActivityTaskCommented,
 					Actor:     actor,
@@ -550,23 +475,19 @@ func (s *Store) UpdateTask(ctx context.Context, actor string, taskID string, pat
 					return err
 				}
 			}
-			if _, err := appendActivity(ctx, tx, activityInput{
-				Type:      ActivityTaskStatusChanged,
-				Actor:     actor,
-				TaskID:    stringPointer(taskID),
-				ProjectID: int64Pointer(old.ProjectID),
-				Timestamp: now,
-				Data: map[string]any{
-					"old": string(old.Status),
-					"new": string(newStatus),
-				},
-			}); err != nil {
+			open, err := openAttemptOf(ctx, tx, taskID)
+			if err != nil {
 				return err
 			}
-			if requestingChanges {
-				if _, err := setMarkingTx(ctx, tx, actor, taskID, MarkingChangesRequested, true, now); err != nil {
-					return err
-				}
+			moved, _, err := applyTransition(ctx, tx, actor, old, trigger, fireArgs{
+				HasOpenAttempt: open != nil,
+				HasMessage:     message != "",
+			}, now, nil)
+			if err != nil {
+				return err
+			}
+			if err := settleAttemptAfterMove(ctx, tx, old, moved, open, now); err != nil {
+				return err
 			}
 		}
 
@@ -579,21 +500,103 @@ func (s *Store) UpdateTask(ctx context.Context, actor string, taskID string, pat
 	return updated, nil
 }
 
-// hasMarking reports whether the loaded task carries marking.
-func hasMarking(markings []string, marking string) bool {
-	for _, candidate := range markings {
-		if candidate == marking {
-			return true
-		}
+// updateTrigger resolves a requested status to the trigger that reaches it
+// from current. changed is false when the task is already there: the exact
+// leaf, or any leaf below a requested parent.
+func updateTrigger(current Status, requested *Status) (trigger Trigger, changed bool, err error) {
+	if requested == nil || *requested == current || (requested.IsSuperstate() && current.In(*requested)) {
+		return "", false, nil
 	}
-	return false
+	switch *requested {
+	case StatusTodo, StatusTodoQueued:
+		if current == StatusInReview {
+			return TriggerRequestChanges, true, nil
+		}
+		return TriggerQueue, true, nil
+	case StatusBacklog:
+		return TriggerUnqueue, true, nil
+	case StatusInReview:
+		return TriggerMarkInReview, true, nil
+	case StatusDone:
+		return TriggerMarkDone, true, nil
+	default:
+		if requested.In(StatusBlocked) {
+			return "", false, fmt.Errorf("%w: use `gilir block` to block a task", ErrInvalid)
+		}
+		return "", false, fmt.Errorf("%w: status %s is managed by the scheduler and cannot be set directly", ErrInvalid, *requested)
+	}
 }
 
-// Block appends a required Markdown message as a comment and marks a task
-// blocked in one transaction. Blocked tasks are never reserved, and a
-// successful run leaves them in progress so dependents stay held until Unblock.
-// Only backlog, todo and in-progress tasks can be blocked; a task already
-// blocked is a conflict because the message would be an ordinary comment.
+// explainRefusedUpdate turns a status change the machine refuses into an
+// actionable error, or returns nil when the machine permits it.
+func explainRefusedUpdate(ctx context.Context, tx *transaction, task Task, trigger Trigger, requested Status) error {
+	open, err := openAttemptOf(ctx, tx, task.ID)
+	if err != nil {
+		return err
+	}
+	if canFire(task.Status, trigger, fireArgs{HasOpenAttempt: open != nil, HasMessage: trigger == TriggerRequestChanges}) {
+		return nil
+	}
+	switch {
+	case task.Status == StatusBlockedTimeoutInput:
+		return fmt.Errorf("%w: task %s cannot move to %s: %s", ErrConflict, task.ID, requested, waitingForInputHint(open))
+	case task.Status == StatusBlockedManual:
+		return fmt.Errorf("%w: task %s is blocked; unblock it before moving it to %s", ErrConflict, task.ID, requested)
+	case task.Status.In(StatusInProgress) || task.Status.In(StatusWaiting) || task.Status.In(StatusBlockedTimeout):
+		return fmt.Errorf("%w: task %s is %s; the scheduler owns it until its OpenCode session settles (block it to take it back)",
+			ErrConflict, task.ID, task.Status)
+	default:
+		return fmt.Errorf("%w: task %s cannot move from %s to %s", ErrConflict, task.ID, task.Status, requested)
+	}
+}
+
+// waitingForInputHint names the OpenCode session a timed-out task still
+// waits on and where to answer it.
+func waitingForInputHint(open *openAttempt) string {
+	if open == nil || open.SessionID == "" {
+		return "its OpenCode session is still waiting for input; answer it in OpenCode or stop that session first"
+	}
+	hint := "session " + open.SessionID + " is still waiting for input; answer it in OpenCode"
+	if open.SessionURL != "" {
+		hint += " (" + open.SessionURL + ")"
+	}
+	return hint + " or stop that session first"
+}
+
+// settleAttemptAfterMove applies the attempt side effects of a human status
+// change in the same transaction: an idle attempt is closed as a success when
+// its task is moved to review or done, and a reservation that never created a
+// session is abandoned when its task leaves the run. A reservation with a
+// linked session is left to the watcher: only it can tell whether the prompt
+// was accepted, and abandoning a prompted attempt would cut off live work.
+func settleAttemptAfterMove(ctx context.Context, tx *transaction, before, after Task, open *openAttempt, now time.Time) error {
+	if open == nil || before.Status == after.Status {
+		return nil
+	}
+	switch {
+	case before.Status == StatusInProgressStarting && !after.Status.In(StatusInProgress) && !open.PromptClaimed:
+		// The attempt was still starting and no prompt was claimed for it, so
+		// nothing can be on the wire. Abandoning it keeps a blocked task from
+		// being prompted afterwards. A claimed prompt is left for the watcher
+		// to observe and close instead.
+		return finishAttemptTx(ctx, tx, after, open.ID, OutcomeAbandoned,
+			fmt.Sprintf("task moved to %s before the prompt was accepted", after.Status), now)
+	case (before.Status == StatusInProgressSettling ||
+		before.Status == StatusWaitingIdle ||
+		before.Status == StatusBlockedTimeoutIdle) && after.Status.ClearsDependency():
+		return finishAttemptTx(ctx, tx, after, open.ID, OutcomeSuccess,
+			fmt.Sprintf("task moved to %s while the OpenCode session was idle", after.Status), now)
+	}
+	return nil
+}
+
+// Block appends a required Markdown message as a comment and moves the task to
+// blocked.manual in one transaction, recording the message as its status
+// detail. Only todo, in-progress and waiting tasks can be blocked; backlog is
+// not queued so it has nothing to block, and a blocked task is a conflict
+// because the message would be an ordinary comment. Blocking an unprompted
+// in-progress.starting task abandons its attempt. A running session is left
+// alone: OpenCode activity never lifts a manual block.
 func (s *Store) Block(ctx context.Context, actor string, taskID, message string) (Task, error) {
 	actor, err := normalizeActor(actor)
 	if err != nil {
@@ -613,12 +616,16 @@ func (s *Store) Block(ctx context.Context, actor string, taskID, message string)
 		if err != nil {
 			return err
 		}
-		if !blockable(current.Status) {
-			return fmt.Errorf("%w: task %s is %s; only backlog, todo and in-progress tasks can be blocked",
+		if !canFire(current.Status, TriggerBlock, fireArgs{Detail: message}) {
+			if current.Status.In(StatusBlocked) {
+				return fmt.Errorf("%w: task %s is already blocked; add an ordinary comment instead", ErrConflict, taskID)
+			}
+			return fmt.Errorf("%w: task %s is %s; only todo, in-progress and waiting tasks can be blocked",
 				ErrConflict, taskID, current.Status)
 		}
-		if hasMarking(current.Markings, MarkingBlocked) {
-			return fmt.Errorf("%w: task %s is already blocked; add an ordinary comment instead", ErrConflict, taskID)
+		open, err := openAttemptOf(ctx, tx, taskID)
+		if err != nil {
+			return err
 		}
 
 		now := nowUTC()
@@ -632,12 +639,13 @@ func (s *Store) Block(ctx context.Context, actor string, taskID, message string)
 		}); err != nil {
 			return err
 		}
-		if _, err := setMarkingTx(ctx, tx, actor, taskID, MarkingBlocked, true, now); err != nil {
+		moved, _, err := applyTransition(ctx, tx, actor, current, TriggerBlock, fireArgs{
+			Detail: message, HasOpenAttempt: open != nil,
+		}, now, nil)
+		if err != nil {
 			return err
 		}
-		// A block supersedes a pending dispatch boost: the task is not queued
-		// until it is unblocked again.
-		if _, err := setMarkingTx(ctx, tx, actor, taskID, MarkingUnblocked, false, now); err != nil {
+		if err := settleAttemptAfterMove(ctx, tx, current, moved, open, now); err != nil {
 			return err
 		}
 		task, err = taskByID(ctx, tx, taskID)
@@ -649,11 +657,21 @@ func (s *Store) Block(ctx context.Context, actor string, taskID, message string)
 	return task, nil
 }
 
-// Unblock removes the blocked marking in one transaction, optionally recording
-// a Markdown message as a comment. An in-progress task with no open dispatch
-// attempt is moved back to todo and gets the transient dispatch boost so it
-// re-queues immediately. todo, backlog and actively running in-progress tasks
-// keep their status.
+// AbandonedForFreshAttempt is the outcome detail of an idle attempt closed by
+// Unblock so the task can be dispatched again. Its session did real work, so
+// the next attempt is told to continue from it.
+const AbandonedForFreshAttempt = "unblocked for a fresh attempt"
+
+// Unblock lifts a block in one transaction, optionally recording a Markdown
+// message as a comment with purpose "unblock":
+//
+//   - blocked.manual with an open attempt (the session was still running)
+//     resumes in-progress.running; without one it re-queues as todo.unblocked,
+//     which is dispatched ahead of its priority peers;
+//   - blocked.timeout_idle closes the idle attempt as abandoned and re-queues
+//     as todo.unblocked for a fresh attempt;
+//   - blocked.timeout_input is refused, naming the OpenCode session that still
+//     waits for an answer, because a fresh attempt would race it.
 func (s *Store) Unblock(ctx context.Context, actor string, taskID, message string) (Task, error) {
 	actor, err := normalizeActor(actor)
 	if err != nil {
@@ -670,7 +688,15 @@ func (s *Store) Unblock(ctx context.Context, actor string, taskID, message strin
 		if err != nil {
 			return err
 		}
-		if !hasMarking(current.Markings, MarkingBlocked) {
+		open, err := openAttemptOf(ctx, tx, taskID)
+		if err != nil {
+			return err
+		}
+		args := fireArgs{HasOpenAttempt: open != nil}
+		if !canFire(current.Status, TriggerUnblock, args) {
+			if current.Status == StatusBlockedTimeoutInput {
+				return fmt.Errorf("%w: task %s cannot be unblocked: %s", ErrConflict, taskID, waitingForInputHint(open))
+			}
 			return fmt.Errorf("%w: task %s is not blocked", ErrConflict, taskID)
 		}
 
@@ -687,44 +713,12 @@ func (s *Store) Unblock(ctx context.Context, actor string, taskID, message strin
 				return err
 			}
 		}
-		if _, err := setMarkingTx(ctx, tx, actor, taskID, MarkingBlocked, false, now); err != nil {
+		moved, _, err := applyTransition(ctx, tx, actor, current, TriggerUnblock, args, now, nil)
+		if err != nil {
 			return err
 		}
-
-		next := current.Status
-		if next == StatusInProgress {
-			open, err := hasOpenAttempt(ctx, tx, taskID)
-			if err != nil {
-				return err
-			}
-			if !open {
-				next = StatusTodo
-			}
-		}
-		if next != current.Status {
-			if _, err := tx.ExecContext(ctx,
-				`UPDATE tasks SET status = ?, updated_at = ? WHERE id = ?`,
-				string(next), formatTime(now), taskID,
-			); err != nil {
-				return fmt.Errorf("store: requeue unblocked task %s: %w", taskID, err)
-			}
-			if _, err := appendActivity(ctx, tx, activityInput{
-				Type:      ActivityTaskStatusChanged,
-				Actor:     actor,
-				TaskID:    stringPointer(taskID),
-				ProjectID: int64Pointer(current.ProjectID),
-				Timestamp: now,
-				Data: map[string]any{
-					"old":    string(current.Status),
-					"new":    string(next),
-					"reason": "unblocked",
-				},
-			}); err != nil {
-				return err
-			}
-		}
-		if next == StatusTodo {
-			if _, err := setMarkingTx(ctx, tx, actor, taskID, MarkingUnblocked, true, now); err != nil {
+		if open != nil && moved.Status == StatusTodoUnblocked {
+			if err := finishAttemptTx(ctx, tx, moved, open.ID, OutcomeAbandoned, AbandonedForFreshAttempt, now); err != nil {
 				return err
 			}
 		}
@@ -737,35 +731,19 @@ func (s *Store) Unblock(ctx context.Context, actor string, taskID, message strin
 	return task, nil
 }
 
-// blockable reports whether a status may carry the blocked marking.
-func blockable(status Status) bool {
-	switch status {
-	case StatusBacklog, StatusTodo, StatusInProgress:
-		return true
-	default:
-		return false
-	}
-}
-
 // hasOpenAttempt reports whether the task has a reserved dispatch attempt.
 func hasOpenAttempt(ctx context.Context, tx *transaction, taskID string) (bool, error) {
-	var open bool
-	if err := tx.QueryRowContext(ctx, `
-		SELECT EXISTS (
-			SELECT 1 FROM dispatch_attempts WHERE task_id = ? AND state = 'reserved'
-		)`, taskID,
-	).Scan(&open); err != nil {
-		return false, fmt.Errorf("store: check open task attempt: %w", err)
-	}
-	return open, nil
+	open, err := openAttemptOf(ctx, tx, taskID)
+	return open != nil, err
 }
 
 // AbandonAttemptBeforePrompt terminalizes a reserved attempt as abandoned when
-// its task is no longer in progress or is blocked, in one transaction with the
-// check. It reports whether the attempt was abandoned, so a watcher racing an
-// Unblock cannot abandon a task that is about to re-queue: an unblock leaves
-// the attempt open only while the task is still running, and this method reads
-// the same state it acts on.
+// its task left the run (it is no longer in a scheduler-owned state) before a
+// prompt was sent, in one transaction with the check. It reports whether the
+// attempt was abandoned, so a watcher racing a human move cannot prompt a task
+// that just left the queue: the method reads the same state it acts on. A task
+// still in a runtime state keeps its attempt, so a prompt OpenCode dropped is
+// resent with the same message ID.
 func (s *Store) AbandonAttemptBeforePrompt(ctx context.Context, attemptID string) (bool, error) {
 	attemptID = strings.TrimSpace(attemptID)
 	if attemptID == "" {
@@ -779,60 +757,32 @@ func (s *Store) AbandonAttemptBeforePrompt(ctx context.Context, attemptID string
 			return err
 		}
 		if attempt.State != AttemptStateReserved {
+			// The attempt was closed by a concurrent write. It is no longer a
+			// bootstrap candidate; reporting it as abandoned stops the caller
+			// from prompting a session nothing will reconcile.
+			abandoned = true
 			return nil
 		}
 		task, err := taskByID(ctx, tx, attempt.TaskID)
 		if err != nil {
 			return err
 		}
-		reason := ""
-		switch {
-		case task.Status != StatusInProgress:
-			reason = fmt.Sprintf("task moved to %s before the prompt was sent", task.Status)
-		case hasMarking(task.Markings, MarkingBlocked):
+		if task.Status.SchedulerOwned() {
+			return nil
+		}
+		if attempt.PromptClaimed {
+			// A prompt may already be on the wire: abandoning this attempt
+			// would leave live work attached to a closed attempt. Leave it for
+			// the watcher, which observes the session and closes it.
+			return nil
+		}
+		reason := fmt.Sprintf("task moved to %s before the prompt was sent", task.Status)
+		if task.Status.In(StatusBlocked) {
 			reason = "task was blocked before the prompt was sent"
-		default:
-			return nil
 		}
-
-		// An abandoned outcome never changes task state or markings; only the
-		// attempt and its sessions settle.
-		now := nowUTC()
-		result, err := tx.ExecContext(ctx, `
-			UPDATE dispatch_attempts
-			SET state = 'abandoned', outcome = 'abandoned', detail = ?, finished_at = ?
-			WHERE id = ? AND state = 'reserved'`,
-			reason, formatTime(now), attemptID,
-		)
-		if err != nil {
-			return fmt.Errorf("store: abandon dispatch attempt %s: %w", attemptID, err)
-		}
-		affected, err := result.RowsAffected()
-		if err != nil {
-			return fmt.Errorf("store: abandon dispatch attempt %s: %w", attemptID, err)
-		}
-		if affected != 1 {
-			return nil
-		}
-		if _, err := tx.ExecContext(ctx,
-			`UPDATE sessions SET state = 'abandoned' WHERE attempt_id = ?`, attemptID,
-		); err != nil {
-			return fmt.Errorf("store: update session state: %w", err)
-		}
-		_, err = appendActivity(ctx, tx, activityInput{
-			Type:      ActivitySessionOutcome,
-			Actor:     ActorSystem,
-			TaskID:    stringPointer(task.ID),
-			ProjectID: int64Pointer(task.ProjectID),
-			Timestamp: now,
-			Data: map[string]any{
-				"attempt_id":  attemptID,
-				"outcome":     string(OutcomeAbandoned),
-				"detail":      reason,
-				"session_ids": []string{},
-			},
-		})
-		if err != nil {
+		// An abandoned outcome never changes task state; only the attempt and
+		// its sessions settle.
+		if err := finishAttemptTx(ctx, tx, task, attemptID, OutcomeAbandoned, reason, nowUTC()); err != nil {
 			return err
 		}
 		abandoned = true
@@ -842,44 +792,6 @@ func (s *Store) AbandonAttemptBeforePrompt(ctx context.Context, attemptID string
 		return false, err
 	}
 	return abandoned, nil
-}
-
-// SetMarking adds or removes a task marking. A duplicate add or remove is a
-// no-op without an audit event. The blocked marking is managed by Block and
-// Unblock, which also record the required message and re-queue the task, so it
-// cannot be toggled directly.
-func (s *Store) SetMarking(ctx context.Context, actor string, taskID string, marking string, present bool) (Task, error) {
-	actor, err := normalizeActor(actor)
-	if err != nil {
-		return Task{}, err
-	}
-	if taskID, err = normalizeTaskID(taskID); err != nil {
-		return Task{}, err
-	}
-	marking, err = normalizeMarking(marking)
-	if err != nil {
-		return Task{}, err
-	}
-	if marking == MarkingBlocked {
-		return Task{}, fmt.Errorf("%w: use `gilir block` and `gilir unblock` to change the blocked marking", ErrInvalid)
-	}
-
-	var task Task
-	err = s.withTx(ctx, func(tx *transaction) error {
-		if _, err := taskByID(ctx, tx, taskID); err != nil {
-			return err
-		}
-		if _, err := setMarkingTx(ctx, tx, actor, taskID, marking, present, nowUTC()); err != nil {
-			return err
-		}
-		var err error
-		task, err = taskByID(ctx, tx, taskID)
-		return err
-	})
-	if err != nil {
-		return Task{}, err
-	}
-	return task, nil
 }
 
 // SetDependency adds or removes a blocker relationship. Both tasks must belong
@@ -1199,9 +1111,9 @@ func projectTaskActivity(activities []Activity) []Activity {
 
 // Review records a review decision. Only tasks currently in review may be
 // reviewed. Approval moves the task to done. Requesting changes requires a
-// non-blank message, moves the task to todo, records the message as a comment,
-// and applies the changes-requested marking. A non-blank approval message is
-// recorded as a comment too.
+// non-blank message, records it as a comment, and moves the task to
+// todo.changes_requested, which is dispatched ahead of its priority peers. A
+// non-blank approval message is recorded as a comment too.
 func (s *Store) Review(ctx context.Context, actor string, taskID string, decision ReviewDecision, message string) (Task, error) {
 	actor, err := normalizeActor(actor)
 	if err != nil {
@@ -1210,7 +1122,12 @@ func (s *Store) Review(ctx context.Context, actor string, taskID string, decisio
 	if taskID, err = normalizeTaskID(taskID); err != nil {
 		return Task{}, err
 	}
-	if decision != ReviewApprove && decision != ReviewRequestChanges {
+	trigger := TriggerApprove
+	switch decision {
+	case ReviewApprove:
+	case ReviewRequestChanges:
+		trigger = TriggerRequestChanges
+	default:
 		return Task{}, fmt.Errorf("%w: unsupported review decision %q", ErrInvalid, decision)
 	}
 	message = strings.TrimSpace(message)
@@ -1224,23 +1141,12 @@ func (s *Store) Review(ctx context.Context, actor string, taskID string, decisio
 		if err != nil {
 			return err
 		}
-		if current.Status != StatusInReview {
+		args := fireArgs{HasMessage: message != ""}
+		if !canFire(current.Status, trigger, args) {
 			return fmt.Errorf("%w: task %s is not in review", ErrConflict, taskID)
 		}
 
 		now := nowUTC()
-		next := StatusDone
-		reason := "approved"
-		if decision == ReviewRequestChanges {
-			next = StatusTodo
-			reason = "changes_requested"
-		}
-		if _, err := tx.ExecContext(ctx,
-			`UPDATE tasks SET status = ?, updated_at = ? WHERE id = ?`,
-			string(next), formatTime(now), taskID,
-		); err != nil {
-			return fmt.Errorf("store: apply review to task %s: %w", taskID, err)
-		}
 		if message != "" {
 			if _, err := appendActivity(ctx, tx, activityInput{
 				Type:      ActivityTaskCommented,
@@ -1253,24 +1159,8 @@ func (s *Store) Review(ctx context.Context, actor string, taskID string, decisio
 				return err
 			}
 		}
-		if _, err := appendActivity(ctx, tx, activityInput{
-			Type:      ActivityTaskStatusChanged,
-			Actor:     actor,
-			TaskID:    stringPointer(taskID),
-			ProjectID: int64Pointer(current.ProjectID),
-			Timestamp: now,
-			Data: map[string]any{
-				"old":    string(current.Status),
-				"new":    string(next),
-				"reason": reason,
-			},
-		}); err != nil {
+		if _, _, err := applyTransition(ctx, tx, actor, current, trigger, args, now, nil); err != nil {
 			return err
-		}
-		if decision == ReviewRequestChanges {
-			if _, err := setMarkingTx(ctx, tx, actor, taskID, MarkingChangesRequested, true, now); err != nil {
-				return err
-			}
 		}
 		task, err = taskByID(ctx, tx, taskID)
 		return err
@@ -1282,24 +1172,17 @@ func (s *Store) Review(ctx context.Context, actor string, taskID string, decisio
 }
 
 // ListTasks returns tasks matching all nonzero filter fields, in creation
-// order. Markings are loaded in the same transaction as the task rows.
+// order. A parent status filter (todo, in-progress, waiting, blocked) matches
+// every leaf below it.
 func (s *Store) ListTasks(ctx context.Context, filter TaskFilter) ([]Task, error) {
 	if filter.ProjectID < 0 || filter.RepoID < 0 {
 		return nil, fmt.Errorf("%w: filters must use positive IDs", ErrInvalid)
 	}
-	if filter.Status != "" && !filter.Status.Valid() {
+	if filter.Status != "" && !filter.Status.ValidFilter() {
 		return nil, fmt.Errorf("%w: unsupported task status %q", ErrInvalid, filter.Status)
 	}
 	if filter.Priority != "" && !filter.Priority.Valid() {
 		return nil, fmt.Errorf("%w: unsupported task priority %q", ErrInvalid, filter.Priority)
-	}
-	marking := ""
-	if filter.Marking != "" {
-		var err error
-		marking, err = normalizeMarking(filter.Marking)
-		if err != nil {
-			return nil, err
-		}
 	}
 
 	var tasks []Task
@@ -1316,17 +1199,15 @@ func (s *Store) ListTasks(ctx context.Context, filter TaskFilter) ([]Task, error
 			args = append(args, filter.RepoID)
 		}
 		if filter.Status != "" {
-			conditions = append(conditions, `status = ?`)
-			args = append(args, string(filter.Status))
+			leaves := filter.Status.ExpandFilter()
+			conditions = append(conditions, `status IN (`+strings.TrimSuffix(strings.Repeat("?, ", len(leaves)), ", ")+`)`)
+			for _, leaf := range leaves {
+				args = append(args, string(leaf))
+			}
 		}
 		if filter.Priority != "" {
 			conditions = append(conditions, `priority = ?`)
 			args = append(args, string(filter.Priority))
-		}
-		if marking != "" {
-			conditions = append(conditions,
-				`EXISTS (SELECT 1 FROM task_markings m WHERE m.task_id = tasks.id AND m.marking = ?)`)
-			args = append(args, marking)
 		}
 		if len(conditions) > 0 {
 			query += ` WHERE ` + strings.Join(conditions, ` AND `)
@@ -1349,13 +1230,6 @@ func (s *Store) ListTasks(ctx context.Context, filter TaskFilter) ([]Task, error
 		}
 		if err := rows.Err(); err != nil {
 			return fmt.Errorf("store: list tasks: %w", err)
-		}
-		rows.Close()
-		for i := range tasks {
-			tasks[i].Markings, err = loadMarkings(ctx, tx, tasks[i].ID)
-			if err != nil {
-				return err
-			}
 		}
 		return nil
 	})

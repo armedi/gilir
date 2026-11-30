@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/url"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"syscall"
@@ -340,37 +341,230 @@ func (c *Client) createWorktree(ctx context.Context, projectID, name, from strin
 	return Worktree{Directory: filepath.Clean(*body.Directory), Strategy: body.Strategy}, nil
 }
 
-// ActiveParents returns the IDs of running root sessions (no parentID). Any
-// malformed entry or failed lookup fails the whole call.
-func (c *Client) ActiveParents(ctx context.Context) (map[string]struct{}, error) {
+// ActiveTrees groups the running sessions reported by GET /api/session/active
+// by the root of their session tree, walking parentID upward. A subagent
+// session keeps its root's tree active even while the root itself paused its
+// turn to wait for it. It returns root -> active session IDs (sorted) and the
+// session info fetched along the way, keyed by ID, so callers can reuse it in
+// the same tick. Any malformed entry, failed lookup, missing ancestor or
+// parent cycle fails the whole call.
+func (c *Client) ActiveTrees(ctx context.Context) (map[string][]string, map[string]Session, error) {
 	var body struct {
 		Data *map[string]struct {
 			Type string `json:"type"`
 		} `json:"data"`
 	}
 	if err := c.do(ctx, http.MethodGet, "/api/session/active", nil, &body); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if body.Data == nil {
-		return nil, errors.New("opencode: GET /api/session/active: missing data")
+		return nil, nil, errors.New("opencode: GET /api/session/active: missing data")
 	}
-	parents := make(map[string]struct{})
+	ids := make([]string, 0, len(*body.Data))
 	for id, state := range *body.Data {
 		if !strings.HasPrefix(id, "ses") {
-			return nil, fmt.Errorf("opencode: active session has invalid id %q", id)
+			return nil, nil, fmt.Errorf("opencode: active session has invalid id %q", id)
 		}
 		if state.Type != "running" {
-			return nil, fmt.Errorf("opencode: active session %s has unknown state %q", id, state.Type)
+			return nil, nil, fmt.Errorf("opencode: active session %s has unknown state %q", id, state.Type)
 		}
-		s, err := c.Get(ctx, id)
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	sessions := map[string]Session{}
+	trees := map[string][]string{}
+	for _, id := range ids {
+		root, err := c.SessionRoot(ctx, id, sessions)
+		if IsSessionNotFound(err) {
+			// The active list named a session that is already gone. That is a
+			// stale entry, not an unreadable server: it contributes no tree and
+			// must not abort the tick for every other attempt.
+			continue
+		}
 		if err != nil {
-			return nil, err
+			return nil, nil, err
+		}
+		trees[root] = append(trees[root], id)
+	}
+	return trees, sessions, nil
+}
+
+// maxSessionDepth bounds a parentID walk so malformed data cannot loop.
+const maxSessionDepth = 64
+
+// SessionRoot returns the root session of sessionID's tree by walking
+// parentID upward. cache memoizes session lookups across calls and may be nil.
+// A parent cycle, an over-deep chain or a missing ancestor is an error.
+func (c *Client) SessionRoot(ctx context.Context, sessionID string, cache map[string]Session) (string, error) {
+	if cache == nil {
+		cache = map[string]Session{}
+	}
+	seen := map[string]bool{}
+	current := sessionID
+	for depth := 0; depth < maxSessionDepth; depth++ {
+		if seen[current] {
+			return "", fmt.Errorf("opencode: session %s has a parent cycle through %s", sessionID, current)
+		}
+		seen[current] = true
+		s, ok := cache[current]
+		if !ok {
+			var err error
+			if s, err = c.Get(ctx, current); err != nil {
+				return "", err
+			}
+			cache[current] = s
 		}
 		if s.ParentID == "" {
-			parents[id] = struct{}{}
+			return current, nil
+		}
+		current = s.ParentID
+	}
+	return "", fmt.Errorf("opencode: session %s is nested more than %d levels deep", sessionID, maxSessionDepth)
+}
+
+// PendingForm is a question OpenCode is waiting for a person to answer.
+type PendingForm struct {
+	ID        string
+	SessionID string
+	Title     string
+}
+
+// PendingPermission is a permission request OpenCode is waiting for a person
+// to approve or reject.
+type PendingPermission struct {
+	ID        string
+	SessionID string
+	Action    string
+	Resources []string
+	Message   string
+}
+
+// RunningShell is a background shell command still running in a location.
+type RunningShell struct {
+	ID      string
+	Command string
+	Status  string
+	Cwd     string
+}
+
+// IsLocationNotFound reports whether err is OpenCode's tagged 404 for a
+// directory it does not know, such as a removed worktree.
+func IsLocationNotFound(err error) bool { return isTagged404(err, "LocationNotFoundError") }
+
+// locationGet reads a location-scoped list endpoint whose response is
+// {"location": ..., "data": [...]}. A location OpenCode does not know has no
+// pending items, so its tagged 404 is an empty result; every other error is
+// returned.
+func (c *Client) locationGet(ctx context.Context, endpoint, directory string, data any) (bool, string, error) {
+	if !filepath.IsAbs(directory) {
+		return false, "", fmt.Errorf("opencode: location directory %q is not absolute", directory)
+	}
+	query := url.Values{}
+	query.Set("location[directory]", filepath.Clean(directory))
+	path := endpoint + "?" + query.Encode()
+	var body struct {
+		Data json.RawMessage `json:"data"`
+	}
+	if err := c.do(ctx, http.MethodGet, path, nil, &body); err != nil {
+		if IsLocationNotFound(err) {
+			return false, path, nil
+		}
+		return false, path, err
+	}
+	if len(body.Data) == 0 || string(body.Data) == "null" {
+		return false, path, fmt.Errorf("opencode: GET %s: missing data", path)
+	}
+	if err := json.Unmarshal(body.Data, data); err != nil {
+		return false, path, fmt.Errorf("opencode: GET %s: malformed data: %w", path, err)
+	}
+	return true, path, nil
+}
+
+// LocationForms returns the pending forms in directory through
+// GET /api/form. Forms not owned by a session (MCP elicitations use the
+// "global" owner) are skipped because no session tree waits on them.
+func (c *Client) LocationForms(ctx context.Context, directory string) ([]PendingForm, error) {
+	var items []struct {
+		ID        string `json:"id"`
+		SessionID string `json:"sessionID"`
+		Title     string `json:"title"`
+	}
+	found, path, err := c.locationGet(ctx, "/api/form", directory, &items)
+	if err != nil || !found {
+		return []PendingForm{}, err
+	}
+	forms := make([]PendingForm, 0, len(items))
+	for _, item := range items {
+		if !strings.HasPrefix(item.ID, "frm_") {
+			return nil, fmt.Errorf("opencode: GET %s: invalid form id %q", path, item.ID)
+		}
+		if !strings.HasPrefix(item.SessionID, "ses") {
+			continue
+		}
+		forms = append(forms, PendingForm{ID: item.ID, SessionID: item.SessionID, Title: item.Title})
+	}
+	return forms, nil
+}
+
+// LocationPermissions returns the pending permission requests in directory
+// through GET /api/permission/request.
+func (c *Client) LocationPermissions(ctx context.Context, directory string) ([]PendingPermission, error) {
+	var items []struct {
+		ID        string   `json:"id"`
+		SessionID string   `json:"sessionID"`
+		Action    string   `json:"action"`
+		Resources []string `json:"resources"`
+		Message   string   `json:"message"`
+	}
+	found, path, err := c.locationGet(ctx, "/api/permission/request", directory, &items)
+	if err != nil || !found {
+		return []PendingPermission{}, err
+	}
+	permissions := make([]PendingPermission, 0, len(items))
+	for _, item := range items {
+		switch {
+		case !strings.HasPrefix(item.ID, "per"):
+			return nil, fmt.Errorf("opencode: GET %s: invalid permission id %q", path, item.ID)
+		case !strings.HasPrefix(item.SessionID, "ses"):
+			return nil, fmt.Errorf("opencode: GET %s: permission %s has invalid session id %q", path, item.ID, item.SessionID)
+		case item.Action == "":
+			return nil, fmt.Errorf("opencode: GET %s: permission %s has no action", path, item.ID)
+		}
+		permissions = append(permissions, PendingPermission{
+			ID: item.ID, SessionID: item.SessionID, Action: item.Action,
+			Resources: item.Resources, Message: item.Message,
+		})
+	}
+	return permissions, nil
+}
+
+// RunningShells returns the shell commands still running in directory through
+// GET /api/shell. Exited commands are never returned.
+func (c *Client) RunningShells(ctx context.Context, directory string) ([]RunningShell, error) {
+	var items []struct {
+		ID      string `json:"id"`
+		Status  string `json:"status"`
+		Command string `json:"command"`
+		Cwd     string `json:"cwd"`
+	}
+	found, path, err := c.locationGet(ctx, "/api/shell", directory, &items)
+	if err != nil || !found {
+		return []RunningShell{}, err
+	}
+	shells := make([]RunningShell, 0, len(items))
+	for _, item := range items {
+		if !strings.HasPrefix(item.ID, "sh_") {
+			return nil, fmt.Errorf("opencode: GET %s: invalid shell id %q", path, item.ID)
+		}
+		switch item.Status {
+		case "running":
+			shells = append(shells, RunningShell{ID: item.ID, Command: item.Command, Status: item.Status, Cwd: item.Cwd})
+		case "exited", "timeout", "killed":
+		default:
+			return nil, fmt.Errorf("opencode: GET %s: shell %s has unknown status %q", path, item.ID, item.Status)
 		}
 	}
-	return parents, nil
+	return shells, nil
 }
 
 // Get returns the session with the given ID.

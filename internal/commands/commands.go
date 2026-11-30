@@ -19,15 +19,20 @@ import (
 )
 
 // Snapshot is the dynamic watch state of a running service. ActiveParents is
-// nil when watcher health is unknown; zero is a known count of zero. Instance
+// the number of active root session trees on the OpenCode server (a tree is
+// active while any of its sessions runs); it is nil when watcher health is
+// unknown, and zero is a known count of zero. Instance
 // identifies the process serving the database so lifecycle commands cannot
 // mistake a different service that reused the same port for their own.
 type Snapshot struct {
 	ActiveParents *int
-	WatcherError  string
-	Instance      string
-	Revision      uint64
-	Changed       <-chan struct{}
+	// Occupied is the number of dispatch slots in use, the value
+	// max_concurrency is compared with.
+	Occupied     *int
+	WatcherError string
+	Instance     string
+	Revision     uint64
+	Changed      <-chan struct{}
 }
 
 // Service executes wire commands against an open store.
@@ -183,7 +188,6 @@ func (s *Service) Execute(ctx context.Context, command, actor string, args json.
 			RepoID:    repoID,
 			Status:    store.Status(in.Status),
 			Priority:  store.Priority(in.Priority),
-			Marking:   in.Marking,
 		})
 
 	case "task.create":
@@ -259,23 +263,6 @@ func (s *Service) Execute(ctx context.Context, command, actor string, args json.
 			patch.Priority = &priority
 		}
 		return s.store.UpdateTask(ctx, actor, id, patch)
-
-	case "task.mark":
-		var in taskMarkArgs
-		if err := decodeArgs(args, &in); err != nil {
-			return nil, err
-		}
-		id, err := requireTaskID("id", in.ID)
-		if err != nil {
-			return nil, err
-		}
-		if strings.TrimSpace(in.Marking) == "" {
-			return nil, fmt.Errorf("%w: marking is required", store.ErrInvalid)
-		}
-		if err := requireBool("present", in.Present); err != nil {
-			return nil, err
-		}
-		return s.store.SetMarking(ctx, actor, id, in.Marking, *in.Present)
 
 	case "task.block":
 		var in taskBlockArgs
@@ -405,6 +392,7 @@ func (s *Service) Execute(ctx context.Context, command, actor string, args json.
 		if s.status != nil {
 			snapshot := s.status()
 			status.ActiveParents = snapshot.ActiveParents
+			status.Occupied = snapshot.Occupied
 			status.WatcherError = snapshot.WatcherError
 			status.Instance = snapshot.Instance
 		}
@@ -564,7 +552,6 @@ type taskListArgs struct {
 	RepoID    *int64          `json:"repo_id"`
 	Status    string          `json:"status"`
 	Priority  string          `json:"priority"`
-	Marking   string          `json:"marking"`
 }
 
 type taskCreateArgs struct {
@@ -592,12 +579,6 @@ type taskUpdateArgs struct {
 	Status   *string `json:"status"`
 	Priority *string `json:"priority"`
 	Message  *string `json:"message"`
-}
-
-type taskMarkArgs struct {
-	ID      string `json:"id"`
-	Marking string `json:"marking"`
-	Present *bool  `json:"present"`
 }
 
 type taskDependArgs struct {
@@ -650,6 +631,7 @@ type serviceStatus struct {
 	Paused         bool   `json:"paused"`
 	MaxConcurrency int    `json:"max_concurrency"`
 	ActiveParents  *int   `json:"active_parents"`
+	Occupied       *int   `json:"occupied"`
 	WatcherError   string `json:"watcher_error,omitempty"`
 	Instance       string `json:"instance,omitempty"`
 }

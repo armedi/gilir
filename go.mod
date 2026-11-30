@@ -3,6 +3,7 @@ module github.com/armedi/gilir
 go 1.24.0
 
 require (
+	github.com/qmuntal/stateless v1.8.0
 	golang.org/x/sys v0.34.0
 	modernc.org/sqlite v1.38.2
 )

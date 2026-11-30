@@ -126,7 +126,7 @@ func TestWatcherStaysFailClosedWhileOpenCodeIsStopped(t *testing.T) {
 	if !strings.Contains(snap.Error, "OpenCode is not running") {
 		t.Fatalf("snapshot error = %q, want an OpenCode-not-running warning", snap.Error)
 	}
-	if got := e.status(t, 0); got != store.StatusTodo {
+	if got := e.status(t, 0); got != store.StatusTodoQueued {
 		t.Fatalf("task status while stopped = %s, want todo (fail closed)", got)
 	}
 	if n := auth.requestCount(); n != 0 {
@@ -139,7 +139,7 @@ func TestWatcherRecoversFromPasswordRotation(t *testing.T) {
 	w := e.discoveryWatcher(t, d)
 	e.tick(t, w)
 	wantActive(t, w, 0)
-	if got := e.status(t, 0); got != store.StatusInProgress {
+	if got := e.status(t, 0); !got.In(store.StatusInProgress) {
 		t.Fatalf("initial dispatch status = %s", got)
 	}
 	e.tick(t, w)
