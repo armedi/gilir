@@ -1,0 +1,5 @@
+members = [
+  "./shared",
+  "./server",
+  "./client",
+]

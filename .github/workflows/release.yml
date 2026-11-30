@@ -1,0 +1,74 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            os: linux
+            arch: x64
+          - runner: ubuntu-24.04-arm
+            os: linux
+            arch: arm64
+          - runner: macos-13
+            os: macos
+            arch: x64
+          - runner: macos-14
+            os: macos
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hustcer/setup-moonbit@v1
+        with:
+          version: "0.1.20261126"
+      - name: Build dashboard
+        run: moon build client/app --target js --release
+      - name: Embed dashboard
+        run: |
+          cp _build/js/release/build/gilir/client/app/app.js server/embedded/app.js
+          rm -f server/embedded/app_js.mbt
+          (cd server && moon check embedded)
+      - name: Build service
+        run: moon build server/cmd/main --target native --release
+      - name: Package
+        run: |
+          bin="$(find _build/native/release/build/gilir/server/cmd/main -maxdepth 1 -type f -perm -111 | head -1)"
+          test -n "$bin"
+          cp "$bin" "gilir-${{ matrix.os }}-${{ matrix.arch }}"
+          chmod 0755 "gilir-${{ matrix.os }}-${{ matrix.arch }}"
+          "./gilir-${{ matrix.os }}-${{ matrix.arch }}" --version
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gilir-${{ matrix.os }}-${{ matrix.arch }}
+          path: gilir-${{ matrix.os }}-${{ matrix.arch }}
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Checksums and version
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          printf '%s\n' "$tag" > dist/VERSION
+          cd dist
+          sha256sum gilir-* > SHA256SUMS
+          cat SHA256SUMS
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true

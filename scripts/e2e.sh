@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+port="${GILIR_E2E_PORT:-44557}"
+db="$(mktemp -d)/e2e.sqlite"
+base="http://127.0.0.1:${port}"
+
+moon build server/cmd/main --target native --release
+bin="_build/native/release/build/gilir/server/cmd/main/main.exe"
+
+"$bin" serve --port "$port" --db "$db" >/tmp/gilir-e2e.log 2>&1 &
+pid=$!
+trap 'kill "$pid" 2>/dev/null || true' EXIT
+
+for _ in $(seq 1 50); do
+  if curl -fsS "$base/api/v1/health" >/dev/null 2>&1; then break; fi
+  sleep 0.1
+done
+
+export GILIR_URL="$base"
+"$bin" project create E2E >/dev/null
+"$bin" repo add "$PWD" --project 1 >/dev/null
+"$bin" create "E2E task" --repo 1 --body "integration" >/dev/null
+"$bin" list | grep -q GILIR-1
+"$bin" update GILIR-1 --status in-review >/dev/null
+"$bin" show GILIR-1 | grep -q '"status": "in-review"'
+
+curl -fsS "$base/" | grep -q 'assets/app.js'
+curl -sS -H 'Origin: https://evil.example' -H 'content-type: application/json' \
+  -d '{"id":"x","command":"task.list","args":{}}' "$base/api/v1/rpc" | grep -q forbidden
+events="$(timeout 2 curl -sS -N "$base/api/v1/events" 2>/dev/null || true)"
+printf '%s' "$events" | grep -q 'id: 1'
+
+kill "$pid"
+wait "$pid" || true
+echo "e2e: ok"

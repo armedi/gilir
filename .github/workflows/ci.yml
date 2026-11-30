@@ -1,0 +1,28 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hustcer/setup-moonbit@v1
+        with:
+          version: "0.1.20261126"
+      - name: Install SMT solver
+        run: sudo apt-get update && sudo apt-get install -y z3
+      - name: Toolchain
+        run: moon version --all
+      - name: Check
+        run: moon check
+      - name: Test
+        run: moon test
+      - name: Prove
+        run: moon -C shared prove
+      - name: Build native service
+        run: moon build server/cmd/main --target native --release
+      - name: Build dashboard
+        run: moon build client/app --target js --release
