@@ -57,13 +57,10 @@ fn decision_for(
     None =>
       FailAttempt(attempt_id=attempt.id, detail="OpenCode session vanished")
     Some(item) => {
-      // Only an exact waiting leaf has a clock that can expire. A running or
+      // Both waiting leaves have a clock that can expire; a running or
       // settling task must never be timed out from here.
       let expired = item.wait_elapsed &&
-        (
-          attempt.task_status == Waiting(Input) ||
-          attempt.task_status == Blocked(Timeout(Input))
-        )
+        attempt.task_status.is_within(Waiting(Input))
       if item.failed {
         FailAttempt(
           attempt_id=attempt.id,
@@ -130,24 +127,26 @@ pub fn reconcile(
   _now : Int64,
 ) -> WatcherPlan {
   let decisions : Array[DispatchDecision] = []
-  for attempt in snapshot.attempts {
-    if attempt.state == Reserved {
-      let decision = decision_for(attempt, observation)
-      match decision {
-        Idle => ()
-        _ => decisions.push(decision)
+  let mut fail : WatcherFailure? = None
+  match observation.health {
+    Unavailable(message~) => fail = Some(ObservationUnavailable(reason=message))
+    Available =>
+      // An unavailable observation says nothing about any attempt, so it must
+      // never be read as "the session vanished". Fail closed and leave state
+      // untouched until the next tick.
+      for attempt in snapshot.attempts {
+        if attempt.state == Reserved {
+          let decision = decision_for(attempt, observation)
+          match decision {
+            Idle => ()
+            _ => decisions.push(decision)
+          }
+        }
       }
-    }
   }
 
   let occupied = occupied_slots(snapshot, observation)
-  let mut fail : WatcherFailure? = None
   let mut reserve_task : TaskId? = None
-
-  match observation.health {
-    Unavailable(message~) => fail = Some(ObservationUnavailable(reason=message))
-    Available => ()
-  }
 
   if snapshot.queue.paused {
     fail = Some(QueueDrained)

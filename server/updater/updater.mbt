@@ -154,20 +154,38 @@ fn resolve_location(base : String, location : String) -> String {
   if lower.has_prefix("https://") || lower.has_prefix("http://") {
     return trimmed
   }
-  let authority_end = match base.split_once("://") {
+  let scheme = match base.split_once("://") {
+    Some((scheme, _)) => scheme.to_string()
     None => return trimmed
+  }
+  if trimmed.has_prefix("//") {
+    return scheme + ":" + trimmed
+  }
+  // Split the base into origin and path so a relative reference resolves
+  // against the base path (RFC 3986), not merely the origin.
+  let (origin, path) = match base.split_once("://") {
     Some((scheme, rest)) =>
       match rest.split_once("/") {
-        None => return base + trimmed
-        Some((authority, _)) =>
-          scheme.to_string() + "://" + authority.to_string()
+        None => (scheme.to_string() + "://" + rest.to_string(), "/")
+        Some((authority, tail)) =>
+          (
+            scheme.to_string() + "://" + authority.to_string(),
+            "/" + tail.to_string(),
+          )
       }
+    None => return trimmed
   }
   if trimmed.has_prefix("/") {
-    authority_end + trimmed
-  } else {
-    authority_end + "/" + trimmed
+    return origin + trimmed
   }
+  // Keep everything up to and including the last `/` of the base path.
+  let mut directory_end = 1
+  for i = 0; i < path.length(); i = i + 1 {
+    if path.get_char(i).unwrap() == '/' {
+      directory_end = i + 1
+    }
+  }
+  origin + path.substring(end=directory_end) + trimmed
 }
 
 ///|
@@ -259,7 +277,7 @@ pub async fn self_update(check_only : Bool) -> Unit raise @protocol.AppError {
     _ =>
       raise @protocol.Internal("cannot make the downloaded binary executable")
   }
-  let (code, _, _) = @process.collect_output(temp, ["--version"]) catch {
+  let (code, stdout, _) = @process.collect_output(temp, ["--version"]) catch {
     _ => {
       @fs.remove(temp, allow_missing=true) catch {
         _ => ()
@@ -273,6 +291,18 @@ pub async fn self_update(check_only : Bool) -> Unit raise @protocol.AppError {
     }
     raise @protocol.Internal(
       "downloaded binary failed its --version smoke test",
+    )
+  }
+  // The asset must be the release VERSION claims, not a stale or mismatched
+  // build that happens to start.
+  let reported = (stdout.text() catch { _ => "" }).trim().to_string()
+  let expected = "gilir " + remote.to_string()
+  if reported != expected {
+    @fs.remove(temp, allow_missing=true) catch {
+      _ => ()
+    }
+    raise @protocol.Internal(
+      "downloaded binary reports \{reported}, expected \{expected}",
     )
   }
   try {

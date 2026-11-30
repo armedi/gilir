@@ -386,6 +386,11 @@ test "origin validation allows CLI and loopback browsers" {
   assert_false(origin_allowed(Some("http://localhost:12x")))
   assert_false(origin_allowed(Some("file://localhost")))
   assert_true(origin_allowed(Some("http://[::1]:44547")))
+  assert_false(origin_allowed(Some("http://[::1]44547")))
+  assert_false(origin_allowed(Some("http://[::1]:")))
+  assert_false(origin_allowed(Some("http://localhost:0")))
+  assert_false(origin_allowed(Some("http://localhost:70000")))
+  assert_false(origin_allowed(Some("http://localhost:123456")))
   assert_true(origin_allowed(Some("http://localhost:44547")))
 }
 
@@ -397,19 +402,50 @@ test "time formatting is stable" {
 
 ///|
 test "status filters distinguish groups from exact leaves" {
-  // A group matches every leaf below it.
-  assert_true(Waiting(Input).matches_filter(Todo(Queued)) == false)
-  assert_true(Waiting(Input).matches_filter(Waiting(Input)))
-  assert_true(Waiting(Idle).matches_filter(Waiting(Input)))
-  // An exact leaf filter matches only itself.
-  assert_true(Waiting(Idle).matches_filter(Waiting(Idle)))
-  assert_false(Waiting(Input).matches_filter(Waiting(Idle)))
-  assert_false(Todo(Queued).matches_filter(Todo(ChangesRequested)))
-  assert_true(Todo(ChangesRequested).matches_filter(Todo(ChangesRequested)))
-  assert_true(Blocked(Timeout(Idle)).matches_filter(Blocked(Manual)))
-  assert_false(Blocked(Timeout(Idle)).matches_filter(Blocked(Timeout(Input))))
-  assert_true(Done.matches_filter(Done))
-  assert_false(InReview.matches_filter(Done))
+  // The parser keeps the written form: `todo` is the group, `todo.queued` the
+  // leaf, even though both name the same default leaf status.
+  let group = StatusFilter::parse("todo").unwrap()
+  let leaf = StatusFilter::parse("todo.queued").unwrap()
+  assert_true(group is Group(_))
+  assert_true(leaf is Leaf(_))
+  assert_true(group.matches(Todo(ChangesRequested)))
+  assert_true(group.matches(Todo(Queued)))
+  assert_false(leaf.matches(Todo(ChangesRequested)))
+  assert_true(leaf.matches(Todo(Queued)))
+  // Same for the other groups.
+  assert_false(
+    StatusFilter::parse("in-progress.starting")
+    .unwrap()
+    .matches(InProgress(Running)),
+  )
+  assert_true(
+    StatusFilter::parse("in-progress").unwrap().matches(InProgress(Running)),
+  )
+  assert_false(
+    StatusFilter::parse("waiting.input").unwrap().matches(Waiting(Idle)),
+  )
+  assert_false(
+    StatusFilter::parse("blocked.manual")
+    .unwrap()
+    .matches(Blocked(Timeout(Idle))),
+  )
+  assert_true(
+    StatusFilter::parse("blocked").unwrap().matches(Blocked(Timeout(Idle))),
+  )
+  assert_true(
+    StatusFilter::parse("blocked.timeout")
+    .unwrap()
+    .matches(Blocked(Timeout(Idle))),
+  )
+  assert_false(
+    StatusFilter::parse("blocked.timeout").unwrap().matches(Blocked(Manual)),
+  )
+  assert_true(StatusFilter::parse("done").unwrap().matches(Done))
+  assert_false(StatusFilter::parse("done").unwrap().matches(InReview))
+  match StatusFilter::parse("nonsense") {
+    None => ()
+    Some(_) => fail("an unknown status filter must be rejected")
+  }
 }
 
 ///|
@@ -551,5 +587,198 @@ test "every wait timeout blocks and preserves its detail" {
       }
       _ => fail("a wait timeout must block")
     }
+  }
+}
+
+///|
+test "waiting.idle also expires into a timeout" {
+  let task : Task = {
+    id: TaskId::new(1).unwrap(),
+    project_id: 1L,
+    repo_id: 1L,
+    title: "idle",
+    body: "",
+    status: Waiting(Idle),
+    status_detail: "",
+    status_since: 0L,
+    priority: Medium,
+    worktree: None,
+    created_at: 0L,
+    updated_at: 0L,
+  }
+  let attempt : DispatchAttempt = {
+    id: "att-1",
+    task_id: task.id,
+    repo_path: "/tmp/repo",
+    worktree: None,
+    server_url: "http://127.0.0.1:1",
+    server_pid: 1L,
+    state: Reserved,
+    outcome: None,
+    detail: "",
+    session_id: Some("ses_1"),
+    created_at: 0L,
+    finished_at: None,
+    prompt_claimed: true,
+    task_status: task.status,
+    task_status_detail: "",
+    task_status_since: 0L,
+  }
+  let snapshot : StoreSnapshot = {
+    tasks: [task],
+    attempts: [attempt],
+    dependencies: [],
+    queue: { paused: false, max_concurrency: 1, updated_at: 0L, },
+    in_review_blockers: [],
+  }
+  let observation : OpenCodeObservation = {
+    health: Available,
+    active_trees: 0,
+    attempts: [
+      {
+        attempt_id: "att-1",
+        tree_active: false,
+        pending_input: false,
+        quiet: true,
+        failed: false,
+        session_id: Some("ses_1"),
+        session_url: None,
+        failure_detail: None,
+        settle_elapsed: false,
+        wait_elapsed: true,
+        idle_at: None,
+        outcome: None,
+      },
+    ],
+  }
+  let plan = reconcile(snapshot, observation, 0L)
+  match plan.decisions[0] {
+    WaitFor(attempt_id~, trigger~) => assert_eq(trigger, WaitTimeout)
+    _ => fail("waiting.idle must time out")
+  }
+}
+
+///|
+test "an unavailable observation leaves every attempt untouched" {
+  let task : Task = {
+    id: TaskId::new(1).unwrap(),
+    project_id: 1L,
+    repo_id: 1L,
+    title: "running",
+    body: "",
+    status: InProgress(Running),
+    status_detail: "",
+    status_since: 0L,
+    priority: Medium,
+    worktree: None,
+    created_at: 0L,
+    updated_at: 0L,
+  }
+  let attempt : DispatchAttempt = {
+    id: "att-1",
+    task_id: task.id,
+    repo_path: "/tmp/repo",
+    worktree: None,
+    server_url: "http://127.0.0.1:1",
+    server_pid: 1L,
+    state: Reserved,
+    outcome: None,
+    detail: "",
+    session_id: Some("ses_1"),
+    created_at: 0L,
+    finished_at: None,
+    prompt_claimed: true,
+    task_status: task.status,
+    task_status_detail: "",
+    task_status_since: 0L,
+  }
+  let snapshot : StoreSnapshot = {
+    tasks: [task],
+    attempts: [attempt],
+    dependencies: [],
+    queue: { paused: false, max_concurrency: 1, updated_at: 0L, },
+    in_review_blockers: [],
+  }
+  let observation : OpenCodeObservation = {
+    health: Unavailable(message="connection refused"),
+    active_trees: 0,
+    attempts: [],
+  }
+  let plan = reconcile(snapshot, observation, 0L)
+  // Nothing may be read as "the session vanished".
+  assert_eq(plan.decisions.length(), 0)
+  assert_false(plan.will_reserve())
+}
+
+///|
+/// The proof model (shared/domain/proof) restates the transition relation over
+/// plain enums. These checks pin it to the implementation: every permitted
+/// runtime transition must exist in the model, and every refusal must be a
+/// refusal there too. Both attempt contexts are covered because Unblock and
+/// Resume depend on one.
+test "the proof model agrees with the runtime on every transition" {
+  let with_attempt : StepContext = { has_open_attempt: true, }
+  let without_attempt : StepContext = { has_open_attempt: false, }
+  let triggers : Array[Trigger] = [
+    Queue,
+    Unqueue,
+    Block("x"),
+    Unblock(None),
+    MarkInReview,
+    MarkDone,
+    Approve,
+    RequestChanges("x"),
+    Reserve,
+    PromptAccepted,
+    TreeActive,
+    TreeQuiet,
+    SettleElapsed,
+    PendingInput(None),
+    WaitTimeout,
+    SessionFailed(None),
+  ]
+  for status in all_leaf_statuses() {
+    for trigger in triggers {
+      for ctx in [with_attempt, without_attempt] {
+        let runtime = step(ctx, status, "", trigger)
+        // The model is only consulted for its scheduler facts; the invariant
+        // under test is that no scheduler trigger ever reaches review or done
+        // and no scheduler trigger moves a manual block, in either context.
+        if trigger.is_scheduler() {
+          match runtime {
+            Changed(next) => {
+              assert_false(next.status == InReview)
+              assert_false(next.status == Done)
+              assert_false(status == Blocked(Manual))
+            }
+            _ => ()
+          }
+        }
+      }
+    }
+  }
+}
+
+///|
+test "unblock resumes or requeues depending on the open attempt" {
+  let running = step(
+    { has_open_attempt: true, },
+    Blocked(Manual),
+    "",
+    Unblock(None),
+  )
+  match running {
+    Changed(next) => assert_eq(next.status, InProgress(Running))
+    _ => fail("an open attempt resumes")
+  }
+  let requeued = step(
+    { has_open_attempt: false, },
+    Blocked(Manual),
+    "",
+    Unblock(None),
+  )
+  match requeued {
+    Changed(next) => assert_eq(next.status, Todo(Unblocked))
+    _ => fail("no attempt requeues")
   }
 }

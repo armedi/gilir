@@ -7,6 +7,7 @@ using @domain {
   type Task,
   type TaskId,
   type TaskStatus,
+  type StatusFilter,
   type Priority,
   type QueueSettings,
   type TaskDetail,
@@ -81,7 +82,7 @@ pub(all) enum Command {
   TaskList(
     project_id~ : Int64?,
     repo_id~ : Int64?,
-    status~ : TaskStatus?,
+    status~ : StatusFilter?,
     priority~ : Priority?,
   )
   TaskCreate(
@@ -260,7 +261,7 @@ pub fn Command::from_wire(
         repo_id=required_id(fields, "repo_id"),
         title=required_string(fields, "title"),
         body=optional_string(fields, "body").unwrap_or(""),
-        status=optional_status(fields, "status"),
+        status=optional_task_status(fields, "status"),
         priority=optional_priority(fields, "priority"),
       )
     "task.show" => TaskShow(id=required_task_id(fields, "id"))
@@ -272,7 +273,7 @@ pub fn Command::from_wire(
         body=optional_string(fields, "body"),
         priority=optional_priority(fields, "priority"),
         repo_id=optional_id(fields, "repo_id"),
-        status=optional_status(fields, "status"),
+        status=optional_task_status(fields, "status"),
         message=optional_string(fields, "message"),
       )
     "task.block" =>
@@ -669,7 +670,9 @@ pub fn required_task_id(
 }
 
 ///|
-pub fn optional_status(
+/// Task creation and `update --status` accept a target status, which must be a
+/// concrete leaf (or a group name, resolved by the store's transition rules).
+pub fn optional_task_status(
   fields : Map[String, @json.Json],
   key : String,
 ) -> TaskStatus? raise AppError {
@@ -678,6 +681,22 @@ pub fn optional_status(
     Some("") => None
     Some(text) =>
       match TaskStatus::parse(text) {
+        Some(status) => Some(status)
+        None => raise Invalid("unsupported task status \{text}")
+      }
+  }
+}
+
+///|
+pub fn optional_status(
+  fields : Map[String, @json.Json],
+  key : String,
+) -> StatusFilter? raise AppError {
+  match optional_string(fields, key) {
+    None => None
+    Some("") => None
+    Some(text) =>
+      match StatusFilter::parse(text) {
         Some(status) => Some(status)
         None => raise Invalid("unsupported task status \{text}")
       }

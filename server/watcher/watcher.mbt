@@ -96,11 +96,24 @@ pub async fn tick(
   }
   match plan.reserve_task {
     Some(task_id) => {
-      let pid = client.server_pid() catch { _ => 0L }
-      let pid = if pid > 0L { pid } else { 1L }
-      match store.reserve(client.url(), pid, task_id) {
-        Some(attempt) => start_attempt(store, client, attempt, task_id)
-        None => ()
+      // A failed identity lookup means the server is not verifiably the one
+      // this queue was observed against, so fail closed instead of guessing.
+      let pid = client.server_pid() catch {
+        (error : @protocol.AppError) => {
+          let _ = error
+          return plan
+        }
+      }
+      // The decisions above may have resumed a task (TreeActive moves a
+      // waiting task back to running), which consumes a slot. Recheck
+      // capacity against the state as it is now, not as it was planned.
+      let occupied = store.open_slot_count() catch { _ => return plan }
+      let settings = store.queue_settings() catch { _ => return plan }
+      if occupied < settings.max_concurrency {
+        match store.reserve(client.url(), pid, task_id) {
+          Some(attempt) => start_attempt(store, client, attempt, task_id)
+          None => ()
+        }
       }
     }
     None => ()
@@ -201,7 +214,20 @@ fn worktree_name(task_id : @domain.TaskId) -> String {
 ///|
 /// The brief Gilir sends as the first prompt: the task, the worktree, and the
 /// workflow rules the agent must follow.
-fn brief(task : @domain.Task, worktree : String) -> String {
+fn brief(
+  task : @domain.Task,
+  worktree : String,
+  review_comment : String?,
+  service_url : String,
+  actor : String,
+) -> String {
+  let feedback = match review_comment {
+    Some(text) =>
+      "\n## Review feedback\n\nThis task came back for changes:\n\n" +
+      text +
+      "\n"
+    None => ""
+  }
   "# " +
   task.id.to_string() +
   " - " +
@@ -210,9 +236,17 @@ fn brief(task : @domain.Task, worktree : String) -> String {
   worktree +
   "\n\n## Task\n\n" +
   task.body +
-  "\n\n## How to work\n\n" +
+  feedback +
+  "\n## How to work\n\n" +
   "- Make the change in the worktree above; do not touch other checkouts.\n" +
   "- Run the project's tests before you finish.\n" +
+  "- Mutate this task only through the service that dispatched you, so the audit\n" +
+  "  trail and queue stay correct:\n" +
+  "  `GILIR_URL=" +
+  service_url +
+  " gilir ... --actor " +
+  actor +
+  "`.\n" +
   "- Move the task to in-review yourself when the work is complete:\n" +
   "  `gilir update " +
   task.id.to_string() +
@@ -253,7 +287,17 @@ async fn start_attempt_inner(
     // 3. Claim the prompt before sending it: a crash between these steps leaves
     //    a claimed prompt that the watcher treats as possibly in flight.
     store.mark_prompt_claimed(attempt.id)
-    client.prompt(session.id, "msg_gilir_" + attempt.id, brief(task, worktree))
+    // Re-dispatch of a changes-requested task carries the review that sent it
+    // back, so the agent does not repeat the rejected work.
+    let review = match task.status {
+      @domain.Todo(@domain.ChangesRequested) => store.review_feedback(task.id)
+      _ => None
+    }
+    client.prompt(
+      session.id,
+      "msg_gilir_" + attempt.id,
+      brief(task, worktree, review, client.url(), "agent:" + session.id),
+    )
   }
   // 4. Only now is the session actually running the task.
   let _ = store.fire("system", task_id, PromptAccepted)
@@ -269,12 +313,26 @@ async fn reusing_worktree(
   name : String,
 ) -> String raise @protocol.AppError {
   for worktree in client.list_worktrees(project) {
-    if worktree.directory.contains(name) {
+    // Match a whole path component: `contains` would let GILIR-1 reuse
+    // GILIR-10's worktree or any parent directory whose name happens to
+    // include the slug.
+    if basename(worktree.directory) == name {
       return worktree.directory
     }
   }
   let created = client.create_worktree(project, name)
   created.directory
+}
+
+///|
+fn basename(path : String) -> String {
+  let mut start = 0
+  for i = 0; i < path.length(); i = i + 1 {
+    if path.get_char(i).unwrap() == '/' {
+      start = i + 1
+    }
+  }
+  path.substring(start~)
 }
 
 ///|

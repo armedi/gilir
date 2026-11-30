@@ -18,13 +18,29 @@ pub const SETTLE_TIMEOUT_MS : Int64 = 10_000L
 pub const WAIT_TIMEOUT_MS : Int64 = 900_000L
 
 ///|
+/// UTF-8 byte length of a string.
+fn utf8_length(text : String) -> Int32 {
+  // Count the UTF-8 encoding directly, which is exact for surrogate pairs.
+  let bytes = @utf8.encode(text)
+  bytes.length()
+}
+
+///|
+/// The UTF-8 bytes of a string.
+fn utf8_bytes(text : String) -> Bytes {
+  @utf8.encode(text)
+}
+
+///|
 /// Base64 (standard alphabet, padded). The web UI link encodes the origin this
 /// way, so the encoding must be exact.
 fn base64_encode(text : String) -> String {
   let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+  // Base64 works over UTF-8 bytes, not characters.
+  let encoded = utf8_bytes(text)
   let bytes : Array[Int32] = []
-  for i = 0; i < text.length(); i = i + 1 {
-    bytes.push(text.get_char(i).unwrap().to_int())
+  for i = 0; i < encoded.length(); i = i + 1 {
+    bytes.push(encoded[i].to_int())
   }
   let out = StringBuilder::new()
   let mut i = 0
@@ -54,23 +70,25 @@ fn base64_encode(text : String) -> String {
 }
 
 ///|
-/// Percent-encode one query value (RFC 3986 unreserved characters stay bare).
+/// Percent-encode one value over its UTF-8 bytes (RFC 3986 unreserved
+/// characters stay bare). Encoding UTF-16 code units would corrupt any path
+/// with a non-ASCII character.
 fn encode_query(text : String) -> String {
   let out = StringBuilder::new()
-  for i = 0; i < text.length(); i = i + 1 {
-    let ch = text.get_char(i).unwrap()
-    let bare = (ch >= 'a' && ch <= 'z') ||
-      (ch >= 'A' && ch <= 'Z') ||
-      (ch >= '0' && ch <= '9') ||
-      ch == '-' ||
-      ch == '_' ||
-      ch == '.' ||
-      ch == '~'
+  let digits = "0123456789ABCDEF"
+  let bytes = utf8_bytes(text)
+  for i = 0; i < bytes.length(); i = i + 1 {
+    let value = bytes[i].to_int()
+    let bare = (value >= 0x61 && value <= 0x7A) ||
+      (value >= 0x41 && value <= 0x5A) ||
+      (value >= 0x30 && value <= 0x39) ||
+      value == 0x2D ||
+      value == 0x5F ||
+      value == 0x2E ||
+      value == 0x7E
     if bare {
-      out.write_char(ch)
+      out.write_char(Int32::unsafe_to_char(value))
     } else {
-      let value = ch.to_int()
-      let digits = "0123456789ABCDEF"
       out.write_char('%')
       out.write_char(digits.get_char((value >> 4) & 0xF).unwrap())
       out.write_char(digits.get_char(value & 0xF).unwrap())
@@ -84,27 +102,24 @@ fn encode_query(text : String) -> String {
 /// directories survive.
 fn encode_path(text : String) -> String {
   let out = StringBuilder::new()
-  for i = 0; i < text.length(); i = i + 1 {
-    let ch = text.get_char(i).unwrap()
-    if ch == '/' {
-      out.write_char(ch)
+  let digits = "0123456789ABCDEF"
+  let bytes = utf8_bytes(text)
+  for i = 0; i < bytes.length(); i = i + 1 {
+    let value = bytes[i].to_int()
+    let bare = (value >= 0x61 && value <= 0x7A) ||
+      (value >= 0x41 && value <= 0x5A) ||
+      (value >= 0x30 && value <= 0x39) ||
+      value == 0x2D ||
+      value == 0x5F ||
+      value == 0x2E ||
+      value == 0x7E ||
+      value == 0x2F
+    if bare {
+      out.write_char(Int32::unsafe_to_char(value))
     } else {
-      let bare = (ch >= 'a' && ch <= 'z') ||
-        (ch >= 'A' && ch <= 'Z') ||
-        (ch >= '0' && ch <= '9') ||
-        ch == '-' ||
-        ch == '_' ||
-        ch == '.' ||
-        ch == '~'
-      if bare {
-        out.write_char(ch)
-      } else {
-        let value = ch.to_int()
-        let digits = "0123456789ABCDEF"
-        out.write_char('%')
-        out.write_char(digits.get_char((value >> 4) & 0xF).unwrap())
-        out.write_char(digits.get_char(value & 0xF).unwrap())
-      }
+      out.write_char('%')
+      out.write_char(digits.get_char((value >> 4) & 0xF).unwrap())
+      out.write_char(digits.get_char(value & 0xF).unwrap())
     }
   }
   out.to_string()
@@ -254,9 +269,10 @@ async fn Client::request(
   headers[@http.CaseInsensitiveString("content-type")] = "application/json"
   // The HTTP client only writes a body when Content-Length is supplied; without
   // it the request goes out empty and OpenCode creates a blank session.
-  headers[@http.CaseInsensitiveString("content-length")] = body
-    .length()
-    .to_string()
+  // Content-Length is a byte count. `String::length()` counts UTF-16 code
+  // units, so a non-ASCII title would send a short length and truncate the
+  // JSON body.
+  headers[@http.CaseInsensitiveString("content-length")] = utf8_length(body).to_string()
   let (response, data) = @http.request(self.url() + path, method, headers, body) catch {
     _ => raise @protocol.Internal("OpenCode is not reachable")
   }
@@ -420,11 +436,30 @@ fn session_from(value : @json.Json) -> SessionInfo raise @protocol.AppError {
   if !id.has_prefix("ses") {
     raise @protocol.Internal("OpenCode session \{id} has an invalid id")
   }
+  // V2 reports the directory under `location` and the idle timestamp under
+  // `time`; older fixtures used top-level `directory`/`idleAt`, so accept both.
+  let directory = json_string(value, "directory").unwrap_or("")
+  let directory = if directory.length() > 0 {
+    directory
+  } else {
+    match field(value, "location") {
+      Some(location) => json_string(location, "directory").unwrap_or("")
+      None => ""
+    }
+  }
+  let idle_at = match json_int(value, "idleAt") {
+    Some(ts) => Some(ts)
+    None =>
+      match field(value, "time") {
+        Some(time) => json_int(time, "idle")
+        None => None
+      }
+  }
   {
     id,
-    directory: json_string(value, "directory").unwrap_or(""),
+    directory,
     parent_id: json_string(value, "parentID"),
-    idle_at: json_int(value, "idleAt"),
+    idle_at,
     outcome: json_string(value, "outcome"),
   }
 }

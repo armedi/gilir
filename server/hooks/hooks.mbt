@@ -172,9 +172,15 @@ pub async fn deliver(
       let headers : Map[@http.CaseInsensitiveString, String] = Map::new()
       headers[@http.CaseInsensitiveString("content-type")] = "application/json"
       headers[@http.CaseInsensitiveString("x-gilir-event")] = activity.kind
-      let (response, _) = @http.post(url, payload, headers~) catch {
+      // A stalled webhook must not block every other hook behind it.
+      let response = @async.with_timeout(HOOK_TIMEOUT_MS, async fn() {
+        let (response, _) = @http.post(url, payload, headers~)
+        response
+      }) catch {
         _ =>
-          raise @protocol.Internal("hook \{config.name}: webhook unreachable")
+          raise @protocol.Internal(
+            "hook \{config.name}: webhook timed out or is unreachable",
+          )
       }
       if response.code < 200 || response.code >= 300 {
         raise @protocol.Internal(
@@ -227,6 +233,9 @@ pub async fn deliver(
           )
       }
       @fs.remove(payload_path, allow_missing=true) catch {
+        _ => ()
+      }
+      @fs.rmdir(dir, recursive=true, allow_missing=true) catch {
         _ => ()
       }
       let _ = staged

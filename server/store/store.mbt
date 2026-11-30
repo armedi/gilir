@@ -1,6 +1,7 @@
 ///|
 using @domain {
   type TaskId,
+  type StatusFilter,
   type TaskStatus,
   type Priority,
   type Task,

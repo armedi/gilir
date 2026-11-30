@@ -70,9 +70,11 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/session":
             session = {
                 "id": body.get("id"),
-                "directory": (body.get("location") or {}).get("directory", ""),
+                # V2 nests the working directory under `location`.
+                "location": {"directory": (body.get("location") or {}).get("directory", "")},
                 "parentID": None,
                 "running": True,
+                "time": {"idle": None},
                 "outcome": None,
             }
             state["sessions"].append(session)

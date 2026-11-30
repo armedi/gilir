@@ -1,7 +1,7 @@
 ///|
 /// Application service: maps typed commands to store operations and reports
 /// dynamic service state alongside persisted queue settings.
-using @domain {type TaskStatus}
+using @domain {type TaskStatus, type StatusFilter}
 
 ///|
 pub struct App {

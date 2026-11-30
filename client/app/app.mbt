@@ -325,7 +325,23 @@ fn cmd_detail(emit : @cmd.Emit[Msg], id : TaskId) -> @cmd.Cmd {
             let task = @protocol.task_from_json(
               field(value, "task").unwrap_or(@json.null),
             )
+            // The wire carries the blocker list; dropping it made every task
+            // claim "no blockers" in the detail pane.
             let blockers : Array[TaskId] = []
+            match field(value, "blockers") {
+              Some(@json.Json::Array(items)) =>
+                for item in items {
+                  match item {
+                    @json.Json::String(text) =>
+                      match TaskId::parse(text) {
+                        Some(id) => blockers.push(id)
+                        None => ()
+                      }
+                    _ => ()
+                  }
+                }
+              _ => ()
+            }
             let sessions : Array[Session] = []
             let activity : Array[Activity] = []
             match field(value, "activity") {
@@ -399,7 +415,15 @@ fn cmd_action(
 ///|
 fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) {
   match msg {
-    Refresh => ({ ..model, busy: true, error: "", }, cmd_load(emit))
+    Refresh => {
+      // One refresh path: lists plus the open detail, whichever triggered it.
+      let base = { ..model, busy: true, error: "", }
+      match model.selected {
+        Some(selected) =>
+          (base, @rabbita.batch([cmd_load(emit), cmd_detail(emit, selected)]))
+        None => (base, cmd_load(emit))
+      }
+    }
     TasksLoaded(tasks) => ({ ..model, tasks, busy: false, }, @rabbita.none)
     ProjectsLoaded(projects) => ({ ..model, projects, }, @rabbita.none)
     ReposLoaded(repos) => ({ ..model, repos, }, @rabbita.none)
@@ -574,45 +598,10 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
       )
     Failed(message) =>
       ({ ..model, busy: false, error: message, }, @rabbita.none)
-    EventTick =>
-      (
-        model,
-        @rabbita.attempt(
-          fn(result : Result[@json.Json, @protocol.AppError]) {
-            match result {
-              Ok(value) => {
-                let mut latest = model.last_event
-                match value {
-                  @json.Json::Array(items) =>
-                    for item in items {
-                      match item {
-                        @json.Json::Object(fields) =>
-                          match fields.get("id") {
-                            Some(@json.Json::Number(n, ..)) =>
-                              if n.to_int64() > latest {
-                                latest = n.to_int64()
-                              }
-                            _ => ()
-                          }
-                        _ => ()
-                      }
-                    }
-                  _ => ()
-                }
-                if latest > model.last_event {
-                  emit(EventsSeen(latest))
-                } else {
-                  @rabbita.none
-                }
-              }
-              Err(_) => @rabbita.none
-            }
-          },
-          async fn() -> @json.Json raise @protocol.AppError {
-            rpc("task.list", @json.Json::object({}))
-          },
-        ),
-      )
+    // The SSE stream is the primary signal. If it is unavailable (a proxy that
+    // buffers it), this fallback must still refresh real data; the previous
+    // version scanned task-list rows for a numeric id they never carry.
+    EventTick => (model, cmd_load(emit))
     EventsSeen(id) => ({ ..model, last_event: id, }, cmd_load(emit))
     CommentChanged(value) => ({ ..model, comment: value, }, @rabbita.none)
     DependencyChanged(value) =>

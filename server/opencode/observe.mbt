@@ -54,8 +54,22 @@ pub async fn observe(
       false
     }
     let tree_active = tree_running || shells.length() > 0
+    // A quiet, failed or deleted root is absent from the active map, so fetch
+    // it directly instead of assuming "not active" means "no information".
     let session_info = if sessions.length() > 0 {
-      active.sessions.get(sessions)
+      match active.sessions.get(sessions) {
+        Some(info) => Some(info)
+        None => {
+          let fetched : SessionInfo? = Some(client.session(sessions)) catch {
+            (error : @protocol.AppError) =>
+              match error {
+                NotFound(_) => None
+                _ => raise error
+              }
+          }
+          fetched
+        }
+      }
     } else {
       None
     }

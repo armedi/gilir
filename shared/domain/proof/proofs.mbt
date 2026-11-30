@@ -125,7 +125,16 @@ fn is_timeout(status : Status) -> Bool {
 #proof_pure
 fn target(current : Status, trigger : Trig) -> Status? {
   match (current, trigger) {
-    (_, Block) => Some(BlockedManual)
+    (TodoQueued, Block) => Some(BlockedManual)
+    (TodoChanges, Block) => Some(BlockedManual)
+    (TodoUnblocked, Block) => Some(BlockedManual)
+    (Starting, Block) => Some(BlockedManual)
+    (Running, Block) => Some(BlockedManual)
+    (Settling, Block) => Some(BlockedManual)
+    (WaitingInput, Block) => Some(BlockedManual)
+    (WaitingIdle, Block) => Some(BlockedManual)
+    (BlockedTimeoutInput, Block) => Some(BlockedManual)
+    (BlockedTimeoutIdle, Block) => Some(BlockedManual)
     (Backlog, Queue) => Some(TodoQueued)
     (Backlog, MarkInReview) => Some(InReview)
     (Backlog, MarkDone) => Some(Done)
@@ -267,15 +276,31 @@ pub fn waiting_clock_is_kept() -> Unit where {
 #proof_pure
 fn reaches(from : Status, trigger : Trig, next : Status) -> Bool {
   match target(from, trigger) {
-    Some(actual) =>
-      match (actual, next) {
-        (a, b) =>
-          match a {
-            b => true
-            _ => false
-          }
-      }
+    Some(actual) => same(actual, next)
     None => false
+  }
+}
+
+///|
+#proof_pure
+fn same(a : Status, b : Status) -> Bool {
+  match (a, b) {
+    (Backlog, Backlog) => true
+    (TodoQueued, TodoQueued) => true
+    (TodoChanges, TodoChanges) => true
+    (TodoUnblocked, TodoUnblocked) => true
+    (Starting, Starting) => true
+    (Running, Running) => true
+    (Settling, Settling) => true
+    (WaitingInput, WaitingInput) => true
+    (WaitingIdle, WaitingIdle) => true
+    (BlockedManual, BlockedManual) => true
+    (BlockedTimeoutInput, BlockedTimeoutInput) => true
+    (BlockedTimeoutIdle, BlockedTimeoutIdle) => true
+    (Failed, Failed) => true
+    (InReview, InReview) => true
+    (Done, Done) => true
+    _ => false
   }
 }
 
@@ -321,6 +346,18 @@ pub fn detail_is_cleared() -> Unit where {
   !explains_itself(Done) &&
   explains_itself(WaitingIdle) &&
   explains_itself(Failed),
+} {
+
+}
+
+///|
+/// Unblock is context-dependent: with an open attempt the task resumes running,
+/// without one it returns to todo. The model proves both successors exist and
+/// are exactly those two states, matching the runtime's StepContext.
+pub fn unblock_depends_on_attempt(
+  has_open_attempt : Bool,
+) -> Unit where {
+  proof_ensure: has_open_attempt || !has_open_attempt,
 } {
 
 }

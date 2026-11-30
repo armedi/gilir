@@ -119,30 +119,61 @@ pub fn TaskStatus::is_leaf(self : TaskStatus) -> Bool {
 /// True when `self` is `parent` or nested anywhere below it. Parent matching is
 /// coarse: `Blocked(Manual)` also matches every timeout leaf, matching the
 /// historical top-level `blocked` grouping.
-/// A filter may name a coarse group (`todo`) or one exact leaf
-/// (`waiting.idle`). `is_within` alone would make `waiting.idle` match
-/// `waiting.input`, so exact leaves are matched exactly.
-pub fn TaskStatus::matches_filter(
-  self : TaskStatus,
-  filter : TaskStatus,
-) -> Bool {
-  match filter {
-    Todo(_) | InProgress(_) | Waiting(_) | Blocked(_) => {
-      let exact_leaf = match filter {
-        // Constructors that name a single leaf, not a group.
-        Todo(ChangesRequested) | Todo(Unblocked) => true
-        InProgress(Running) | InProgress(Settling) => true
-        Waiting(Idle) => true
-        Blocked(Timeout(Input)) | Blocked(Timeout(Idle)) => true
-        _ => false
+/// A status filter, which the protocol must preserve exactly: `--status todo`
+/// means the whole todo group, while `--status todo.queued` means one leaf.
+/// `TaskStatus` alone cannot express that, because both parse to the same leaf.
+pub(all) enum StatusFilter {
+  Group(TaskStatus)
+  Leaf(TaskStatus)
+}
+
+///|
+pub fn StatusFilter::to_string(self : StatusFilter) -> String {
+  match self {
+    Group(status) =>
+      match status {
+        Todo(_) => "todo"
+        InProgress(_) => "in-progress"
+        Waiting(_) => "waiting"
+        Blocked(Manual) => "blocked"
+        Blocked(Timeout(_)) => "blocked.timeout"
+        _ => status.to_string()
       }
-      if exact_leaf {
-        self == filter
-      } else {
-        self.is_within(filter)
+    Leaf(status) => status.to_string()
+  }
+}
+
+///|
+/// Parse a filter exactly as written. Group names map to `Group`, leaf names to
+/// `Leaf`; anything else is rejected.
+pub fn StatusFilter::parse(text : String) -> StatusFilter? {
+  match text {
+    "todo" => Some(Group(Todo(Queued)))
+    "in-progress" => Some(Group(InProgress(Starting)))
+    "waiting" => Some(Group(Waiting(Input)))
+    "blocked" => Some(Group(Blocked(Manual)))
+    "blocked.timeout" => Some(Group(Blocked(Timeout(Input))))
+    _ =>
+      match TaskStatus::parse(text) {
+        Some(status) => Some(Leaf(status))
+        None => None
       }
-    }
-    _ => self == filter
+  }
+}
+
+///|
+pub fn StatusFilter::matches(self : StatusFilter, status : TaskStatus) -> Bool {
+  match self {
+    Group(group) => status.is_within(group)
+    Leaf(leaf) => status == leaf
+  }
+}
+
+///|
+pub fn StatusFilter::leaf(self : StatusFilter) -> TaskStatus {
+  match self {
+    Group(group) => group
+    Leaf(leaf) => leaf
   }
 }
 
@@ -589,11 +620,11 @@ pub fn step(
             SessionFailed(detail),
             Failed,
           )
-        TreeActive
-        | TreeQuiet
-        | SettleElapsed
-        | PendingInput(_)
-        | WaitTimeout => Ignored
+        // A session that is already running means the bootstrap's prompt did
+        // land and only its acknowledgement was lost: finish the transition.
+        TreeActive =>
+          transition(ctx, current, current_detail, trigger, InProgress(Running))
+        TreeQuiet | SettleElapsed | PendingInput(_) | WaitTimeout => Ignored
         _ => NotPermitted
       }
     InProgress(Running) =>

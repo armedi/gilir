@@ -224,6 +224,17 @@ pub fn Store::delete_task(
       }
       Store::finalize(statement)
     }
+    // Materialized comments belong to the task; the append-only audit log
+    // keeps the history, so the rows can go with it.
+    let comments = self.prepare("DELETE FROM comments WHERE task_id = ?")
+    bind_int(comments, 1, id.value.to_int64())
+    let _ = comments.step() catch {
+      _ => {
+        Store::finalize(comments)
+        raise @protocol.Internal("sqlite: comment delete failed")
+      }
+    }
+    Store::finalize(comments)
     let edges = self.prepare("DELETE FROM task_dependencies WHERE task_id = ?")
     bind_int(edges, 1, id.value.to_int64())
     let _ = edges.step() catch {
@@ -575,22 +586,28 @@ fn Store::require_comment(
   self : Store,
   task : Task,
   comment_id : Int64,
+  actor : String,
 ) -> Comment raise AppError {
   let stmt = self.prepare(
-    "SELECT id, actor, message, created_at, edited_at FROM comments WHERE id = ? AND task_id = ? AND removed_at IS NULL",
+    "SELECT id, actor, message, created_at, edited_at, removed_at FROM comments WHERE id = ? AND task_id = ?",
   )
   bind_int(stmt, 1, comment_id)
   bind_int(stmt, 2, task.id.value.to_int64())
-  let result : Comment? = try {
+  let result : (Comment, Bool)? = try {
     if stmt.step() {
-      Some({
-        id: column_int64(stmt, 0),
-        task_id: task.id,
-        actor: column_text(stmt, 1),
-        message: column_text(stmt, 2),
-        created_at: column_int64(stmt, 3),
-        edited_at: column_opt_int64(stmt, 4),
-      })
+      Some(
+        (
+          {
+            id: column_int64(stmt, 0),
+            task_id: task.id,
+            actor: column_text(stmt, 1),
+            message: column_text(stmt, 2),
+            created_at: column_int64(stmt, 3),
+            edited_at: column_opt_int64(stmt, 4),
+          },
+          column_opt_int64(stmt, 5) != None,
+        ),
+      )
     } else {
       None
     }
@@ -602,7 +619,26 @@ fn Store::require_comment(
   }
   Store::finalize(stmt)
   match result {
-    Some(comment) => comment
+    Some((comment, true)) =>
+      // Ownership is checked before existence so a non-author learns nothing
+      // about another actor's removed comment.
+      if comment.actor != actor {
+        raise @protocol.Conflict(
+          "comment \{comment_id} was written by \{comment.actor}",
+        )
+      } else {
+        raise @protocol.NotFound(
+          "comment \{comment_id} on \{task.id.to_string()}",
+        )
+      }
+    Some((comment, false)) =>
+      if comment.actor != actor {
+        raise @protocol.Conflict(
+          "comment \{comment_id} was written by \{comment.actor}",
+        )
+      } else {
+        comment
+      }
     None =>
       raise @protocol.NotFound(
         "comment \{comment_id} on \{task.id.to_string()}",
@@ -666,7 +702,7 @@ pub fn Store::edit_comment(
   }
   self.with_tx(fn() {
     let task = self.task_by_id(id)
-    let existing = self.require_comment(task, comment_id)
+    let existing = self.require_comment(task, comment_id, actor)
     let now = Store::now()
     let stmt = self.prepare(
       "UPDATE comments SET message = ?, edited_at = ? WHERE id = ? AND removed_at IS NULL",
@@ -706,7 +742,7 @@ pub fn Store::remove_comment(
   }
   self.with_tx(fn() {
     let task = self.task_by_id(id)
-    let _ = self.require_comment(task, comment_id)
+    let _ = self.require_comment(task, comment_id, actor)
     let now = Store::now()
     let stmt = self.prepare(
       "UPDATE comments SET removed_at = ? WHERE id = ? AND removed_at IS NULL",
@@ -927,7 +963,7 @@ pub fn Store::list_tasks(
         None => true
       }
       let status_ok = match filter.status {
-        Some(status) => task.status.matches_filter(status)
+        Some(status) => status.matches(task.status)
         None => true
       }
       let priority_ok = match filter.priority {
@@ -1035,4 +1071,31 @@ pub fn Store::all_dependencies(
   self : Store,
 ) -> Array[Dependency] raise AppError {
   self.load_all_dependencies()
+}
+
+///|
+/// The latest review comment recorded for a task, if any. A re-dispatched
+/// changes-requested task carries it into the next brief.
+pub fn Store::review_feedback(
+  self : Store,
+  id : TaskId,
+) -> String? raise AppError {
+  let stmt = self.prepare(
+    "SELECT message FROM comments WHERE task_id = ? AND purpose = 'review_comment' AND removed_at IS NULL ORDER BY id DESC LIMIT 1",
+  )
+  bind_int(stmt, 1, id.value.to_int64())
+  let result : String? = try {
+    if stmt.step() {
+      Some(column_text(stmt, 0))
+    } else {
+      None
+    }
+  } catch {
+    _ => {
+      Store::finalize(stmt)
+      raise @protocol.Internal("sqlite: review feedback read failed")
+    }
+  }
+  Store::finalize(stmt)
+  result
 }

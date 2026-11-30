@@ -230,7 +230,7 @@ pub(all) struct TaskDetail {
 pub(all) struct TaskFilter {
   project_id : Int64?
   repo_id : Int64?
-  status : TaskStatus?
+  status : StatusFilter?
   priority : Priority?
 }
 
@@ -470,7 +470,8 @@ pub fn origin_allowed(origin : String?) -> Bool {
 ///|
 fn authority_is_loopback(rest : String) -> Bool {
   if rest.has_prefix("[") {
-    // IPv6 literal: only `[::1]` with an optional numeric port.
+    // IPv6 literal: only `[::1]` with an optional numeric port, and the port
+    // must be introduced by a `:`.
     match rest.split_once("]") {
       None => false
       Some((bracketed, tail)) =>
@@ -478,6 +479,8 @@ fn authority_is_loopback(rest : String) -> Bool {
           false
         } else if tail.length() == 0 {
           true
+        } else if !tail.has_prefix(":") {
+          false
         } else {
           port_is_numeric(tail.to_string().substring(start=1))
         }
@@ -495,16 +498,18 @@ fn authority_is_loopback(rest : String) -> Bool {
 
 ///|
 fn port_is_numeric(port : StringView) -> Bool {
-  if port.length() == 0 {
+  if port.length() == 0 || port.length() > 5 {
     return false
   }
+  let mut value = 0
   for i = 0; i < port.length(); i = i + 1 {
     let ch = port.get_char(i).unwrap()
     if ch < '0' || ch > '9' {
       return false
     }
+    value = value * 10 + (ch.to_int() - '0'.to_int())
   }
-  true
+  value >= 1 && value <= 65535
 }
 
 ///|

@@ -25,7 +25,7 @@ test "project, repo and task lifecycle" {
   let queued = store.list_tasks({
     project_id: None,
     repo_id: None,
-    status: Some(Todo(Queued)),
+    status: Some(Leaf(Todo(Queued))),
     priority: None,
   })
   assert_eq(queued.length(), 1)
@@ -201,6 +201,15 @@ test "deleting a blocker is refused and comments are validated" {
   assert_eq(store.comments_for_task(dependent.id).length(), 1)
   store.remove_comment("user", dependent.id, comment.id)
   assert_eq(store.comments_for_task(dependent.id).length(), 0)
+  // A different actor cannot edit someone else's comment.
+  let bob = try {
+    let _ = store.edit_comment("bob", dependent.id, comment.id, "hijack")
+    false
+  } catch {
+    @protocol.Conflict(_) => true
+    _ => false
+  }
+  assert_true(bob)
   // Editing a removed or unknown comment is a not-found, not a phantom event.
   let missing = try {
     let _ = store.edit_comment("user", dependent.id, comment.id, "again")
@@ -228,5 +237,70 @@ test "deleting a blocker is refused and comments are validated" {
     _ => false
   }
   assert_true(wrong_task)
+  store.close()
+}
+
+///|
+test "review feedback is recorded and queryable" {
+  let path = "/tmp/opencode/gilir-review-test-" +
+    @env.now().to_string() +
+    ".sqlite"
+  let store = test_store(path)
+  let project = store.create_project("user", "R")
+  let repo = store.add_repo(
+    "user",
+    Some(project.id),
+    "/tmp/opencode/review-repo",
+  )
+  let task = store.create_task("user", {
+    project_id: None,
+    repo_id: repo.id,
+    title: "reviewed",
+    body: "",
+    status: Some(InReview),
+    priority: None,
+  })
+  assert_eq(store.review_feedback(task.id), None)
+  let changed = store.review(
+    "user",
+    task.id,
+    false,
+    Some("add a rounding test"),
+  )
+  assert_eq(changed.status, Todo(ChangesRequested))
+  assert_eq(store.review_feedback(task.id), Some("add a rounding test"))
+  // Approving from a changes-requested state is not permitted; the feedback
+  // stays available for the next dispatch.
+  let approved = try {
+    let _ = store.review("user", task.id, true, None)
+    true
+  } catch {
+    _ => false
+  }
+  assert_eq(store.review_feedback(task.id), Some("add a rounding test"))
+  assert_false(approved)
+  store.close()
+}
+
+///|
+test "a task with removed comments can still be deleted" {
+  let path = "/tmp/opencode/gilir-delete-comment-" +
+    @env.now().to_string() +
+    ".sqlite"
+  let store = test_store(path)
+  let project = store.create_project("user", "DC")
+  let repo = store.add_repo("user", Some(project.id), "/tmp/opencode/dc-repo")
+  let task = store.create_task("user", {
+    project_id: None,
+    repo_id: repo.id,
+    title: "doomed",
+    body: "",
+    status: None,
+    priority: None,
+  })
+  let comment = store.comment("user", task.id, "temporary")
+  store.remove_comment("user", task.id, comment.id)
+  // The comment row must not leave a restrictive foreign key behind.
+  store.delete_task("user", task.id)
   store.close()
 }

@@ -431,3 +431,28 @@ pub fn Store::task_worktree(
 ) -> String? raise AppError {
   self.task_by_id(id).worktree
 }
+
+///|
+/// Slots currently in use, computed from live attempts. The watcher rechecks
+/// this immediately before reserving so a resumption in the same tick cannot
+/// oversubscribe the queue.
+pub fn Store::open_slot_count(self : Store) -> Int32 raise AppError {
+  let attempts = self.list_open_attempts()
+  let mut occupied = 0
+  for attempt in attempts {
+    if attempt.state != AttemptState::Reserved {
+      continue
+    }
+    if attempt.task_status.holds_slot() {
+      occupied = occupied + 1
+    } else if attempt.task_status == @domain.InProgress(@domain.Starting) &&
+      attempt.prompt_claimed {
+      occupied = occupied + 1
+    } else if attempt.task_status == @domain.Blocked(@domain.Manual) {
+      // A manual block holds its slot while its session tree is active; the
+      // conservative choice here keeps the bound.
+      occupied = occupied + 1
+    }
+  }
+  occupied
+}

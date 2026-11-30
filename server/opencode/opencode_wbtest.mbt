@@ -99,3 +99,18 @@ test "base64 and percent encoding are exact" {
   assert_eq(encode_path("/tmp/ses_1"), "/tmp/ses_1")
   assert_eq(encode_path("ses 1"), "ses%201")
 }
+
+///|
+test "UTF-8 lengths and encodings count bytes, not code units" {
+  // `String::length()` counts UTF-16 units; the HTTP layer needs bytes.
+  assert_eq(utf8_length("café"), 5)
+  assert_eq(utf8_length("details: café"), 14)
+  assert_eq(utf8_length("日本"), 6)
+  assert_eq(utf8_length("😀"), 4)
+  assert_eq(utf8_length("plain"), 5)
+  // Percent encoding escapes the UTF-8 bytes of é (0xC3 0xA9).
+  assert_eq(encode_query("café"), "caf%C3%A9")
+  assert_eq(encode_path("/tmp/café"), "/tmp/caf%C3%A9")
+  // Base64 is over bytes: "é" is two bytes, so one padded quantum.
+  assert_eq(base64_encode("é"), "w6k=")
+}

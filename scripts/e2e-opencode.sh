@@ -32,7 +32,9 @@ done
 export GILIR_URL="http://127.0.0.1:$gilir_port"
 "$bin" project create Mock >/dev/null
 "$bin" repo add "$repo" --project 1 >/dev/null
-"$bin" create "Bootstrap me" --repo 1 --status todo --body "details" >/dev/null
+# A non-ASCII title and body must survive: Content-Length is a byte count, and
+# a UTF-16 count would truncate the JSON body.
+"$bin" create "Bootstrap me ✓ café" --repo 1 --status todo --body "details: café 日本" >/dev/null
 
 status=""
 for _ in $(seq 1 100); do
@@ -58,7 +60,8 @@ assert len(state["prompts"]) == 1, state["prompts"]
 prompt = state["prompts"][0]
 assert prompt["id"].startswith("msg_gilir_"), prompt
 assert "Bootstrap me" in prompt["text"], prompt
-assert "details" in prompt["text"], prompt
+assert "café" in prompt["text"], prompt
+assert "日本" in prompt["text"], prompt
 assert "in-review" in prompt["text"], prompt
 PY
 
