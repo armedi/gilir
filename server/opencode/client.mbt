@@ -281,6 +281,11 @@ async fn Client::request(
       "cannot authenticate to OpenCode: check OPENCODE_PASSWORD or the managed service password",
     )
   }
+  if response.code == 404 {
+    // A tagged 404 is the documented "this row is gone" answer. Callers use it
+    // to distinguish a deleted session from an unreadable server.
+    raise @protocol.NotFound("OpenCode 404 for \{path}")
+  }
   if response.code < 200 || response.code >= 300 {
     let text = data.text() catch { _ => "" }
     let detail = if text.trim().length() > 0 {
@@ -579,7 +584,15 @@ async fn Client::location(
     @http.RequestMethod::Get,
     endpoint + "?location%5Bdirectory%5D=" + encode_query(directory),
     None,
-  )
+  ) catch {
+    (error : @protocol.AppError) =>
+      match error {
+        // OpenCode returns a tagged 404 for a directory it does not know;
+        // that means "no pending items", not an unreadable server.
+        NotFound(_) => return []
+        _ => raise error
+      }
+  }
   location_data(value)
 }
 

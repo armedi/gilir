@@ -436,7 +436,14 @@ pub fn Store::task_worktree(
 /// Slots currently in use, computed from live attempts. The watcher rechecks
 /// this immediately before reserving so a resumption in the same tick cannot
 /// oversubscribe the queue.
-pub fn Store::open_slot_count(self : Store) -> Int32 raise AppError {
+pub fn Store::open_slot_count(
+  self : Store,
+  observation : @domain.OpenCodeObservation,
+) -> Int32 raise AppError {
+  // Same rule as the pure planner: waiting, running and settling always hold a
+  // slot; starting holds one once its prompt may be in flight; a manual block
+  // holds one only while its session tree is still active. Counting an idle
+  // manual block here would stall the queue against a slot nobody uses.
   let attempts = self.list_open_attempts()
   let mut occupied = 0
   for attempt in attempts {
@@ -449,9 +456,11 @@ pub fn Store::open_slot_count(self : Store) -> Int32 raise AppError {
       attempt.prompt_claimed {
       occupied = occupied + 1
     } else if attempt.task_status == @domain.Blocked(@domain.Manual) {
-      // A manual block holds its slot while its session tree is active; the
-      // conservative choice here keeps the bound.
-      occupied = occupied + 1
+      for item in observation.attempts {
+        if item.attempt_id == attempt.id && item.tree_active {
+          occupied = occupied + 1
+        }
+      }
     }
   }
   occupied

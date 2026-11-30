@@ -393,7 +393,13 @@ pub fn Store::update_task(
             "repository is not linked to this task's project",
           )
         }
-        next = { ..next, repo_id, }
+        // A worktree belongs to the checkout it was created from, so a new
+        // repository invalidates it; the next dispatch reserves a fresh one.
+        if next.repo_id != repo_id {
+          next = { ..next, repo_id, worktree: None, }
+        } else {
+          next = { ..next, repo_id, }
+        }
       }
       None => ()
     }
@@ -1098,4 +1104,120 @@ pub fn Store::review_feedback(
   }
   Store::finalize(stmt)
   result
+}
+
+///|
+/// Materialize comments that only exist as `task.commented` events.
+///
+/// Older databases (and any database written before the comments table) stored
+/// a comment as an event and nothing else. Without this backfill those comments
+/// are invisible, uneditable and undeletable through the live API. The backfill
+/// is idempotent: it only inserts ids the table does not already hold, and it
+/// preserves the original id, author and timestamp.
+pub fn Store::backfill_comments(self : Store) -> Unit raise AppError {
+  let stmt = self.prepare(
+    "SELECT id, timestamp, actor, data FROM events WHERE type IN ('task.commented', 'task.comment_edited', 'task.comment_removed') ORDER BY id",
+  )
+  let rows : Array[(Int64, Int64, String, String)] = []
+  let failure = try {
+    while stmt.step() {
+      rows.push(
+        (
+          column_int64(stmt, 0),
+          column_int64(stmt, 1),
+          column_text(stmt, 2),
+          column_text(stmt, 3),
+        ),
+      )
+    }
+    None
+  } catch {
+    _ => Some("sqlite: comment backfill read failed")
+  }
+  Store::finalize(stmt)
+  match failure {
+    Some(message) => raise @protocol.Internal(message)
+    None => ()
+  }
+  if rows.length() == 0 {
+    return
+  }
+  self.with_tx(fn() {
+    for row in rows {
+      let (_, timestamp, actor, data_text) = row
+      let data = @json.parse(data_text) catch { _ => continue }
+      let comment = match field_of(data, "comment") {
+        Some(value) => value
+        None => continue
+      }
+      let id = match int_of(comment, "id") {
+        Some(id) => id
+        None => continue
+      }
+      let task_seq = match task_seq_of(comment) {
+        Some(seq) => seq
+        None => continue
+      }
+      let message = match string_of(comment, "message") {
+        Some(text) => text
+        None => continue
+      }
+      // Only insert a row that does not already exist; the live path always
+      // wrote the row first, so this never overwrites newer state.
+      let insert = self.prepare(
+        "INSERT OR IGNORE INTO comments (id, task_id, actor, message, purpose, created_at, edited_at, removed_at) SELECT ?, ?, ?, ?, 'comment', ?, ?, NULL WHERE EXISTS (SELECT 1 FROM tasks WHERE seq = ?)",
+      )
+      bind_int(insert, 1, id)
+      bind_int(insert, 2, task_seq)
+      bind_text(insert, 3, string_of(comment, "actor").unwrap_or(actor))
+      bind_text(insert, 4, message)
+      bind_int(insert, 5, int_of(comment, "created_at").unwrap_or(timestamp))
+      bind_opt_int(insert, 6, int_of(comment, "edited_at"))
+      bind_int(insert, 7, task_seq)
+      let _ = insert.step() catch {
+        _ => {
+          Store::finalize(insert)
+          raise @protocol.Internal("sqlite: comment backfill insert failed")
+        }
+      }
+      Store::finalize(insert)
+    }
+  })
+}
+
+///|
+fn field_of(value : @json.Json, name : String) -> @json.Json? {
+  match value {
+    @json.Json::Object(fields) => fields.get(name)
+    _ => None
+  }
+}
+
+///|
+fn string_of(value : @json.Json, name : String) -> String? {
+  match field_of(value, name) {
+    Some(@json.Json::String(text)) => Some(text)
+    _ => None
+  }
+}
+
+///|
+fn int_of(value : @json.Json, name : String) -> Int64? {
+  match field_of(value, name) {
+    Some(@json.Json::Number(number, ..)) => Some(number.to_int64())
+    _ => None
+  }
+}
+
+///|
+/// A legacy comment payload identifies its task as `GILIR-<n>`.
+fn task_seq_of(comment : @json.Json) -> Int64? {
+  match string_of(comment, "task_id") {
+    Some(text) =>
+      match @domain.TaskId::parse(text) {
+        Some(id) => Some(id.value.to_int64())
+        None => None
+      }
+    None => None
+  }
 }

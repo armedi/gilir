@@ -16,6 +16,7 @@ using @domain {
   type Trigger,
   type StepContext,
   type AttemptState,
+  type OpenCodeObservation,
   type Dependency,
   type DomainEvent,
   type EventEnvelope,
@@ -64,6 +65,7 @@ pub fn Store::open(path : String) -> Store raise AppError {
     store.exec(statement)
   }
   store.ensure_meta()
+  store.backfill_comments()
   store
 }
 
@@ -698,4 +700,29 @@ pub fn Store::update_queue_settings(
     result = next
   })
   result
+}
+
+///|
+/// Test seam for the comment backfill: write an event row with a caller-chosen
+/// payload, as an older Gilir would have.
+pub fn Store::insert_legacy_event(
+  self : Store,
+  kind : String,
+  actor : String,
+  data : @json.Json,
+) -> Unit raise AppError {
+  let stmt = self.prepare(
+    "INSERT INTO events (timestamp, actor, type, data) VALUES (?, ?, ?, ?)",
+  )
+  bind_int(stmt, 1, Store::now())
+  bind_text(stmt, 2, actor)
+  bind_text(stmt, 3, kind)
+  bind_text(stmt, 4, data.stringify())
+  let _ = stmt.step() catch {
+    _ => {
+      Store::finalize(stmt)
+      raise @protocol.Internal("sqlite: legacy event insert failed")
+    }
+  }
+  Store::finalize(stmt)
 }

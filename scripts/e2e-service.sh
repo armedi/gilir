@@ -9,6 +9,8 @@ bin="_build/native/release/build/gilir/server/cmd/main/main.exe"
 export XDG_DATA_HOME="$(mktemp -d)"
 export GILIR_SERVICE_PORT="${GILIR_E2E_SERVICE_PORT:-44559}"
 export GILIR_SERVICE_DB="$XDG_DATA_HOME/gilir.sqlite"
+GILIR_E2E_FOREGROUND="${GILIR_E2E_FOREGROUND_PORT:-44560}"
+GILIR_E2E_SIGTERM="${GILIR_E2E_SIGTERM_PORT:-44561}"
 unset GILIR_URL
 trap '"$bin" service stop >/dev/null 2>&1 || true; rm -rf "$XDG_DATA_HOME"' EXIT
 
@@ -28,6 +30,47 @@ fi
 
 "$bin" service stop >/dev/null
 "$bin" service status | grep -q '"running": false'
+
+# Managed controls must not be redirected at an unrelated foreground server.
+"$bin" serve --port "$GILIR_E2E_FOREGROUND" --db "$XDG_DATA_HOME/other.sqlite" \
+  >/dev/null 2>&1 &
+foreground=$!
+for _ in $(seq 1 60); do
+  curl -fsS "http://127.0.0.1:$GILIR_E2E_FOREGROUND/api/v1/health" >/dev/null 2>&1 && break
+  sleep 0.1
+done
+if GILIR_URL="http://127.0.0.1:$GILIR_E2E_FOREGROUND" "$bin" service pause >/dev/null 2>&1; then
+  echo "service: pause reached an unrelated GILIR_URL" >&2
+  kill "$foreground" 2>/dev/null || true
+  exit 1
+fi
+paused="$(curl -fsS -H 'content-type: application/json' \
+  -d '{"id":"x","command":"service.status","args":{}}' \
+  "http://127.0.0.1:$GILIR_E2E_FOREGROUND/api/v1/rpc" | \
+  python3 -c 'import json,sys;print(json.load(sys.stdin)["result"]["paused"])')"
+test "$paused" = "False" || {
+  echo "service: the unrelated server was paused" >&2
+  kill "$foreground" 2>/dev/null || true
+  exit 1
+}
+kill "$foreground" 2>/dev/null || true
+wait "$foreground" 2>/dev/null || true
+
+# A requested SIGTERM shutdown is a clean stop, not signal death.
+"$bin" serve --port "$GILIR_E2E_SIGTERM" --db "$XDG_DATA_HOME/sigterm.sqlite" \
+  >/dev/null 2>&1 &
+sigterm=$!
+for _ in $(seq 1 60); do
+  curl -fsS "http://127.0.0.1:$GILIR_E2E_SIGTERM/api/v1/health" >/dev/null 2>&1 && break
+  sleep 0.1
+done
+kill -TERM "$sigterm"
+status=0
+wait "$sigterm" || status=$?
+test "$status" = "0" || {
+  echo "service: SIGTERM exited $status instead of 0" >&2
+  exit 1
+}
 
 # Bind conflicts must fail instead of printing "listening" and exiting 0.
 "$bin" serve --port "$GILIR_SERVICE_PORT" --db "$XDG_DATA_HOME/a.sqlite" \

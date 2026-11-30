@@ -48,26 +48,50 @@ async fn serve_run(options : Options) -> Unit raise @protocol.AppError {
   println(
     "gilir: service listening on \{host}:\{port}, local URL \{service_url} (database \{db}, OpenCode \{client.url()}, \{hooks_configs.length()} hooks)",
   )
+  // SIGINT and SIGTERM are a *requested* stop. The runtime turns them into a
+  // cancellation of the async main, so the group is wrapped in
+  // `handle_cancellation` and a cancellation maps to exit 0 instead of the
+  // "killed by signal" status the runtime would otherwise report.
   let signals : ReadOnlyArray[@signal.Signal] = [
     @signal.SIGINT,
     @signal.SIGTERM,
   ]
   @signal.set_global_cancellation_signals(signals)
-  @async.with_task_group(fn(group) {
-    group.spawn_bg(fn() { bound.serve(app, store) })
-    group.spawn_bg(fn() { @watcher.run(store, client, 500) })
-    group.spawn_bg(fn() { @hooks.run(store, hooks_configs, service_url) })
-    group.spawn_bg(fn() {
-      while true {
-        @async.sleep(1000)
-        let _ = app.refresh_runtime() catch { _ => () }
-      }
+  let result : Int32? = @async.handle_cancellation(async fn() -> Int32 {
+    @async.with_task_group(async fn(group) {
+      group.spawn_bg(async fn() { bound.serve(app, store) })
+      group.spawn_bg(async fn() { @watcher.run(store, client, 500) })
+      group.spawn_bg(async fn() {
+        @hooks.run(store, hooks_configs, service_url)
+      })
+      group.spawn_bg(async fn() {
+        while true {
+          @async.sleep(1000)
+          let _ = app.refresh_runtime() catch { _ => () }
+        }
+      })
     })
+    0
+  }) catch {
+    _ => {
+      // A component failed before shutdown; report it as an error exit.
+      store.close()
+      lock.close()
+      @env.exit(1)
+    }
+  }
+  // Cleanup must run outside the cancelled context.
+  @async.protect_from_cancel(async fn() -> Unit {
+    store.close()
+    lock.close()
   }) catch {
     _ => ()
   }
-  store.close()
-  lock.close()
+  match result {
+    // Cancelled by a requested signal: clean shutdown.
+    None => @env.exit(0)
+    Some(code) => @env.exit(code)
+  }
 }
 
 ///|

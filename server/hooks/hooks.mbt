@@ -101,6 +101,7 @@ pub async fn load_configs(
 /// Variables that must never leak into a child hook process.
 fn is_secret_env(name : String) -> Bool {
   name == "OPENCODE_PASSWORD" ||
+  name == "OPENCODE_SERVER_PASSWORD" ||
   name == "GILIR_PASSWORD" ||
   name.contains("TOKEN") ||
   name.contains("SECRET") ||

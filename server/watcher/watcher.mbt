@@ -136,7 +136,9 @@ pub async fn tick(
       // The decisions above may have resumed a task (TreeActive moves a
       // waiting task back to running), which consumes a slot. Recheck
       // capacity against the state as it is now, not as it was planned.
-      let occupied = store.open_slot_count() catch { _ => return plan }
+      let occupied = store.open_slot_count(observation) catch {
+        _ => return plan
+      }
       let settings = store.queue_settings() catch { _ => return plan }
       if occupied < settings.max_concurrency {
         match store.reserve(client.url(), pid, task_id) {

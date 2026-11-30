@@ -517,10 +517,14 @@ async fn execute(options : Options) -> Unit raise @protocol.AppError {
 /// The managed service is the singleton recorded under the data directory, so
 /// `service` controls talk to that instance. `GILIR_URL` still wins when set,
 /// which keeps a development server usable from the same CLI.
-fn service_url(default : String) -> String {
-  match @env.get_env_var("GILIR_URL") {
-    Some(value) if value.trim().length() > 0 => value.trim().to_string()
-    _ => default
+/// The managed instance's URL from the recorded service, if one is alive. The
+/// queue belongs to that singleton, so `GILIR_URL` must not redirect
+/// `service pause`/`concurrency` at an unrelated foreground server.
+async fn managed_service_url() -> String? noraise {
+  let record = read_service_record() catch { _ => return None }
+  match record {
+    Some(record) => if is_service(record) { Some(record.url) } else { None }
+    None => None
   }
 }
 
@@ -530,11 +534,13 @@ async fn service_rpc(
   command : String,
   args : @json.Json,
 ) -> @json.Json raise @protocol.AppError {
-  let default = match read_service_record() {
-    Some(record) => record.url
-    None => "http://127.0.0.1:44547"
+  match managed_service_url() {
+    Some(url) => rpc_at(url, actor, command, args)
+    None =>
+      raise @protocol.Conflict(
+        "the managed service is not running; start it with `gilir service start`",
+      )
   }
-  rpc_at(service_url(default), actor, command, args)
 }
 
 ///|

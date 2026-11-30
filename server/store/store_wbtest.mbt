@@ -304,3 +304,80 @@ test "a task with removed comments can still be deleted" {
   store.delete_task("user", task.id)
   store.close()
 }
+
+///|
+test "changing a task repository clears its recorded worktree" {
+  let path = "/tmp/opencode/gilir-worktree-test-" +
+    @env.now().to_string() +
+    ".sqlite"
+  let store = test_store(path)
+  let project = store.create_project("user", "W")
+  let first = store.add_repo("user", Some(project.id), "/tmp/opencode/w1")
+  let second = store.add_repo("user", Some(project.id), "/tmp/opencode/w2")
+  let task = store.create_task("user", {
+    project_id: None,
+    repo_id: first.id,
+    title: "moves",
+    body: "",
+    status: Some(Todo(Queued)),
+    priority: None,
+  })
+  let _ = store.reserve("http://127.0.0.1:1", 1L, task.id)
+  let attempt = store.list_open_attempts()[0]
+  let _ = store.set_task_worktree(attempt.id, "/tmp/opencode/w1-worktree")
+  assert_eq(store.task_worktree(task.id), Some("/tmp/opencode/w1-worktree"))
+  let moved = store.update_task("user", task.id, {
+    title: None,
+    body: None,
+    priority: None,
+    repo_id: Some(second.id),
+    status: None,
+    message: None,
+  })
+  // The stale path must not be reused for a different checkout.
+  assert_eq(moved.worktree, None)
+  store.close()
+}
+
+///|
+test "legacy event-only comments are materialized once" {
+  let path = "/tmp/opencode/gilir-backfill-test-" +
+    @env.now().to_string() +
+    ".sqlite"
+  let store = test_store(path)
+  let project = store.create_project("user", "B")
+  let repo = store.add_repo(
+    "user",
+    Some(project.id),
+    "/tmp/opencode/backfill-repo",
+  )
+  let task = store.create_task("user", {
+    project_id: None,
+    repo_id: repo.id,
+    title: "legacy",
+    body: "",
+    status: None,
+    priority: None,
+  })
+  // Simulate an older database: an event carrying a comment and no row.
+  let legacy = @json.Json::object({
+    "comment": @json.Json::object({
+      "id": @json.Json::number(600.0),
+      "task_id": @json.Json::string(task.id.to_string()),
+      "actor": @json.Json::string("agent:old"),
+      "message": @json.Json::string("legacy note"),
+      "created_at": @json.Json::number(1234.0),
+    }),
+  })
+  store.insert_legacy_event("task.commented", "agent:old", legacy)
+  store.backfill_comments()
+  let live = store.comments_for_task(task.id)
+  assert_eq(live.length(), 1)
+  assert_eq(live[0].id, 600L)
+  assert_eq(live[0].actor, "agent:old")
+  assert_eq(live[0].message, "legacy note")
+  // Idempotent: a second pass adds nothing.
+  store.backfill_comments()
+  assert_eq(store.comments_for_task(task.id).length(), 1)
+  store.close()
+}
