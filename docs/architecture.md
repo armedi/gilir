@@ -1,0 +1,65 @@
+# Architecture
+
+Gilir is three MoonBit modules that share no target-specific code.
+
+```mermaid
+flowchart TB
+  subgraph clients["Clients"]
+    cli["gilir CLI<br/>typed JSON RPC over GILIR_URL"]
+    dashboard["Dashboard<br/>Rabbita · same-origin RPC + SSE"]
+  end
+
+  subgraph server["gilir serve / gilir service start"]
+    http["HTTP server<br/>POST /api/v1/rpc<br/>GET /api/v1/events"]
+    app["Command service<br/>projects, repos, tasks,<br/>comments, dependencies, review"]
+    store["SQLite store<br/>WAL · STRICT · append-only events"]
+    watcher["Watcher<br/>passive OpenCode observation"]
+    hooks["Hooks<br/>command / webhook with cursors"]
+  end
+
+  opencode[("OpenCode V2<br/>managed or external")]
+
+  cli --> http
+  dashboard --> http
+  http --> app
+  app --> store
+  watcher --> store
+  watcher --> opencode
+  hooks --> store
+```
+
+## Modules
+
+- `shared/domain` — the task state machine, dependency DAG, pure watcher tick
+  planner, hook cursor, domain events, semver and origin validation. No I/O.
+- `shared/protocol` — typed `Command` / `CommandResult` / `AppError` and their
+  JSON codecs, used by the CLI, the server and the web client.
+- `server/` — native only: SQLite store, HTTP RPC + SSE, OpenCode V2 client,
+  passive watcher, hooks, POSIX helpers, self-update, CLI and the embedded
+  dashboard.
+- `client/` — JS only: a Rabbita Elm/TEA dashboard that speaks the shared
+  protocol.
+
+## Request flow
+
+1. A client posts `{id, command, actor, args}` to `/api/v1/rpc`.
+2. `shared/protocol` decodes the args into a typed `Command`.
+3. The command service executes it against the store inside one transaction.
+4. Every mutation appends a typed `DomainEvent` to `events`, which is also the
+   SSE feed (`GET /api/v1/events`, replayed from `Last-Event-ID`).
+
+## Dispatch flow
+
+1. The watcher collects a `StoreSnapshot` and an `OpenCodeObservation`.
+2. `reconcile` decides, purely: which attempts to advance, and whether one task
+   may be reserved. It fails closed on an unavailable observation or a paused
+   queue, and never exceeds `max_concurrency`.
+3. The shell applies the decisions and, for a reservation, creates the worktree,
+   the session and the first prompt, then fires `PromptAccepted`.
+
+## Invariants
+
+- A manual block is human-owned; scheduler triggers never move it.
+- Passive observation never moves a task to in-review or done.
+- Dependencies clear only when a blocker reaches in-review or done.
+- Hook cursors are monotonic over one ordered event feed.

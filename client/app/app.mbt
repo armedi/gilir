@@ -13,6 +13,7 @@ using @domain {
   type Comment,
   type Priority,
   type QueueSettings,
+  format_time,
 }
 
 ///|
@@ -83,6 +84,8 @@ pub struct Model {
   max_concurrency : Int32
   last_event : Int64
   drafts : String
+  comment : String
+  blocker_text : String
 }
 
 ///|
@@ -112,6 +115,12 @@ pub(all) enum Msg {
   EventTick
   EventsSeen(Int64)
   ServerEvent(String)
+  CommentChanged(String)
+  CommentRequested
+  CommentRemoveRequested(Int64)
+  DependencyChanged(String)
+  DependRequested
+  UndependRequested
 }
 
 ///|
@@ -142,6 +151,8 @@ fn initial() -> Model {
     max_concurrency: 1,
     last_event: 0L,
     drafts: storage_get("gilir.draft.body"),
+    comment: "",
+    blocker_text: "",
   }
 }
 
@@ -402,12 +413,33 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
         @rabbita.none,
       )
     DetailLoaded(detail) =>
-      (
-        { ..model, detail: Some(detail), selected: Some(detail.task.id), },
-        @rabbita.none,
-      )
+      // A late response for a task the user already navigated away from must
+      // not steal the selection back.
+      match model.selected {
+        Some(selected) =>
+          if selected == detail.task.id {
+            ({ ..model, detail: Some(detail), busy: false, }, @rabbita.none)
+          } else {
+            (model, @rabbita.none)
+          }
+        None =>
+          (
+            {
+              ..model,
+              detail: Some(detail),
+              selected: Some(detail.task.id),
+              busy: false,
+            },
+            @rabbita.none,
+          )
+      }
     Select(id) =>
-      ({ ..model, selected: Some(id), busy: true, }, cmd_detail(emit, id))
+      // Drop the previous detail so actions cannot act on the task that was
+      // visible before the click.
+      (
+        { ..model, selected: Some(id), detail: None, busy: true, },
+        cmd_detail(emit, id),
+      )
     SetFilter(filter) => ({ ..model, filter, }, @rabbita.none)
     SetView(view) => ({ ..model, view, }, @rabbita.none)
     TitleChanged(value) => ({ ..model, title: value, }, @rabbita.none)
@@ -582,6 +614,91 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
         ),
       )
     EventsSeen(id) => ({ ..model, last_event: id, }, cmd_load(emit))
+    CommentChanged(value) => ({ ..model, comment: value, }, @rabbita.none)
+    DependencyChanged(value) =>
+      ({ ..model, blocker_text: value, }, @rabbita.none)
+    CommentRequested =>
+      match (model.selected, model.comment.trim().length()) {
+        (Some(id), n) if n > 0 =>
+          (
+            { ..model, comment: "", },
+            cmd_action(
+              emit,
+              "task.comment",
+              @json.Json::object({
+                "id": @json.Json::string(id.to_string()),
+                "message": @json.Json::string(model.comment),
+              }),
+              Refresh,
+            ),
+          )
+        _ =>
+          (
+            { ..model, error: "select a task and write a comment", },
+            @rabbita.none,
+          )
+      }
+    CommentRemoveRequested(comment_id) =>
+      match model.selected {
+        Some(id) =>
+          (
+            model,
+            cmd_action(
+              emit,
+              "task.comment.remove",
+              @json.Json::object({
+                "id": @json.Json::string(id.to_string()),
+                "comment_id": @json.Json::number(comment_id.to_double()),
+              }),
+              Refresh,
+            ),
+          )
+        None => ({ ..model, error: "select a task first", }, @rabbita.none)
+      }
+    DependRequested =>
+      match (model.selected, TaskId::parse(model.blocker_text)) {
+        (Some(id), Some(blocker)) =>
+          (
+            { ..model, blocker_text: "", },
+            cmd_action(
+              emit,
+              "task.depend",
+              @json.Json::object({
+                "id": @json.Json::string(id.to_string()),
+                "blocker_id": @json.Json::string(blocker.to_string()),
+                "present": @json.Json::boolean(true),
+              }),
+              Refresh,
+            ),
+          )
+        _ =>
+          (
+            { ..model, error: "enter a blocker task id like GILIR-2", },
+            @rabbita.none,
+          )
+      }
+    UndependRequested =>
+      match (model.selected, TaskId::parse(model.blocker_text)) {
+        (Some(id), Some(blocker)) =>
+          (
+            { ..model, blocker_text: "", },
+            cmd_action(
+              emit,
+              "task.depend",
+              @json.Json::object({
+                "id": @json.Json::string(id.to_string()),
+                "blocker_id": @json.Json::string(blocker.to_string()),
+                "present": @json.Json::boolean(false),
+              }),
+              Refresh,
+            ),
+          )
+        _ =>
+          (
+            { ..model, error: "enter a blocker task id like GILIR-2", },
+            @rabbita.none,
+          )
+      }
     ServerEvent(text) => {
       let parsed = @json.parse(text) catch { _ => @json.null }
       let id = match parsed {
@@ -593,7 +710,14 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
         _ => model.last_event
       }
       if id > model.last_event {
-        ({ ..model, last_event: id, }, cmd_load(emit))
+        match model.selected {
+          Some(selected) =>
+            (
+              { ..model, last_event: id, },
+              @rabbita.batch([cmd_load(emit), cmd_detail(emit, selected)]),
+            )
+          None => ({ ..model, last_event: id, }, cmd_load(emit))
+        }
       } else {
         (model, @rabbita.none)
       }
@@ -674,6 +798,15 @@ fn filter_button(
 }
 
 ///|
+fn comment_text(message : String) -> Html {
+  // `marked` + `DOMPurify` when the page provides them, otherwise the same FFI
+  // HTML-escapes the text. Rabbita writes `innerHTML` attributes as raw HTML,
+  // which is why the sanitizing happens in the FFI before this point.
+  let attrs = @html.Attrs::build().inner_html(render_markdown(message))
+  div(attrs~, "")
+}
+
+///|
 fn activity_item(activity : Activity) -> Html {
   let message = match activity.data {
     @json.Json::Object(fields) =>
@@ -731,6 +864,42 @@ fn detail_pane(model : Model, emit : @cmd.Emit[Msg]) -> Html {
               detail.blockers.map(fn(id) { id.to_string() }).join(", ")
             },
           ),
+        ]),
+        div(class="deps", [
+          input(
+            placeholder="Blocker id, e.g. GILIR-2",
+            value=model.blocker_text,
+            on_input=@cmd.Emit(fn(value) { emit(DependencyChanged(value)) }),
+          ),
+          button(on_click=emit(DependRequested), "Add blocker"),
+          button(on_click=emit(UndependRequested), "Remove blocker"),
+        ]),
+        h3("Comments"),
+        ul(
+          class="comments",
+          detail.comments.map(fn(comment) {
+            li(class="comment", [
+              div(class="comment-head", [
+                small(class="comment-actor", comment.actor),
+                small(class="comment-time", format_time(comment.created_at)),
+                button(
+                  class="link",
+                  on_click=emit(CommentRemoveRequested(comment.id)),
+                  "remove",
+                ),
+              ]),
+              p(comment_text(comment.message)),
+            ])
+          }),
+        ),
+        div(class="comment-box", [
+          textarea(
+            placeholder="Write a comment",
+            value=model.comment,
+            on_input=@cmd.Emit(fn(value) { emit(CommentChanged(value)) }),
+            "",
+          ),
+          button(on_click=emit(CommentRequested), "Comment"),
         ]),
         h3("Activity"),
         ul(

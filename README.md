@@ -4,7 +4,7 @@ Gilir tracks projects, repositories, and tasks for coding agents. It runs a
 small local service backed by SQLite, exposes a typed JSON RPC API, watches
 OpenCode sessions passively, and ships a browser dashboard.
 
-The implementation is MoonBit end-to-end:
+The implementation is MoonBit end-to-end (see [docs/architecture.md](docs/architecture.md)):
 
 ```
 shared/   target-agnostic domain and protocol (ADTs, JSON codecs, proofs)

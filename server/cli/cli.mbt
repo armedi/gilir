@@ -443,11 +443,48 @@ async fn execute(options : Options) -> Unit raise @protocol.AppError {
         ),
       )
     }
-    "review" | "approve" | "changes" => {
+    "comment-edit" => {
+      let id = require_positional(options, 1, "id")
+      let comment_id = id_arg(
+        require_positional(options, 2, "comment id"),
+        "comment id",
+      )
+      let message = require_positional(options, 3, "message")
+      print_result(
+        options,
+        rpc(
+          options.actor,
+          "task.comment.edit",
+          object([
+            ("id", str(id)),
+            ("comment_id", num(comment_id)),
+            ("message", str(message)),
+          ]),
+        ),
+      )
+    }
+    "comment-remove" => {
+      let id = require_positional(options, 1, "id")
+      let comment_id = id_arg(
+        require_positional(options, 2, "comment id"),
+        "comment id",
+      )
+      print_result(
+        options,
+        rpc(
+          options.actor,
+          "task.comment.remove",
+          object([("id", str(id)), ("comment_id", num(comment_id))]),
+        ),
+      )
+    }
+    // The embedded manual and the historical CLI both spelled this
+    // `request-changes`; accept the alias rather than break agents.
+    "review" | "approve" | "changes" | "request-changes" => {
       let id = require_positional(options, 1, "id")
       // `changes <id> <message>` always requests changes; `review` and
       // `approve` approve unless the caller asked to request changes.
-      let approve = if command == "changes" {
+      let approve = if command == "changes" || command == "request-changes" {
         false
       } else {
         command == "approve" ||
