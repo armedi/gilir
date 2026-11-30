@@ -251,10 +251,10 @@ async fn handle_events(
       match @domain.WireEvent::from_json(value) {
         Some(event) => {
           cursor = event.id
+          // Unnamed events so `EventSource.onmessage` receives every update;
+          // the payload's `type` field names the domain event.
           let frame = "id: " +
             event.id.to_string() +
-            "\nevent: " +
-            event.kind +
             "\ndata: " +
             value.stringify() +
             "\n\n"

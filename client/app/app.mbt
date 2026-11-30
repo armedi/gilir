@@ -111,6 +111,7 @@ pub(all) enum Msg {
   Failed(String)
   EventTick
   EventsSeen(Int64)
+  ServerEvent(String)
 }
 
 ///|
@@ -569,6 +570,22 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
         ),
       )
     EventsSeen(id) => ({ ..model, last_event: id, }, cmd_load(emit))
+    ServerEvent(text) => {
+      let parsed = @json.parse(text) catch { _ => @json.null }
+      let id = match parsed {
+        @json.Json::Object(fields) =>
+          match fields.get("id") {
+            Some(@json.Json::Number(n, ..)) => n.to_int64()
+            _ => model.last_event
+          }
+        _ => model.last_event
+      }
+      if id > model.last_event {
+        ({ ..model, last_event: id, }, cmd_load(emit))
+      } else {
+        (model, @rabbita.none)
+      }
+    }
   }
 }
 
@@ -598,10 +615,19 @@ fn task_row(task : Task, selected : TaskId?, emit : @cmd.Emit[Msg]) -> Html {
     Some(id) => id == task.id
     None => false
   }
-  li(
-    class=if active { "task-row active" } else { "task-row" },
-    on_click=emit(Select(task.id)),
-    [
+  let blocked = match task.status {
+    @domain.Blocked(_) => true
+    _ => false
+  }
+  let mut classes = "task-row"
+  if active {
+    classes = classes + " selected"
+  }
+  if blocked {
+    classes = classes + " is-blocked"
+  }
+  button(class=classes, on_click=emit(Select(task.id)), [
+    div(class="task-row-open", [
       div(class="task-row-top", [
         span(class="task-id", task.id.to_string()),
         badge(task.status),
@@ -612,8 +638,8 @@ fn task_row(task : Task, selected : TaskId?, emit : @cmd.Emit[Msg]) -> Html {
         "" => text("")
         detail => small(class="task-detail", detail)
       },
-    ],
-  )
+    ]),
+  ])
 }
 
 ///|
@@ -847,7 +873,24 @@ fn view(model : Model, emit : @cmd.Emit[Msg]) -> Html {
 ///|
 fn subscriptions(model : Model, emit : @cmd.Emit[Msg]) -> @sub.Sub {
   let _ = model
-  @sub.every(2000, emit(EventTick))
+  // The SSE stream is the primary signal; the timer is a safety net for
+  // environments where EventSource is blocked.
+  @sub.batch([@sub.every(5000, emit(EventTick)), start_events(emit)])
+}
+
+///|
+fn start_events(emit : @cmd.Emit[Msg]) -> @sub.Sub {
+  @sub.custom_sub(
+    "events",
+    @sub.Global,
+    (NoEventPayload : Error),
+    @sub.SubLoader(fn(_payload, scheduler) {
+      // `emit` only builds a Cmd; a subscription must schedule it, otherwise
+      // the message is dropped and the dashboard never refreshes.
+      subscribe_events(fn(text) { scheduler.add(emit(ServerEvent(text))) })
+      Some({ unload: fn(_scheduler) { () }, update_tagger: fn(_error) { () }, })
+    }),
+  )
 }
 
 ///|
