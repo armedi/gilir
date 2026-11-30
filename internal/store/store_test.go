@@ -447,13 +447,18 @@ func TestCompositeOwnershipAndForeignKeys(t *testing.T) {
 		t.Fatalf("cross-project dependency error = %v, want ErrInvalid", err)
 	}
 
+	// status_since is supplied so the insert reaches the composite foreign key
+	// rather than failing on a NOT NULL column first.
 	_, err := s.db.ExecContext(ctx, `
-		INSERT INTO tasks (project_id, repo_id, title, body, status, priority, created_at, updated_at)
-		VALUES (?, ?, 'raw', '', 'backlog', 'medium', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')`,
+		INSERT INTO tasks (project_id, repo_id, title, body, status, status_since, priority, created_at, updated_at)
+		VALUES (?, ?, 'raw', '', 'backlog', '2026-01-01T00:00:00Z', 'medium', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')`,
 		projectA.ID, repoB.ID,
 	)
 	if err == nil {
 		t.Fatal("direct cross-project task insert succeeded; composite foreign key is not enforced")
+	}
+	if !strings.Contains(err.Error(), "FOREIGN KEY") {
+		t.Fatalf("cross-project task insert error = %v, want a foreign key violation", err)
 	}
 	_, err = s.db.ExecContext(ctx, `
 		INSERT INTO task_dependencies (task_id, depends_on_id, project_id, created_at)
