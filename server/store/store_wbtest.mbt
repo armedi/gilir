@@ -326,6 +326,24 @@ test "changing a task repository clears its recorded worktree" {
   let attempt = store.list_open_attempts()[0]
   let _ = store.set_task_worktree(attempt.id, "/tmp/opencode/w1-worktree")
   assert_eq(store.task_worktree(task.id), Some("/tmp/opencode/w1-worktree"))
+  // A change while the attempt is open is refused outright.
+  let refused = try {
+    let _ = store.update_task("user", task.id, {
+      title: None,
+      body: None,
+      priority: None,
+      repo_id: Some(second.id),
+      status: None,
+      message: None,
+    })
+    false
+  } catch {
+    @protocol.Conflict(_) => true
+    _ => false
+  }
+  assert_true(refused)
+  // After the attempt ends, the change clears the persisted worktree too.
+  store.finish_attempt(attempt.id, @domain.AttemptOutcome::Abandoned, "test")
   let moved = store.update_task("user", task.id, {
     title: None,
     body: None,
@@ -334,8 +352,9 @@ test "changing a task repository clears its recorded worktree" {
     status: None,
     message: None,
   })
-  // The stale path must not be reused for a different checkout.
+  assert_eq(moved.repo_id, second.id)
   assert_eq(moved.worktree, None)
+  assert_eq(store.task_worktree(task.id), None)
   store.close()
 }
 
@@ -379,5 +398,53 @@ test "legacy event-only comments are materialized once" {
   // Idempotent: a second pass adds nothing.
   store.backfill_comments()
   assert_eq(store.comments_for_task(task.id).length(), 1)
+  store.close()
+}
+
+///|
+test "legacy edit and removal replay to their final state" {
+  let path = "/tmp/opencode/gilir-backfill2-" +
+    @env.now().to_string() +
+    ".sqlite"
+  let store = test_store(path)
+  let project = store.create_project("user", "B2")
+  let repo = store.add_repo("user", Some(project.id), "/tmp/opencode/b2-repo")
+  let task = store.create_task("user", {
+    project_id: None,
+    repo_id: repo.id,
+    title: "legacy2",
+    body: "",
+    status: None,
+    priority: None,
+  })
+  let created = @json.Json::object({
+    "comment": @json.Json::object({
+      "id": @json.Json::number(601.0),
+      "task_id": @json.Json::string(task.id.to_string()),
+      "actor": @json.Json::string("agent:original"),
+      "message": @json.Json::string("original body"),
+      "created_at": @json.Json::number(1000.0),
+    }),
+  })
+  store.insert_legacy_event("task.commented", "agent:original", created)
+  let edited = @json.Json::object({
+    "comment": @json.Json::object({
+      "id": @json.Json::number(601.0),
+      "task_id": @json.Json::string(task.id.to_string()),
+      "actor": @json.Json::string("agent:original"),
+      "message": @json.Json::string("edited body"),
+      "created_at": @json.Json::number(1000.0),
+      "edited_at": @json.Json::number(2000.0),
+    }),
+  })
+  store.insert_legacy_event("task.comment_edited", "agent:original", edited)
+  let removed = @json.Json::object({
+    "task_id": @json.Json::string(task.id.to_string()),
+    "comment_id": @json.Json::number(601.0),
+  })
+  store.insert_legacy_event("task.comment_removed", "agent:original", removed)
+  store.backfill_comments()
+  // The removed legacy comment stays removed; the edit did not resurrect it.
+  assert_eq(store.comments_for_task(task.id).length(), 0)
   store.close()
 }

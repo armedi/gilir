@@ -51,8 +51,9 @@ test "$status" = "in-progress.running" || {
   exit 1
 }
 
-python3 - "$work/state.json" <<'PY'
+python3 - "$work/state.json" "$GILIR_URL" <<'PY'
 import json, sys
+gilir_url = sys.argv[2]
 state = json.load(open(sys.argv[1]))
 assert len(state["worktrees"]) == 1, state["worktrees"]
 assert len(state["sessions"]) == 1, state["sessions"]
@@ -63,6 +64,31 @@ assert "Bootstrap me" in prompt["text"], prompt
 assert "café" in prompt["text"], prompt
 assert "日本" in prompt["text"], prompt
 assert "in-review" in prompt["text"], prompt
+# The brief must point at Gilir, not at OpenCode, and name the agent actor.
+assert "GILIR_URL=%s" % gilir_url in prompt["text"], prompt
+assert "--actor agent:" in prompt["text"], prompt
 PY
+
+# A changes-requested task must carry the review comment into its next brief.
+"$bin" update GILIR-1 --status in-review >/dev/null
+"$bin" changes GILIR-1 --message "please add the rounding test" >/dev/null
+status=""
+for _ in $(seq 1 100); do
+  status="$("$bin" show GILIR-1 | sed -n 's/.*"status": "\([^"]*\)".*/\1/p' | head -1)"
+  [ "$status" = "in-progress.running" ] && break
+  sleep 0.1
+done
+test "$status" = "in-progress.running" || {
+  echo "opencode: retry stayed in '$status'" >&2
+  cat "$work/serve.log" >&2
+  exit 1
+}
+python3 - "$work/state.json" <<'PYS'
+import json, sys
+state = json.load(open(sys.argv[1]))
+prompts = state["prompts"]
+assert len(prompts) == 2, prompts
+assert "please add the rounding test" in prompts[1]["text"], prompts[1]
+PYS
 
 echo "opencode: ok"

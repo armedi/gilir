@@ -161,22 +161,34 @@ fn resolve_location(base : String, location : String) -> String {
   if trimmed.has_prefix("//") {
     return scheme + ":" + trimmed
   }
-  // Split the base into origin and path so a relative reference resolves
-  // against the base path (RFC 3986), not merely the origin.
+  // Split the base into origin and path (query dropped, per RFC 3986 §5.3).
   let (origin, path) = match base.split_once("://") {
-    Some((scheme, rest)) =>
-      match rest.split_once("/") {
-        None => (scheme.to_string() + "://" + rest.to_string(), "/")
-        Some((authority, tail)) =>
-          (
-            scheme.to_string() + "://" + authority.to_string(),
-            "/" + tail.to_string(),
-          )
+    Some((scheme, rest)) => {
+      let authority_end = match rest.split_once("/") {
+        Some((authority, _)) => authority.to_string()
+        None => rest.to_string()
       }
+      let raw_path = rest.to_string().substring(start=authority_end.length())
+      let mut path_end = raw_path.length()
+      for i = 0; i < raw_path.length(); i = i + 1 {
+        let ch = raw_path.get_char(i).unwrap()
+        if ch == '?' || ch == '#' {
+          path_end = i
+          break
+        }
+      }
+      let path = raw_path.substring(end=path_end)
+      let path = if path.length() == 0 { "/" } else { path }
+      (scheme.to_string() + "://" + authority_end, path)
+    }
     None => return trimmed
   }
+  if trimmed.has_prefix("?") || trimmed.has_prefix("#") {
+    // Query or fragment reference: keep the base path.
+    return origin + path + trimmed
+  }
   if trimmed.has_prefix("/") {
-    return origin + trimmed
+    return origin + remove_dot_segments(trimmed)
   }
   // Keep everything up to and including the last `/` of the base path.
   let mut directory_end = 1
@@ -185,7 +197,27 @@ fn resolve_location(base : String, location : String) -> String {
       directory_end = i + 1
     }
   }
-  origin + path.substring(end=directory_end) + trimmed
+  origin + remove_dot_segments(path.substring(end=directory_end) + trimmed)
+}
+
+///|
+/// Remove `.` and `..` segments (RFC 3986 §5.2.4) so a relative reference
+/// cannot produce a path the server would read differently.
+fn remove_dot_segments(path : String) -> String {
+  let out : Array[String] = []
+  for segment in path.split("/") {
+    let text = segment.to_string()
+    if text == "." {
+      continue
+    } else if text == ".." {
+      if out.length() > 0 {
+        let _ = out.pop()
+      }
+    } else {
+      out.push(text)
+    }
+  }
+  out.join("/")
 }
 
 ///|
@@ -203,11 +235,29 @@ fn expected_hash(sums : String, asset : String) -> String? {
 }
 
 ///|
+/// The explicit release URL for a version, derived from the configured base. A
+/// base ending in `/latest/download` becomes `/download/v<version>`, so the
+/// checksum and asset come from the same release as VERSION.
+fn release_base_for(configured : String, version : @domain.SemVer) -> String {
+  let suffix = "/latest/download"
+  if configured.has_suffix(suffix) {
+    configured.substring(end=configured.length() - suffix.length()) +
+    "/download/v" +
+    version.to_string()
+  } else {
+    configured
+  }
+}
+
+///|
 pub async fn self_update(check_only : Bool) -> Unit raise @protocol.AppError {
-  let base = @env.get_env_var("GILIR_RELEASE_BASE").unwrap_or(
+  let configured = @env.get_env_var("GILIR_RELEASE_BASE").unwrap_or(
     DEFAULT_RELEASE_BASE,
   )
-  let (_, remote_text) = fetch(base + "/VERSION")
+  // Pin every artifact to one release. `latest/download` resolves independently
+  // per request, so VERSION, SHA256SUMS and the asset could come from different
+  // releases if one is published mid-update.
+  let (_, remote_text) = fetch(configured + "/VERSION")
   let remote = match @domain.SemVer::parse(remote_text) {
     Some(value) => value
     None => raise @protocol.Internal("release VERSION is not valid semver")
@@ -227,6 +277,9 @@ pub async fn self_update(check_only : Bool) -> Unit raise @protocol.AppError {
     return
   }
   let asset = platform_asset()
+  // After VERSION is known, address the explicit tag so the remaining
+  // downloads cannot drift to a newer release than the one being installed.
+  let base = release_base_for(configured, remote)
   let (_, sums) = fetch(base + "/SHA256SUMS")
   let expected = match expected_hash(sums, asset) {
     Some(value) => value

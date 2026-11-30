@@ -129,6 +129,7 @@ fn target(current : Status, trigger : Trig) -> Status? {
     (TodoChanges, Block) => Some(BlockedManual)
     (TodoUnblocked, Block) => Some(BlockedManual)
     (Starting, Block) => Some(BlockedManual)
+    (Starting, TreeActive) => Some(Running)
     (Running, Block) => Some(BlockedManual)
     (Settling, Block) => Some(BlockedManual)
     (WaitingInput, Block) => Some(BlockedManual)
@@ -409,54 +410,83 @@ fn reachable(distance : Int32, limit : Int32) -> Bool {
 }
 
 ///|
-/// A `task -> depends_on` edge is accepted exactly when the two ends differ and
-/// `depends_on` cannot already reach `task`; under those conditions the result
-/// is a valid edge, not a cycle.
+/// The reachability check the DAG uses: `task -> depends_on` is accepted only
+/// when the ends differ and `depends_on` cannot already reach `task`.
+#proof_pure
+fn edge_accepted(same_node : Bool, already_reaches : Bool) -> Bool {
+  if same_node {
+    false
+  } else if already_reaches {
+    false
+  } else {
+    true
+  }
+}
+
+///|
+/// Rejecting self edges and already-reachable pairs is exactly what makes the
+/// accepted edge acyclic: acceptance implies neither condition holds.
 pub fn edge_addition_is_safe(
   same_node : Bool,
   already_reaches : Bool,
 ) -> Unit where {
-  proof_require: !same_node,
-  proof_require: !already_reaches,
-  proof_ensure: !same_node && !already_reaches,
+  proof_ensure: !edge_accepted(same_node, already_reaches) ||
+  (!same_node && !already_reaches),
 } {
 
 }
 
 ///|
-/// A self edge is always rejected, so no path can start and end at one node.
-pub fn self_edge_is_rejected(
-  same_node : Bool,
-) -> Unit where {
-  proof_require: same_node,
-  proof_ensure: same_node,
+/// A self edge is never accepted, whatever the reachability relation says.
+pub fn self_edge_is_rejected() -> Unit where {
+  proof_ensure: !edge_accepted(true, false) && !edge_accepted(true, true),
 } {
 
 }
 
 ///|
-/// The planner's capacity bound: with at most one planned dispatch and
-/// `0 <= occupied < max`, the queue never oversubscribes.
+/// The planner's capacity bound, stated over the planner's own decision: an
+/// accepted reservation means the previous count was strictly below the limit.
+#proof_pure
+fn reserve_allowed(occupied : Int32, max : Int32) -> Bool {
+  occupied < max
+}
+
+///|
 pub fn capacity_is_respected(
   occupied : Int32,
   max : Int32,
 ) -> Unit where {
   proof_require: 0 <= occupied,
-  proof_require: occupied < max,
+  proof_require: reserve_allowed(occupied, max),
   proof_ensure: occupied + 1 <= max,
 } {
 
 }
 
 ///|
-/// A paused queue plans no dispatch at all.
+/// A paused queue never reserves, so `planned` stays zero however much capacity
+/// is free.
+#proof_pure
+fn planned_when_paused(paused : Bool, occupied : Int32, max : Int32) -> Int32 {
+  if paused {
+    0
+  } else if reserve_allowed(occupied, max) {
+    1
+  } else {
+    0
+  }
+}
+
+///|
 pub fn pause_plans_nothing(
-  paused : Bool,
-  planned : Int32,
+  occupied : Int32,
+  max : Int32,
 ) -> Unit where {
-  proof_require: paused,
-  proof_require: planned == 0,
-  proof_ensure: planned == 0,
+  proof_require: 0 <= occupied,
+  proof_require: occupied < max,
+  proof_ensure: planned_when_paused(true, occupied, max) == 0 &&
+  planned_when_paused(false, occupied, max) == 1,
 } {
 
 }

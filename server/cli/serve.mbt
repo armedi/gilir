@@ -60,7 +60,9 @@ async fn serve_run(options : Options) -> Unit raise @protocol.AppError {
   let result : Int32? = @async.handle_cancellation(async fn() -> Int32 {
     @async.with_task_group(async fn(group) {
       group.spawn_bg(async fn() { bound.serve(app, store) })
-      group.spawn_bg(async fn() { @watcher.run(store, client, 500) })
+      group.spawn_bg(async fn() {
+        @watcher.run(store, client, service_url, 500)
+      })
       group.spawn_bg(async fn() {
         @hooks.run(store, hooks_configs, service_url)
       })

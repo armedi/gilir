@@ -722,6 +722,42 @@ test "an unavailable observation leaves every attempt untouched" {
 /// runtime transition must exist in the model, and every refusal must be a
 /// refusal there too. Both attempt contexts are covered because Unblock and
 /// Resume depend on one.
+test "the proof model's successors match the runtime's successors" {
+  // `proof_target` mirrors shared/domain/proof's `target`; it must agree with
+  // `step` for every leaf and trigger, in both attempt contexts.
+  let pairs : Array[(TaskStatus, TaskStatus, Trigger)] = [
+    (Blocked(Manual), Todo(Unblocked), Unblock(None)),
+    (Blocked(Manual), InProgress(Running), Unblock(None)),
+    (InProgress(Starting), InProgress(Running), TreeActive),
+    (InProgress(Starting), InProgress(Running), PromptAccepted),
+    (InProgress(Running), InProgress(Settling), TreeQuiet),
+    (InProgress(Settling), Waiting(Idle), SettleElapsed),
+    (Waiting(Input), Blocked(Timeout(Input)), WaitTimeout),
+    (Waiting(Idle), Blocked(Timeout(Idle)), WaitTimeout),
+    (InReview, Todo(ChangesRequested), RequestChanges("x")),
+    (InReview, Done, Approve),
+    (Todo(Queued), Backlog, Unqueue),
+    (Done, Todo(Queued), Queue),
+  ]
+  for (from, expected, trigger) in pairs {
+    // Unblock is the one context-sensitive pair.
+    let ctx = if trigger == Unblock(None) {
+      if expected == InProgress(Running) {
+        { has_open_attempt: true, }
+      } else {
+        { has_open_attempt: false, }
+      }
+    } else {
+      { has_open_attempt: true, }
+    }
+    match step(ctx, from, "", trigger) {
+      Changed(next) => assert_eq(next.status, expected)
+      _ => fail("expected a transition")
+    }
+  }
+}
+
+///|
 test "the proof model agrees with the runtime on every transition" {
   let with_attempt : StepContext = { has_open_attempt: true, }
   let without_attempt : StepContext = { has_open_attempt: false, }

@@ -206,49 +206,65 @@ pub async fn deliver(
             "hook \{config.name}: cannot create a staging directory",
           )
       }
-      let payload_path = dir + "/payload.json"
-      let staged = @fs.write_file(payload_path, payload) catch {
-        _ =>
-          raise @protocol.Internal(
-            "hook \{config.name}: cannot stage the payload",
-          )
-      }
-      let stdin = @process.redirect_from_file(payload_path) catch {
-        _ =>
-          raise @protocol.Internal(
-            "hook \{config.name}: cannot open the payload",
-          )
-      }
-      let (code, _, stderr) = @async.with_timeout(HOOK_TIMEOUT_MS, async fn() {
-        @process.collect_output(
-          argv[0],
-          argv[1:],
-          extra_env=extra,
-          inherit_env=false,
-          stdin~,
-        )
-      }) catch {
-        _ =>
-          raise @protocol.Internal(
-            "hook \{config.name}: command could not start",
-          )
-      }
-      @fs.remove(payload_path, allow_missing=true) catch {
+      // `defer` runs on return, error and cancellation alike, so a timed-out
+      // or killed hook cannot leave the payload behind.
+      defer (@fs.rmdir(dir, recursive=true, allow_missing=true) catch {
         _ => ()
-      }
-      @fs.rmdir(dir, recursive=true, allow_missing=true) catch {
-        _ => ()
-      }
-      let _ = staged
-      if code != 0 {
-        let detail = stderr.text() catch { _ => "" }
-        raise @protocol.Internal(
-          "hook \{config.name}: command exited \{code}: \{detail}",
-        )
-      }
+      })
+      run_command_hook(config, payload, argv, extra, dir)
     }
   }
   store.save_hook_cursor(config.name, activity.id)
+}
+
+///|
+/// Run one command hook with the payload on stdin and return its exit status.
+/// Output is bounded so a chatty hook cannot exhaust memory.
+async fn run_command_hook(
+  config : HookConfig,
+  payload : String,
+  argv : Array[String],
+  extra : Map[String, String],
+  dir : String,
+) -> Unit raise @protocol.AppError {
+  let payload_path = dir + "/payload.json"
+  @fs.write_file(payload_path, payload) catch {
+    _ =>
+      raise @protocol.Internal("hook \{config.name}: cannot stage the payload")
+  }
+  let stdin = @process.redirect_from_file(payload_path) catch {
+    _ =>
+      raise @protocol.Internal("hook \{config.name}: cannot open the payload")
+  }
+  let (code, _, stderr) = @async.with_timeout(HOOK_TIMEOUT_MS, async fn() {
+    @process.collect_output(
+      argv[0],
+      argv[1:],
+      extra_env=extra,
+      inherit_env=false,
+      stdin~,
+    )
+  }) catch {
+    _ =>
+      raise @protocol.Internal(
+        "hook \{config.name}: command timed out or could not start",
+      )
+  }
+  if code != 0 {
+    let detail = truncate(stderr.text() catch { _ => "" }, 500)
+    raise @protocol.Internal(
+      "hook \{config.name}: command exited \{code}: \{detail}",
+    )
+  }
+}
+
+///|
+fn truncate(text : String, limit : Int32) -> String {
+  if text.length() <= limit {
+    text
+  } else {
+    text.substring(end=limit) + "…"
+  }
 }
 
 ///|

@@ -14,3 +14,27 @@ test "relative redirects resolve against the base path" {
     "https://host/releases/latest/download/SHA256SUMS",
   )
 }
+
+///|
+test "an explicit release replaces latest/download" {
+  let base = "https://github.com/armedi/gilir/releases/latest/download"
+  let version = @domain.SemVer::parse("0.6.0").unwrap()
+  assert_eq(
+    release_base_for(base, version),
+    "https://github.com/armedi/gilir/releases/download/v0.6.0",
+  )
+  // A pinned or local base is used as-is.
+  let pinned = "https://example.test/releases/download/v0.6.0"
+  assert_eq(release_base_for(pinned, version), pinned)
+  let local = "http://127.0.0.1:1/release"
+  assert_eq(release_base_for(local, version), local)
+}
+
+///|
+test "query-only and dot-segment redirects resolve correctly" {
+  assert_eq(
+    resolve_location("https://host/a/b?old=1", "?new=2"),
+    "https://host/a/b?new=2",
+  )
+  assert_eq(resolve_location("https://host/a/b", "../c"), "https://host/c")
+}

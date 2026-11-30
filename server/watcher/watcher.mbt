@@ -20,6 +20,7 @@ pub struct WatcherConfig {
 pub async fn tick(
   store : @store.Store,
   client : @opencode.Client,
+  service_url : String,
 ) -> @domain.WatcherPlan raise @protocol.AppError {
   let tasks = store.list_tasks({
     project_id: None,
@@ -55,17 +56,25 @@ pub async fn tick(
       for attempt in attempts {
         if attempt.task_status == @domain.InProgress(@domain.Starting) &&
           attempt.state == @domain.AttemptState::Reserved {
-          // Only resume when the server is still the one that reserved it.
+          // Only resume against the server that reserved it: same origin and
+          // same pid, so a restarted or replaced OpenCode is refused.
           let pid = observation.server_pid
-          let same_server = match pid {
+          let same_pid = match pid {
             Some(current) => current == attempt.server_pid
             None => false
           }
+          let same_server = same_pid && client.url() == attempt.server_url
           if same_server {
             match find_task(tasks, attempt.task_id) {
               Some(task) =>
                 if task.status == @domain.InProgress(@domain.Starting) {
-                  start_attempt(store, client, attempt, attempt.task_id)
+                  start_attempt(
+                    store,
+                    client,
+                    service_url,
+                    attempt,
+                    attempt.task_id,
+                  )
                 }
               None => ()
             }
@@ -142,7 +151,8 @@ pub async fn tick(
       let settings = store.queue_settings() catch { _ => return plan }
       if occupied < settings.max_concurrency {
         match store.reserve(client.url(), pid, task_id) {
-          Some(attempt) => start_attempt(store, client, attempt, task_id)
+          Some(attempt) =>
+            start_attempt(store, client, service_url, attempt, task_id)
           None => ()
         }
       }
@@ -210,10 +220,11 @@ fn find_attempt_task(
 async fn start_attempt(
   store : @store.Store,
   client : @opencode.Client,
+  service_url : String,
   attempt : DispatchAttempt,
   task_id : @domain.TaskId,
 ) -> Unit noraise {
-  let _ = start_attempt_inner(store, client, attempt, task_id) catch {
+  let _ = start_attempt_inner(store, client, service_url, attempt, task_id) catch {
     (error : @protocol.AppError) =>
       try {
         store.finish_attempt(
@@ -303,6 +314,7 @@ fn brief(
 async fn start_attempt_inner(
   store : @store.Store,
   client : @opencode.Client,
+  service_url : String,
   attempt : DispatchAttempt,
   task_id : @domain.TaskId,
 ) -> Unit raise @protocol.AppError {
@@ -328,16 +340,15 @@ async fn start_attempt_inner(
     // 3. Claim the prompt before sending it: a crash between these steps leaves
     //    a claimed prompt that the watcher treats as possibly in flight.
     store.mark_prompt_claimed(attempt.id)
-    // Re-dispatch of a changes-requested task carries the review that sent it
-    // back, so the agent does not repeat the rejected work.
-    let review = match task.status {
-      @domain.Todo(@domain.ChangesRequested) => store.review_feedback(task.id)
-      _ => None
-    }
+    // Re-dispatch of a task that came back for changes carries the review that
+    // sent it back, so the agent does not repeat the rejected work. Reservation
+    // has already moved the task to starting, so read the feedback by content,
+    // not by the current status.
+    let review = store.review_feedback(task.id)
     client.prompt(
       session.id,
       "msg_gilir_" + attempt.id,
-      brief(task, worktree, review, client.url(), "agent:" + session.id),
+      brief(task, worktree, review, service_url, "agent:" + session.id),
     )
   }
   // 4. Only now is the session actually running the task.
@@ -381,11 +392,12 @@ fn basename(path : String) -> String {
 pub async fn run(
   store : @store.Store,
   client : @opencode.Client,
+  service_url : String,
   interval_ms : Int32,
 ) -> Unit {
   while true {
     let _ = try {
-      let _plan = tick(store, client)
+      let _plan = tick(store, client, service_url)
       ()
     } catch {
       _ => ()

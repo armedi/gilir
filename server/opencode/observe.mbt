@@ -28,21 +28,20 @@ pub async fn observe(
     let directory = attempt.worktree.unwrap_or(attempt.repo_path)
     // Pending work is only meaningful while the task is scheduler-owned.
     let watch_pending = attempt.task_status.scheduler_owned()
+    // An unreadable location is not the same as an idle one: treating a failed
+    // read as "no pending work" would settle or time out a task that is
+    // actually waiting on a person. Propagate and let the tick fail closed.
     let forms = if watch_pending {
-      client.location_forms(directory) catch {
-        _ => []
-      }
+      client.location_forms(directory)
     } else {
       []
     }
     let permissions = if watch_pending {
-      client.location_permissions(directory) catch {
-        _ => []
-      }
+      client.location_permissions(directory)
     } else {
       []
     }
-    let shells = client.running_shells(directory) catch { _ => [] }
+    let shells = client.running_shells(directory)
     let sessions = attempt.session_id.unwrap_or("")
     // A tree is active while any of its sessions runs.
     let tree_running = if sessions.length() > 0 {

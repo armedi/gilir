@@ -456,10 +456,17 @@ pub fn Store::open_slot_count(
       attempt.prompt_claimed {
       occupied = occupied + 1
     } else if attempt.task_status == @domain.Blocked(@domain.Manual) {
+      // A manual block is known idle only when the observation positively says
+      // its tree is quiet. Unknown counts as occupied so a failed lookup cannot
+      // free a slot that is really in use.
+      let mut known_idle = false
       for item in observation.attempts {
-        if item.attempt_id == attempt.id && item.tree_active {
-          occupied = occupied + 1
+        if item.attempt_id == attempt.id && item.quiet && !item.tree_active {
+          known_idle = true
         }
+      }
+      if !known_idle {
+        occupied = occupied + 1
       }
     }
   }

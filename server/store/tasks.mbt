@@ -388,6 +388,13 @@ pub fn Store::update_task(
     }
     match patch.repo_id {
       Some(repo_id) => {
+        // An open attempt is bound to the checkout it bootstrapped, so a
+        // repository change mid-flight would dispatch into the wrong tree.
+        if self.has_open_attempt(id) {
+          raise @protocol.Conflict(
+            "cannot change the repository while an attempt is open",
+          )
+        }
         if !self.repo_linked(next.project_id, repo_id) {
           raise @protocol.Invalid(
             "repository is not linked to this task's project",
@@ -409,14 +416,15 @@ pub fn Store::update_task(
       next.repo_id != task.repo_id {
       let now = Store::now()
       let stmt = self.prepare(
-        "UPDATE tasks SET title = ?, body = ?, priority = ?, repo_id = ?, updated_at = ? WHERE seq = ?",
+        "UPDATE tasks SET title = ?, body = ?, priority = ?, repo_id = ?, worktree = ?, updated_at = ? WHERE seq = ?",
       )
       bind_text(stmt, 1, next.title)
       bind_text(stmt, 2, next.body)
       bind_text(stmt, 3, next.priority.to_string())
       bind_int(stmt, 4, next.repo_id)
-      bind_int(stmt, 5, now)
-      bind_int(stmt, 6, id.value.to_int64())
+      bind_opt_text(stmt, 5, next.worktree)
+      bind_int(stmt, 6, now)
+      bind_int(stmt, 7, id.value.to_int64())
       let _ = stmt.step() catch {
         _ => {
           Store::finalize(stmt)
@@ -1116,17 +1124,18 @@ pub fn Store::review_feedback(
 /// preserves the original id, author and timestamp.
 pub fn Store::backfill_comments(self : Store) -> Unit raise AppError {
   let stmt = self.prepare(
-    "SELECT id, timestamp, actor, data FROM events WHERE type IN ('task.commented', 'task.comment_edited', 'task.comment_removed') ORDER BY id",
+    "SELECT id, timestamp, actor, type, data FROM events WHERE type IN ('task.commented', 'task.comment_edited', 'task.comment_removed') ORDER BY id",
   )
-  let rows : Array[(Int64, Int64, String, String)] = []
+  let rows : Array[(Int64, String, @json.Json)] = []
   let failure = try {
     while stmt.step() {
       rows.push(
         (
-          column_int64(stmt, 0),
           column_int64(stmt, 1),
-          column_text(stmt, 2),
           column_text(stmt, 3),
+          @json.parse(column_text(stmt, 4)) catch {
+            _ => @json.null
+          },
         ),
       )
     }
@@ -1144,45 +1153,88 @@ pub fn Store::backfill_comments(self : Store) -> Unit raise AppError {
   }
   self.with_tx(fn() {
     for row in rows {
-      let (_, timestamp, actor, data_text) = row
-      let data = @json.parse(data_text) catch { _ => continue }
-      let comment = match field_of(data, "comment") {
-        Some(value) => value
-        None => continue
-      }
-      let id = match int_of(comment, "id") {
-        Some(id) => id
-        None => continue
-      }
-      let task_seq = match task_seq_of(comment) {
-        Some(seq) => seq
-        None => continue
-      }
-      let message = match string_of(comment, "message") {
-        Some(text) => text
-        None => continue
-      }
-      // Only insert a row that does not already exist; the live path always
-      // wrote the row first, so this never overwrites newer state.
-      let insert = self.prepare(
-        "INSERT OR IGNORE INTO comments (id, task_id, actor, message, purpose, created_at, edited_at, removed_at) SELECT ?, ?, ?, ?, 'comment', ?, ?, NULL WHERE EXISTS (SELECT 1 FROM tasks WHERE seq = ?)",
-      )
-      bind_int(insert, 1, id)
-      bind_int(insert, 2, task_seq)
-      bind_text(insert, 3, string_of(comment, "actor").unwrap_or(actor))
-      bind_text(insert, 4, message)
-      bind_int(insert, 5, int_of(comment, "created_at").unwrap_or(timestamp))
-      bind_opt_int(insert, 6, int_of(comment, "edited_at"))
-      bind_int(insert, 7, task_seq)
-      let _ = insert.step() catch {
-        _ => {
-          Store::finalize(insert)
-          raise @protocol.Internal("sqlite: comment backfill insert failed")
+      let (timestamp, kind, data) = row
+      // The payload of a comment event is `{"comment": {...}}` for creation and
+      // edits; a removal carries only `{task_id, comment_id}`.
+      match field_of(data, "comment") {
+        Some(comment) => {
+          let id = match int_of(comment, "id") {
+            Some(id) => id
+            None => continue
+          }
+          let task_seq = match task_seq_of(comment) {
+            Some(seq) => seq
+            None => continue
+          }
+          match kind {
+            "task.commented" => {
+              let insert = self.prepare(
+                "INSERT OR IGNORE INTO comments (id, task_id, actor, message, purpose, created_at, edited_at, removed_at) SELECT ?, ?, ?, ?, 'comment', ?, ?, NULL WHERE EXISTS (SELECT 1 FROM tasks WHERE seq = ?)",
+              )
+              bind_int(insert, 1, id)
+              bind_int(insert, 2, task_seq)
+              bind_text(insert, 3, string_of(comment, "actor").unwrap_or(""))
+              bind_text(insert, 4, string_of(comment, "message").unwrap_or(""))
+              bind_int(
+                insert,
+                5,
+                int_of(comment, "created_at").unwrap_or(timestamp),
+              )
+              bind_opt_int(insert, 6, int_of(comment, "edited_at"))
+              bind_int(insert, 7, task_seq)
+              exec_prepared(
+                self, insert, "sqlite: comment backfill insert failed",
+              )
+            }
+            "task.comment_edited" => {
+              let update = self.prepare(
+                "UPDATE comments SET message = ?, edited_at = ? WHERE id = ?",
+              )
+              bind_text(update, 1, string_of(comment, "message").unwrap_or(""))
+              bind_int(
+                update,
+                2,
+                int_of(comment, "edited_at").unwrap_or(timestamp),
+              )
+              bind_int(update, 3, id)
+              exec_prepared(
+                self, update, "sqlite: comment backfill edit failed",
+              )
+            }
+            _ => ()
+          }
+        }
+        None => {
+          // A removal is a tombstone, never a resurrection.
+          let id = match int_of(data, "comment_id") {
+            Some(id) => id
+            None => continue
+          }
+          let update = self.prepare(
+            "UPDATE comments SET removed_at = ? WHERE id = ? AND removed_at IS NULL",
+          )
+          bind_int(update, 1, timestamp)
+          bind_int(update, 2, id)
+          exec_prepared(self, update, "sqlite: comment backfill removal failed")
         }
       }
-      Store::finalize(insert)
     }
   })
+}
+
+///|
+fn exec_prepared(
+  store : Store,
+  stmt : @sqlite3.Statement,
+  message : String,
+) -> Unit raise AppError {
+  let _ = stmt.step() catch {
+    _ => {
+      Store::finalize(stmt)
+      raise @protocol.Internal(message)
+    }
+  }
+  Store::finalize(stmt)
 }
 
 ///|
