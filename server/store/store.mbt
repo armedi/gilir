@@ -33,9 +33,20 @@ using @domain {
 using @protocol {type AppError}
 
 ///|
-/// SQLite-backed store. A single connection is shared by the HTTP server and
-/// the watcher; SQLite WAL permits concurrent readers and the store serializes
-/// writes with `BEGIN IMMEDIATE` transactions.
+/// SQLite-backed store. One connection is shared by the HTTP server, the
+/// watcher and the hook pump. That is safe because the MoonBit async runtime
+/// runs tasks on one event loop and never preempts synchronous code:
+///
+/// - every store call is synchronous, so two tasks cannot interleave inside a
+///   statement or a transaction;
+/// - `with_tx` takes `BEGIN IMMEDIATE` and runs its body without awaiting, so
+///   no other task can observe a half-applied write or open a nested
+///   transaction;
+/// - cross-process safety comes from WAL plus `<db>.lock` and
+///   `busy_timeout`, not from this connection.
+///
+/// The rule to preserve: never `await` inside `with_tx`, and keep store calls
+/// out of long suspending loops unless they are read-only.
 pub struct Store {
   conn : @sqlite3.Connection
   path : String
