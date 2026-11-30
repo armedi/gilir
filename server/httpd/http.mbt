@@ -1,0 +1,406 @@
+///|
+/// Typed HTTP RPC plus Server-Sent Events and embedded static assets.
+using @domain {type WireEvent}
+
+///|
+pub struct HttpConfig {
+  host : String
+  port : Int32
+}
+
+///|
+fn header(
+  headers : Map[@http.CaseInsensitiveString, String],
+  name : String,
+) -> String? {
+  headers.get(@http.CaseInsensitiveString(name))
+}
+
+///|
+fn response_headers(
+  extra : Map[String, String],
+) -> Map[@http.CaseInsensitiveString, String] {
+  let headers : Map[@http.CaseInsensitiveString, String] = Map::new()
+  for entry in extra {
+    headers[@http.CaseInsensitiveString(entry.0)] = entry.1
+  }
+  headers
+}
+
+///|
+fn security_headers(html : Bool) -> Map[String, String] {
+  let headers : Map[String, String] = Map::new()
+  headers["x-content-type-options"] = "nosniff"
+  headers["x-frame-options"] = "DENY"
+  headers["referrer-policy"] = "no-referrer"
+  if html {
+    headers["content-security-policy"] = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'"
+  }
+  headers
+}
+
+///|
+fn strip_query(path : String) -> String {
+  let mut end = path.length()
+  for i = 0; i < path.length(); i = i + 1 {
+    if path.get_char(i).unwrap() == '?' {
+      end = i
+      break
+    }
+  }
+  path.substring(end~)
+}
+
+///|
+fn cors_headers(origin : String?) -> Map[String, String] {
+  let headers : Map[String, String] = Map::new()
+  match origin {
+    Some(value) => {
+      headers["access-control-allow-origin"] = value
+      headers["vary"] = "Origin"
+    }
+    None => ()
+  }
+  headers
+}
+
+///|
+async fn send_json(
+  conn : @http.ServerConnection,
+  status : Int32,
+  reason : String,
+  origin : String?,
+  value : @json.Json,
+) -> Unit {
+  let headers = security_headers(false)
+  for entry in cors_headers(origin) {
+    headers[entry.0] = entry.1
+  }
+  headers["content-type"] = "application/json; charset=utf-8"
+  headers["cache-control"] = "no-store"
+  try {
+    conn.send_response(status, reason, extra_headers=response_headers(headers))
+    conn.write_string(value.stringify())
+    conn.end_response()
+  } catch {
+    _ => ()
+  }
+}
+
+///|
+async fn send_text(
+  conn : @http.ServerConnection,
+  status : Int32,
+  reason : String,
+  content_type : String,
+  body : String,
+  html : Bool,
+) -> Unit {
+  let headers = security_headers(html)
+  headers["content-type"] = content_type
+  headers["cache-control"] = if html {
+    "no-cache"
+  } else {
+    "public, max-age=300"
+  }
+  try {
+    conn.send_response(status, reason, extra_headers=response_headers(headers))
+    conn.write_string(body)
+    conn.end_response()
+  } catch {
+    _ => ()
+  }
+}
+
+///|
+async fn handle_rpc(
+  app : App,
+  req : @http.Request,
+  body : &@io.Reader,
+  conn : @http.ServerConnection,
+) -> Unit {
+  let origin = header(req.headers, "origin")
+  if !@domain.origin_allowed(origin) {
+    send_json(
+      conn,
+      403,
+      "Forbidden",
+      None,
+      @json.Json::object({
+        "ok": @json.Json::boolean(false),
+        "error": @json.Json::object({
+          "code": @json.Json::string("forbidden"),
+          "message": @json.Json::string("origin is not allowed"),
+        }),
+      }),
+    )
+    return
+  }
+  let text = body.read_all().text() catch { _ => "" }
+  let value = @json.parse(text) catch {
+    _ => {
+      send_json(
+        conn,
+        400,
+        "Bad Request",
+        origin,
+        @json.Json::object({
+          "ok": @json.Json::boolean(false),
+          "error": @json.Json::object({
+            "code": @json.Json::string("invalid"),
+            "message": @json.Json::string("invalid request body"),
+          }),
+        }),
+      )
+      return
+    }
+  }
+  let request = @protocol.RpcRequest::from_json(value) catch {
+    (error : @protocol.AppError) => {
+      send_json(
+        conn,
+        400,
+        "Bad Request",
+        origin,
+        @json.Json::object({
+          "ok": @json.Json::boolean(false),
+          "error": error.to_json(),
+        }),
+      )
+      return
+    }
+  }
+  let command = @protocol.Command::from_wire(request.command, request.args) catch {
+    (error : @protocol.AppError) => {
+      send_json(
+        conn,
+        error.http_status(),
+        "Error",
+        origin,
+        @json.Json::object({
+          "ok": @json.Json::boolean(false),
+          "error": error.to_json(),
+        }),
+      )
+      return
+    }
+  }
+  let actor = @domain.normalize_actor(request.actor).unwrap_or("user")
+  let result = app.execute(actor, command) catch {
+    (error : @protocol.AppError) => {
+      send_json(
+        conn,
+        error.http_status(),
+        "Error",
+        origin,
+        @json.Json::object({
+          "ok": @json.Json::boolean(false),
+          "error": error.to_json(),
+        }),
+      )
+      return
+    }
+  }
+  let response : @protocol.RpcResponse = {
+    id: request.id,
+    result: Some(result),
+    error: None,
+  }
+  send_json(conn, 200, "OK", origin, response.to_json())
+}
+
+///|
+async fn handle_events(
+  store : @store.Store,
+  req : @http.Request,
+  conn : @http.ServerConnection,
+) -> Unit {
+  let origin = header(req.headers, "origin")
+  if !@domain.origin_allowed(origin) {
+    send_text(
+      conn, 403, "Forbidden", "text/plain", "origin is not allowed\n", false,
+    )
+    return
+  }
+  let mut cursor = match header(req.headers, "last-event-id") {
+    Some(value) => {
+      let parsed = @string.parse_int(value.trim()) catch { _ => 0 }
+      parsed.to_int64()
+    }
+    None => 0L
+  }
+  let headers : Map[String, String] = Map::new()
+  headers["content-type"] = "text/event-stream; charset=utf-8"
+  headers["cache-control"] = "no-cache"
+  headers["connection"] = "keep-alive"
+  headers["x-accel-buffering"] = "no"
+  for entry in cors_headers(origin) {
+    headers[entry.0] = entry.1
+  }
+  let headers = response_headers(headers)
+  try {
+    conn.send_response(200, "OK", extra_headers=headers)
+    conn.write_string("retry: 1000\n\n")
+    conn.flush()
+  } catch {
+    _ => return
+  }
+  while true {
+    let events = store.event_envelopes(cursor, 200) catch { _ => [] }
+    for value in events {
+      match @domain.WireEvent::from_json(value) {
+        Some(event) => {
+          cursor = event.id
+          let frame = "id: " +
+            event.id.to_string() +
+            "\nevent: " +
+            event.kind +
+            "\ndata: " +
+            value.stringify() +
+            "\n\n"
+          try {
+            conn.write_string(frame)
+            conn.flush()
+          } catch {
+            _ => return
+          }
+        }
+        None => ()
+      }
+    }
+    let alive = try {
+      conn.write_string(": keepalive\n\n")
+      conn.flush()
+      true
+    } catch {
+      _ => false
+    }
+    if !alive {
+      return
+    }
+    @async.sleep(500)
+  }
+}
+
+///|
+fn content_type_for(path : String) -> String {
+  if path.has_suffix(".css") {
+    "text/css; charset=utf-8"
+  } else if path.has_suffix(".js") || path.has_suffix(".mjs") {
+    "text/javascript; charset=utf-8"
+  } else if path.has_suffix(".html") {
+    "text/html; charset=utf-8"
+  } else if path.has_suffix(".svg") {
+    "image/svg+xml"
+  } else if path.has_suffix(".png") {
+    "image/png"
+  } else if path.has_suffix(".ico") {
+    "image/x-icon"
+  } else {
+    "application/octet-stream"
+  }
+}
+
+///|
+async fn handle_static(conn : @http.ServerConnection, path : String) -> Unit {
+  let asset = match path {
+    "/" => Some(@embedded.index_html())
+    "/index.html" => Some(@embedded.index_html())
+    "/assets/styles.css" => Some(@embedded.styles_css())
+    "/assets/app.js" => Some(@embedded.app_js())
+    _ => None
+  }
+  match asset {
+    Some(body) => {
+      let content_type = if path == "/" || path == "/index.html" {
+        "text/html; charset=utf-8"
+      } else {
+        content_type_for(path)
+      }
+      send_text(conn, 200, "OK", content_type, body, true)
+    }
+    None =>
+      if path.contains(".") {
+        send_text(conn, 404, "Not Found", "text/plain", "not found\n", false)
+      } else {
+        send_text(
+          conn,
+          200,
+          "OK",
+          "text/html; charset=utf-8",
+          @embedded.index_html(),
+          true,
+        )
+      }
+  }
+}
+
+///|
+async fn handle(
+  app : App,
+  store : @store.Store,
+  req : @http.Request,
+  body : &@io.Reader,
+  conn : @http.ServerConnection,
+) -> Unit {
+  let path = strip_query(req.path)
+  match (req.meth, path) {
+    (@http.RequestMethod::Post, "/api/v1/rpc") =>
+      handle_rpc(app, req, body, conn)
+    (@http.RequestMethod::Get, "/api/v1/events") =>
+      handle_events(store, req, conn)
+    (@http.RequestMethod::Get, "/api/v1/health") =>
+      send_json(
+        conn,
+        200,
+        "OK",
+        header(req.headers, "origin"),
+        @json.Json::object({
+          "ok": @json.Json::boolean(true),
+          "instance": @json.Json::string(app.instance),
+        }),
+      )
+    (@http.RequestMethod::Options, _) => {
+      let headers : Map[String, String] = Map::new()
+      headers["access-control-allow-methods"] = "GET, POST, OPTIONS"
+      headers["access-control-allow-headers"] = "content-type, last-event-id"
+      headers["access-control-max-age"] = "600"
+      for entry in cors_headers(header(req.headers, "origin")) {
+        headers[entry.0] = entry.1
+      }
+      try {
+        conn.send_response(
+          204,
+          "No Content",
+          extra_headers=response_headers(headers),
+        )
+        conn.end_response()
+      } catch {
+        _ => ()
+      }
+    }
+    (@http.RequestMethod::Get, _) => handle_static(conn, path)
+    _ =>
+      send_text(
+        conn, 405, "Method Not Allowed", "text/plain", "method not allowed\n", false,
+      )
+  }
+}
+
+///|
+pub async fn serve(
+  app : App,
+  store : @store.Store,
+  host : String,
+  port : Int32,
+) -> Unit raise @protocol.AppError {
+  let addr = @socket.Addr::parse(host + ":" + port.to_string()) catch {
+    _ => raise @protocol.Invalid("invalid listen address \{host}:\{port}")
+  }
+  let server = @http.Server::Server(addr, reuse_addr=true) catch {
+    _ => raise @protocol.Internal("cannot bind \{host}:\{port}")
+  }
+  server.run_forever(fn(req, body, conn) { handle(app, store, req, body, conn) }) catch {
+    _ => raise @protocol.Internal("HTTP server stopped")
+  }
+}

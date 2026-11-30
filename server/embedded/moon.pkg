@@ -1,0 +1,15 @@
+rule(
+  name: "embed-app",
+  command: ":embed --name embedded_app_js -i $input -o $output",
+)
+
+dev_build(rule: "embed-app", input: "app.js", output: "app_js.mbt")
+
+rule(
+  name: "embed-css",
+  command: ":embed --name embedded_styles_css -i $input -o $output",
+)
+
+dev_build(rule: "embed-css", input: "styles.css", output: "styles_css.mbt")
+
+supported_targets = "native"

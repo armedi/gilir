@@ -1,0 +1,14 @@
+import {
+  "gilir/shared/domain",
+  "gilir/shared/protocol",
+  "moonbit-community/sqlite3",
+  "moonbitlang/core/json",
+  "moonbitlang/async",
+}
+
+supported_targets = "native"
+
+import {
+  "moonbitlang/async/fs",
+  "moonbitlang/core/env",
+} for "wbtest"

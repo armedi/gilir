@@ -1,0 +1,5 @@
+options(
+  "native-stub": [ "posix.c" ],
+)
+
+supported_targets = "native"

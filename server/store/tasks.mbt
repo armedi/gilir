@@ -1,0 +1,943 @@
+///|
+/// Task workflows: creation, edits, status transitions, blocking, review,
+/// comments, dependencies and detail views.
+pub(all) struct CreateTaskParams {
+  project_id : Int64?
+  repo_id : Int64
+  title : String
+  body : String
+  status : TaskStatus?
+  priority : Priority?
+}
+
+///|
+pub(all) struct TaskPatch {
+  title : String?
+  body : String?
+  priority : Priority?
+  repo_id : Int64?
+  status : TaskStatus?
+  message : String?
+}
+
+///|
+fn task_from_row(stmt : @sqlite3.Statement) -> Task raise AppError {
+  {
+    id: @domain.TaskId::new(column_int64(stmt, 0).to_int()).unwrap(),
+    project_id: column_int64(stmt, 1),
+    repo_id: column_int64(stmt, 2),
+    title: column_text(stmt, 3),
+    body: column_text(stmt, 4),
+    status: column_status(stmt, 5),
+    status_detail: column_text(stmt, 6),
+    status_since: column_int64(stmt, 7),
+    priority: column_priority(stmt, 8),
+    worktree: column_opt_text(stmt, 9),
+    created_at: column_int64(stmt, 10),
+    updated_at: column_int64(stmt, 11),
+  }
+}
+
+///|
+pub fn Store::task_by_id(self : Store, id : TaskId) -> Task raise AppError {
+  let stmt = self.prepare(
+    "SELECT seq, project_id, repo_id, title, body, status, status_detail, status_since, priority, worktree, created_at, updated_at FROM tasks WHERE seq = ?",
+  )
+  bind_int(stmt, 1, id.value.to_int64())
+  let result : Task? = try {
+    if stmt.step() {
+      Some(task_from_row(stmt))
+    } else {
+      None
+    }
+  } catch {
+    _ => {
+      Store::finalize(stmt)
+      raise @protocol.Internal("sqlite: task read failed")
+    }
+  }
+  Store::finalize(stmt)
+  match result {
+    Some(task) => task
+    None => raise @protocol.NotFound("task \{id.to_string()}")
+  }
+}
+
+///|
+fn Store::insert_task(self : Store, task : Task) -> Task raise AppError {
+  let stmt = self.prepare(
+    "INSERT INTO tasks (project_id, repo_id, title, body, status, status_detail, status_since, priority, worktree, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+  )
+  bind_int(stmt, 1, task.project_id)
+  bind_int(stmt, 2, task.repo_id)
+  bind_text(stmt, 3, task.title)
+  bind_text(stmt, 4, task.body)
+  bind_text(stmt, 5, task.status.to_string())
+  bind_text(stmt, 6, task.status_detail)
+  bind_int(stmt, 7, task.status_since)
+  bind_text(stmt, 8, task.priority.to_string())
+  bind_opt_text(stmt, 9, task.worktree)
+  bind_int(stmt, 10, task.created_at)
+  bind_int(stmt, 11, task.updated_at)
+  let _ = stmt.step() catch {
+    _ => {
+      Store::finalize(stmt)
+      raise @protocol.Internal("sqlite: task insert failed")
+    }
+  }
+  Store::finalize(stmt)
+  let seq = self.last_insert_id()
+  { ..task, id: @domain.TaskId::new(seq.to_int()).unwrap(), }
+}
+
+///|
+pub fn Store::create_task(
+  self : Store,
+  actor : String,
+  params : CreateTaskParams,
+) -> Task raise AppError {
+  let actor = match @domain.normalize_actor(actor) {
+    Some(value) => value
+    None => raise @protocol.Invalid("actor must be non-empty")
+  }
+  let title = params.title.trim().to_string()
+  if title.length() == 0 {
+    raise @protocol.Invalid("title is required")
+  }
+  if params.repo_id <= 0L {
+    raise @protocol.Invalid("repo_id must be a positive ID")
+  }
+  let status = match params.status {
+    Some(value) =>
+      match @domain.creatable_status(value) {
+        Some(leaf) => leaf
+        None =>
+          raise @protocol.Invalid(
+            "tasks may only be created in backlog, todo, in-review or done",
+          )
+      }
+    None => Backlog
+  }
+  let priority = match params.priority {
+    Some(value) => value
+    None => Medium
+  }
+  let repo = self.repo_by_id(params.repo_id)
+  let project_id = match params.project_id {
+    Some(id) => {
+      if !self.repo_linked(id, params.repo_id) {
+        raise @protocol.Invalid("repository is not linked to project \{id}")
+      }
+      id
+    }
+    None =>
+      if repo.project_ids.length() == 1 {
+        repo.project_ids[0]
+      } else {
+        raise @protocol.Invalid(
+          "repository is linked to several projects; project_id is required",
+        )
+      }
+  }
+  let now = Store::now()
+  let mut task : Task = {
+    id: @domain.TaskId::new(1).unwrap(),
+    project_id,
+    repo_id: params.repo_id,
+    title,
+    body: params.body,
+    status,
+    status_detail: "",
+    status_since: now,
+    priority,
+    worktree: None,
+    created_at: now,
+    updated_at: now,
+  }
+  self.with_tx(fn() {
+    task = self.insert_task(task)
+    let _ = self.append_event(
+      actor,
+      TaskCreated(task~),
+      Some(task.id),
+      Some(project_id),
+      now,
+    )
+  })
+  task
+}
+
+///|
+pub fn Store::delete_task(
+  self : Store,
+  actor : String,
+  id : TaskId,
+) -> Unit raise AppError {
+  let actor = match @domain.normalize_actor(actor) {
+    Some(value) => value
+    None => raise @protocol.Invalid("actor must be non-empty")
+  }
+  self.with_tx(fn() {
+    let task = self.task_by_id(id)
+    let dependencies = self.prepare(
+      "DELETE FROM task_dependencies WHERE task_id = ? OR depends_on_id = ?",
+    )
+    bind_int(dependencies, 1, id.value.to_int64())
+    bind_int(dependencies, 2, id.value.to_int64())
+    let _ = dependencies.step() catch {
+      _ => {
+        Store::finalize(dependencies)
+        raise @protocol.Internal("sqlite: dependency delete failed")
+      }
+    }
+    Store::finalize(dependencies)
+    let stmt = self.prepare("DELETE FROM tasks WHERE seq = ?")
+    bind_int(stmt, 1, id.value.to_int64())
+    try {
+      let _ = stmt.step()
+    } catch {
+      _ => {
+        Store::finalize(stmt)
+        raise @protocol.Conflict("task \{id.to_string()} has dispatch history")
+      }
+    }
+    Store::finalize(stmt)
+    let _ = self.append_event(
+      actor,
+      TaskDeleted(task_id=id),
+      Some(id),
+      Some(task.project_id),
+      Store::now(),
+    )
+  })
+}
+
+///|
+fn Store::has_open_attempt(
+  self : Store,
+  task_id : TaskId,
+) -> Bool raise AppError {
+  let stmt = self.prepare(
+    "SELECT count(*) FROM dispatch_attempts WHERE task_id = ? AND state = 'reserved'",
+  )
+  bind_int(stmt, 1, task_id.value.to_int64())
+  let count = try {
+    let _ = stmt.step()
+    column_int64(stmt, 0)
+  } catch {
+    _ => {
+      Store::finalize(stmt)
+      raise @protocol.Internal("sqlite: attempt lookup failed")
+    }
+  }
+  Store::finalize(stmt)
+  count > 0L
+}
+
+///|
+/// Apply one state-machine trigger inside the current transaction.
+fn Store::apply_trigger(
+  self : Store,
+  actor : String,
+  task : Task,
+  trigger : Trigger,
+  now : Int64,
+) -> Task raise AppError {
+  let context : StepContext = {
+    has_open_attempt: self.has_open_attempt(task.id),
+  }
+  let outcome = @domain.step(context, task.status, task.status_detail, trigger)
+  match outcome {
+    @domain.Changed(transition) =>
+      if transition.status == task.status &&
+        transition.detail == task.status_detail {
+        task
+      } else {
+        let stmt = self.prepare(
+          "UPDATE tasks SET status = ?, status_detail = ?, status_since = ?, updated_at = ? WHERE seq = ?",
+        )
+        bind_text(stmt, 1, transition.status.to_string())
+        bind_text(stmt, 2, transition.detail)
+        let since = match transition.clock {
+          @domain.Keep => task.status_since
+          @domain.Restart => now
+        }
+        bind_int(stmt, 3, since)
+        bind_int(stmt, 4, now)
+        bind_int(stmt, 5, task.id.value.to_int64())
+        let _ = stmt.step() catch {
+          _ => {
+            Store::finalize(stmt)
+            raise @protocol.Internal("sqlite: status update failed")
+          }
+        }
+        Store::finalize(stmt)
+        let next : Task = {
+          ..task,
+          status: transition.status,
+          status_detail: transition.detail,
+          status_since: since,
+          updated_at: now,
+        }
+        let _ = self.append_event(
+          actor,
+          TaskStatusChanged(
+            task_id=task.id,
+            old_status=task.status,
+            new_status=next.status,
+            reason=transition.reason,
+            detail=next.status_detail,
+          ),
+          Some(task.id),
+          Some(task.project_id),
+          now,
+        )
+        next
+      }
+    @domain.Ignored => task
+    @domain.NotPermitted =>
+      raise @protocol.Conflict(
+        "\{trigger.reason()} is not permitted while the task is \{task.status.to_string()}",
+      )
+  }
+}
+
+///|
+pub fn Store::update_task(
+  self : Store,
+  actor : String,
+  id : TaskId,
+  patch : TaskPatch,
+) -> Task raise AppError {
+  let actor = match @domain.normalize_actor(actor) {
+    Some(value) => value
+    None => raise @protocol.Invalid("actor must be non-empty")
+  }
+  let mut result = self.task_by_id(id)
+  self.with_tx(fn() {
+    let task = self.task_by_id(id)
+    let mut next = task
+    match patch.title {
+      Some(value) => {
+        let title = value.trim().to_string()
+        if title.length() == 0 {
+          raise @protocol.Invalid("title cannot be empty")
+        }
+        next = { ..next, title, }
+      }
+      None => ()
+    }
+    match patch.body {
+      Some(value) => next = { ..next, body: value, }
+      None => ()
+    }
+    match patch.priority {
+      Some(value) => next = { ..next, priority: value, }
+      None => ()
+    }
+    match patch.repo_id {
+      Some(repo_id) => {
+        if !self.repo_linked(next.project_id, repo_id) {
+          raise @protocol.Invalid(
+            "repository is not linked to this task's project",
+          )
+        }
+        next = { ..next, repo_id, }
+      }
+      None => ()
+    }
+    if next.title != task.title ||
+      next.body != task.body ||
+      next.priority != task.priority ||
+      next.repo_id != task.repo_id {
+      let now = Store::now()
+      let stmt = self.prepare(
+        "UPDATE tasks SET title = ?, body = ?, priority = ?, repo_id = ?, updated_at = ? WHERE seq = ?",
+      )
+      bind_text(stmt, 1, next.title)
+      bind_text(stmt, 2, next.body)
+      bind_text(stmt, 3, next.priority.to_string())
+      bind_int(stmt, 4, next.repo_id)
+      bind_int(stmt, 5, now)
+      bind_int(stmt, 6, id.value.to_int64())
+      let _ = stmt.step() catch {
+        _ => {
+          Store::finalize(stmt)
+          raise @protocol.Internal("sqlite: task update failed")
+        }
+      }
+      Store::finalize(stmt)
+      next = { ..next, updated_at: now, }
+      let _ = self.append_event(
+        actor,
+        TaskUpdated(task=next),
+        Some(id),
+        Some(next.project_id),
+        now,
+      )
+    }
+    match patch.status {
+      Some(requested) => {
+        let now = Store::now()
+        if requested == next.status {
+          result = next
+          return
+        }
+        match requested {
+          Todo(ChangesRequested) | Todo(Unblocked) =>
+            raise @protocol.Invalid("use task review to request changes")
+          _ => ()
+        }
+        let trigger = match
+          @domain.trigger_for_requested_status(next.status, requested) {
+          Some(value) => value
+          None =>
+            raise @protocol.Invalid(
+              "status \{requested.to_string()} is owned by the scheduler",
+            )
+        }
+        if next.status == InReview &&
+          (requested == Backlog || requested == Todo(Queued)) {
+          let message = match patch.message {
+            Some(value) =>
+              if value.trim().length() > 0 {
+                value.trim().to_string()
+              } else {
+                raise @protocol.Invalid(
+                  "message is required when requesting changes",
+                )
+              }
+            None =>
+              raise @protocol.Invalid(
+                "message is required when requesting changes",
+              )
+          }
+          next = self.add_comment_internal(
+            actor, next, message, "review_comment", now,
+          )
+          next = self.apply_trigger(actor, next, RequestChanges(message), now)
+        } else {
+          next = self.apply_trigger(actor, next, trigger, now)
+        }
+        result = next
+      }
+      None => result = next
+    }
+  })
+  result
+}
+
+///|
+pub fn Store::block(
+  self : Store,
+  actor : String,
+  id : TaskId,
+  message : String,
+) -> Task raise AppError {
+  let actor = match @domain.normalize_actor(actor) {
+    Some(value) => value
+    None => raise @protocol.Invalid("actor must be non-empty")
+  }
+  let message = message.trim().to_string()
+  if message.length() == 0 {
+    raise @protocol.Invalid("message is required when blocking a task")
+  }
+  let mut result = self.task_by_id(id)
+  self.with_tx(fn() {
+    let task = self.task_by_id(id)
+    result = self.apply_trigger(actor, task, Block(message), Store::now())
+  })
+  result
+}
+
+///|
+pub fn Store::unblock(
+  self : Store,
+  actor : String,
+  id : TaskId,
+  message : String?,
+) -> Task raise AppError {
+  let actor = match @domain.normalize_actor(actor) {
+    Some(value) => value
+    None => raise @protocol.Invalid("actor must be non-empty")
+  }
+  let mut result = self.task_by_id(id)
+  self.with_tx(fn() {
+    let task = self.task_by_id(id)
+    let now = Store::now()
+    let next = self.apply_trigger(actor, task, Unblock(message), now)
+    let with_comment = match message {
+      Some(text) =>
+        if text.trim().length() > 0 {
+          self.add_comment_internal(
+            actor,
+            next,
+            text.trim().to_string(),
+            "unblock",
+            now,
+          )
+        } else {
+          next
+        }
+      None => next
+    }
+    result = with_comment
+  })
+  result
+}
+
+///|
+fn Store::add_comment_internal(
+  self : Store,
+  actor : String,
+  task : Task,
+  message : String,
+  purpose : String,
+  now : Int64,
+) -> Task raise AppError {
+  let comment_id = self.next_comment_id()
+  let comment : Comment = {
+    id: comment_id,
+    task_id: task.id,
+    actor,
+    message,
+    created_at: now,
+    edited_at: None,
+  }
+  let event : DomainEvent = TaskCommented(comment~)
+  let _ = self.append_event(
+    actor,
+    event,
+    Some(task.id),
+    Some(task.project_id),
+    now,
+  )
+  // The purpose is kept in an auxiliary activity row so review and unblock
+  // comments remain distinguishable without changing the comment payload.
+  let marker = self.prepare(
+    "INSERT INTO activity (type, actor, task_id, project_id, timestamp, data) VALUES ('comment.purpose', ?, ?, ?, ?, ?)",
+  )
+  bind_text(marker, 1, actor)
+  bind_int(marker, 2, task.id.value.to_int64())
+  bind_int(marker, 3, task.project_id)
+  bind_int(marker, 4, now)
+  bind_text(
+    marker,
+    5,
+    @json.Json::object({
+      "comment_id": @json.Json::number(comment_id.to_double()),
+      "purpose": @json.Json::string(purpose),
+    }).stringify(),
+  )
+  let _ = marker.step() catch {
+    _ => {
+      Store::finalize(marker)
+      raise @protocol.Internal("sqlite: comment marker failed")
+    }
+  }
+  Store::finalize(marker)
+  task
+}
+
+///|
+fn Store::next_comment_id(self : Store) -> Int64 raise AppError {
+  let stmt = self.prepare("SELECT coalesce(max(id), 1000) + 1 FROM activity")
+  let value = try {
+    let _ = stmt.step()
+    column_int64(stmt, 0)
+  } catch {
+    _ => {
+      Store::finalize(stmt)
+      raise @protocol.Internal("sqlite: comment id failed")
+    }
+  }
+  Store::finalize(stmt)
+  value
+}
+
+///|
+pub fn Store::comment(
+  self : Store,
+  actor : String,
+  id : TaskId,
+  message : String,
+) -> Comment raise AppError {
+  let actor = match @domain.normalize_actor(actor) {
+    Some(value) => value
+    None => raise @protocol.Invalid("actor must be non-empty")
+  }
+  let message = message.trim().to_string()
+  if message.length() == 0 {
+    raise @protocol.Invalid("message is required")
+  }
+  let mut comment : Comment = {
+    id: 0L,
+    task_id: id,
+    actor,
+    message,
+    created_at: 0L,
+    edited_at: None,
+  }
+  self.with_tx(fn() {
+    let task = self.task_by_id(id)
+    let now = Store::now()
+    let comment_id = self.next_comment_id()
+    comment = {
+      id: comment_id,
+      task_id: id,
+      actor,
+      message,
+      created_at: now,
+      edited_at: None,
+    }
+    let _ = self.append_event(
+      actor,
+      TaskCommented(comment~),
+      Some(id),
+      Some(task.project_id),
+      now,
+    )
+  })
+  comment
+}
+
+///|
+pub fn Store::edit_comment(
+  self : Store,
+  actor : String,
+  id : TaskId,
+  comment_id : Int64,
+  message : String,
+) -> Comment raise AppError {
+  let actor = match @domain.normalize_actor(actor) {
+    Some(value) => value
+    None => raise @protocol.Invalid("actor must be non-empty")
+  }
+  let message = message.trim().to_string()
+  if message.length() == 0 {
+    raise @protocol.Invalid("message is required")
+  }
+  let task = self.task_by_id(id)
+  let now = Store::now()
+  let comment : Comment = {
+    id: comment_id,
+    task_id: id,
+    actor,
+    message,
+    created_at: now,
+    edited_at: Some(now),
+  }
+  self.with_tx(fn() {
+    let _ = self.append_event(
+      actor,
+      TaskCommentEdited(comment~),
+      Some(id),
+      Some(task.project_id),
+      now,
+    )
+  })
+  comment
+}
+
+///|
+pub fn Store::remove_comment(
+  self : Store,
+  actor : String,
+  id : TaskId,
+  comment_id : Int64,
+) -> Unit raise AppError {
+  let actor = match @domain.normalize_actor(actor) {
+    Some(value) => value
+    None => raise @protocol.Invalid("actor must be non-empty")
+  }
+  let task = self.task_by_id(id)
+  self.with_tx(fn() {
+    let _ = self.append_event(
+      actor,
+      TaskCommentRemoved(task_id=id, comment_id~),
+      Some(id),
+      Some(task.project_id),
+      Store::now(),
+    )
+  })
+}
+
+///|
+pub fn Store::review(
+  self : Store,
+  actor : String,
+  id : TaskId,
+  approve : Bool,
+  message : String?,
+) -> Task raise AppError {
+  let actor = match @domain.normalize_actor(actor) {
+    Some(value) => value
+    None => raise @protocol.Invalid("actor must be non-empty")
+  }
+  let mut result = self.task_by_id(id)
+  self.with_tx(fn() {
+    let task = self.task_by_id(id)
+    let now = Store::now()
+    if approve {
+      result = self.apply_trigger(actor, task, Approve, now)
+    } else {
+      let text = match message {
+        Some(value) =>
+          if value.trim().length() > 0 {
+            value.trim().to_string()
+          } else {
+            raise @protocol.Invalid(
+              "message is required when requesting changes",
+            )
+          }
+        None =>
+          raise @protocol.Invalid("message is required when requesting changes")
+      }
+      let with_comment = self.add_comment_internal(
+        actor, task, text, "review_comment", now,
+      )
+      result = self.apply_trigger(
+        actor,
+        with_comment,
+        RequestChanges(text),
+        now,
+      )
+    }
+  })
+  result
+}
+
+///|
+pub fn Store::set_dependency(
+  self : Store,
+  actor : String,
+  id : TaskId,
+  depends_on : TaskId,
+  present : Bool,
+) -> Unit raise AppError {
+  let actor = match @domain.normalize_actor(actor) {
+    Some(value) => value
+    None => raise @protocol.Invalid("actor must be non-empty")
+  }
+  self.with_tx(fn() {
+    let task = self.task_by_id(id)
+    let blocker = self.task_by_id(depends_on)
+    if task.project_id != blocker.project_id {
+      raise @protocol.Invalid("dependencies must stay inside one project")
+    }
+    let now = Store::now()
+    if present {
+      let edges = self.load_dependencies_for_project(task.project_id)
+      match @domain.add_dependency(edges, id, depends_on) {
+        Err(error) =>
+          match error {
+            @domain.SelfDependency =>
+              raise @protocol.Invalid("a task cannot depend on itself")
+            @domain.Cycle =>
+              raise @protocol.Conflict("dependency would create a cycle")
+            @domain.MissingTask => raise @protocol.NotFound("task")
+          }
+        Ok(_) => ()
+      }
+      let stmt = self.prepare(
+        "INSERT OR IGNORE INTO task_dependencies (task_id, depends_on_id, project_id, created_at) VALUES (?, ?, ?, ?)",
+      )
+      bind_int(stmt, 1, id.value.to_int64())
+      bind_int(stmt, 2, depends_on.value.to_int64())
+      bind_int(stmt, 3, task.project_id)
+      bind_int(stmt, 4, now)
+      let _ = stmt.step() catch {
+        _ => {
+          Store::finalize(stmt)
+          raise @protocol.Internal("sqlite: dependency insert failed")
+        }
+      }
+      Store::finalize(stmt)
+      let _ = self.append_event(
+        actor,
+        DependencyAdded(task_id=id, depends_on~),
+        Some(id),
+        Some(task.project_id),
+        now,
+      )
+    } else {
+      let stmt = self.prepare(
+        "DELETE FROM task_dependencies WHERE task_id = ? AND depends_on_id = ?",
+      )
+      bind_int(stmt, 1, id.value.to_int64())
+      bind_int(stmt, 2, depends_on.value.to_int64())
+      let _ = stmt.step() catch {
+        _ => {
+          Store::finalize(stmt)
+          raise @protocol.Internal("sqlite: dependency delete failed")
+        }
+      }
+      Store::finalize(stmt)
+      let _ = self.append_event(
+        actor,
+        DependencyRemoved(task_id=id, depends_on~),
+        Some(id),
+        Some(task.project_id),
+        now,
+      )
+    }
+  })
+}
+
+///|
+fn Store::load_dependencies_for_project(
+  self : Store,
+  project_id : Int64,
+) -> Array[Dependency] raise AppError {
+  let stmt = self.prepare(
+    "SELECT task_id, depends_on_id FROM task_dependencies WHERE project_id = ?",
+  )
+  bind_int(stmt, 1, project_id)
+  let edges : Array[Dependency] = []
+  let failure = try {
+    while stmt.step() {
+      edges.push({
+        task_id: @domain.TaskId::new(column_int64(stmt, 0).to_int()).unwrap(),
+        depends_on: @domain.TaskId::new(column_int64(stmt, 1).to_int()).unwrap(),
+      })
+    }
+    None
+  } catch {
+    _ => Some("sqlite: dependency read failed")
+  }
+  Store::finalize(stmt)
+  match failure {
+    Some(message) => raise @protocol.Internal(message)
+    None => edges
+  }
+}
+
+///|
+pub fn Store::list_tasks(
+  self : Store,
+  filter : TaskFilter,
+) -> Array[Task] raise AppError {
+  let stmt = self.prepare(
+    "SELECT seq, project_id, repo_id, title, body, status, status_detail, status_since, priority, worktree, created_at, updated_at FROM tasks",
+  )
+  let items : Array[Task] = []
+  let failure = try {
+    while stmt.step() {
+      let task = task_from_row(stmt)
+      let project_ok = match filter.project_id {
+        Some(id) => task.project_id == id
+        None => true
+      }
+      let repo_ok = match filter.repo_id {
+        Some(id) => task.repo_id == id
+        None => true
+      }
+      let status_ok = match filter.status {
+        Some(status) => task.status.is_within(status) || task.status == status
+        None => true
+      }
+      let priority_ok = match filter.priority {
+        Some(priority) => task.priority == priority
+        None => true
+      }
+      if project_ok && repo_ok && status_ok && priority_ok {
+        items.push(task)
+      }
+    }
+    None
+  } catch {
+    _ => Some("sqlite: task read failed")
+  }
+  Store::finalize(stmt)
+  match failure {
+    Some(message) => raise @protocol.Internal(message)
+    None => {
+      items.sort_by(fn(left, right) {
+        let priority = left.priority.rank() - right.priority.rank()
+        if priority != 0 {
+          priority
+        } else {
+          left.id.value - right.id.value
+        }
+      })
+      items
+    }
+  }
+}
+
+///|
+pub fn Store::show(self : Store, id : TaskId) -> TaskDetail raise AppError {
+  let task = self.task_by_id(id)
+  let blockers : Array[TaskId] = []
+  for edge in self.load_dependencies_for_project(task.project_id) {
+    if edge.task_id == id {
+      blockers.push(edge.depends_on)
+    }
+  }
+  let sessions = self.sessions_for_task(id)
+  let attempt = self.open_attempt_for_task(id)
+  let activity = self.activity_for_task(id)
+  { task, blockers, sessions, attempt, activity, }
+}
+
+///|
+fn Store::activity_for_task(
+  self : Store,
+  id : TaskId,
+) -> Array[Activity] raise AppError {
+  let stmt = self.prepare(
+    "SELECT id, type, actor, task_id, project_id, timestamp, data FROM activity WHERE task_id = ? ORDER BY id",
+  )
+  bind_int(stmt, 1, id.value.to_int64())
+  let items : Array[Activity] = []
+  let failure = try {
+    while stmt.step() {
+      let data_text = column_text(stmt, 6)
+      let data = @json.parse(data_text) catch { _ => @json.null }
+      items.push({
+        id: column_int64(stmt, 0),
+        kind: column_text(stmt, 1),
+        actor: column_text(stmt, 2),
+        task_id: Some(id),
+        project_id: column_opt_int64(stmt, 4),
+        timestamp: column_int64(stmt, 5),
+        data,
+      })
+    }
+    None
+  } catch {
+    _ => Some("sqlite: activity read failed")
+  }
+  Store::finalize(stmt)
+  match failure {
+    Some(message) => raise @protocol.Internal(message)
+    None => items
+  }
+}
+
+///|
+/// Fire a watcher trigger against a task in its own transaction.
+pub fn Store::fire(
+  self : Store,
+  actor : String,
+  id : TaskId,
+  trigger : Trigger,
+) -> Task raise AppError {
+  let actor = match @domain.normalize_actor(actor) {
+    Some(value) => value
+    None => raise @protocol.Invalid("actor must be non-empty")
+  }
+  let mut result = self.task_by_id(id)
+  self.with_tx(fn() {
+    let task = self.task_by_id(id)
+    result = self.apply_trigger(actor, task, trigger, Store::now())
+  })
+  result
+}
+
+///|
+pub fn Store::all_dependencies(
+  self : Store,
+) -> Array[Dependency] raise AppError {
+  self.load_all_dependencies()
+}
