@@ -223,6 +223,7 @@ pub(all) struct TaskDetail {
   sessions : Array[Session]
   attempt : DispatchAttempt?
   activity : Array[Activity]
+  comments : Array[Comment]
 }
 
 ///|

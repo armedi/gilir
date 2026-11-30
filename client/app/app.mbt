@@ -327,12 +327,24 @@ fn cmd_detail(emit : @cmd.Emit[Msg], id : TaskId) -> @cmd.Cmd {
                 }
               _ => ()
             }
+            let comments : Array[Comment] = []
+            match field(value, "comments") {
+              Some(@json.Json::Array(items)) =>
+                for item in items {
+                  let entry = @protocol.comment_from_json(item) catch {
+                    _ => continue
+                  }
+                  comments.push(entry)
+                }
+              _ => ()
+            }
             let parsed : TaskDetail = {
               task,
               blockers,
               sessions,
               attempt: None,
               activity,
+              comments,
             }
             Some(parsed)
           } catch {

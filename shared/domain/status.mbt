@@ -119,6 +119,34 @@ pub fn TaskStatus::is_leaf(self : TaskStatus) -> Bool {
 /// True when `self` is `parent` or nested anywhere below it. Parent matching is
 /// coarse: `Blocked(Manual)` also matches every timeout leaf, matching the
 /// historical top-level `blocked` grouping.
+/// A filter may name a coarse group (`todo`) or one exact leaf
+/// (`waiting.idle`). `is_within` alone would make `waiting.idle` match
+/// `waiting.input`, so exact leaves are matched exactly.
+pub fn TaskStatus::matches_filter(
+  self : TaskStatus,
+  filter : TaskStatus,
+) -> Bool {
+  match filter {
+    Todo(_) | InProgress(_) | Waiting(_) | Blocked(_) => {
+      let exact_leaf = match filter {
+        // Constructors that name a single leaf, not a group.
+        Todo(ChangesRequested) | Todo(Unblocked) => true
+        InProgress(Running) | InProgress(Settling) => true
+        Waiting(Idle) => true
+        Blocked(Timeout(Input)) | Blocked(Timeout(Idle)) => true
+        _ => false
+      }
+      if exact_leaf {
+        self == filter
+      } else {
+        self.is_within(filter)
+      }
+    }
+    _ => self == filter
+  }
+}
+
+///|
 pub fn TaskStatus::is_within(self : TaskStatus, parent : TaskStatus) -> Bool {
   match parent {
     Todo(_) =>

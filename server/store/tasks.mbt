@@ -179,26 +179,66 @@ pub fn Store::delete_task(
   }
   self.with_tx(fn() {
     let task = self.task_by_id(id)
-    let dependencies = self.prepare(
-      "DELETE FROM task_dependencies WHERE task_id = ? OR depends_on_id = ?",
+    // Deleting a blocker would silently release its dependents, so refuse it
+    // and let the caller remove the edges first, deliberately.
+    let dependents = self.prepare(
+      "SELECT count(*) FROM task_dependencies WHERE depends_on_id = ?",
     )
-    bind_int(dependencies, 1, id.value.to_int64())
-    bind_int(dependencies, 2, id.value.to_int64())
-    let _ = dependencies.step() catch {
+    bind_int(dependents, 1, id.value.to_int64())
+    let blocked_count = try {
+      let _ = dependents.step()
+      column_int64(dependents, 0)
+    } catch {
       _ => {
-        Store::finalize(dependencies)
+        Store::finalize(dependents)
+        raise @protocol.Internal("sqlite: dependency read failed")
+      }
+    }
+    Store::finalize(dependents)
+    if blocked_count > 0L {
+      raise @protocol.Conflict(
+        "task \{id.to_string()} blocks other tasks; remove those dependencies first",
+      )
+    }
+    if self.has_open_attempt(id) {
+      raise @protocol.Conflict(
+        "task \{id.to_string()} has an open dispatch attempt; finish it first",
+      )
+    }
+    // Settle history must not block deletion; only a live attempt does. The
+    // append-only activity log keeps its rows (task_id is a plain column).
+    for
+      (table, column) in [
+        (
+          "sessions", "attempt_id IN (SELECT id FROM dispatch_attempts WHERE task_id = ?)",
+        ),
+        ("dispatch_attempts", "task_id = ?"),
+      ] {
+      let statement = self.prepare("DELETE FROM \{table} WHERE \{column}")
+      bind_int(statement, 1, id.value.to_int64())
+      let _ = statement.step() catch {
+        _ => {
+          Store::finalize(statement)
+          raise @protocol.Internal("sqlite: task history delete failed")
+        }
+      }
+      Store::finalize(statement)
+    }
+    let edges = self.prepare("DELETE FROM task_dependencies WHERE task_id = ?")
+    bind_int(edges, 1, id.value.to_int64())
+    let _ = edges.step() catch {
+      _ => {
+        Store::finalize(edges)
         raise @protocol.Internal("sqlite: dependency delete failed")
       }
     }
-    Store::finalize(dependencies)
+    Store::finalize(edges)
     let stmt = self.prepare("DELETE FROM tasks WHERE seq = ?")
     bind_int(stmt, 1, id.value.to_int64())
-    try {
-      let _ = stmt.step()
-    } catch {
+    let _ = stmt.step() catch {
       _ => {
         Store::finalize(stmt)
-        raise @protocol.Conflict("task \{id.to_string()} has dispatch history")
+        raise @protocol.Conflict("task \{id.to_string()} cannot be deleted")
       }
     }
     Store::finalize(stmt)
@@ -412,7 +452,7 @@ pub fn Store::update_task(
                 "message is required when requesting changes",
               )
           }
-          next = self.add_comment_internal(
+          let _ = self.insert_comment(
             actor, next, message, "review_comment", now,
           )
           next = self.apply_trigger(actor, next, RequestChanges(message), now)
@@ -466,36 +506,49 @@ pub fn Store::unblock(
     let task = self.task_by_id(id)
     let now = Store::now()
     let next = self.apply_trigger(actor, task, Unblock(message), now)
-    let with_comment = match message {
+    match message {
       Some(text) =>
         if text.trim().length() > 0 {
-          self.add_comment_internal(
+          let _ = self.insert_comment(
             actor,
             next,
             text.trim().to_string(),
             "unblock",
             now,
           )
-        } else {
-          next
         }
-      None => next
+      None => ()
     }
-    result = with_comment
+    result = next
   })
   result
 }
 
 ///|
-fn Store::add_comment_internal(
+fn Store::insert_comment(
   self : Store,
   actor : String,
   task : Task,
   message : String,
   purpose : String,
   now : Int64,
-) -> Task raise AppError {
-  let comment_id = self.next_comment_id()
+) -> Comment raise AppError {
+  let stmt = self.prepare(
+    "INSERT INTO comments (task_id, actor, message, purpose, created_at) VALUES (?, ?, ?, ?, ?)",
+  )
+  bind_int(stmt, 1, task.id.value.to_int64())
+  bind_text(stmt, 2, actor)
+  bind_text(stmt, 3, message)
+  bind_text(stmt, 4, purpose)
+  bind_int(stmt, 5, now)
+  let _ = stmt.step() catch {
+    _ => {
+      Store::finalize(stmt)
+      raise @protocol.Internal("sqlite: comment insert failed")
+    }
+  }
+  Store::finalize(stmt)
+  let comment_id = self.last_insert_id()
   let comment : Comment = {
     id: comment_id,
     task_id: task.id,
@@ -504,55 +557,57 @@ fn Store::add_comment_internal(
     created_at: now,
     edited_at: None,
   }
-  let event : DomainEvent = TaskCommented(comment~)
   let _ = self.append_event(
     actor,
-    event,
+    TaskCommented(comment~),
     Some(task.id),
     Some(task.project_id),
     now,
   )
-  // The purpose is kept in an auxiliary activity row so review and unblock
-  // comments remain distinguishable without changing the comment payload.
-  let marker = self.prepare(
-    "INSERT INTO activity (type, actor, task_id, project_id, timestamp, data) VALUES ('comment.purpose', ?, ?, ?, ?, ?)",
-  )
-  bind_text(marker, 1, actor)
-  bind_int(marker, 2, task.id.value.to_int64())
-  bind_int(marker, 3, task.project_id)
-  bind_int(marker, 4, now)
-  bind_text(
-    marker,
-    5,
-    @json.Json::object({
-      "comment_id": @json.Json::number(comment_id.to_double()),
-      "purpose": @json.Json::string(purpose),
-    }).stringify(),
-  )
-  let _ = marker.step() catch {
-    _ => {
-      Store::finalize(marker)
-      raise @protocol.Internal("sqlite: comment marker failed")
-    }
-  }
-  Store::finalize(marker)
-  task
+  comment
 }
 
 ///|
-fn Store::next_comment_id(self : Store) -> Int64 raise AppError {
-  let stmt = self.prepare("SELECT coalesce(max(id), 1000) + 1 FROM activity")
-  let value = try {
-    let _ = stmt.step()
-    column_int64(stmt, 0)
+/// Look up a live comment and verify it belongs to the task. Returns the row
+/// so callers can reject unknown, foreign or already-removed comments before
+/// appending an audit event.
+fn Store::require_comment(
+  self : Store,
+  task : Task,
+  comment_id : Int64,
+) -> Comment raise AppError {
+  let stmt = self.prepare(
+    "SELECT id, actor, message, created_at, edited_at FROM comments WHERE id = ? AND task_id = ? AND removed_at IS NULL",
+  )
+  bind_int(stmt, 1, comment_id)
+  bind_int(stmt, 2, task.id.value.to_int64())
+  let result : Comment? = try {
+    if stmt.step() {
+      Some({
+        id: column_int64(stmt, 0),
+        task_id: task.id,
+        actor: column_text(stmt, 1),
+        message: column_text(stmt, 2),
+        created_at: column_int64(stmt, 3),
+        edited_at: column_opt_int64(stmt, 4),
+      })
+    } else {
+      None
+    }
   } catch {
     _ => {
       Store::finalize(stmt)
-      raise @protocol.Internal("sqlite: comment id failed")
+      raise @protocol.Internal("sqlite: comment read failed")
     }
   }
   Store::finalize(stmt)
-  value
+  match result {
+    Some(comment) => comment
+    None =>
+      raise @protocol.NotFound(
+        "comment \{comment_id} on \{task.id.to_string()}",
+      )
+  }
 }
 
 ///|
@@ -580,23 +635,7 @@ pub fn Store::comment(
   }
   self.with_tx(fn() {
     let task = self.task_by_id(id)
-    let now = Store::now()
-    let comment_id = self.next_comment_id()
-    comment = {
-      id: comment_id,
-      task_id: id,
-      actor,
-      message,
-      created_at: now,
-      edited_at: None,
-    }
-    let _ = self.append_event(
-      actor,
-      TaskCommented(comment~),
-      Some(id),
-      Some(task.project_id),
-      now,
-    )
+    comment = self.insert_comment(actor, task, message, "comment", Store::now())
   })
   comment
 }
@@ -617,17 +656,32 @@ pub fn Store::edit_comment(
   if message.length() == 0 {
     raise @protocol.Invalid("message is required")
   }
-  let task = self.task_by_id(id)
-  let now = Store::now()
-  let comment : Comment = {
+  let mut comment : Comment = {
     id: comment_id,
     task_id: id,
     actor,
     message,
-    created_at: now,
-    edited_at: Some(now),
+    created_at: 0L,
+    edited_at: None,
   }
   self.with_tx(fn() {
+    let task = self.task_by_id(id)
+    let existing = self.require_comment(task, comment_id)
+    let now = Store::now()
+    let stmt = self.prepare(
+      "UPDATE comments SET message = ?, edited_at = ? WHERE id = ? AND removed_at IS NULL",
+    )
+    bind_text(stmt, 1, message)
+    bind_int(stmt, 2, now)
+    bind_int(stmt, 3, comment_id)
+    let _ = stmt.step() catch {
+      _ => {
+        Store::finalize(stmt)
+        raise @protocol.Internal("sqlite: comment update failed")
+      }
+    }
+    Store::finalize(stmt)
+    comment = { ..existing, message, edited_at: Some(now), }
     let _ = self.append_event(
       actor,
       TaskCommentEdited(comment~),
@@ -650,16 +704,63 @@ pub fn Store::remove_comment(
     Some(value) => value
     None => raise @protocol.Invalid("actor must be non-empty")
   }
-  let task = self.task_by_id(id)
   self.with_tx(fn() {
+    let task = self.task_by_id(id)
+    let _ = self.require_comment(task, comment_id)
+    let now = Store::now()
+    let stmt = self.prepare(
+      "UPDATE comments SET removed_at = ? WHERE id = ? AND removed_at IS NULL",
+    )
+    bind_int(stmt, 1, now)
+    bind_int(stmt, 2, comment_id)
+    let _ = stmt.step() catch {
+      _ => {
+        Store::finalize(stmt)
+        raise @protocol.Internal("sqlite: comment removal failed")
+      }
+    }
+    Store::finalize(stmt)
     let _ = self.append_event(
       actor,
       TaskCommentRemoved(task_id=id, comment_id~),
       Some(id),
       Some(task.project_id),
-      Store::now(),
+      now,
     )
   })
+}
+
+///|
+/// Comments attached to a task, in write order, excluding removed ones.
+pub fn Store::comments_for_task(
+  self : Store,
+  id : TaskId,
+) -> Array[Comment] raise AppError {
+  let stmt = self.prepare(
+    "SELECT id, actor, message, created_at, edited_at FROM comments WHERE task_id = ? AND removed_at IS NULL ORDER BY id",
+  )
+  bind_int(stmt, 1, id.value.to_int64())
+  let items : Array[Comment] = []
+  let failure = try {
+    while stmt.step() {
+      items.push({
+        id: column_int64(stmt, 0),
+        task_id: id,
+        actor: column_text(stmt, 1),
+        message: column_text(stmt, 2),
+        created_at: column_int64(stmt, 3),
+        edited_at: column_opt_int64(stmt, 4),
+      })
+    }
+    None
+  } catch {
+    _ => Some("sqlite: comment read failed")
+  }
+  Store::finalize(stmt)
+  match failure {
+    Some(message) => raise @protocol.Internal(message)
+    None => items
+  }
 }
 
 ///|
@@ -693,15 +794,8 @@ pub fn Store::review(
         None =>
           raise @protocol.Invalid("message is required when requesting changes")
       }
-      let with_comment = self.add_comment_internal(
-        actor, task, text, "review_comment", now,
-      )
-      result = self.apply_trigger(
-        actor,
-        with_comment,
-        RequestChanges(text),
-        now,
-      )
+      let _ = self.insert_comment(actor, task, text, "review_comment", now)
+      result = self.apply_trigger(actor, task, RequestChanges(text), now)
     }
   })
   result
@@ -833,7 +927,7 @@ pub fn Store::list_tasks(
         None => true
       }
       let status_ok = match filter.status {
-        Some(status) => task.status.is_within(status) || task.status == status
+        Some(status) => task.status.matches_filter(status)
         None => true
       }
       let priority_ok = match filter.priority {
@@ -877,7 +971,8 @@ pub fn Store::show(self : Store, id : TaskId) -> TaskDetail raise AppError {
   let sessions = self.sessions_for_task(id)
   let attempt = self.open_attempt_for_task(id)
   let activity = self.activity_for_task(id)
-  { task, blockers, sessions, attempt, activity, }
+  let comments = self.comments_for_task(id)
+  { task, blockers, sessions, attempt, activity, comments, }
 }
 
 ///|

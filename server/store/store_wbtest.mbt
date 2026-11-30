@@ -148,3 +148,85 @@ test "reserve only claims the planned task" {
   }
   store.close()
 }
+
+///|
+test "deleting a blocker is refused and comments are validated" {
+  let path = "/tmp/opencode/gilir-delete-test-" +
+    @env.now().to_string() +
+    ".sqlite"
+  let store = test_store(path)
+  let project = store.create_project("user", "D")
+  let repo = store.add_repo(
+    "user",
+    Some(project.id),
+    "/tmp/opencode/delete-repo",
+  )
+  let blocker = store.create_task("user", {
+    project_id: None,
+    repo_id: repo.id,
+    title: "blocker",
+    body: "",
+    status: None,
+    priority: None,
+  })
+  let dependent = store.create_task("user", {
+    project_id: None,
+    repo_id: repo.id,
+    title: "dependent",
+    body: "",
+    status: None,
+    priority: None,
+  })
+  store.set_dependency("user", dependent.id, blocker.id, true)
+  let refused = try {
+    store.delete_task("user", blocker.id)
+    false
+  } catch {
+    @protocol.Conflict(_) => true
+    _ => false
+  }
+  assert_true(refused)
+  // The dependent still names its blocker.
+  let detail = store.show(dependent.id)
+  assert_eq(detail.blockers.length(), 1)
+
+  let comment = store.comment("user", dependent.id, "hello")
+  let edited = store.edit_comment(
+    "user",
+    dependent.id,
+    comment.id,
+    "hello again",
+  )
+  assert_eq(edited.message, "hello again")
+  assert_eq(store.comments_for_task(dependent.id).length(), 1)
+  store.remove_comment("user", dependent.id, comment.id)
+  assert_eq(store.comments_for_task(dependent.id).length(), 0)
+  // Editing a removed or unknown comment is a not-found, not a phantom event.
+  let missing = try {
+    let _ = store.edit_comment("user", dependent.id, comment.id, "again")
+    false
+  } catch {
+    @protocol.NotFound(_) => true
+    _ => false
+  }
+  assert_true(missing)
+  // A comment from another task cannot be edited through this one.
+  let other = store.create_task("user", {
+    project_id: None,
+    repo_id: repo.id,
+    title: "other",
+    body: "",
+    status: None,
+    priority: None,
+  })
+  let foreign = store.comment("user", other.id, "foreign")
+  let wrong_task = try {
+    let _ = store.edit_comment("user", dependent.id, foreign.id, "hijack")
+    false
+  } catch {
+    @protocol.NotFound(_) => true
+    _ => false
+  }
+  assert_true(wrong_task)
+  store.close()
+}

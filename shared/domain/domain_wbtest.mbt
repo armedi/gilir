@@ -390,3 +390,20 @@ test "time formatting is stable" {
   assert_eq(format_time(0L), "1970-01-01T00:00:00Z")
   assert_eq(format_time(1704067200000L), "2024-01-01T00:00:00Z")
 }
+
+///|
+test "status filters distinguish groups from exact leaves" {
+  // A group matches every leaf below it.
+  assert_true(Waiting(Input).matches_filter(Todo(Queued)) == false)
+  assert_true(Waiting(Input).matches_filter(Waiting(Input)))
+  assert_true(Waiting(Idle).matches_filter(Waiting(Input)))
+  // An exact leaf filter matches only itself.
+  assert_true(Waiting(Idle).matches_filter(Waiting(Idle)))
+  assert_false(Waiting(Input).matches_filter(Waiting(Idle)))
+  assert_false(Todo(Queued).matches_filter(Todo(ChangesRequested)))
+  assert_true(Todo(ChangesRequested).matches_filter(Todo(ChangesRequested)))
+  assert_true(Blocked(Timeout(Idle)).matches_filter(Blocked(Manual)))
+  assert_false(Blocked(Timeout(Idle)).matches_filter(Blocked(Timeout(Input))))
+  assert_true(Done.matches_filter(Done))
+  assert_false(InReview.matches_filter(Done))
+}

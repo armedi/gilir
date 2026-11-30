@@ -356,11 +356,16 @@ pub fn task_detail_json(detail : TaskDetail) -> @json.Json {
   for item in detail.activity {
     activity.push(activity_json(item))
   }
+  let comments : Array[@json.Json] = []
+  for item in detail.comments {
+    comments.push(comment_json(item))
+  }
   let fields = {
     "task": task_json(detail.task),
     "blockers": @json.Json::array(blockers),
     "sessions": @json.Json::array(sessions),
     "activity": @json.Json::array(activity),
+    "comments": @json.Json::array(comments),
   }
   match detail.attempt {
     Some(attempt) => fields["attempt"] = attempt_json(attempt)
@@ -496,6 +501,23 @@ pub fn repo_from_json(value : @json.Json) -> Repo raise AppError {
     id: required_int64(fields, "id"),
     path: required_string(fields, "path"),
     project_ids,
+  }
+}
+
+///|
+pub fn comment_from_json(value : @json.Json) -> Comment raise AppError {
+  let fields = json_object(value)
+  let task_id = match TaskId::parse(required_string(fields, "task_id")) {
+    Some(id) => id
+    None => raise Invalid("invalid comment task_id")
+  }
+  {
+    id: required_int64(fields, "id"),
+    task_id,
+    actor: required_string(fields, "actor"),
+    message: required_string(fields, "message"),
+    created_at: optional_int64(fields, "created_at").unwrap_or(0L),
+    edited_at: optional_int64(fields, "edited_at"),
   }
 }
 
