@@ -1,0 +1,262 @@
+test "status parses every leaf and roundtrips" {
+  for status in all_leaf_statuses() {
+    let text = status.to_string()
+    let parsed = TaskStatus::parse(text)
+    assert_eq(parsed, Some(status))
+  }
+}
+
+test "todo filter matches every todo leaf" {
+  assert_true(Todo(Queued).is_within(Todo(Queued)))
+  assert_true(Todo(ChangesRequested).is_within(Todo(Queued)))
+  assert_true(Todo(Unblocked).is_within(Todo(Queued)))
+  assert_false(InReview.is_within(Todo(Queued)))
+}
+
+test "manual block ignores scheduler triggers" {
+  let ctx : StepContext = { has_open_attempt: true }
+  let scheduler : Array[Trigger] = [
+    Reserve,
+    PromptAccepted,
+    TreeActive,
+    TreeQuiet,
+    SettleElapsed,
+    PendingInput(None),
+    WaitTimeout,
+    SessionFailed(None),
+  ]
+  for trigger in scheduler {
+    let result = step(ctx, Blocked(Manual), "waiting for review", trigger)
+    assert_false(result is Changed(_))
+  }
+}
+
+test "passive observer never reaches review or done" {
+  let ctx : StepContext = { has_open_attempt: true }
+  let scheduler : Array[Trigger] = [
+    Reserve,
+    PromptAccepted,
+    TreeActive,
+    TreeQuiet,
+    SettleElapsed,
+    PendingInput(Some("approve?")),
+    WaitTimeout,
+    SessionFailed(None),
+  ]
+  for status in all_leaf_statuses() {
+    for trigger in scheduler {
+      let result = step(ctx, status, "", trigger)
+      match result {
+        Changed(transition) => {
+          assert_false(transition.status == InReview)
+          assert_false(transition.status == Done)
+        }
+        _ => ()
+      }
+    }
+  }
+}
+
+test "waiting superstate preserves its clock" {
+  let ctx : StepContext = { has_open_attempt: true }
+  let input_to_idle = step(ctx, Waiting(Input), "", TreeQuiet)
+  match input_to_idle {
+    Changed(transition) => assert_eq(transition.clock, Keep)
+    _ => fail("expected waiting.input -> waiting.idle")
+  }
+  let idle_to_input = step(ctx, Waiting(Idle), "", PendingInput(None))
+  match idle_to_input {
+    Changed(transition) => assert_eq(transition.clock, Keep)
+    _ => fail("expected waiting.idle -> waiting.input")
+  }
+  let timeout = step(ctx, Blocked(Timeout(Input)), "", TreeQuiet)
+  match timeout {
+    Changed(transition) => assert_eq(transition.clock, Keep)
+    _ => fail("expected timeout input -> timeout idle")
+  }
+}
+
+test "settling restarts the clock" {
+  let ctx : StepContext = { has_open_attempt: true }
+  let result = step(ctx, InProgress(Running), "", TreeQuiet)
+  match result {
+    Changed(transition) => {
+      assert_eq(transition.status, InProgress(Settling))
+      assert_eq(transition.clock, Restart)
+    }
+    _ => fail("expected running -> settling")
+  }
+}
+
+test "detail clears outside explaining states and survives timeout" {
+  let ctx : StepContext = { has_open_attempt: true }
+  let done = step(ctx, InReview, "old detail", Approve)
+  match done {
+    Changed(transition) => assert_eq(transition.detail, "")
+    _ => fail("expected approve")
+  }
+  let timeout = step(ctx, Waiting(Idle), "waiting for permission", WaitTimeout)
+  match timeout {
+    Changed(transition) => assert_eq(transition.detail, "waiting for permission")
+    _ => fail("expected wait timeout")
+  }
+}
+
+test "block message becomes the detail" {
+  let ctx : StepContext = { has_open_attempt: false }
+  let result = step(ctx, Todo(Queued), "", Block("needs product input"))
+  match result {
+    Changed(transition) => {
+      assert_eq(transition.status, Blocked(Manual))
+      assert_eq(transition.detail, "needs product input")
+    }
+    _ => fail("expected block")
+  }
+}
+
+test "unblock resumes a running task when an attempt is open" {
+  let running = step({ has_open_attempt: true }, Blocked(Manual), "", Unblock(None))
+  match running {
+    Changed(transition) => assert_eq(transition.status, InProgress(Running))
+    _ => fail("expected resume")
+  }
+  let queued = step({ has_open_attempt: false }, Blocked(Manual), "", Unblock(None))
+  match queued {
+    Changed(transition) => assert_eq(transition.status, Todo(Unblocked))
+    _ => fail("expected todo.unblocked")
+  }
+}
+
+test "task ids normalize and reject malformed values" {
+  assert_eq(TaskId::parse("gilir-42"), TaskId::new(42))
+  assert_eq(TaskId::parse(" GILIR-7 "), TaskId::new(7))
+  assert_eq(TaskId::parse("GILIR-0"), None)
+  assert_eq(TaskId::parse("GILIR-007"), None)
+  assert_eq(TaskId::parse("42"), None)
+}
+
+test "semver compares releases and prereleases" {
+  let one = SemVer::parse("1.2.3").unwrap()
+  let two = SemVer::parse("v2.0.0").unwrap()
+  let rc = SemVer::parse("2.0.0-rc.1").unwrap()
+  assert_true(one.compare(two) < 0)
+  assert_true(two.is_newer(one))
+  assert_true(rc.compare(two) < 0)
+  assert_false(one.is_newer(one))
+}
+
+test "dependency dag rejects self edges and cycles" {
+  let a = TaskId::new(1).unwrap()
+  let b = TaskId::new(2).unwrap()
+  let c = TaskId::new(3).unwrap()
+  let edges = match add_dependency([], a, b) {
+    Ok(edges) => edges
+    Err(_) => fail("expected first edge")
+  }
+  let edges = match add_dependency(edges, b, c) {
+    Ok(edges) => edges
+    Err(_) => fail("expected second edge")
+  }
+  assert_eq(add_dependency(edges, a, a), Err(SelfDependency))
+  assert_eq(add_dependency(edges, c, a), Err(Cycle))
+}
+
+test "dispatch eligibility requires clear dependencies" {
+  let a = TaskId::new(1).unwrap()
+  let b = TaskId::new(2).unwrap()
+  let task : Task = {
+    id: a,
+    project_id: 1L,
+    repo_id: 1L,
+    title: "a",
+    body: "",
+    status: Todo(Queued),
+    status_detail: "",
+    status_since: 0L,
+    priority: Medium,
+    worktree: None,
+    created_at: 0L,
+    updated_at: 0L,
+  }
+  let edges : Array[Dependency] = [{ task_id: a, depends_on: b }]
+  let blocked : Array[(TaskId, TaskStatus)] = [(b, InProgress(Running))]
+  let clear : Array[(TaskId, TaskStatus)] = [(b, InReview)]
+  assert_false(dispatch_eligible(edges, blocked, task, []))
+  assert_true(dispatch_eligible(edges, clear, task, []))
+  assert_false(dispatch_eligible(edges, clear, task, [a]))
+}
+
+test "watcher fails closed when observation is unavailable" {
+  let snapshot : StoreSnapshot = {
+    tasks: [],
+    attempts: [],
+    dependencies: [],
+    queue: { paused: false, max_concurrency: 2, updated_at: 0L },
+    in_review_blockers: [],
+  }
+  let observation : OpenCodeObservation = {
+    health: Unavailable(message="connection refused"),
+    active_trees: 0,
+    attempts: [],
+  }
+  let plan = reconcile(snapshot, observation, 0L)
+  assert_false(plan.will_reserve())
+}
+
+test "watcher pauses with the queue and honors capacity" {
+  let task : Task = {
+    id: TaskId::new(1).unwrap(),
+    project_id: 1L,
+    repo_id: 1L,
+    title: "queued",
+    body: "",
+    status: Todo(Queued),
+    status_detail: "",
+    status_since: 0L,
+    priority: High,
+    worktree: None,
+    created_at: 0L,
+    updated_at: 0L,
+  }
+  let snapshot : StoreSnapshot = {
+    tasks: [task],
+    attempts: [],
+    dependencies: [],
+    queue: { paused: true, max_concurrency: 1, updated_at: 0L },
+    in_review_blockers: [],
+  }
+  let observation : OpenCodeObservation = { health: Available, active_trees: 0, attempts: [] }
+  assert_false(reconcile(snapshot, observation, 0L).will_reserve())
+  let unpaused : StoreSnapshot = {
+    tasks: [task],
+    attempts: [],
+    dependencies: [],
+    queue: { paused: false, max_concurrency: 1, updated_at: 0L },
+    in_review_blockers: [],
+  }
+  let plan = reconcile(unpaused, observation, 0L)
+  assert_true(plan.will_reserve())
+  assert_eq(plan.planned_dispatches(), 1)
+}
+
+test "hook cursors advance monotonically" {
+  let cursor : HookCursor = { last_id: 5L }
+  assert_false(cursor.can_deliver(5L))
+  assert_true(cursor.can_deliver(6L))
+  assert_eq(cursor.advance(4L), cursor)
+  assert_eq(cursor.advance(9L), { last_id: 9L })
+  assert_eq(cursor.next_after([2L, 7L, 3L]), 7L)
+}
+
+test "origin validation allows CLI and loopback browsers" {
+  assert_true(origin_allowed(None))
+  assert_true(origin_allowed(Some("http://127.0.0.1:44547")))
+  assert_true(origin_allowed(Some("http://localhost:3000")))
+  assert_false(origin_allowed(Some("https://evil.example")))
+  assert_false(origin_allowed(Some("null")))
+}
+
+test "time formatting is stable" {
+  assert_eq(format_time(0L), "1970-01-01T00:00:00Z")
+  assert_eq(format_time(1704067200000L), "2024-01-01T00:00:00Z")
+}

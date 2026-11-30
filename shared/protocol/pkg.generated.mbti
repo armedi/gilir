@@ -1,0 +1,138 @@
+// Generated using `moon info`, DON'T EDIT IT
+package "gilir/shared/protocol"
+
+import {
+  "gilir/shared/domain",
+  "moonbitlang/core/json",
+}
+
+// Values
+pub fn activity_from_json(@json.Json) -> @domain.Activity raise AppError
+
+pub fn attempt_json(@domain.DispatchAttempt) -> @json.Json
+
+pub fn json_object(@json.Json) -> Map[String, @json.Json] raise AppError
+
+pub fn optional_bool(Map[String, @json.Json], String) -> Bool?
+
+pub fn optional_id(Map[String, @json.Json], String) -> Int64? raise AppError
+
+pub fn optional_int(Map[String, @json.Json], String) -> Int32?
+
+pub fn optional_int64(Map[String, @json.Json], String) -> Int64?
+
+pub fn optional_priority(Map[String, @json.Json], String) -> @domain.Priority? raise AppError
+
+pub fn optional_status(Map[String, @json.Json], String) -> @domain.TaskStatus? raise AppError
+
+pub fn optional_string(Map[String, @json.Json], String) -> String?
+
+pub fn project_from_json(@json.Json) -> @domain.Project raise AppError
+
+pub fn queue_json(@domain.QueueSettings) -> @json.Json
+
+pub fn repo_from_json(@json.Json) -> @domain.Repo raise AppError
+
+pub fn required_bool(Map[String, @json.Json], String) -> Bool raise AppError
+
+pub fn required_id(Map[String, @json.Json], String) -> Int64 raise AppError
+
+pub fn required_int(Map[String, @json.Json], String) -> Int32 raise AppError
+
+pub fn required_int64(Map[String, @json.Json], String) -> Int64 raise AppError
+
+pub fn required_string(Map[String, @json.Json], String) -> String raise AppError
+
+pub fn required_task_id(Map[String, @json.Json], String) -> @domain.TaskId raise AppError
+
+pub fn status_json(ServiceStatus) -> @json.Json
+
+pub fn task_detail_json(@domain.TaskDetail) -> @json.Json
+
+pub fn task_from_json(@json.Json) -> @domain.Task raise AppError
+
+// Errors
+pub(all) suberror AppError {
+  NotFound(String)
+  Invalid(String)
+  Conflict(String)
+  Internal(String)
+}
+pub fn AppError::code(Self) -> String
+pub fn AppError::http_status(Self) -> Int32
+pub fn AppError::message(Self) -> String
+pub fn AppError::to_json(Self) -> @json.Json
+
+// Types and methods
+pub(all) enum Command {
+  ProjectList
+  ProjectCreate(name~ : String)
+  ProjectRename(id~ : Int64, name~ : String)
+  ProjectRemove(id~ : Int64)
+  RepoList(project_id~ : Int64?)
+  RepoAdd(path~ : String, project_id~ : Int64?)
+  RepoLink(repo_id~ : Int64, project_id~ : Int64)
+  RepoUnlink(repo_id~ : Int64, project_id~ : Int64)
+  RepoRemove(id~ : Int64)
+  TaskList(project_id~ : Int64?, repo_id~ : Int64?, status~ : @domain.TaskStatus?, priority~ : @domain.Priority?)
+  TaskCreate(project_id~ : Int64?, repo_id~ : Int64, title~ : String, body~ : String, status~ : @domain.TaskStatus?, priority~ : @domain.Priority?)
+  TaskShow(id~ : @domain.TaskId)
+  TaskDelete(id~ : @domain.TaskId)
+  TaskUpdate(id~ : @domain.TaskId, title~ : String?, body~ : String?, priority~ : @domain.Priority?, repo_id~ : Int64?, status~ : @domain.TaskStatus?, message~ : String?)
+  TaskBlock(id~ : @domain.TaskId, message~ : String)
+  TaskUnblock(id~ : @domain.TaskId, message~ : String?)
+  TaskDepend(id~ : @domain.TaskId, blocker_id~ : @domain.TaskId, present~ : Bool)
+  TaskComment(id~ : @domain.TaskId, message~ : String)
+  TaskCommentEdit(id~ : @domain.TaskId, comment_id~ : Int64, message~ : String)
+  TaskCommentRemove(id~ : @domain.TaskId, comment_id~ : Int64)
+  TaskReview(id~ : @domain.TaskId, approve~ : Bool, message~ : String?)
+  ServiceStatus
+  ServiceUpdate(paused~ : Bool?, max_concurrency~ : Int32?)
+}
+pub fn Command::from_wire(String, @json.Json) -> Self raise AppError
+pub fn Command::name(Self) -> String
+
+pub(all) enum CommandResult {
+  Projects(Array[@domain.Project])
+  Project(@domain.Project)
+  Repos(Array[@domain.Repo])
+  Repo(@domain.Repo)
+  Tasks(Array[@domain.Task])
+  Task(@domain.Task)
+  Detail(@domain.TaskDetail)
+  CommentResult(@domain.Comment)
+  Activity(@domain.Activity)
+  Queue(@domain.QueueSettings)
+  Status(ServiceStatus)
+  Ok
+}
+pub fn CommandResult::to_json(Self) -> @json.Json
+
+pub(all) struct RpcRequest {
+  id : String
+  command : String
+  actor : String
+  args : @json.Json
+}
+pub fn RpcRequest::from_json(@json.Json) -> Self raise AppError
+
+pub(all) struct RpcResponse {
+  id : String
+  result : CommandResult?
+  error : AppError?
+}
+pub fn RpcResponse::to_json(Self) -> @json.Json
+
+pub(all) struct ServiceStatus {
+  running : Bool
+  paused : Bool
+  max_concurrency : Int32
+  active_parents : Int32?
+  occupied : Int32?
+  watcher_error : String
+  instance : String
+}
+
+// Type aliases
+
+// Traits

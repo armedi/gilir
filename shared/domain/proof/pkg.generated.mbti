@@ -1,0 +1,32 @@
+// Generated using `moon info`, DON'T EDIT IT
+package "gilir/shared/domain/proof"
+
+// Values
+pub fn hook_cursor_progress(Int64, Int64) -> Unit
+
+pub fn manual_block_immunity() -> Unit
+
+pub fn max_is_nonnegative(Int32, Int32) -> Unit
+
+pub fn passive_observer_guarantee() -> Unit
+
+pub fn settle_clock_restart() -> Unit
+
+pub fn status_detail_rules() -> Unit
+
+pub fn superstate_clock_preservation() -> Unit
+
+pub fn watcher_capacity() -> Unit
+
+// Errors
+
+// Types and methods
+type Clock
+
+type Status
+
+type Trig
+
+// Type aliases
+
+// Traits

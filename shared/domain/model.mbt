@@ -1,0 +1,471 @@
+/// Domain identifiers and value objects shared by the server, CLI and web
+/// client. Everything here is pure: no I/O, no platform dependencies.
+
+#derive(Eq, @debug.Debug)
+pub(all) struct TaskId {
+  value : Int
+}
+
+pub fn TaskId::new(value : Int) -> TaskId? {
+  if value > 0 {
+    Some({ value: value })
+  } else {
+    None
+  }
+}
+
+pub fn TaskId::to_string(self : TaskId) -> String {
+  "GILIR-" + self.value.to_string()
+}
+
+/// Parse a task ID in any case, trimming surrounding whitespace and rejecting
+/// zero, negative and non-numeric suffixes.
+pub fn TaskId::parse(text : String) -> TaskId? {
+  let normalized = text.trim().to_string()
+  let upper = ascii_lower(normalized)
+  guard upper.has_prefix("gilir-") else { return None }
+  let suffix = upper.substring(start=6)
+  guard suffix.length() > 0 else { return None }
+  for i = 0; i < suffix.length(); i = i + 1 {
+    let ch = suffix.get_char(i).unwrap()
+    guard ch >= '0' && ch <= '9' else { return None }
+  }
+  // Reject leading zeros so GILIR-01 and GILIR-1 cannot alias two rows.
+  if suffix.length() > 1 && suffix.get_char(0).unwrap() == '0' {
+    return None
+  }
+  let value = @string.parse_int(suffix) catch { _ => return None }
+  TaskId::new(value)
+}
+
+pub fn TaskId::compare(self : TaskId, other : TaskId) -> Int {
+  self.value - other.value
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) enum Priority {
+  Low
+  Medium
+  High
+  Urgent
+}
+
+pub fn Priority::to_string(self : Priority) -> String {
+  match self {
+    Low => "low"
+    Medium => "medium"
+    High => "high"
+    Urgent => "urgent"
+  }
+}
+
+pub fn Priority::rank(self : Priority) -> Int {
+  match self {
+    Urgent => 0
+    High => 1
+    Medium => 2
+    Low => 3
+  }
+}
+
+pub fn Priority::parse(text : String) -> Priority? {
+  match text {
+    "low" => Some(Low)
+    "medium" => Some(Medium)
+    "high" => Some(High)
+    "urgent" => Some(Urgent)
+    _ => None
+  }
+}
+
+pub fn default_priority() -> Priority { Medium }
+
+#derive(Eq, @debug.Debug)
+pub(all) struct Project {
+  id : Int64
+  name : String
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct Repo {
+  id : Int64
+  path : String
+  project_ids : Array[Int64]
+}
+
+pub(all) struct Task {
+  id : TaskId
+  project_id : Int64
+  repo_id : Int64
+  title : String
+  body : String
+  status : TaskStatus
+  status_detail : String
+  status_since : Int64
+  priority : Priority
+  worktree : String?
+  created_at : Int64
+  updated_at : Int64
+}
+
+pub(all) struct Session {
+  id : String
+  url : String
+  state : String
+  attempt_id : String
+  worktree : String?
+  created_at : Int64
+}
+
+pub(all) struct Activity {
+  id : Int64
+  kind : String
+  actor : String
+  task_id : TaskId?
+  project_id : Int64?
+  timestamp : Int64
+  data : @json.Json
+}
+
+pub(all) struct Comment {
+  id : Int64
+  task_id : TaskId
+  actor : String
+  message : String
+  created_at : Int64
+  edited_at : Int64?
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) enum AttemptState {
+  Reserved
+  Success
+  Failure
+  Abandoned
+}
+
+pub fn AttemptState::to_string(self : AttemptState) -> String {
+  match self {
+    Reserved => "reserved"
+    Success => "success"
+    Failure => "failure"
+    Abandoned => "abandoned"
+  }
+}
+
+pub(all) struct DispatchAttempt {
+  id : String
+  task_id : TaskId
+  repo_path : String
+  worktree : String?
+  server_url : String
+  server_pid : Int64
+  state : AttemptState
+  outcome : String?
+  detail : String
+  session_id : String?
+  created_at : Int64
+  finished_at : Int64?
+  prompt_claimed : Bool
+  task_status : TaskStatus
+  task_status_detail : String
+  task_status_since : Int64
+}
+
+pub(all) struct QueueSettings {
+  paused : Bool
+  max_concurrency : Int
+  updated_at : Int64
+}
+
+pub(all) struct TaskDetail {
+  task : Task
+  blockers : Array[TaskId]
+  sessions : Array[Session]
+  attempt : DispatchAttempt?
+  activity : Array[Activity]
+}
+
+pub(all) struct TaskFilter {
+  project_id : Int64?
+  repo_id : Int64?
+  status : TaskStatus?
+  priority : Priority?
+}
+
+/// OpenCode connection state observed by the watcher.
+#derive(Eq, @debug.Debug)
+pub(all) enum ObservationHealth {
+  Available
+  Unavailable(message~ : String)
+}
+
+pub(all) struct OpenCodeObservation {
+  health : ObservationHealth
+  /// Root session trees that are currently active.
+  active_trees : Int
+  /// Per open attempt: the attempt ID and the tree activity observed.
+  attempts : Array[AttemptObservation]
+}
+
+pub(all) struct AttemptObservation {
+  attempt_id : String
+  tree_active : Bool
+  pending_input : Bool
+  quiet : Bool
+  failed : Bool
+  settle_elapsed : Bool
+  session_id : String?
+  session_url : String?
+  /// Human-readable failure detail supplied by the OpenCode observation.
+  failure_detail : String?
+}
+
+pub(all) struct StoreSnapshot {
+  tasks : Array[Task]
+  attempts : Array[DispatchAttempt]
+  dependencies : Array[Dependency]
+  queue : QueueSettings
+  in_review_blockers : Array[(TaskId, TaskId)]
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct Dependency {
+  task_id : TaskId
+  depends_on : TaskId
+}
+
+pub(all) enum DispatchDecision {
+  Dispatch(attempt_id~ : String)
+  WaitFor(attempt_id~ : String, trigger~ : Trigger)
+  FailAttempt(attempt_id~ : String, detail~ : String)
+  Idle
+}
+
+pub(all) enum WatcherFailure {
+  QueueDrained
+  ObservationUnavailable(reason~ : String)
+}
+
+pub(all) struct WatcherPlan {
+  fail : WatcherFailure?
+  decisions : Array[DispatchDecision]
+  reserve_task : TaskId?
+  occupied : Int
+  active_trees : Int
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct HookCursor {
+  last_id : Int64
+}
+
+pub fn HookCursor::advance(self : HookCursor, delivered : Int64) -> HookCursor {
+  if delivered > self.last_id {
+    { last_id: delivered }
+  } else {
+    self
+  }
+}
+
+pub fn HookCursor::can_deliver(self : HookCursor, event_id : Int64) -> Bool {
+  event_id > self.last_id
+}
+
+pub fn HookCursor::next_after(self : HookCursor, events : Array[Int64]) -> Int64 {
+  let mut cursor = self.last_id
+  for event in events {
+    if event > cursor {
+      cursor = event
+    }
+  }
+  cursor
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct SemVer {
+  major : Int
+  minor : Int
+  patch : Int
+  prerelease : String
+}
+
+pub fn SemVer::to_string(self : SemVer) -> String {
+  let base = "\{self.major}.\{self.minor}.\{self.patch}"
+  if self.prerelease.length() > 0 {
+    base + "-" + self.prerelease
+  } else {
+    base
+  }
+}
+
+pub fn SemVer::parse(text : String) -> SemVer? {
+  let trimmed = text.trim().to_string()
+  let without_v = if trimmed.has_prefix("v") {
+    trimmed.substring(start=1)
+  } else {
+    trimmed
+  }
+  let mut core = without_v
+  let mut prerelease = ""
+  match find_char(without_v, '-') {
+    Some(index) => {
+      core = without_v.substring(end=index)
+      prerelease = without_v.substring(start=index + 1)
+    }
+    None => ()
+  }
+  let parts = core.split(".").to_array()
+  guard parts.length() == 3 else { return None }
+  let major = @string.parse_int(parts[0]) catch { _ => return None }
+  let minor = @string.parse_int(parts[1]) catch { _ => return None }
+  let patch = @string.parse_int(parts[2]) catch { _ => return None }
+  guard major >= 0 && minor >= 0 && patch >= 0 else { return None }
+  Some({ major, minor, patch, prerelease })
+}
+
+/// Compare semantic versions. A prerelease sorts before the same release.
+pub fn SemVer::compare(self : SemVer, other : SemVer) -> Int {
+  if self.major != other.major {
+    return self.major - other.major
+  }
+  if self.minor != other.minor {
+    return self.minor - other.minor
+  }
+  if self.patch != other.patch {
+    return self.patch - other.patch
+  }
+  match (self.prerelease.length(), other.prerelease.length()) {
+    (0, 0) => 0
+    (0, _) => 1
+    (_, 0) => -1
+    _ => {
+      let left = self.prerelease.split(".").to_array()
+      let right = other.prerelease.split(".").to_array()
+      let mut i = 0
+      while i < left.length() && i < right.length() {
+        let l = left[i]
+        let r = right[i]
+        if l != r {
+          let ln = @string.parse_int(l) catch { _ => -1 }
+          let rn = @string.parse_int(r) catch { _ => -1 }
+          if ln >= 0 && rn >= 0 {
+            return ln - rn
+          }
+          return if l < r { -1 } else { 1 }
+        }
+        i = i + 1
+      }
+      left.length() - right.length()
+    }
+  }
+}
+
+pub fn SemVer::is_newer(self : SemVer, than : SemVer) -> Bool {
+  self.compare(than) > 0
+}
+
+/// Browser request origin policy. Requests without an Origin header (CLI,
+/// curl) are allowed; browser origins must be loopback hosts.
+pub fn origin_allowed(origin : String?) -> Bool {
+  match origin {
+    None => true
+    Some(value) => {
+      let text = ascii_lower(value.trim().to_string())
+      if text == "null" {
+        return false
+      }
+      if text.has_prefix("http://127.0.0.1") || text.has_prefix("http://localhost") ||
+        text.has_prefix("http://[::1]") {
+        return true
+      }
+      if text.has_prefix("https://127.0.0.1") || text.has_prefix("https://localhost") ||
+        text.has_prefix("https://[::1]") {
+        return true
+      }
+      false
+    }
+  }
+}
+
+/// Unix epoch milliseconds to a UTC RFC 3339 timestamp with milliseconds.
+/// Pure civil-date arithmetic keeps the shared package platform-free.
+pub fn format_time(ms : Int64) -> String {
+  let seconds = if ms >= 0 { ms / 1000L } else { (ms - 999L) / 1000L }
+  let millis = ms - seconds * 1000L
+  let days = seconds / 86400L
+  let day_seconds = seconds - days * 86400L
+  let (year, month, day) = civil_from_days(days.to_int())
+  let hour = (day_seconds / 3600L).to_int()
+  let minute = ((day_seconds % 3600L) / 60L).to_int()
+  let second = (day_seconds % 60L).to_int()
+  let frac = if millis == 0L {
+    "Z"
+  } else {
+    let padded = millis.to_string()
+    let zeros = if padded.length() >= 3 { 0 } else { 3 - padded.length() }
+    let mut frac = "."
+    for i = 0; i < zeros; i = i + 1 {
+      frac = frac + "0"
+    }
+    frac + padded + "Z"
+  }
+  pad(year, 4) + "-" + pad(month, 2) + "-" + pad(day, 2) + "T" +
+  pad(hour, 2) + ":" + pad(minute, 2) + ":" + pad(second, 2) + frac
+}
+
+fn pad(value : Int, width : Int) -> String {
+  let text = value.to_string()
+  let mut result = ""
+  for i = text.length(); i < width; i = i + 1 {
+    result = result + "0"
+  }
+  result + text
+}
+
+/// Howard Hinnant's civil_from_days, valid for the years Gilir cares about.
+fn civil_from_days(days_since_epoch : Int) -> (Int, Int, Int) {
+  let z = days_since_epoch + 719468
+  let era = if z >= 0 { z / 146097 } else { (z - 146096) / 146097 }
+  let doe = z - era * 146097
+  let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+  let y = yoe + era * 400
+  let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+  let mp = (5 * doy + 2) / 153
+  let d = doy - (153 * mp + 2) / 5 + 1
+  let m = if mp < 10 { mp + 3 } else { mp - 9 }
+  let year = if m <= 2 { y + 1 } else { y }
+  (year, m, d)
+}
+
+/// Validate an audit actor: non-empty after trimming, bounded in length.
+fn ascii_lower(text : String) -> String {
+  let buffer = StringBuilder::new()
+  for i = 0; i < text.length(); i = i + 1 {
+    let ch = text.get_char(i).unwrap()
+    if ch >= 'A' && ch <= 'Z' {
+      buffer.write_char(Char::from_int(ch.to_int() + 32))
+    } else {
+      buffer.write_char(ch)
+    }
+  }
+  buffer.to_string()
+}
+
+fn find_char(text : String, needle : Char) -> Int? {
+  for i = 0; i < text.length(); i = i + 1 {
+    if text.get_char(i).unwrap() == needle {
+      return Some(i)
+    }
+  }
+  None
+}
+
+pub fn normalize_actor(actor : String) -> String? {
+  let trimmed = actor.trim().to_string()
+  if trimmed.length() == 0 || trimmed.length() > 128 {
+    None
+  } else {
+    Some(trimmed)
+  }
+}
