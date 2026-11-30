@@ -270,6 +270,94 @@ test "watcher pauses with the queue and honors capacity" {
 }
 
 ///|
+test "a pending input expires into a timeout" {
+  let task : Task = {
+    id: TaskId::new(1).unwrap(),
+    project_id: 1L,
+    repo_id: 1L,
+    title: "waiting",
+    body: "",
+    status: Waiting(Input),
+    status_detail: "",
+    status_since: 0L,
+    priority: Medium,
+    worktree: Some("/tmp/worktree"),
+    created_at: 0L,
+    updated_at: 0L,
+  }
+  let attempt : DispatchAttempt = {
+    id: "att-1",
+    task_id: task.id,
+    repo_path: "/tmp/repo",
+    worktree: Some("/tmp/worktree"),
+    server_url: "http://127.0.0.1:1",
+    server_pid: 1L,
+    state: Reserved,
+    outcome: None,
+    detail: "",
+    session_id: None,
+    created_at: 0L,
+    finished_at: None,
+    prompt_claimed: true,
+    task_status: task.status,
+    task_status_detail: "",
+    task_status_since: 0L,
+  }
+  let snapshot : StoreSnapshot = {
+    tasks: [task],
+    attempts: [attempt],
+    dependencies: [],
+    queue: { paused: false, max_concurrency: 1, updated_at: 0L, },
+    in_review_blockers: [],
+  }
+  let observation : OpenCodeObservation = {
+    health: Available,
+    active_trees: 1,
+    attempts: [
+      {
+        attempt_id: "att-1",
+        tree_active: true,
+        pending_input: true,
+        quiet: false,
+        failed: false,
+        session_id: Some("ses_1"),
+        session_url: None,
+        failure_detail: None,
+        settle_elapsed: false,
+        wait_elapsed: false,
+      },
+    ],
+  }
+  let plan = reconcile(snapshot, observation, 0L)
+  match plan.decisions[0] {
+    WaitFor(attempt_id~, trigger~) => assert_eq(trigger, PendingInput(None))
+    _ => fail("expected a pending-input decision")
+  }
+  let expired : OpenCodeObservation = {
+    ..observation,
+    attempts: [
+      {
+        attempt_id: "att-1",
+        tree_active: true,
+        pending_input: true,
+        quiet: false,
+        failed: false,
+        session_id: Some("ses_1"),
+        session_url: None,
+        failure_detail: None,
+        settle_elapsed: false,
+        wait_elapsed: true,
+      },
+    ],
+  }
+  let plan = reconcile(snapshot, expired, 0L)
+  match plan.decisions[0] {
+    WaitFor(attempt_id~, trigger~) => assert_eq(trigger, WaitTimeout)
+    _ => fail("expected a wait-timeout decision")
+  }
+}
+
+///|
 test "hook cursors advance monotonically" {
   let cursor : HookCursor = { last_id: 5L, }
   assert_false(cursor.can_deliver(5L))

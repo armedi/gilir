@@ -12,6 +12,15 @@ using @domain {
 }
 
 ///|
+/// A quiet session tree must idle for this long before it counts as settled.
+pub const SETTLE_TIMEOUT_MS : Int64 = 10_000L
+
+///|
+/// A task may wait for a person this long before a timeout blocks it and
+/// releases its slot.
+pub const WAIT_TIMEOUT_MS : Int64 = 900_000L
+
+///|
 fn base64_encode(text : String) -> String {
   let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
   let bytes : Array[Int32] = []
@@ -297,13 +306,34 @@ pub async fn observe(
         break
       }
     }
-    observations.push({
+    let directory = attempt.worktree.unwrap_or(attempt.repo_path)
+    let pending_forms = if attempt.task_status.scheduler_owned() {
+      client.location_forms(directory) catch {
+        _ => []
+      }
+    } else {
+      []
+    }
+    let pending_permissions = if attempt.task_status.scheduler_owned() {
+      client.location_permissions(directory) catch {
+        _ => []
+      }
+    } else {
+      []
+    }
+    let shells = client.running_shells(directory) catch { _ => [] }
+    let pending_input = pending_forms.length() > 0 ||
+      pending_permissions.length() > 0
+    let running = shells.length() > 0
+    let since = @async.now() - attempt.task_status_since
+    let observation : AttemptObservation = {
       attempt_id: attempt.id,
-      tree_active: match found {
+      tree_active: (match found {
         Some(_) => true
         None => false
-      },
-      pending_input: false,
+      }) ||
+      running,
+      pending_input,
       quiet: match found {
         Some(_) => false
         None => true
@@ -318,8 +348,139 @@ pub async fn observe(
         None => None
       },
       failure_detail: None,
-      settle_elapsed: false,
-    })
+      settle_elapsed: since >= SETTLE_TIMEOUT_MS,
+      wait_elapsed: since >= WAIT_TIMEOUT_MS,
+    }
+    observations.push(observation)
   }
   { health: @domain.Available, active_trees, attempts: observations, }
+}
+
+///|
+/// A pending form (or MCP elicitation) a session waits on.
+pub(all) struct PendingForm {
+  id : String
+  session_id : String
+  title : String
+}
+
+///|
+/// A pending permission request a session waits on.
+pub(all) struct PendingPermission {
+  id : String
+  session_id : String
+  action : String
+  message : String
+}
+
+///|
+fn location_items(value : @json.Json) -> Array[@json.Json] {
+  match value {
+    @json.Json::Array(items) => items
+    @json.Json::Object(fields) =>
+      match fields.get("data") {
+        Some(@json.Json::Array(items)) => items
+        _ => []
+      }
+    _ => []
+  }
+}
+
+///|
+/// Pending forms in a directory. A location OpenCode does not know has no
+/// pending items.
+pub async fn Client::location_forms(
+  self : Client,
+  directory : String,
+) -> Array[PendingForm] raise @protocol.AppError {
+  let encoded = encode_query(directory)
+  let value = self.get_json("/api/form?location%5Bdirectory%5D=" + encoded)
+  let items : Array[PendingForm] = []
+  for entry in location_items(value) {
+    let id = json_string(entry, "id").unwrap_or("")
+    let session_id = json_string(entry, "sessionID").unwrap_or("")
+    if id.has_prefix("frm_") && session_id.has_prefix("ses") {
+      items.push({
+        id,
+        session_id,
+        title: json_string(entry, "title").unwrap_or(""),
+      })
+    }
+  }
+  items
+}
+
+///|
+/// Pending permission requests in a directory.
+pub async fn Client::location_permissions(
+  self : Client,
+  directory : String,
+) -> Array[PendingPermission] raise @protocol.AppError {
+  let encoded = encode_query(directory)
+  let value = self.get_json(
+    "/api/permission/request?location%5Bdirectory%5D=" + encoded,
+  )
+  let items : Array[PendingPermission] = []
+  for entry in location_items(value) {
+    let id = json_string(entry, "id").unwrap_or("")
+    let session_id = json_string(entry, "sessionID").unwrap_or("")
+    let action = json_string(entry, "action").unwrap_or("")
+    if id.has_prefix("per") &&
+      session_id.has_prefix("ses") &&
+      action.length() > 0 {
+      items.push({
+        id,
+        session_id,
+        action,
+        message: json_string(entry, "message").unwrap_or(""),
+      })
+    }
+  }
+  items
+}
+
+///|
+/// Background shells still running in a directory. Exited commands are never
+/// reported.
+pub async fn Client::running_shells(
+  self : Client,
+  directory : String,
+) -> Array[String] raise @protocol.AppError {
+  let encoded = encode_query(directory)
+  let value = self.get_json("/api/shell?location%5Bdirectory%5D=" + encoded)
+  let items : Array[String] = []
+  for entry in location_items(value) {
+    let id = json_string(entry, "id").unwrap_or("")
+    let status_ = json_string(entry, "status").unwrap_or("")
+    if id.has_prefix("sh_") && status_ == "running" {
+      items.push(id)
+    }
+  }
+  items
+}
+
+///|
+/// Percent-encode a directory for a query-string parameter.
+fn encode_query(text : String) -> String {
+  let out = StringBuilder::new()
+  for i = 0; i < text.length(); i = i + 1 {
+    let ch = text.get_char(i).unwrap()
+    if (ch >= 'a' && ch <= 'z') ||
+      (ch >= 'A' && ch <= 'Z') ||
+      (ch >= '0' && ch <= '9') ||
+      ch == '-' ||
+      ch == '_' ||
+      ch == '.' ||
+      ch == '~' ||
+      ch == '/' {
+      out.write_char(ch)
+    } else {
+      let value = ch.to_int()
+      let digits = "0123456789ABCDEF"
+      out.write_char('%')
+      out.write_char(digits.get_char((value >> 4) & 0xF).unwrap())
+      out.write_char(digits.get_char(value & 0xF).unwrap())
+    }
+  }
+  out.to_string()
 }

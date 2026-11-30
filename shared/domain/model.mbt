@@ -258,6 +258,8 @@ pub(all) struct AttemptObservation {
   quiet : Bool
   failed : Bool
   settle_elapsed : Bool
+  /// The task has waited for a person longer than WaitTimeout.
+  wait_elapsed : Bool
   session_id : String?
   session_url : String?
   /// Human-readable failure detail supplied by the OpenCode observation.

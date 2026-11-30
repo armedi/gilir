@@ -56,7 +56,12 @@ fn decision_for(
   match observation_for(observation, attempt.id) {
     None =>
       FailAttempt(attempt_id=attempt.id, detail="OpenCode session vanished")
-    Some(item) =>
+    Some(item) => {
+      let expired = item.wait_elapsed &&
+        (
+          attempt.task_status.is_within(Waiting(Input)) ||
+          attempt.task_status.is_within(Blocked(Timeout(Input)))
+        )
       if item.failed {
         FailAttempt(
           attempt_id=attempt.id,
@@ -66,17 +71,24 @@ fn decision_for(
           },
         )
       } else if item.pending_input {
-        WaitFor(attempt_id=attempt.id, trigger=PendingInput(None))
+        if expired {
+          WaitFor(attempt_id=attempt.id, trigger=WaitTimeout)
+        } else {
+          WaitFor(attempt_id=attempt.id, trigger=PendingInput(None))
+        }
       } else if item.tree_active {
         WaitFor(attempt_id=attempt.id, trigger=TreeActive)
       } else if item.settle_elapsed &&
         attempt.task_status == InProgress(Settling) {
         WaitFor(attempt_id=attempt.id, trigger=SettleElapsed)
+      } else if expired {
+        WaitFor(attempt_id=attempt.id, trigger=WaitTimeout)
       } else if item.quiet {
         WaitFor(attempt_id=attempt.id, trigger=TreeQuiet)
       } else {
         Idle
       }
+    }
   }
 }
 

@@ -51,7 +51,20 @@ pub async fn tick(
       @domain.WaitFor(attempt_id~, trigger~) =>
         match find_attempt_task(attempts, attempt_id) {
           Some(task_id) => {
-            let _ = store.fire("system", task_id, trigger)
+            let next = store.fire("system", task_id, trigger) catch {
+              _ => return plan
+            }
+            if !next.status.scheduler_owned() && next.status != Blocked(Manual) {
+              // The task left the run: review, done, backlog or todo. The
+              // session finished, so close the attempt instead of stranding it.
+              store.finish_attempt(
+                attempt_id,
+                @domain.AttemptOutcome::Success,
+                "OpenCode session finished",
+              ) catch {
+                _ => ()
+              }
+            }
           }
           None => ()
         }
