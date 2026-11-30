@@ -26,10 +26,13 @@ import (
 // mistake a different service that reused the same port for their own.
 type Snapshot struct {
 	ActiveParents *int
-	WatcherError  string
-	Instance      string
-	Revision      uint64
-	Changed       <-chan struct{}
+	// Occupied is the number of dispatch slots in use, the value
+	// max_concurrency is compared with.
+	Occupied     *int
+	WatcherError string
+	Instance     string
+	Revision     uint64
+	Changed      <-chan struct{}
 }
 
 // Service executes wire commands against an open store.
@@ -389,6 +392,7 @@ func (s *Service) Execute(ctx context.Context, command, actor string, args json.
 		if s.status != nil {
 			snapshot := s.status()
 			status.ActiveParents = snapshot.ActiveParents
+			status.Occupied = snapshot.Occupied
 			status.WatcherError = snapshot.WatcherError
 			status.Instance = snapshot.Instance
 		}
@@ -627,6 +631,7 @@ type serviceStatus struct {
 	Paused         bool   `json:"paused"`
 	MaxConcurrency int    `json:"max_concurrency"`
 	ActiveParents  *int   `json:"active_parents"`
+	Occupied       *int   `json:"occupied"`
 	WatcherError   string `json:"watcher_error,omitempty"`
 	Instance       string `json:"instance,omitempty"`
 }

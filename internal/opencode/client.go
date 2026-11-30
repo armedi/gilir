@@ -375,6 +375,12 @@ func (c *Client) ActiveTrees(ctx context.Context) (map[string][]string, map[stri
 	trees := map[string][]string{}
 	for _, id := range ids {
 		root, err := c.SessionRoot(ctx, id, sessions)
+		if IsSessionNotFound(err) {
+			// The active list named a session that is already gone. That is a
+			// stale entry, not an unreadable server: it contributes no tree and
+			// must not abort the tick for every other attempt.
+			continue
+		}
 		if err != nil {
 			return nil, nil, err
 		}

@@ -241,6 +241,7 @@ func serve(parent context.Context, listen listenConfig, dbPath string, managed b
 		snap := w.Snapshot()
 		return commands.Snapshot{
 			ActiveParents: snap.ActiveParents,
+			Occupied:      snap.Occupied,
 			WatcherError:  snap.Error,
 			Instance:      instance,
 			Revision:      snap.Revision,

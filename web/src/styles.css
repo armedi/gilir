@@ -1796,13 +1796,6 @@ p {
   margin-bottom: 10px;
 }
 
-.token-list {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  margin-bottom: 10px;
-}
-
 .token {
   display: inline-flex;
   align-items: center;

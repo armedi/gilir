@@ -564,18 +564,27 @@ func waitingForInputHint(open *openAttempt) string {
 }
 
 // settleAttemptAfterMove applies the attempt side effects of a human status
-// change in the same transaction: an unprompted attempt is abandoned when its
-// task leaves in-progress.starting, and an idle attempt is closed as a success
-// when its task is moved to review or done.
+// change in the same transaction: an idle attempt is closed as a success when
+// its task is moved to review or done, and a reservation that never created a
+// session is abandoned when its task leaves the run. A reservation with a
+// linked session is left to the watcher: only it can tell whether the prompt
+// was accepted, and abandoning a prompted attempt would cut off live work.
 func settleAttemptAfterMove(ctx context.Context, tx *transaction, before, after Task, open *openAttempt, now time.Time) error {
 	if open == nil || before.Status == after.Status {
 		return nil
 	}
 	switch {
 	case before.Status == StatusInProgressStarting && !after.Status.In(StatusInProgress):
+		// The attempt was still starting. The watcher only records a prompt as
+		// accepted after OpenCode confirms it, so leaving the attempt open
+		// would let a blocked task be prompted anyway. Abandoning it is safe
+		// because a prompt that had in fact been accepted belongs to a session
+		// the task left; the next reference to the task starts fresh work.
 		return finishAttemptTx(ctx, tx, after, open.ID, OutcomeAbandoned,
 			fmt.Sprintf("task moved to %s before the prompt was accepted", after.Status), now)
-	case (before.Status == StatusWaitingIdle || before.Status == StatusBlockedTimeoutIdle) && after.Status.ClearsDependency():
+	case (before.Status == StatusInProgressSettling ||
+		before.Status == StatusWaitingIdle ||
+		before.Status == StatusBlockedTimeoutIdle) && after.Status.ClearsDependency():
 		return finishAttemptTx(ctx, tx, after, open.ID, OutcomeSuccess,
 			fmt.Sprintf("task moved to %s while the OpenCode session was idle", after.Status), now)
 	}
@@ -749,6 +758,10 @@ func (s *Store) AbandonAttemptBeforePrompt(ctx context.Context, attemptID string
 			return err
 		}
 		if attempt.State != AttemptStateReserved {
+			// The attempt was closed by a concurrent write. It is no longer a
+			// bootstrap candidate; reporting it as abandoned stops the caller
+			// from prompting a session nothing will reconcile.
+			abandoned = true
 			return nil
 		}
 		task, err := taskByID(ctx, tx, attempt.TaskID)

@@ -37,8 +37,9 @@ export const SUBSTATE_LABELS = {
 };
 
 // States a person can create a task in or move it to; every other state is
-// reached through block/unblock, review, or the scheduler.
-export const CREATABLE_STATUSES = ['todo', 'backlog'];
+// reached through block/unblock, review, or the scheduler. in-review and done
+// are valid starts for work that is already finished elsewhere.
+export const CREATABLE_STATUSES = ['todo', 'backlog', 'in-review', 'done'];
 
 // Queue groups render most urgent first.
 export const TASK_GROUPS = [

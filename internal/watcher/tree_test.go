@@ -360,3 +360,94 @@ func TestUnpromptedReservationOwnsOnlyItsOwnSlot(t *testing.T) {
 		}
 	}
 }
+
+// A failed run is terminal even if it left a question behind: the task fails
+// instead of being read as waiting on a person.
+func TestFailedRunWithLeftoverFormFails(t *testing.T) {
+	e := setup(t, 2, 1)
+	w := e.watcher()
+	sid := dispatched(t, e, w)
+	e.oc.addForm(e.oc.dirOf(sid), "frm_left", sid, "Left behind?")
+	e.oc.settle(sid, "failed")
+	e.tick(t, w)
+	if got := e.status(t, 0); got != store.StatusFailed {
+		t.Fatalf("task 0 = %s, want failed", got)
+	}
+	// The freed slot dispatches the next task.
+	if got := e.status(t, 1); !got.In(store.StatusInProgress) {
+		t.Fatalf("task 1 = %s, want dispatched", got)
+	}
+}
+
+// A server restart settles the attempt before a leftover question or a stale
+// success is read as progress.
+func TestServerRestartWithLeftoverInputFails(t *testing.T) {
+	e := setup(t, 2, 1)
+	w := e.watcher()
+	sid := dispatched(t, e, w)
+	e.oc.addForm(e.oc.dirOf(sid), "frm_left", sid, "Left behind?")
+	e.oc.set(func(f *fakeOC) { f.pid = 200 })
+	e.tick(t, w)
+	if got := e.status(t, 0); got != store.StatusFailed {
+		t.Fatalf("task 0 = %s, want failed after the server restart", got)
+	}
+}
+
+// A missing session does not fail the attempt while a worktree shell still
+// runs: the command keeps its slot.
+func TestMissingSessionWithRunningShellKeepsTheSlot(t *testing.T) {
+	e := setup(t, 2, 1)
+	w := e.watcher()
+	sid := dispatched(t, e, w)
+	e.oc.addShell(e.oc.dirOf(sid), "sh_build", "go test ./...")
+	e.oc.set(func(f *fakeOC) { delete(f.sessions, sid) })
+	e.tick(t, w)
+	wantHeld(t, e, store.StatusInProgressRunning)
+	if open, err := e.st.ListOpenAttempts(e.ctx); err != nil || len(open) != 1 {
+		t.Fatalf("open attempts = %v, %v; want the attempt kept", open, err)
+	}
+}
+
+// An expired wait must block even when a form and an idle session alternate
+// between ticks: the clock lives on the waiting superstate, not the subtype.
+func TestWaitTimeoutFiresDespiteAlternatingInputAndIdle(t *testing.T) {
+	e := setup(t, 2, 1)
+	w := e.watcher()
+	sid := dispatched(t, e, w)
+	dir := e.oc.dirOf(sid)
+
+	e.oc.addForm(dir, "frm_1", sid, "Proceed?")
+	e.tick(t, w)
+	wantHeld(t, e, store.StatusWaitingInput)
+	e.advance(WaitTimeout + time.Second)
+
+	// Alternate: idle first, then a form again. Neither subtype change may
+	// reset or outrun the timeout.
+	e.oc.clearLocation(dir)
+	e.oc.settle(sid, "succeeded")
+	e.tick(t, w)
+	if got := e.status(t, 0); got != store.StatusBlockedTimeoutIdle && got != store.StatusBlockedTimeoutInput {
+		t.Fatalf("task 0 after the expired wait = %s, want a timeout block", got)
+	}
+}
+
+// Bootstrap must never prompt a session whose tree is already running.
+func TestBootstrapNeverPromptsARunningSession(t *testing.T) {
+	e := setup(t, 1, 1)
+	attempt, err := e.st.Reserve(e.ctx, e.url, 100)
+	if err != nil || attempt == nil {
+		t.Fatalf("Reserve = %+v, %v", attempt, err)
+	}
+	// The deterministic session exists and someone started it before Gilir
+	// linked or prompted it.
+	sid := SessionID(attempt.ID)
+	e.oc.set(func(f *fakeOC) {
+		f.sessions[sid] = &fakeSession{id: sid, title: "started by hand", dir: e.oc.projectRoot, delivered: map[string]int64{}}
+		f.active[sid] = true
+	})
+	e.tick(t, e.watcher())
+	if n := len(e.oc.promptBodies()); n != 0 {
+		t.Fatalf("prompts = %d, want none into a running session", n)
+	}
+	wantNoSteering(t, e)
+}
