@@ -6,7 +6,9 @@ import {
   errorText,
   formatDateTime,
   formatFullDateTime,
+  fullStatusLabel,
   humanize,
+  parentStatus,
   priorityLabel,
   safeHttpUrl,
   statusLabel,
@@ -19,7 +21,6 @@ const EVENT_TITLES = {
   'task.claimed': 'Dispatched to agent',
   'task.status_changed': 'Status',
   'task.priority_changed': 'Priority',
-  'task.marking_changed': 'Marking',
   'task.worktree_recorded': 'Worktree prepared',
   'task.commented': 'Comment',
   'task.dependency_added': 'Added blocker',
@@ -50,9 +51,37 @@ function eventTone(event) {
     if (outcome === 'success' || outcome === 'succeeded') return 'accent';
     if (outcome === 'error' || outcome === 'failed') return 'danger';
   }
-  if (type === 'task.status_changed' && data.new === 'in-review') return 'review';
-  if (type === 'task.status_changed' && data.new === 'done') return 'accent';
+  if (type === 'task.status_changed') {
+    const next = parentStatus(data.new);
+    if (next === 'in-review') return 'review';
+    if (next === 'done') return 'accent';
+    if (next === 'failed' || next === 'blocked') return 'danger';
+  }
   return 'neutral';
+}
+
+// Why a status changed, for the reasons a reader cannot infer from the old and
+// new state alone.
+const STATUS_REASONS = {
+  auto_unblocked: 'OpenCode session resumed',
+  wait_timeout: 'Timed out waiting',
+  session_failed: 'Session failed',
+  blocked: 'Blocked',
+  unblocked: 'Unblocked',
+  changes_requested: 'Changes requested',
+  review_approved: 'Approved',
+};
+
+// isSchedulerBookkeeping hides moves inside in-progress (prompt accepted, the
+// settle debounce): the task is simply in progress throughout.
+function isSchedulerBookkeeping(event) {
+  const data = event?.data && typeof event.data === 'object' ? event.data : null;
+  return (
+    normalizeType(event?.type) === 'task.status_changed' &&
+    data != null &&
+    parentStatus(data.old) === 'in-progress' &&
+    parentStatus(data.new) === 'in-progress'
+  );
 }
 
 // Comment records carry their prose under "message", the same name block and
@@ -79,9 +108,15 @@ function renderSummary(event) {
   if (!data) return null;
 
   if (type === 'task.status_changed' && (data.old || data.new)) {
+    const reason = STATUS_REASONS[asText(data.reason)];
+    const detail = asText(data.detail).trim();
     return (
       <span>
-        {statusLabel(data.old)} → <strong>{statusLabel(data.new)}</strong>
+        <Show when={reason}>{reason}: </Show>
+        {fullStatusLabel(data.old)} → <strong>{fullStatusLabel(data.new)}</strong>
+        <Show when={detail}>
+          <span class="activity-status-detail"> — {detail}</span>
+        </Show>
       </span>
     );
   }
@@ -104,15 +139,6 @@ function renderSummary(event) {
     if (data.status) parts.push(statusLabel(data.status));
     if (data.priority) parts.push(`${priorityLabel(data.priority)} priority`);
     if (parts.length > 0) return <span>{parts.join(', ')}</span>;
-  }
-
-  if (type === 'task.marking_changed' && data.marking) {
-    const verb = data.new === true ? 'Added' : data.new === false ? 'Removed' : 'Updated';
-    return (
-      <span>
-        {verb} <span class="activity-inline-mono">{String(data.marking)}</span>
-      </span>
-    );
   }
 
   // The store emits "dependency.added"/"dependency.removed"; older dashboards
@@ -414,7 +440,11 @@ function CommentItem(props) {
 }
 
 export default function ActivityFeed(props) {
-  const events = createMemo(() => (Array.isArray(props.activity) ? props.activity : []));
+  const events = createMemo(() =>
+    (Array.isArray(props.activity) ? props.activity : []).filter(
+      (event) => !isSchedulerBookkeeping(event),
+    ),
+  );
 
   return (
     <Show

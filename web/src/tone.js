@@ -1,23 +1,18 @@
 import { KNOWN_PRIORITIES, KNOWN_STATUSES } from './constants';
+import { parentStatus } from './utils';
 
+// knownStatus maps a leaf or parent status to its parent for styling.
 export function knownStatus(value) {
-  return KNOWN_STATUSES.has(value) ? value : 'neutral';
+  const parent = parentStatus(value);
+  return KNOWN_STATUSES.has(parent) ? parent : 'neutral';
 }
 
 export function knownPriority(value) {
   return KNOWN_PRIORITIES.has(value) ? value : 'neutral';
 }
 
-export function markingTone(value) {
-  if (value === 'error') return 'error';
-  if (value === 'changes-requested') return 'changes';
-  if (value === 'blocked') return 'blocked';
-  return 'custom';
-}
-
-// blocked reports whether a task carries the blocked marking, which keeps it
-// out of dispatch until someone unblocks it.
+// isBlocked reports whether a task is in any blocked state, which keeps it out
+// of dispatch and review until it is unblocked or its session resumes.
 export function isBlocked(task) {
-  const markings = Array.isArray(task?.markings) ? task.markings : [];
-  return markings.includes('blocked');
+  return parentStatus(task?.status) === 'blocked';
 }

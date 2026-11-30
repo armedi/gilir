@@ -11,7 +11,7 @@ import {
   untrack,
 } from 'solid-js';
 import { command } from '../api';
-import { PRIORITIES, PRIORITY_LABELS, STATUSES, STATUS_LABELS } from '../constants';
+import { CREATABLE_STATUSES, PRIORITIES, PRIORITY_LABELS, STATUS_LABELS } from '../constants';
 import { clearDraft, draftKey, loadDraft, saveDraft } from '../drafts';
 import { asArray, basename, errorText, repoProjectIds } from '../utils';
 import Markdown from './Markdown';
@@ -75,7 +75,7 @@ export default function NewTaskPane(props) {
     if (stored && typeof stored === 'object') {
       if (typeof stored.title === 'string') next.title = stored.title;
       if (typeof stored.body === 'string') next.body = stored.body;
-      if (STATUSES.includes(stored.status)) next.status = stored.status;
+      if (CREATABLE_STATUSES.includes(stored.status)) next.status = stored.status;
       if (PRIORITIES.includes(stored.priority)) next.priority = stored.priority;
       if (stored.repo_id != null) next.repo_id = String(stored.repo_id);
       if (stored.project_id != null) next.project_id = String(stored.project_id);
@@ -340,7 +340,7 @@ export default function NewTaskPane(props) {
                   onChange={(event) => update('status', event.currentTarget.value)}
                   disabled={busy()}
                 >
-                  <For each={STATUSES}>
+                  <For each={CREATABLE_STATUSES}>
                     {(status) => <option value={status}>{STATUS_LABELS[status]}</option>}
                   </For>
                 </select>

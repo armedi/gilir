@@ -1,5 +1,5 @@
 import { For, Show, createEffect, createMemo, createSignal, createUniqueId } from 'solid-js';
-import { isBlocked, knownPriority, markingTone } from '../tone';
+import { isBlocked, knownPriority } from '../tone';
 import { taskPath } from '../shell';
 import {
   asArray,
@@ -8,8 +8,20 @@ import {
   formatRelativeTime,
   groupTasks,
   priorityLabel,
+  substateOf,
   timeAttribute,
 } from '../utils';
+
+// Substates worth a tag on a queue row, with their tone. The in-progress
+// substates are scheduler bookkeeping and stay untagged.
+const SUBSTATE_TONES = {
+  'todo.changes_requested': 'changes',
+  'todo.unblocked': 'custom',
+  'waiting.input': 'waiting',
+  'waiting.idle': 'waiting',
+  'blocked.timeout_input': 'blocked',
+  'blocked.timeout_idle': 'blocked',
+};
 
 const PRIORITY_BARS = { urgent: 4, high: 3, medium: 2, low: 1 };
 
@@ -38,7 +50,7 @@ function TaskRow(props) {
     asArray(props.projects).find((item) => String(item.id) === String(task().project_id));
   const selected = () =>
     props.selectedTaskId != null && String(props.selectedTaskId) === String(task().id);
-  const markings = () => asArray(task().markings);
+  const substateTone = () => SUBSTATE_TONES[task().status];
   const repoName = () => {
     const found = repo();
     return found ? basename(found.path) || found.path : `Repo #${task().repo_id ?? '-'}`;
@@ -73,12 +85,13 @@ function TaskRow(props) {
                 {repoName()}
               </span>
             </Show>
-            <Show when={markings().length > 0}>
-              <For each={markings()}>
-                {(marking) => (
-                  <span class={`marking-inline tone-${markingTone(marking)}`}>{marking}</span>
-                )}
-              </For>
+            <Show when={substateTone()}>
+              <span
+                class={`substate-inline tone-${substateTone()}`}
+                title={task().status_detail || undefined}
+              >
+                {substateOf(task().status)}
+              </span>
             </Show>
           </span>
           <time

@@ -1,4 +1,4 @@
-import { PRIORITY_LABELS, STATUS_LABELS, TASK_GROUPS } from './constants';
+import { PRIORITY_LABELS, STATUS_LABELS, SUBSTATE_LABELS, TASK_GROUPS } from './constants';
 
 const dateFormatter = new Intl.DateTimeFormat(undefined, {
   month: 'short',
@@ -96,8 +96,31 @@ export function humanize(value) {
   return text.charAt(0).toUpperCase() + text.slice(1);
 }
 
+// parentStatus returns the top-level state of a leaf status:
+// todo.changes_requested is todo and blocked.timeout_input is blocked.
+export function parentStatus(value) {
+  const text = asText(value);
+  const dot = text.indexOf('.');
+  return dot === -1 ? text : text.slice(0, dot);
+}
+
+// substateOf returns the human label for an informative leaf, or '' when the
+// parent says everything (todo.queued, blocked.manual, done).
+export function substateOf(value) {
+  return SUBSTATE_LABELS[asText(value)] || '';
+}
+
+// statusLabel names the parent state of a status.
 export function statusLabel(value) {
-  return STATUS_LABELS[value] || humanize(value || 'unknown');
+  const parent = parentStatus(value);
+  return STATUS_LABELS[parent] || humanize(value || 'unknown');
+}
+
+// fullStatusLabel names a leaf with its substate, such as
+// "Blocked · Timed out (input)".
+export function fullStatusLabel(value) {
+  const sub = substateOf(value);
+  return sub ? `${statusLabel(value)} · ${sub}` : statusLabel(value);
 }
 
 export function priorityLabel(value) {
@@ -109,7 +132,7 @@ export function normalizeTask(task) {
   return {
     ...task,
     body: typeof task.body === 'string' ? task.body : '',
-    markings: asArray(task.markings).filter((marking) => typeof marking === 'string'),
+    status_detail: typeof task.status_detail === 'string' ? task.status_detail : '',
   };
 }
 
@@ -121,8 +144,8 @@ export function normalizeDetail(data) {
     task,
     blockers: asArray(data.blockers),
     sessions: asArray(data.sessions).filter(Boolean),
-    // attempt is the open dispatch attempt, if any. The blocked composer uses
-    // its absence to tell an idle in-progress task from a running one.
+    // attempt is the open dispatch attempt, if any. Unblock resumes a task
+    // whose attempt is still open and re-queues one without.
     attempt: data.attempt && typeof data.attempt === 'object' ? data.attempt : null,
     activity: asArray(data.activity).filter(Boolean),
   };
@@ -167,10 +190,6 @@ export function repoGroups(projects, repos, projectId) {
   return { grouped: true, groups };
 }
 
-function markingsKey(task) {
-  return asArray(task?.markings).join('\u0000');
-}
-
 // Keeps row identity stable across polls: unchanged tasks reuse the previous
 // object so the list does not tear down focused rows every refresh.
 export function mergeTasks(previous, next) {
@@ -187,7 +206,8 @@ export function mergeTasks(previous, next) {
       existing.repo_id === task.repo_id &&
       existing.project_id === task.project_id &&
       existing.updated_at === task.updated_at &&
-      markingsKey(existing) === markingsKey(task)
+      existing.status_detail === task.status_detail &&
+      existing.status_since === task.status_since
     ) {
       return existing;
     }
@@ -207,15 +227,17 @@ function compareGroupTasks(left, right) {
   return String(right.id).localeCompare(String(left.id), undefined, { numeric: true });
 }
 
-// Buckets tasks into urgency-ordered status sections, dropping empty ones.
+// Buckets tasks into urgency-ordered parent-status sections, dropping empty
+// ones.
 export function groupTasks(tasks) {
   const buckets = new Map();
   for (const task of asArray(tasks)) {
-    const bucket = buckets.get(task.status);
+    const parent = parentStatus(task.status);
+    const bucket = buckets.get(parent);
     if (bucket) {
       bucket.push(task);
-    } else if (TASK_GROUPS.some((group) => group.status === task.status)) {
-      buckets.set(task.status, [task]);
+    } else if (TASK_GROUPS.some((group) => group.status === parent)) {
+      buckets.set(parent, [task]);
     }
   }
   return TASK_GROUPS.filter((group) => buckets.has(group.status)).map((group) => ({
@@ -238,15 +260,4 @@ export function safeHttpUrl(value) {
     return null;
   }
   return null;
-}
-
-export function uniqueMarkings(tasks) {
-  const markings = new Set();
-  for (const task of tasks) {
-    for (const marking of asArray(task?.markings)) {
-      const text = asText(marking).trim();
-      if (text) markings.add(text);
-    }
-  }
-  return [...markings].sort((left, right) => left.localeCompare(right));
 }

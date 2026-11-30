@@ -13,11 +13,44 @@ import {
   errorText,
   formatDateTime,
   formatFullDateTime,
+  parentStatus,
+  safeHttpUrl,
   timeAttribute,
 } from '../utils';
-import { PriorityBadge, StatusBadge, BlockedBadge } from './Badges';
+import { PriorityBadge, StatusBadge } from './Badges';
 import ActivityFeed from './ActivityFeed';
 import { isBlocked } from '../tone';
+
+// Banners explain the states that need a person, keyed by leaf status.
+const BANNERS = {
+  'waiting.input': {
+    title: 'Waiting for input',
+    sub: 'The OpenCode session is waiting for an answer. After 15 minutes Gilir frees its slot; answering resumes it.',
+    link: true,
+  },
+  'waiting.idle': {
+    title: 'Idle',
+    sub: 'The session stopped without moving the task to review. After 15 minutes Gilir frees its slot.',
+    link: true,
+  },
+  'blocked.timeout_input': {
+    title: 'Timed out waiting for input',
+    sub: 'Answer it in OpenCode and the task resumes by itself. It cannot be unblocked or reviewed meanwhile.',
+    tone: 'blocked',
+    link: true,
+  },
+  'blocked.timeout_idle': {
+    title: 'Timed out idle',
+    sub: 'Move it to review if the work is done, or unblock it for a fresh attempt.',
+    tone: 'blocked',
+    link: true,
+  },
+  failed: {
+    title: 'Failed',
+    sub: 'Retry to queue a fresh attempt in the same worktree.',
+    tone: 'blocked',
+  },
+};
 
 function focusEditor(editor, selectAll = false) {
   requestAnimationFrame(() => {
@@ -97,16 +130,41 @@ export default function TaskDetailPane(props) {
   let confirmDeleteButton;
 
   const task = () => props.detail?.task;
-  const inReview = () => task()?.status === 'in-review';
+  const status = () => asText(task()?.status);
+  const inReview = () => status() === 'in-review';
   const blocked = () => isBlocked(task());
+  const failed = () => status() === 'failed';
+  const timedOutInput = () => status() === 'blocked.timeout_input';
+  const timedOutIdle = () => status() === 'blocked.timeout_idle';
   const hasComment = () => comment().trim().length > 0;
-  // Blocked tasks are actionable like reviews, so the same composer serves a
-  // Block or an Unblock instead of an ordinary comment.
-  const blockable = () =>
-    ['backlog', 'todo', 'in-progress'].includes(task()?.status) && !blocked();
-  // An idle in-progress task has no open dispatch attempt: unblocking it puts it
-  // back in the queue rather than only clearing the marking.
-  const idleInProgress = () => task()?.status === 'in-progress' && !props.detail?.attempt;
+  // Only queued or running tasks can be blocked; backlog is not queued.
+  const blockable = () => ['todo', 'in-progress', 'waiting'].includes(parentStatus(status()));
+  const commentOnly = () => !blockable() && !inReview() && !blocked() && !failed();
+  // A manual block with an open attempt resumes its running session when
+  // unblocked; every other unblock re-queues the task.
+  const resumesSession = () => status() === 'blocked.manual' && Boolean(props.detail?.attempt);
+  const sessionUrl = () => {
+    const sessions = asArray(props.detail?.sessions);
+    return sessions.length > 0 ? safeHttpUrl(sessions[sessions.length - 1].url) : null;
+  };
+  const banner = () => {
+    if (status() === 'blocked.manual') {
+      return {
+        title: 'Blocked',
+        tone: 'blocked',
+        sub: resumesSession()
+          ? 'Unblock it to let the running session continue, or add a comment.'
+          : 'This task is not dispatched until it is unblocked. Add a comment or unblock it.',
+      };
+    }
+    if (inReview()) {
+      return {
+        title: 'Ready for review',
+        sub: 'Approve as-is, or describe what needs to change to re-queue for dispatch.',
+      };
+    }
+    return BANNERS[status()] || null;
+  };
 
   const projectName = createMemo(() => {
     const current = task();
@@ -415,6 +473,25 @@ export default function TaskDetailPane(props) {
 
   // Comment rows own their editor state. Errors propagate so the row can keep
   // its draft and show them inline.
+  // runMove requests a plain status change; the store's state machine decides
+  // whether it is allowed and closes an idle attempt when it is.
+  async function runMove(nextStatus, notice) {
+    if (actionBusy() !== null) return;
+    const current = task();
+    if (!current) return;
+    const taskKey = activeTaskKey;
+    setActionBusy('move');
+    setCommentError(null);
+    try {
+      await command('task.update', { id: current.id, status: nextStatus });
+      if (activeTaskKey === taskKey) props.notify(notice);
+    } catch (requestError) {
+      if (activeTaskKey === taskKey) setCommentError(errorText(requestError));
+    } finally {
+      if (activeTaskKey === taskKey) setActionBusy(null);
+    }
+  }
+
   async function mutateComment(name, commentId, args, notice) {
     const current = task();
     if (!current || loadedTaskId() !== String(current.id)) {
@@ -549,9 +626,6 @@ export default function TaskDetailPane(props) {
                 <div class="center-meta">
                   <span class="center-id">{props.taskId}</span>
                   <StatusBadge value={current().status} />
-                  <Show when={blocked()}>
-                    <BlockedBadge />
-                  </Show>
                   <PriorityBadge value={current().priority} />
                   <Show when={projectName()}>
                     <span class="center-project">{projectName()}</span>
@@ -724,30 +798,37 @@ export default function TaskDetailPane(props) {
                 <section
                   class={[
                     'composer-section',
-                    { 'is-review': inReview(), 'is-blocked': blocked() },
+                    { 'is-review': inReview(), 'is-blocked': blocked() || failed() },
                   ]}
                   aria-label={
                     blocked() ? 'Blocked task' : inReview() ? 'Review and comment' : 'Add comment'
                   }
                 >
-                  <Show when={blocked()}>
-                    <div class="composer-review-head">
-                      <span class="composer-review-title is-blocked">Blocked</span>
-                      <span class="composer-review-sub">
-                        {idleInProgress()
-                          ? 'Unblock it to re-queue this task for dispatch, or add a comment.'
-                          : 'This task is not dispatched until it is unblocked. Add a comment or unblock it.'}
-                      </span>
-                    </div>
-                  </Show>
-
-                  <Show when={inReview()}>
-                    <div class="composer-review-head">
-                      <span class="composer-review-title">Ready for review</span>
-                      <span class="composer-review-sub">
-                        Approve as-is, or describe what needs to change to re-queue for dispatch.
-                      </span>
-                    </div>
+                  <Show when={banner()}>
+                    {(current) => (
+                      <div class="composer-review-head">
+                        <span
+                          class={[
+                            'composer-review-title',
+                            { 'is-blocked': current().tone === 'blocked' },
+                          ]}
+                        >
+                          {current().title}
+                        </span>
+                        <span class="composer-review-sub">
+                          <Show when={task()?.status_detail}>
+                            <span class="composer-status-detail">{task().status_detail}</span>{' '}
+                          </Show>
+                          {current().sub}
+                          <Show when={current().link && sessionUrl()}>
+                            {' '}
+                            <a href={sessionUrl()} target="_blank" rel="noopener noreferrer">
+                              Open in OpenCode ↗
+                            </a>
+                          </Show>
+                        </span>
+                      </div>
+                    )}
                   </Show>
 
                   <form class="composer-form" onSubmit={submitComment}>
@@ -787,93 +868,94 @@ export default function TaskDetailPane(props) {
                           </Show>
                         </span>
                         <div class="action-group">
-                          <Show
-                            when={inReview() || blocked()}
-                            fallback={
-                              <Show
-                                when={blockable()}
-                                fallback={
-                                  <button
-                                    class="btn btn-primary btn-sm"
-                                    type="submit"
-                                    disabled={actionBusy() !== null || !hasComment()}
-                                  >
-                                    {actionBusy() === 'comment' ? 'Sending…' : 'Comment'}
-                                  </button>
-                                }
-                              >
-                                <button
-                                  class="btn btn-ghost btn-sm"
-                                  type="submit"
-                                  disabled={actionBusy() !== null || !hasComment()}
-                                >
-                                  {actionBusy() === 'comment' ? 'Sending…' : 'Comment'}
-                                </button>
-                                <button
-                                  class="btn btn-secondary btn-sm"
-                                  type="button"
-                                  onClick={() => runBlock(false)}
-                                  disabled={actionBusy() !== null || !hasComment()}
-                                  title={hasComment() ? 'Block this task' : 'Explain the block first'}
-                                >
-                                  {actionBusy() === 'block' ? 'Blocking…' : 'Block'}
-                                </button>
-                              </Show>
-                            }
+                          <button
+                            class={['btn btn-sm', commentOnly() ? 'btn-primary' : 'btn-ghost']}
+                            type="submit"
+                            disabled={actionBusy() !== null || !hasComment()}
                           >
+                            {actionBusy() === 'comment' ? 'Sending…' : 'Comment'}
+                          </button>
+
+                          <Show when={blockable()}>
                             <button
-                              class="btn btn-ghost btn-sm"
-                              type="submit"
+                              class="btn btn-secondary btn-sm"
+                              type="button"
+                              onClick={() => runBlock(false)}
                               disabled={actionBusy() !== null || !hasComment()}
+                              title={hasComment() ? 'Block this task' : 'Explain the block first'}
                             >
-                              {actionBusy() === 'comment' ? 'Sending…' : 'Comment'}
+                              {actionBusy() === 'block' ? 'Blocking…' : 'Block'}
                             </button>
-                            <Show
-                              when={blocked()}
-                              fallback={
-                                <>
-                                  <button
-                                    class="btn btn-secondary btn-sm"
-                                    type="button"
-                                    onClick={() => runReview(false)}
-                                    disabled={actionBusy() !== null || !hasComment()}
-                                    title={
-                                      hasComment()
-                                        ? 'Send comment and re-queue task'
-                                        : 'Write what needs to change first'
-                                    }
-                                  >
-                                    {actionBusy() === 'changes' ? 'Requesting…' : 'Request changes'}
-                                  </button>
-                                  <button
-                                    class="btn btn-primary btn-sm"
-                                    type="button"
-                                    onClick={() => runReview(true)}
-                                    disabled={actionBusy() !== null}
-                                  >
-                                    {actionBusy() === 'approve' ? 'Approving…' : 'Approve'}
-                                  </button>
-                                </>
+                          </Show>
+
+                          <Show when={inReview()}>
+                            <button
+                              class="btn btn-secondary btn-sm"
+                              type="button"
+                              onClick={() => runReview(false)}
+                              disabled={actionBusy() !== null || !hasComment()}
+                              title={
+                                hasComment()
+                                  ? 'Send comment and re-queue task'
+                                  : 'Write what needs to change first'
                               }
                             >
-                              <button
-                                class="btn btn-primary btn-sm"
-                                type="button"
-                                onClick={() => runBlock(true)}
-                                disabled={actionBusy() !== null}
-                                title={
-                                  idleInProgress()
-                                    ? 'Clear the block and re-queue this task'
-                                    : 'Clear the block'
-                                }
-                              >
-                                {actionBusy() === 'unblock'
-                                  ? 'Unblocking…'
-                                  : idleInProgress()
-                                    ? 'Unblock & re-queue'
-                                    : 'Unblock'}
-                              </button>
-                            </Show>
+                              {actionBusy() === 'changes' ? 'Requesting…' : 'Request changes'}
+                            </button>
+                            <button
+                              class="btn btn-primary btn-sm"
+                              type="button"
+                              onClick={() => runReview(true)}
+                              disabled={actionBusy() !== null}
+                            >
+                              {actionBusy() === 'approve' ? 'Approving…' : 'Approve'}
+                            </button>
+                          </Show>
+
+                          <Show when={timedOutIdle()}>
+                            <button
+                              class="btn btn-secondary btn-sm"
+                              type="button"
+                              onClick={() => runMove('in-review', 'Moved to review')}
+                              disabled={actionBusy() !== null}
+                              title="The work is done: close the idle session and review it"
+                            >
+                              {actionBusy() === 'move' ? 'Moving…' : 'Move to in-review'}
+                            </button>
+                          </Show>
+
+                          <Show when={failed()}>
+                            <button
+                              class="btn btn-primary btn-sm"
+                              type="button"
+                              onClick={() => runMove('todo', 'Task re-queued')}
+                              disabled={actionBusy() !== null}
+                              title="Queue this task for a fresh attempt"
+                            >
+                              {actionBusy() === 'move' ? 'Re-queueing…' : 'Retry'}
+                            </button>
+                          </Show>
+
+                          <Show when={blocked()}>
+                            <button
+                              class="btn btn-primary btn-sm"
+                              type="button"
+                              onClick={() => runBlock(true)}
+                              disabled={actionBusy() !== null || timedOutInput()}
+                              title={
+                                timedOutInput()
+                                  ? 'Answer the pending question or permission in OpenCode instead'
+                                  : resumesSession()
+                                    ? 'Clear the block and let the running session continue'
+                                    : 'Clear the block and re-queue this task'
+                              }
+                            >
+                              {actionBusy() === 'unblock'
+                                ? 'Unblocking…'
+                                : resumesSession()
+                                  ? 'Unblock'
+                                  : 'Unblock & re-queue'}
+                            </button>
                           </Show>
                         </div>
                       </div>

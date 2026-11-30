@@ -9,6 +9,7 @@ import {
   formatDateTime,
   formatFullDateTime,
   humanize,
+  parentStatus,
   repoLinkedTo,
   safeHttpUrl,
   timeAttribute,
@@ -38,18 +39,54 @@ function sessionTone(state) {
   return 'neutral';
 }
 
+// The status moves a person can pick from each state. The store's state
+// machine is authoritative; this only keeps impossible choices disabled.
+// in-review -> todo needs a message, so it goes through Request changes.
+const REVIEWABLE = new Set([
+  'backlog',
+  'todo.queued',
+  'todo.changes_requested',
+  'todo.unblocked',
+  'in-progress.running',
+  'in-progress.settling',
+  'waiting.idle',
+  'blocked.timeout_idle',
+]);
+const QUEUEABLE = new Set(['backlog', 'failed', 'done', 'in-progress.starting']);
+const UNQUEUEABLE = new Set([
+  'todo.queued',
+  'todo.changes_requested',
+  'todo.unblocked',
+  'in-progress.starting',
+  'failed',
+  'in-review',
+  'done',
+]);
+
+function statusChoiceAllowed(current, target) {
+  if (parentStatus(current) === target) return true;
+  switch (target) {
+    case 'todo':
+      return QUEUEABLE.has(current);
+    case 'backlog':
+      return UNQUEUEABLE.has(current);
+    case 'in-review':
+      return REVIEWABLE.has(current);
+    case 'done':
+      return REVIEWABLE.has(current) || current === 'in-review';
+    default:
+      return false;
+  }
+}
+
 export default function TaskInspectorPanel(props) {
   const statusId = createUniqueId();
   const priorityId = createUniqueId();
   const repoId = createUniqueId();
-  const markingInputId = createUniqueId();
   const blockerSelectId = createUniqueId();
 
   const [propBusy, setPropBusy] = createSignal(false);
   const [propError, setPropError] = createSignal(null);
-  const [markingInput, setMarkingInput] = createSignal('');
-  const [markingBusy, setMarkingBusy] = createSignal(null);
-  const [markingError, setMarkingError] = createSignal(null);
   const [blockerChoice, setBlockerChoice] = createSignal('');
   const [blockerBusy, setBlockerBusy] = createSignal(null);
   const [blockerError, setBlockerError] = createSignal(null);
@@ -61,11 +98,6 @@ export default function TaskInspectorPanel(props) {
     if (!current) return asArray(props.repos);
     return asArray(props.repos).filter((repo) => repoLinkedTo(repo, current.project_id));
   });
-
-  const markings = () => {
-    const values = asArray(task()?.markings).map((marking) => asText(marking).trim());
-    return [...new Set(values.filter(Boolean))];
-  };
 
   const blockerIds = () => asArray(props.detail?.blockers);
   const blockerIdSet = createMemo(() => new Set(blockerIds().map((id) => String(id))));
@@ -90,8 +122,6 @@ export default function TaskInspectorPanel(props) {
     () => props.taskId,
     () => {
       setPropError(null);
-      setMarkingInput('');
-      setMarkingError(null);
       setBlockerChoice('');
       setBlockerError(null);
     },
@@ -118,49 +148,6 @@ export default function TaskInspectorPanel(props) {
       setPropError(errorText(requestError));
     } finally {
       setPropBusy(false);
-    }
-  }
-
-  async function addMarking(event) {
-    event.preventDefault();
-    if (markingBusy()) return;
-    const current = task();
-    if (!current) return;
-    const marking = markingInput().trim();
-    if (!marking) {
-      setMarkingError('Enter a marking.');
-      return;
-    }
-    if (markings().includes(marking)) {
-      setMarkingError('That marking is already present.');
-      return;
-    }
-    setMarkingBusy('add');
-    setMarkingError(null);
-    try {
-      await command('task.mark', { id: current.id, marking, present: true });
-      setMarkingInput('');
-      props.notify('Marking added');
-    } catch (requestError) {
-      setMarkingError(errorText(requestError));
-    } finally {
-      setMarkingBusy(null);
-    }
-  }
-
-  async function removeMarking(marking) {
-    if (markingBusy()) return;
-    const current = task();
-    if (!current) return;
-    setMarkingBusy(marking);
-    setMarkingError(null);
-    try {
-      await command('task.mark', { id: current.id, marking, present: false });
-      props.notify('Marking removed');
-    } catch (requestError) {
-      setMarkingError(errorText(requestError));
-    } finally {
-      setMarkingBusy(null);
     }
   }
 
@@ -244,7 +231,7 @@ export default function TaskInspectorPanel(props) {
                     <select
                       id={statusId}
                       class="select select-sm"
-                      value={current().status}
+                      value={parentStatus(current().status)}
                       onChange={(event) =>
                         patchProperty({ status: event.currentTarget.value }, 'Status updated')
                       }
@@ -252,12 +239,22 @@ export default function TaskInspectorPanel(props) {
                     >
                       <For each={STATUSES}>
                         {(status) => (
-                          <option
-                            value={status}
-                            disabled={status === 'todo' && current().status === 'in-review'}
+                          <Show
+                            when={
+                              statusChoiceAllowed(current().status, status) ||
+                              ['todo', 'backlog', 'in-review', 'done'].includes(status)
+                            }
                           >
-                            {STATUS_LABELS[status]}
-                          </option>
+                            <option
+                              value={status}
+                              disabled={
+                                status === parentStatus(current().status) ||
+                                !statusChoiceAllowed(current().status, status)
+                              }
+                            >
+                              {STATUS_LABELS[status]}
+                            </option>
+                          </Show>
                         )}
                       </For>
                     </select>
@@ -376,65 +373,6 @@ export default function TaskInspectorPanel(props) {
                       }}
                     </For>
                   </ul>
-                </Show>
-              </section>
-
-              <section class="rail-section" aria-labelledby="rail-markings-heading">
-                <h3 id="rail-markings-heading">Markings</h3>
-                <Show
-                  when={markings().length > 0}
-                  fallback={<p class="muted-small rail-empty">No markings.</p>}
-                >
-                  <div class="token-list">
-                    <For each={markings()}>
-                      {(marking) => (
-                        <span class="token">
-                          <span class="token-name">{marking}</span>
-                          <button
-                            class="token-remove"
-                            type="button"
-                            aria-label={`Remove marking ${marking}`}
-                            onClick={() => removeMarking(marking)}
-                            disabled={markingBusy() !== null}
-                          >
-                            <SmallCloseIcon />
-                          </button>
-                        </span>
-                      )}
-                    </For>
-                  </div>
-                </Show>
-
-                <form class="inline-add-form" onSubmit={addMarking}>
-                  <div class="field">
-                    <label class="sr-only" for={markingInputId}>
-                      Add marking
-                    </label>
-                    <input
-                      id={markingInputId}
-                      class="input input-sm"
-                      type="text"
-                      value={markingInput()}
-                      onInput={(event) => {
-                        setMarkingInput(event.currentTarget.value);
-                        setMarkingError(null);
-                      }}
-                      placeholder="Add marking…"
-                      disabled={markingBusy() !== null}
-                    />
-                  </div>
-                  <button
-                    class="btn btn-secondary btn-sm"
-                    type="submit"
-                    disabled={markingBusy() !== null || !markingInput().trim()}
-                  >
-                    {markingBusy() === 'add' ? '…' : 'Add'}
-                  </button>
-                </form>
-                <Show when={markingError()}>
-                  <p class="field-error" role="alert">
-                    {markingError()}
-                  </p>
                 </Show>
               </section>
 

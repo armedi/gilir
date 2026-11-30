@@ -27,6 +27,9 @@
   --status-todo: #0e7490;
   --status-backlog: #545b66;
   --status-done: #0f6b4e;
+  /* Waiting needs a person: amber, the attention color. */
+  --status-waiting: #a16207;
+  --status-failed: #b91c1c;
 
   --danger: #b91c1c;
   --danger-soft: #fef2f2;
@@ -500,13 +503,16 @@ p {
   color: var(--status-backlog);
 }
 
-.semantic-blocked {
-  border: 1px solid var(--blocked-border);
-  border-radius: 999px;
-  background: var(--blocked-soft);
+.semantic-status-waiting {
+  color: var(--status-waiting);
+}
+
+.semantic-status-blocked {
   color: var(--blocked);
-  padding: 1px 9px 1px 7px;
-  font-weight: 650;
+}
+
+.semantic-status-failed {
+  color: var(--status-failed);
 }
 
 .semantic-status-done {
@@ -997,10 +1003,6 @@ p {
   gap: 8px;
 }
 
-.marking-filter {
-  flex: 1;
-}
-
 .filter-control {
   min-height: 30px;
   border-color: var(--border);
@@ -1171,6 +1173,18 @@ p {
   background: var(--status-done);
 }
 
+.task-group-dot.status-waiting {
+  background: var(--status-waiting);
+}
+
+.task-group-dot.status-blocked {
+  background: var(--blocked);
+}
+
+.task-group-dot.status-failed {
+  background: var(--status-failed);
+}
+
 .task-group-label {
   color: var(--ink);
   font-size: var(--text-sm);
@@ -1313,7 +1327,8 @@ p {
   font-variant-numeric: tabular-nums;
 }
 
-.marking-inline {
+/* A compact substate tag on a queue row ("Needs input", "Timed out (idle)"). */
+.substate-inline {
   display: inline-flex;
   align-items: center;
   gap: 4px;
@@ -1323,7 +1338,7 @@ p {
   white-space: nowrap;
 }
 
-.marking-inline::before {
+.substate-inline::before {
   width: 6px;
   height: 6px;
   border-radius: 50%;
@@ -1331,23 +1346,32 @@ p {
   content: '';
 }
 
-.marking-inline.tone-error {
-  color: var(--danger);
-}
-
-.marking-inline.tone-changes {
+.substate-inline.tone-changes {
   color: var(--warning);
 }
 
-.marking-inline.tone-blocked {
+.substate-inline.tone-waiting {
+  color: var(--status-waiting);
+}
+
+.substate-inline.tone-blocked {
   color: var(--blocked);
   font-weight: 650;
   letter-spacing: 0.01em;
 }
 
-.marking-inline.tone-blocked::before {
+.substate-inline.tone-blocked::before {
   background: var(--blocked);
   box-shadow: 0 0 0 2px var(--blocked-soft);
+}
+
+.composer-status-detail {
+  color: var(--ink);
+  font-weight: 550;
+}
+
+.activity-status-detail {
+  color: var(--muted);
 }
 
 .priority-mark {
