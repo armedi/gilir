@@ -435,7 +435,13 @@ async fn execute(options : Options) -> Unit raise @protocol.AppError {
     }
     "review" | "approve" | "changes" => {
       let id = require_positional(options, 1, "id")
-      let approve = command == "approve" || has_flag(options, "approve")
+      // `changes <id> <message>` always requests changes; `review` and
+      // `approve` approve unless the caller asked to request changes.
+      let approve = if command == "changes" {
+        false
+      } else {
+        command == "approve" || has_flag(options, "approve") || !has_flag(options, "changes")
+      }
       let entries : Array[(String, @json.Json)] = [
         ("id", str(id)),
         ("approve", @json.Json::boolean(approve)),
