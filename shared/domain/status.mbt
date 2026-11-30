@@ -110,25 +110,10 @@ pub fn TaskStatus::is_leaf(self : TaskStatus) -> Bool {
 }
 
 ///|
-pub fn TaskStatus::is_superstate(self : TaskStatus) -> Bool {
-  match self {
-    Todo(_) | InProgress(_) | Waiting(_) | Blocked(_) => false
-    _ => false
-  }
-}
 
 ///|
 /// Coarse top-level status. `blocked.timeout_idle` is `Blocked(Timeout(_))`
 /// and its coarse parent is `Blocked(Manual)` only for display grouping.
-pub fn TaskStatus::parent(self : TaskStatus) -> TaskStatus {
-  match self {
-    Todo(_) => Todo(Queued)
-    InProgress(_) => InProgress(Starting)
-    Waiting(_) => Waiting(Input)
-    Blocked(_) => Blocked(Manual)
-    _ => self
-  }
-}
 
 ///|
 /// True when `self` is `parent` or nested anywhere below it. Parent matching is
@@ -248,25 +233,6 @@ pub fn all_leaf_statuses() -> Array[TaskStatus] {
 }
 
 ///|
-pub fn all_parser_statuses() -> Array[TaskStatus] {
-  [
-    Backlog,
-    Todo(Queued),
-    Todo(ChangesRequested),
-    Todo(Unblocked),
-    InProgress(Starting),
-    InProgress(Running),
-    InProgress(Settling),
-    Waiting(Input),
-    Waiting(Idle),
-    Blocked(Manual),
-    Blocked(Timeout(Input)),
-    Blocked(Timeout(Idle)),
-    Failed,
-    InReview,
-    Done,
-  ]
-}
 
 ///|
 pub const DETAIL_WAITING_IDLE : String = "OpenCode session went idle without moving the task to in-review"
@@ -866,11 +832,7 @@ pub fn trigger_for_requested_status(
 ) -> Trigger? {
   match requested {
     Backlog => Some(Unqueue)
-    Todo(Queued) =>
-      match current {
-        Done | Failed | Backlog => Some(Queue)
-        _ => Some(Queue)
-      }
+    Todo(Queued) => Some(Queue)
     InReview => Some(MarkInReview)
     Done => Some(MarkDone)
     _ => None
