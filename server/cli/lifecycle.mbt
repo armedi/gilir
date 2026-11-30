@@ -131,6 +131,9 @@ async fn is_service(record : ServiceRecord) -> Bool noraise {
   if !alive(record.pid) {
     return false
   }
+  // A pid is reusable, so matching a bare command substring is not enough.
+  // Require the process to be the gilir executable that is running now, with
+  // this service's port and database, so a recycled pid is not signalled.
   let result = @process.collect_output("ps", [
     "-o",
     "command=",
@@ -144,6 +147,8 @@ async fn is_service(record : ServiceRecord) -> Bool noraise {
     return false
   }
   let command = stdout.text() catch { _ => "" }
+  let exe = current_executable_path() catch { _ => "" }
+  (exe.length() == 0 || command.contains(exe)) &&
   command.contains(" serve ") &&
   command.contains("--port " + record.port.to_string()) &&
   command.contains(record.db)
