@@ -1,3 +1,4 @@
+///|
 test "status parses every leaf and roundtrips" {
   for status in all_leaf_statuses() {
     let text = status.to_string()
@@ -6,6 +7,7 @@ test "status parses every leaf and roundtrips" {
   }
 }
 
+///|
 test "todo filter matches every todo leaf" {
   assert_true(Todo(Queued).is_within(Todo(Queued)))
   assert_true(Todo(ChangesRequested).is_within(Todo(Queued)))
@@ -13,8 +15,9 @@ test "todo filter matches every todo leaf" {
   assert_false(InReview.is_within(Todo(Queued)))
 }
 
+///|
 test "manual block ignores scheduler triggers" {
-  let ctx : StepContext = { has_open_attempt: true }
+  let ctx : StepContext = { has_open_attempt: true, }
   let scheduler : Array[Trigger] = [
     Reserve,
     PromptAccepted,
@@ -31,8 +34,9 @@ test "manual block ignores scheduler triggers" {
   }
 }
 
+///|
 test "passive observer never reaches review or done" {
-  let ctx : StepContext = { has_open_attempt: true }
+  let ctx : StepContext = { has_open_attempt: true, }
   let scheduler : Array[Trigger] = [
     Reserve,
     PromptAccepted,
@@ -57,8 +61,9 @@ test "passive observer never reaches review or done" {
   }
 }
 
+///|
 test "waiting superstate preserves its clock" {
-  let ctx : StepContext = { has_open_attempt: true }
+  let ctx : StepContext = { has_open_attempt: true, }
   let input_to_idle = step(ctx, Waiting(Input), "", TreeQuiet)
   match input_to_idle {
     Changed(transition) => assert_eq(transition.clock, Keep)
@@ -76,8 +81,9 @@ test "waiting superstate preserves its clock" {
   }
 }
 
+///|
 test "settling restarts the clock" {
-  let ctx : StepContext = { has_open_attempt: true }
+  let ctx : StepContext = { has_open_attempt: true, }
   let result = step(ctx, InProgress(Running), "", TreeQuiet)
   match result {
     Changed(transition) => {
@@ -88,8 +94,9 @@ test "settling restarts the clock" {
   }
 }
 
+///|
 test "detail clears outside explaining states and survives timeout" {
-  let ctx : StepContext = { has_open_attempt: true }
+  let ctx : StepContext = { has_open_attempt: true, }
   let done = step(ctx, InReview, "old detail", Approve)
   match done {
     Changed(transition) => assert_eq(transition.detail, "")
@@ -97,13 +104,15 @@ test "detail clears outside explaining states and survives timeout" {
   }
   let timeout = step(ctx, Waiting(Idle), "waiting for permission", WaitTimeout)
   match timeout {
-    Changed(transition) => assert_eq(transition.detail, "waiting for permission")
+    Changed(transition) =>
+      assert_eq(transition.detail, "waiting for permission")
     _ => fail("expected wait timeout")
   }
 }
 
+///|
 test "block message becomes the detail" {
-  let ctx : StepContext = { has_open_attempt: false }
+  let ctx : StepContext = { has_open_attempt: false, }
   let result = step(ctx, Todo(Queued), "", Block("needs product input"))
   match result {
     Changed(transition) => {
@@ -114,19 +123,31 @@ test "block message becomes the detail" {
   }
 }
 
+///|
 test "unblock resumes a running task when an attempt is open" {
-  let running = step({ has_open_attempt: true }, Blocked(Manual), "", Unblock(None))
+  let running = step(
+    { has_open_attempt: true, },
+    Blocked(Manual),
+    "",
+    Unblock(None),
+  )
   match running {
     Changed(transition) => assert_eq(transition.status, InProgress(Running))
     _ => fail("expected resume")
   }
-  let queued = step({ has_open_attempt: false }, Blocked(Manual), "", Unblock(None))
+  let queued = step(
+    { has_open_attempt: false, },
+    Blocked(Manual),
+    "",
+    Unblock(None),
+  )
   match queued {
     Changed(transition) => assert_eq(transition.status, Todo(Unblocked))
     _ => fail("expected todo.unblocked")
   }
 }
 
+///|
 test "task ids normalize and reject malformed values" {
   assert_eq(TaskId::parse("gilir-42"), TaskId::new(42))
   assert_eq(TaskId::parse(" GILIR-7 "), TaskId::new(7))
@@ -135,6 +156,7 @@ test "task ids normalize and reject malformed values" {
   assert_eq(TaskId::parse("42"), None)
 }
 
+///|
 test "semver compares releases and prereleases" {
   let one = SemVer::parse("1.2.3").unwrap()
   let two = SemVer::parse("v2.0.0").unwrap()
@@ -145,6 +167,7 @@ test "semver compares releases and prereleases" {
   assert_false(one.is_newer(one))
 }
 
+///|
 test "dependency dag rejects self edges and cycles" {
   let a = TaskId::new(1).unwrap()
   let b = TaskId::new(2).unwrap()
@@ -161,6 +184,7 @@ test "dependency dag rejects self edges and cycles" {
   assert_eq(add_dependency(edges, c, a), Err(Cycle))
 }
 
+///|
 test "dispatch eligibility requires clear dependencies" {
   let a = TaskId::new(1).unwrap()
   let b = TaskId::new(2).unwrap()
@@ -178,7 +202,7 @@ test "dispatch eligibility requires clear dependencies" {
     created_at: 0L,
     updated_at: 0L,
   }
-  let edges : Array[Dependency] = [{ task_id: a, depends_on: b }]
+  let edges : Array[Dependency] = [{ task_id: a, depends_on: b, }]
   let blocked : Array[(TaskId, TaskStatus)] = [(b, InProgress(Running))]
   let clear : Array[(TaskId, TaskStatus)] = [(b, InReview)]
   assert_false(dispatch_eligible(edges, blocked, task, []))
@@ -186,12 +210,13 @@ test "dispatch eligibility requires clear dependencies" {
   assert_false(dispatch_eligible(edges, clear, task, [a]))
 }
 
+///|
 test "watcher fails closed when observation is unavailable" {
   let snapshot : StoreSnapshot = {
     tasks: [],
     attempts: [],
     dependencies: [],
-    queue: { paused: false, max_concurrency: 2, updated_at: 0L },
+    queue: { paused: false, max_concurrency: 2, updated_at: 0L, },
     in_review_blockers: [],
   }
   let observation : OpenCodeObservation = {
@@ -203,6 +228,7 @@ test "watcher fails closed when observation is unavailable" {
   assert_false(plan.will_reserve())
 }
 
+///|
 test "watcher pauses with the queue and honors capacity" {
   let task : Task = {
     id: TaskId::new(1).unwrap(),
@@ -222,16 +248,20 @@ test "watcher pauses with the queue and honors capacity" {
     tasks: [task],
     attempts: [],
     dependencies: [],
-    queue: { paused: true, max_concurrency: 1, updated_at: 0L },
+    queue: { paused: true, max_concurrency: 1, updated_at: 0L, },
     in_review_blockers: [],
   }
-  let observation : OpenCodeObservation = { health: Available, active_trees: 0, attempts: [] }
+  let observation : OpenCodeObservation = {
+    health: Available,
+    active_trees: 0,
+    attempts: [],
+  }
   assert_false(reconcile(snapshot, observation, 0L).will_reserve())
   let unpaused : StoreSnapshot = {
     tasks: [task],
     attempts: [],
     dependencies: [],
-    queue: { paused: false, max_concurrency: 1, updated_at: 0L },
+    queue: { paused: false, max_concurrency: 1, updated_at: 0L, },
     in_review_blockers: [],
   }
   let plan = reconcile(unpaused, observation, 0L)
@@ -239,15 +269,17 @@ test "watcher pauses with the queue and honors capacity" {
   assert_eq(plan.planned_dispatches(), 1)
 }
 
+///|
 test "hook cursors advance monotonically" {
-  let cursor : HookCursor = { last_id: 5L }
+  let cursor : HookCursor = { last_id: 5L, }
   assert_false(cursor.can_deliver(5L))
   assert_true(cursor.can_deliver(6L))
   assert_eq(cursor.advance(4L), cursor)
-  assert_eq(cursor.advance(9L), { last_id: 9L })
+  assert_eq(cursor.advance(9L), { last_id: 9L, })
   assert_eq(cursor.next_after([2L, 7L, 3L]), 7L)
 }
 
+///|
 test "origin validation allows CLI and loopback browsers" {
   assert_true(origin_allowed(None))
   assert_true(origin_allowed(Some("http://127.0.0.1:44547")))
@@ -256,6 +288,7 @@ test "origin validation allows CLI and loopback browsers" {
   assert_false(origin_allowed(Some("null")))
 }
 
+///|
 test "time formatting is stable" {
   assert_eq(format_time(0L), "1970-01-01T00:00:00Z")
   assert_eq(format_time(1704067200000L), "2024-01-01T00:00:00Z")

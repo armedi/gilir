@@ -1,6 +1,6 @@
+///|
 /// Strongly typed command surface shared by the server, CLI and web client.
 /// The JSON codec is the only wire contract.
-
 using @domain {
   type Project,
   type Repo,
@@ -21,6 +21,7 @@ using @domain {
   session_json,
 }
 
+///|
 pub(all) suberror AppError {
   NotFound(String)
   Invalid(String)
@@ -28,6 +29,7 @@ pub(all) suberror AppError {
   Internal(String)
 }
 
+///|
 pub fn AppError::code(self : AppError) -> String {
   match self {
     NotFound(_) => "not_found"
@@ -37,13 +39,18 @@ pub fn AppError::code(self : AppError) -> String {
   }
 }
 
+///|
 pub fn AppError::message(self : AppError) -> String {
   match self {
-    NotFound(message) | Invalid(message) | Conflict(message) | Internal(message) => message
+    NotFound(message)
+    | Invalid(message)
+    | Conflict(message)
+    | Internal(message) => message
   }
 }
 
-pub fn AppError::http_status(self : AppError) -> Int {
+///|
+pub fn AppError::http_status(self : AppError) -> Int32 {
   match self {
     NotFound(_) => 404
     Invalid(_) => 400
@@ -52,6 +59,7 @@ pub fn AppError::http_status(self : AppError) -> Int {
   }
 }
 
+///|
 pub fn AppError::to_json(self : AppError) -> @json.Json {
   @json.Json::object({
     "code": @json.Json::string(self.code()),
@@ -59,6 +67,7 @@ pub fn AppError::to_json(self : AppError) -> @json.Json {
   })
 }
 
+///|
 pub(all) enum Command {
   ProjectList
   ProjectCreate(name~ : String)
@@ -73,7 +82,7 @@ pub(all) enum Command {
     project_id~ : Int64?,
     repo_id~ : Int64?,
     status~ : TaskStatus?,
-    priority~ : Priority?
+    priority~ : Priority?,
   )
   TaskCreate(
     project_id~ : Int64?,
@@ -81,7 +90,7 @@ pub(all) enum Command {
     title~ : String,
     body~ : String,
     status~ : TaskStatus?,
-    priority~ : Priority?
+    priority~ : Priority?,
   )
   TaskShow(id~ : TaskId)
   TaskDelete(id~ : TaskId)
@@ -92,7 +101,7 @@ pub(all) enum Command {
     priority~ : Priority?,
     repo_id~ : Int64?,
     status~ : TaskStatus?,
-    message~ : String?
+    message~ : String?,
   )
   TaskBlock(id~ : TaskId, message~ : String)
   TaskUnblock(id~ : TaskId, message~ : String?)
@@ -102,9 +111,10 @@ pub(all) enum Command {
   TaskCommentRemove(id~ : TaskId, comment_id~ : Int64)
   TaskReview(id~ : TaskId, approve~ : Bool, message~ : String?)
   ServiceStatus
-  ServiceUpdate(paused~ : Bool?, max_concurrency~ : Int?)
+  ServiceUpdate(paused~ : Bool?, max_concurrency~ : Int32?)
 }
 
+///|
 pub fn Command::name(self : Command) -> String {
   match self {
     ProjectList => "project.list"
@@ -133,16 +143,18 @@ pub fn Command::name(self : Command) -> String {
   }
 }
 
+///|
 pub(all) struct ServiceStatus {
   running : Bool
   paused : Bool
-  max_concurrency : Int
-  active_parents : Int?
-  occupied : Int?
+  max_concurrency : Int32
+  active_parents : Int32?
+  occupied : Int32?
   watcher_error : String
   instance : String
 }
 
+///|
 pub(all) enum CommandResult {
   Projects(Array[Project])
   Project(Project)
@@ -158,6 +170,7 @@ pub(all) enum CommandResult {
   Ok
 }
 
+///|
 pub(all) struct RpcRequest {
   id : String
   command : String
@@ -165,21 +178,24 @@ pub(all) struct RpcRequest {
   args : @json.Json
 }
 
+///|
 pub(all) struct RpcResponse {
   id : String
   result : CommandResult?
   error : AppError?
 }
 
+///|
 pub fn RpcRequest::from_json(value : @json.Json) -> RpcRequest raise AppError {
   let fields = json_object(value)
   let id = optional_string(fields, "id").unwrap_or("")
   let command = required_string(fields, "command")
   let actor = optional_string(fields, "actor").unwrap_or("user")
   let args = fields.get("args").unwrap_or(@json.null)
-  { id, command, actor, args }
+  { id, command, actor, args, }
 }
 
+///|
 pub fn RpcResponse::to_json(self : RpcResponse) -> @json.Json {
   let fields = { "id": @json.Json::string(self.id) }
   match self.result {
@@ -199,6 +215,7 @@ pub fn RpcResponse::to_json(self : RpcResponse) -> @json.Json {
   @json.Json::object(fields)
 }
 
+///|
 pub fn Command::from_wire(
   command : String,
   args : @json.Json,
@@ -306,9 +323,11 @@ pub fn Command::from_wire(
   }
 }
 
+///|
 pub fn CommandResult::to_json(self : CommandResult) -> @json.Json {
   match self {
-    Projects(items) => @json.Json::array(items.map(fn(project) { project_json(project) }))
+    Projects(items) =>
+      @json.Json::array(items.map(fn(project) { project_json(project) }))
     Project(project) => project_json(project)
     Repos(items) => @json.Json::array(items.map(fn(repo) { repo_json(repo) }))
     Repo(repo) => repo_json(repo)
@@ -323,6 +342,7 @@ pub fn CommandResult::to_json(self : CommandResult) -> @json.Json {
   }
 }
 
+///|
 pub fn task_detail_json(detail : TaskDetail) -> @json.Json {
   let blockers : Array[@json.Json] = []
   for blocker in detail.blockers {
@@ -349,6 +369,7 @@ pub fn task_detail_json(detail : TaskDetail) -> @json.Json {
   @json.Json::object(fields)
 }
 
+///|
 pub fn attempt_json(attempt : DispatchAttempt) -> @json.Json {
   let fields = {
     "id": @json.Json::string(attempt.id),
@@ -362,7 +383,9 @@ pub fn attempt_json(attempt : DispatchAttempt) -> @json.Json {
     "prompt_claimed": @json.Json::boolean(attempt.prompt_claimed),
     "task_status": @json.Json::string(attempt.task_status.to_string()),
     "task_status_detail": @json.Json::string(attempt.task_status_detail),
-    "task_status_since": @json.Json::number(attempt.task_status_since.to_double()),
+    "task_status_since": @json.Json::number(
+      attempt.task_status_since.to_double(),
+    ),
   }
   match attempt.worktree {
     Some(path) => fields["worktree"] = @json.Json::string(path)
@@ -383,6 +406,7 @@ pub fn attempt_json(attempt : DispatchAttempt) -> @json.Json {
   @json.Json::object(fields)
 }
 
+///|
 pub fn queue_json(settings : QueueSettings) -> @json.Json {
   @json.Json::object({
     "paused": @json.Json::boolean(settings.paused),
@@ -391,6 +415,7 @@ pub fn queue_json(settings : QueueSettings) -> @json.Json {
   })
 }
 
+///|
 pub fn status_json(status : ServiceStatus) -> @json.Json {
   let fields = {
     "running": @json.Json::boolean(status.running),
@@ -414,6 +439,7 @@ pub fn status_json(status : ServiceStatus) -> @json.Json {
 // Decoders shared by the server (CLI payloads) and the web client (results and
 // SSE events). They are deliberately strict about required fields.
 
+///|
 pub fn task_from_json(value : @json.Json) -> Task raise AppError {
   let fields = json_object(value)
   let id_text = required_string(fields, "id")
@@ -425,7 +451,8 @@ pub fn task_from_json(value : @json.Json) -> Task raise AppError {
     Some(status) => status
     None => raise Invalid("invalid task status")
   }
-  let priority = match Priority::parse(optional_string(fields, "priority").unwrap_or("medium")) {
+  let priority = match
+    Priority::parse(optional_string(fields, "priority").unwrap_or("medium")) {
     Some(priority) => priority
     None => raise Invalid("invalid task priority")
   }
@@ -445,11 +472,13 @@ pub fn task_from_json(value : @json.Json) -> Task raise AppError {
   }
 }
 
+///|
 pub fn project_from_json(value : @json.Json) -> Project raise AppError {
   let fields = json_object(value)
-  { id: required_int64(fields, "id"), name: required_string(fields, "name") }
+  { id: required_int64(fields, "id"), name: required_string(fields, "name"), }
 }
 
+///|
 pub fn repo_from_json(value : @json.Json) -> Repo raise AppError {
   let fields = json_object(value)
   let project_ids : Array[Int64] = []
@@ -463,9 +492,14 @@ pub fn repo_from_json(value : @json.Json) -> Repo raise AppError {
       }
     _ => ()
   }
-  { id: required_int64(fields, "id"), path: required_string(fields, "path"), project_ids }
+  {
+    id: required_int64(fields, "id"),
+    path: required_string(fields, "path"),
+    project_ids,
+  }
 }
 
+///|
 pub fn activity_from_json(value : @json.Json) -> Activity raise AppError {
   let fields = json_object(value)
   let task_id = match optional_string(fields, "task_id") {
@@ -486,13 +520,17 @@ pub fn activity_from_json(value : @json.Json) -> Activity raise AppError {
 // ---------------------------------------------------------------------------
 // JSON helpers
 
-pub fn json_object(value : @json.Json) -> Map[String, @json.Json] raise AppError {
+///|
+pub fn json_object(
+  value : @json.Json,
+) -> Map[String, @json.Json] raise AppError {
   match value {
     @json.Json::Object(fields) => fields
     _ => raise Invalid("args must be a JSON object")
   }
 }
 
+///|
 pub fn required_string(
   fields : Map[String, @json.Json],
   key : String,
@@ -504,6 +542,7 @@ pub fn required_string(
   }
 }
 
+///|
 pub fn optional_string(
   fields : Map[String, @json.Json],
   key : String,
@@ -514,6 +553,7 @@ pub fn optional_string(
   }
 }
 
+///|
 pub fn required_bool(
   fields : Map[String, @json.Json],
   key : String,
@@ -526,10 +566,8 @@ pub fn required_bool(
   }
 }
 
-pub fn optional_bool(
-  fields : Map[String, @json.Json],
-  key : String,
-) -> Bool? {
+///|
+pub fn optional_bool(fields : Map[String, @json.Json], key : String) -> Bool? {
   match fields.get(key) {
     Some(@json.Json::True) => Some(true)
     Some(@json.Json::False) => Some(false)
@@ -537,6 +575,7 @@ pub fn optional_bool(
   }
 }
 
+///|
 pub fn required_int64(
   fields : Map[String, @json.Json],
   key : String,
@@ -548,33 +587,31 @@ pub fn required_int64(
   }
 }
 
-pub fn optional_int64(
-  fields : Map[String, @json.Json],
-  key : String,
-) -> Int64? {
+///|
+pub fn optional_int64(fields : Map[String, @json.Json], key : String) -> Int64? {
   match fields.get(key) {
     Some(@json.Json::Number(value, ..)) => Some(value.to_int64())
     _ => None
   }
 }
 
+///|
 pub fn required_int(
   fields : Map[String, @json.Json],
   key : String,
-) -> Int raise AppError {
+) -> Int32 raise AppError {
   required_int64(fields, key).to_int()
 }
 
-pub fn optional_int(
-  fields : Map[String, @json.Json],
-  key : String,
-) -> Int? {
+///|
+pub fn optional_int(fields : Map[String, @json.Json], key : String) -> Int32? {
   match optional_int64(fields, key) {
     Some(value) => Some(value.to_int())
     None => None
   }
 }
 
+///|
 pub fn required_id(
   fields : Map[String, @json.Json],
   key : String,
@@ -586,6 +623,7 @@ pub fn required_id(
   value
 }
 
+///|
 pub fn optional_id(
   fields : Map[String, @json.Json],
   key : String,
@@ -597,6 +635,7 @@ pub fn optional_id(
   }
 }
 
+///|
 pub fn required_task_id(
   fields : Map[String, @json.Json],
   key : String,
@@ -607,6 +646,7 @@ pub fn required_task_id(
   }
 }
 
+///|
 pub fn optional_status(
   fields : Map[String, @json.Json],
   key : String,
@@ -622,6 +662,7 @@ pub fn optional_status(
   }
 }
 
+///|
 pub fn optional_priority(
   fields : Map[String, @json.Json],
   key : String,

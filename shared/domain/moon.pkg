@@ -1,8 +1,7 @@
 import {
   "moonbitlang/core/json",
-  "moonbitlang/core/string" @string,
+  "moonbitlang/core/string",
   "moonbitlang/core/debug",
 }
-
 
 supported_targets = "wasm+js+native"

@@ -1,3 +1,4 @@
+///|
 /// Task lifecycle status.
 ///
 /// The hierarchy is expressed by the payload-carrying constructors, so an
@@ -22,6 +23,7 @@ pub(all) enum TaskStatus {
   Done
 }
 
+///|
 #derive(Eq, @debug.Debug)
 pub(all) enum TodoReason {
   Queued
@@ -29,6 +31,7 @@ pub(all) enum TodoReason {
   Unblocked
 }
 
+///|
 #derive(Eq, @debug.Debug)
 pub(all) enum ProgressPhase {
   Starting
@@ -36,18 +39,21 @@ pub(all) enum ProgressPhase {
   Settling
 }
 
+///|
 #derive(Eq, @debug.Debug)
 pub(all) enum WaitKind {
   Input
   Idle
 }
 
+///|
 #derive(Eq, @debug.Debug)
 pub(all) enum BlockReason {
   Manual
   Timeout(WaitKind)
 }
 
+///|
 pub fn TodoReason::to_string(self : TodoReason) -> String {
   match self {
     Queued => "queued"
@@ -56,6 +62,7 @@ pub fn TodoReason::to_string(self : TodoReason) -> String {
   }
 }
 
+///|
 pub fn ProgressPhase::to_string(self : ProgressPhase) -> String {
   match self {
     Starting => "starting"
@@ -64,6 +71,7 @@ pub fn ProgressPhase::to_string(self : ProgressPhase) -> String {
   }
 }
 
+///|
 pub fn WaitKind::to_string(self : WaitKind) -> String {
   match self {
     Input => "input"
@@ -71,6 +79,7 @@ pub fn WaitKind::to_string(self : WaitKind) -> String {
   }
 }
 
+///|
 pub fn BlockReason::to_string(self : BlockReason) -> String {
   match self {
     Manual => "manual"
@@ -78,6 +87,7 @@ pub fn BlockReason::to_string(self : BlockReason) -> String {
   }
 }
 
+///|
 pub fn TaskStatus::to_string(self : TaskStatus) -> String {
   match self {
     Backlog => "backlog"
@@ -91,6 +101,7 @@ pub fn TaskStatus::to_string(self : TaskStatus) -> String {
   }
 }
 
+///|
 pub fn TaskStatus::is_leaf(self : TaskStatus) -> Bool {
   match self {
     Todo(_) | InProgress(_) | Waiting(_) | Blocked(_) => true
@@ -98,6 +109,7 @@ pub fn TaskStatus::is_leaf(self : TaskStatus) -> Bool {
   }
 }
 
+///|
 pub fn TaskStatus::is_superstate(self : TaskStatus) -> Bool {
   match self {
     Todo(_) | InProgress(_) | Waiting(_) | Blocked(_) => false
@@ -105,6 +117,7 @@ pub fn TaskStatus::is_superstate(self : TaskStatus) -> Bool {
   }
 }
 
+///|
 /// Coarse top-level status. `blocked.timeout_idle` is `Blocked(Timeout(_))`
 /// and its coarse parent is `Blocked(Manual)` only for display grouping.
 pub fn TaskStatus::parent(self : TaskStatus) -> TaskStatus {
@@ -117,6 +130,7 @@ pub fn TaskStatus::parent(self : TaskStatus) -> TaskStatus {
   }
 }
 
+///|
 /// True when `self` is `parent` or nested anywhere below it. Parent matching is
 /// coarse: `Blocked(Manual)` also matches every timeout leaf, matching the
 /// historical top-level `blocked` grouping.
@@ -151,12 +165,14 @@ pub fn TaskStatus::is_within(self : TaskStatus, parent : TaskStatus) -> Bool {
   }
 }
 
+///|
 pub fn TaskStatus::scheduler_owned(self : TaskStatus) -> Bool {
   self.is_within(InProgress(Starting)) ||
   self.is_within(Waiting(Input)) ||
   self.is_within(Blocked(Timeout(Input)))
 }
 
+///|
 pub fn TaskStatus::holds_slot(self : TaskStatus) -> Bool {
   match self {
     InProgress(Running) | InProgress(Settling) | Waiting(_) => true
@@ -164,14 +180,17 @@ pub fn TaskStatus::holds_slot(self : TaskStatus) -> Bool {
   }
 }
 
+///|
 pub fn TaskStatus::is_dispatchable(self : TaskStatus) -> Bool {
   self.is_within(Todo(Queued))
 }
 
+///|
 pub fn TaskStatus::clears_dependency(self : TaskStatus) -> Bool {
   self == InReview || self == Done
 }
 
+///|
 /// States whose detail explains why the task is parked.
 pub fn TaskStatus::explains_detail(self : TaskStatus) -> Bool {
   match self {
@@ -180,6 +199,7 @@ pub fn TaskStatus::explains_detail(self : TaskStatus) -> Bool {
   }
 }
 
+///|
 pub fn TaskStatus::parse(text : String) -> TaskStatus? {
   match text {
     "backlog" => Some(Backlog)
@@ -206,6 +226,7 @@ pub fn TaskStatus::parse(text : String) -> TaskStatus? {
   }
 }
 
+///|
 pub fn all_leaf_statuses() -> Array[TaskStatus] {
   [
     Backlog,
@@ -226,6 +247,7 @@ pub fn all_leaf_statuses() -> Array[TaskStatus] {
   ]
 }
 
+///|
 pub fn all_parser_statuses() -> Array[TaskStatus] {
   [
     Backlog,
@@ -246,16 +268,19 @@ pub fn all_parser_statuses() -> Array[TaskStatus] {
   ]
 }
 
-pub const DETAIL_WAITING_IDLE : String =
-  "OpenCode session went idle without moving the task to in-review"
+///|
+pub const DETAIL_WAITING_IDLE : String = "OpenCode session went idle without moving the task to in-review"
 
+///|
 pub const DETAIL_WAITING_INPUT : String = "OpenCode is waiting for input"
 
-pub const DETAIL_TIMEOUT_IDLE : String =
-  "OpenCode session stayed idle without moving the task to in-review"
+///|
+pub const DETAIL_TIMEOUT_IDLE : String = "OpenCode session stayed idle without moving the task to in-review"
 
+///|
 pub const DETAIL_FAILED : String = "OpenCode session failed"
 
+///|
 /// Triggers that only the scheduler/watcher may fire from an OpenCode
 /// observation. Humans and agents control review and block transitions.
 #derive(Eq, @debug.Debug)
@@ -263,7 +288,7 @@ pub(all) enum Trigger {
   Queue
   Unqueue
   Block(String)
-  Unblock(Option[String])
+  Unblock(String?)
   MarkInReview
   MarkDone
   Approve
@@ -273,19 +298,27 @@ pub(all) enum Trigger {
   TreeActive
   TreeQuiet
   SettleElapsed
-  PendingInput(Option[String])
+  PendingInput(String?)
   WaitTimeout
-  SessionFailed(Option[String])
+  SessionFailed(String?)
 }
 
+///|
 pub fn Trigger::is_scheduler(self : Trigger) -> Bool {
   match self {
-    Reserve | PromptAccepted | TreeActive | TreeQuiet | SettleElapsed |
-    PendingInput(_) | WaitTimeout | SessionFailed(_) => true
+    Reserve
+    | PromptAccepted
+    | TreeActive
+    | TreeQuiet
+    | SettleElapsed
+    | PendingInput(_)
+    | WaitTimeout
+    | SessionFailed(_) => true
     _ => false
   }
 }
 
+///|
 pub fn Trigger::reason(self : Trigger) -> String {
   match self {
     Queue => "queued"
@@ -307,9 +340,15 @@ pub fn Trigger::reason(self : Trigger) -> String {
   }
 }
 
+///|
 pub fn Trigger::detail(self : Trigger) -> String? {
   match self {
-    Block(message) => if message.trim().length() > 0 { Some(message.trim().to_string()) } else { None }
+    Block(message) =>
+      if message.trim().length() > 0 {
+        Some(message.trim().to_string())
+      } else {
+        None
+      }
     Unblock(message) =>
       match message {
         Some(text) =>
@@ -350,16 +389,19 @@ pub fn Trigger::detail(self : Trigger) -> String? {
   }
 }
 
+///|
 pub(all) struct StepContext {
   has_open_attempt : Bool
 }
 
+///|
 #derive(Eq, @debug.Debug)
 pub(all) enum ClockAction {
   Keep
   Restart
 }
 
+///|
 pub(all) struct Transition {
   status : TaskStatus
   detail : String
@@ -367,12 +409,14 @@ pub(all) struct Transition {
   clock : ClockAction
 }
 
+///|
 pub(all) enum Step {
   Changed(Transition)
   Ignored
   NotPermitted
 }
 
+///|
 fn clock_for(before : TaskStatus, after : TaskStatus) -> ClockAction {
   // Entering an in-progress leaf always restarts the settle clock.
   match after {
@@ -406,6 +450,7 @@ fn clock_for(before : TaskStatus, after : TaskStatus) -> ClockAction {
   }
 }
 
+///|
 fn detail_for(
   current : TaskStatus,
   current_detail : String,
@@ -457,6 +502,7 @@ fn detail_for(
   }
 }
 
+///|
 fn transition(
   ctx : StepContext,
   current : TaskStatus,
@@ -473,6 +519,7 @@ fn transition(
   })
 }
 
+///|
 /// Pure task state machine. It returns `Ignored` for idempotent repeats the
 /// machine deliberately swallows, and `NotPermitted` for a trigger that has no
 /// meaning in the current state.
@@ -486,86 +533,212 @@ pub fn step(
     Backlog =>
       match trigger {
         Queue => transition(ctx, current, current_detail, trigger, Todo(Queued))
-        MarkInReview => transition(ctx, current, current_detail, trigger, InReview)
+        MarkInReview =>
+          transition(ctx, current, current_detail, trigger, InReview)
         MarkDone => transition(ctx, current, current_detail, trigger, Done)
         _ => NotPermitted
       }
     Todo(_) =>
       match trigger {
         Unqueue => transition(ctx, current, current_detail, trigger, Backlog)
-        Reserve => transition(ctx, current, current_detail, trigger, InProgress(Starting))
+        Reserve =>
+          transition(
+            ctx,
+            current,
+            current_detail,
+            trigger,
+            InProgress(Starting),
+          )
         Block(message) =>
-          transition(ctx, current, current_detail, Block(message), Blocked(Manual))
-        MarkInReview => transition(ctx, current, current_detail, trigger, InReview)
+          transition(
+            ctx,
+            current,
+            current_detail,
+            Block(message),
+            Blocked(Manual),
+          )
+        MarkInReview =>
+          transition(ctx, current, current_detail, trigger, InReview)
         MarkDone => transition(ctx, current, current_detail, trigger, Done)
         _ => NotPermitted
       }
     InProgress(Starting) =>
       match trigger {
-        PromptAccepted => transition(ctx, current, current_detail, trigger, InProgress(Running))
+        PromptAccepted =>
+          transition(ctx, current, current_detail, trigger, InProgress(Running))
         Queue => transition(ctx, current, current_detail, trigger, Todo(Queued))
         Unqueue => transition(ctx, current, current_detail, trigger, Backlog)
         Block(message) =>
-          transition(ctx, current, current_detail, Block(message), Blocked(Manual))
+          transition(
+            ctx,
+            current,
+            current_detail,
+            Block(message),
+            Blocked(Manual),
+          )
         SessionFailed(detail) =>
-          transition(ctx, current, current_detail, SessionFailed(detail), Failed)
+          transition(
+            ctx,
+            current,
+            current_detail,
+            SessionFailed(detail),
+            Failed,
+          )
+        TreeActive
+        | TreeQuiet
+        | SettleElapsed
+        | PendingInput(_)
+        | WaitTimeout => Ignored
         _ => NotPermitted
       }
     InProgress(Running) =>
       match trigger {
-        TreeQuiet => transition(ctx, current, current_detail, trigger, InProgress(Settling))
+        TreeQuiet =>
+          transition(
+            ctx,
+            current,
+            current_detail,
+            trigger,
+            InProgress(Settling),
+          )
         PendingInput(detail) =>
-          transition(ctx, current, current_detail, PendingInput(detail), Waiting(Input))
-        MarkInReview => transition(ctx, current, current_detail, trigger, InReview)
+          transition(
+            ctx,
+            current,
+            current_detail,
+            PendingInput(detail),
+            Waiting(Input),
+          )
+        MarkInReview =>
+          transition(ctx, current, current_detail, trigger, InReview)
         MarkDone => transition(ctx, current, current_detail, trigger, Done)
         Block(message) =>
-          transition(ctx, current, current_detail, Block(message), Blocked(Manual))
+          transition(
+            ctx,
+            current,
+            current_detail,
+            Block(message),
+            Blocked(Manual),
+          )
         SessionFailed(detail) =>
-          transition(ctx, current, current_detail, SessionFailed(detail), Failed)
+          transition(
+            ctx,
+            current,
+            current_detail,
+            SessionFailed(detail),
+            Failed,
+          )
         TreeActive | PromptAccepted => Ignored
         _ => NotPermitted
       }
     InProgress(Settling) =>
       match trigger {
-        TreeActive => transition(ctx, current, current_detail, trigger, InProgress(Running))
+        TreeActive =>
+          transition(ctx, current, current_detail, trigger, InProgress(Running))
         PendingInput(detail) =>
-          transition(ctx, current, current_detail, PendingInput(detail), Waiting(Input))
-        SettleElapsed => transition(ctx, current, current_detail, trigger, Waiting(Idle))
-        MarkInReview => transition(ctx, current, current_detail, trigger, InReview)
+          transition(
+            ctx,
+            current,
+            current_detail,
+            PendingInput(detail),
+            Waiting(Input),
+          )
+        SettleElapsed =>
+          transition(ctx, current, current_detail, trigger, Waiting(Idle))
+        MarkInReview =>
+          transition(ctx, current, current_detail, trigger, InReview)
         MarkDone => transition(ctx, current, current_detail, trigger, Done)
         Block(message) =>
-          transition(ctx, current, current_detail, Block(message), Blocked(Manual))
+          transition(
+            ctx,
+            current,
+            current_detail,
+            Block(message),
+            Blocked(Manual),
+          )
         SessionFailed(detail) =>
-          transition(ctx, current, current_detail, SessionFailed(detail), Failed)
+          transition(
+            ctx,
+            current,
+            current_detail,
+            SessionFailed(detail),
+            Failed,
+          )
         TreeQuiet => Ignored
         _ => NotPermitted
       }
     Waiting(Input) =>
       match trigger {
-        TreeQuiet => transition(ctx, current, current_detail, trigger, Waiting(Idle))
+        TreeQuiet =>
+          transition(ctx, current, current_detail, trigger, Waiting(Idle))
         WaitTimeout =>
-          transition(ctx, current, current_detail, trigger, Blocked(Timeout(Input)))
-        TreeActive => transition(ctx, current, current_detail, trigger, InProgress(Running))
+          transition(
+            ctx,
+            current,
+            current_detail,
+            trigger,
+            Blocked(Timeout(Input)),
+          )
+        TreeActive =>
+          transition(ctx, current, current_detail, trigger, InProgress(Running))
         Block(message) =>
-          transition(ctx, current, current_detail, Block(message), Blocked(Manual))
+          transition(
+            ctx,
+            current,
+            current_detail,
+            Block(message),
+            Blocked(Manual),
+          )
         SessionFailed(detail) =>
-          transition(ctx, current, current_detail, SessionFailed(detail), Failed)
+          transition(
+            ctx,
+            current,
+            current_detail,
+            SessionFailed(detail),
+            Failed,
+          )
         PendingInput(_) => Ignored
         _ => NotPermitted
       }
     Waiting(Idle) =>
       match trigger {
         PendingInput(detail) =>
-          transition(ctx, current, current_detail, PendingInput(detail), Waiting(Input))
+          transition(
+            ctx,
+            current,
+            current_detail,
+            PendingInput(detail),
+            Waiting(Input),
+          )
         WaitTimeout =>
-          transition(ctx, current, current_detail, trigger, Blocked(Timeout(Idle)))
-        MarkInReview => transition(ctx, current, current_detail, trigger, InReview)
+          transition(
+            ctx,
+            current,
+            current_detail,
+            trigger,
+            Blocked(Timeout(Idle)),
+          )
+        MarkInReview =>
+          transition(ctx, current, current_detail, trigger, InReview)
         MarkDone => transition(ctx, current, current_detail, trigger, Done)
-        TreeActive => transition(ctx, current, current_detail, trigger, InProgress(Running))
+        TreeActive =>
+          transition(ctx, current, current_detail, trigger, InProgress(Running))
         Block(message) =>
-          transition(ctx, current, current_detail, Block(message), Blocked(Manual))
+          transition(
+            ctx,
+            current,
+            current_detail,
+            Block(message),
+            Blocked(Manual),
+          )
         SessionFailed(detail) =>
-          transition(ctx, current, current_detail, SessionFailed(detail), Failed)
+          transition(
+            ctx,
+            current,
+            current_detail,
+            SessionFailed(detail),
+            Failed,
+          )
         TreeQuiet | SettleElapsed => Ignored
         _ => NotPermitted
       }
@@ -575,39 +748,83 @@ pub fn step(
         // it, and a failing session leaves it in place for the human to read.
         Unblock(_) =>
           if ctx.has_open_attempt {
-            transition(ctx, current, current_detail, trigger, InProgress(Running))
+            transition(
+              ctx,
+              current,
+              current_detail,
+              trigger,
+              InProgress(Running),
+            )
           } else {
             transition(ctx, current, current_detail, trigger, Todo(Unblocked))
           }
-        TreeActive | TreeQuiet | PendingInput(_) | SessionFailed(_) => {
-          Ignored
-        }
+        TreeActive | TreeQuiet | PendingInput(_) | SessionFailed(_) => Ignored
         _ => NotPermitted
       }
     Blocked(Timeout(Input)) =>
       match trigger {
         TreeQuiet =>
-          transition(ctx, current, current_detail, trigger, Blocked(Timeout(Idle)))
-        TreeActive => transition(ctx, current, current_detail, trigger, InProgress(Running))
+          transition(
+            ctx,
+            current,
+            current_detail,
+            trigger,
+            Blocked(Timeout(Idle)),
+          )
+        TreeActive =>
+          transition(ctx, current, current_detail, trigger, InProgress(Running))
         Block(message) =>
-          transition(ctx, current, current_detail, Block(message), Blocked(Manual))
+          transition(
+            ctx,
+            current,
+            current_detail,
+            Block(message),
+            Blocked(Manual),
+          )
         SessionFailed(detail) =>
-          transition(ctx, current, current_detail, SessionFailed(detail), Failed)
+          transition(
+            ctx,
+            current,
+            current_detail,
+            SessionFailed(detail),
+            Failed,
+          )
         PendingInput(_) | WaitTimeout => Ignored
         _ => NotPermitted
       }
     Blocked(Timeout(Idle)) =>
       match trigger {
         PendingInput(detail) =>
-          transition(ctx, current, current_detail, PendingInput(detail), Blocked(Timeout(Input)))
-        Unblock(_) => transition(ctx, current, current_detail, trigger, Todo(Unblocked))
-        MarkInReview => transition(ctx, current, current_detail, trigger, InReview)
+          transition(
+            ctx,
+            current,
+            current_detail,
+            PendingInput(detail),
+            Blocked(Timeout(Input)),
+          )
+        Unblock(_) =>
+          transition(ctx, current, current_detail, trigger, Todo(Unblocked))
+        MarkInReview =>
+          transition(ctx, current, current_detail, trigger, InReview)
         MarkDone => transition(ctx, current, current_detail, trigger, Done)
-        TreeActive => transition(ctx, current, current_detail, trigger, InProgress(Running))
+        TreeActive =>
+          transition(ctx, current, current_detail, trigger, InProgress(Running))
         Block(message) =>
-          transition(ctx, current, current_detail, Block(message), Blocked(Manual))
+          transition(
+            ctx,
+            current,
+            current_detail,
+            Block(message),
+            Blocked(Manual),
+          )
         SessionFailed(detail) =>
-          transition(ctx, current, current_detail, SessionFailed(detail), Failed)
+          transition(
+            ctx,
+            current,
+            current_detail,
+            SessionFailed(detail),
+            Failed,
+          )
         TreeQuiet | WaitTimeout => Ignored
         _ => NotPermitted
       }
@@ -621,7 +838,13 @@ pub fn step(
       match trigger {
         Approve => transition(ctx, current, current_detail, trigger, Done)
         RequestChanges(message) =>
-          transition(ctx, current, current_detail, RequestChanges(message), Todo(ChangesRequested))
+          transition(
+            ctx,
+            current,
+            current_detail,
+            RequestChanges(message),
+            Todo(ChangesRequested),
+          )
         MarkDone => transition(ctx, current, current_detail, trigger, Done)
         Unqueue => transition(ctx, current, current_detail, trigger, Backlog)
         _ => NotPermitted
@@ -635,6 +858,7 @@ pub fn step(
   }
 }
 
+///|
 /// Human-facing transition targets accepted by `task update --status`.
 pub fn trigger_for_requested_status(
   current : TaskStatus,
@@ -653,6 +877,7 @@ pub fn trigger_for_requested_status(
   }
 }
 
+///|
 /// Return the leaf a creatable status names, or `None` for runtime states.
 pub fn creatable_status(status : TaskStatus) -> TaskStatus? {
   match status {

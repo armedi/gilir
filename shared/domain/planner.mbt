@@ -1,10 +1,10 @@
+///|
 /// Pure watcher tick planner.
 ///
 /// The imperative shell gathers one `StoreSnapshot` and one
 /// `OpenCodeObservation`, calls `reconcile`, then applies the returned
 /// decisions through the store. Keeping this pure makes the fail-closed and
 /// capacity invariants provable.
-
 fn observation_for(
   observation : OpenCodeObservation,
   attempt_id : String,
@@ -17,7 +17,11 @@ fn observation_for(
   None
 }
 
-fn occupied_slots(snapshot : StoreSnapshot, observation : OpenCodeObservation) -> Int {
+///|
+fn occupied_slots(
+  snapshot : StoreSnapshot,
+  observation : OpenCodeObservation,
+) -> Int32 {
   let mut occupied = 0
   for attempt in snapshot.attempts {
     if attempt.state != Reserved {
@@ -36,10 +40,7 @@ fn occupied_slots(snapshot : StoreSnapshot, observation : OpenCodeObservation) -
     // A manual block holds a slot only while its session tree is active.
     if attempt.task_status == Blocked(Manual) {
       match observation_for(observation, attempt.id) {
-        Some(item) =>
-          if item.tree_active {
-            occupied = occupied + 1
-          }
+        Some(item) => if item.tree_active { occupied = occupied + 1 }
         None => ()
       }
     }
@@ -47,12 +48,14 @@ fn occupied_slots(snapshot : StoreSnapshot, observation : OpenCodeObservation) -
   occupied
 }
 
+///|
 fn decision_for(
   attempt : DispatchAttempt,
   observation : OpenCodeObservation,
 ) -> DispatchDecision {
   match observation_for(observation, attempt.id) {
-    None => FailAttempt(attempt_id=attempt.id, detail="OpenCode session vanished")
+    None =>
+      FailAttempt(attempt_id=attempt.id, detail="OpenCode session vanished")
     Some(item) =>
       if item.failed {
         FailAttempt(
@@ -66,7 +69,8 @@ fn decision_for(
         WaitFor(attempt_id=attempt.id, trigger=PendingInput(None))
       } else if item.tree_active {
         WaitFor(attempt_id=attempt.id, trigger=TreeActive)
-      } else if item.settle_elapsed && attempt.task_status == InProgress(Settling) {
+      } else if item.settle_elapsed &&
+        attempt.task_status == InProgress(Settling) {
         WaitFor(attempt_id=attempt.id, trigger=SettleElapsed)
       } else if item.quiet {
         WaitFor(attempt_id=attempt.id, trigger=TreeQuiet)
@@ -76,7 +80,8 @@ fn decision_for(
   }
 }
 
-fn candidate_key(task : Task) -> (Int, Int, Int) {
+///|
+fn candidate_key(task : Task) -> (Int32, Int32, Int32) {
   let changes_bonus = match task.status {
     Todo(ChangesRequested) | Todo(Unblocked) => 0
     _ => 1
@@ -84,6 +89,7 @@ fn candidate_key(task : Task) -> (Int, Int, Int) {
   (task.priority.rank(), changes_bonus, task.id.value)
 }
 
+///|
 fn better_candidate(left : Task, right : Task) -> Bool {
   let a = candidate_key(left)
   let b = candidate_key(right)
@@ -96,6 +102,7 @@ fn better_candidate(left : Task, right : Task) -> Bool {
   a.2 < b.2
 }
 
+///|
 /// Plan one watcher tick.
 ///
 /// Fail-closed rules:
@@ -124,8 +131,7 @@ pub fn reconcile(
   let mut reserve_task : TaskId? = None
 
   match observation.health {
-    Unavailable(message~) =>
-      fail = Some(ObservationUnavailable(reason=message))
+    Unavailable(message~) => fail = Some(ObservationUnavailable(reason=message))
     Available => ()
   }
 
@@ -135,7 +141,7 @@ pub fn reconcile(
 
   match fail {
     Some(_) => ()
-    None => {
+    None =>
       if occupied < snapshot.queue.max_concurrency {
         let statuses : Array[(TaskId, TaskStatus)] = []
         for task in snapshot.tasks {
@@ -164,7 +170,6 @@ pub fn reconcile(
           None => ()
         }
       }
-    }
   }
 
   {
@@ -176,6 +181,7 @@ pub fn reconcile(
   }
 }
 
+///|
 /// Convenience used by the shell and tests: whether a plan may reserve.
 pub fn WatcherPlan::will_reserve(self : WatcherPlan) -> Bool {
   match (self.fail, self.reserve_task) {
@@ -184,7 +190,8 @@ pub fn WatcherPlan::will_reserve(self : WatcherPlan) -> Bool {
   }
 }
 
-pub fn WatcherPlan::planned_dispatches(self : WatcherPlan) -> Int {
+///|
+pub fn WatcherPlan::planned_dispatches(self : WatcherPlan) -> Int32 {
   match self.reserve_task {
     Some(_) => 1
     None => 0

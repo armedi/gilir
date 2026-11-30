@@ -1,7 +1,7 @@
+///|
 /// Immutable domain events. The server persists the JSON encoding in an
 /// append-only `events` table with a monotonically increasing integer id and
 /// replays it to SSE clients after `Last-Event-ID`.
-
 pub(all) enum DomainEvent {
   ProjectCreated(project~ : Project)
   ProjectRenamed(id~ : Int64, name~ : String)
@@ -10,7 +10,7 @@ pub(all) enum DomainEvent {
   RepoLinked(repo_id~ : Int64, project_id~ : Int64)
   RepoUnlinked(repo_id~ : Int64, project_id~ : Int64)
   RepoRemoved(repo_id~ : Int64)
-  QueueUpdated(paused~ : Bool, max_concurrency~ : Int)
+  QueueUpdated(paused~ : Bool, max_concurrency~ : Int32)
   TaskCreated(task~ : Task)
   TaskUpdated(task~ : Task)
   TaskDeleted(task_id~ : TaskId)
@@ -19,7 +19,7 @@ pub(all) enum DomainEvent {
     old_status~ : TaskStatus,
     new_status~ : TaskStatus,
     reason~ : String,
-    detail~ : String
+    detail~ : String,
   )
   TaskCommented(comment~ : Comment)
   TaskCommentEdited(comment~ : Comment)
@@ -32,16 +32,17 @@ pub(all) enum DomainEvent {
     task_id~ : TaskId,
     session_id~ : String,
     url~ : String,
-    attempt_id~ : String
+    attempt_id~ : String,
   )
   SessionOutcome(
     task_id~ : TaskId,
     session_id~ : String,
     outcome~ : String,
-    detail~ : String
+    detail~ : String,
   )
 }
 
+///|
 pub(all) struct EventEnvelope {
   id : Int64
   timestamp : Int64
@@ -49,6 +50,7 @@ pub(all) struct EventEnvelope {
   event : DomainEvent
 }
 
+///|
 pub fn DomainEvent::kind(self : DomainEvent) -> String {
   match self {
     ProjectCreated(..) => "project.created"
@@ -75,6 +77,7 @@ pub fn DomainEvent::kind(self : DomainEvent) -> String {
   }
 }
 
+///|
 pub fn EventEnvelope::to_json(self : EventEnvelope) -> @json.Json {
   let data = match self.event {
     ProjectCreated(project~) =>
@@ -87,7 +90,8 @@ pub fn EventEnvelope::to_json(self : EventEnvelope) -> @json.Json {
         "id": @json.Json::number(id.to_double()),
         "name": @json.Json::string(name),
       })
-    ProjectDeleted(id~) => @json.Json::object({ "id": @json.Json::number(id.to_double()) })
+    ProjectDeleted(id~) =>
+      @json.Json::object({ "id": @json.Json::number(id.to_double()) })
     RepoAdded(repo~) =>
       @json.Json::object({
         "id": @json.Json::number(repo.id.to_double()),
@@ -104,7 +108,8 @@ pub fn EventEnvelope::to_json(self : EventEnvelope) -> @json.Json {
         "repo_id": @json.Json::number(repo_id.to_double()),
         "project_id": @json.Json::number(project_id.to_double()),
       })
-    RepoRemoved(repo_id~) => @json.Json::object({ "repo_id": @json.Json::number(repo_id.to_double()) })
+    RepoRemoved(repo_id~) =>
+      @json.Json::object({ "repo_id": @json.Json::number(repo_id.to_double()) })
     QueueUpdated(paused~, max_concurrency~) =>
       @json.Json::object({
         "paused": @json.Json::boolean(paused),
@@ -112,7 +117,8 @@ pub fn EventEnvelope::to_json(self : EventEnvelope) -> @json.Json {
       })
     TaskCreated(task~) => @json.Json::object({ "task": task_json(task) })
     TaskUpdated(task~) => @json.Json::object({ "task": task_json(task) })
-    TaskDeleted(task_id~) => @json.Json::object({ "task_id": @json.Json::string(task_id.to_string()) })
+    TaskDeleted(task_id~) =>
+      @json.Json::object({ "task_id": @json.Json::string(task_id.to_string()) })
     TaskStatusChanged(task_id~, old_status~, new_status~, reason~, detail~) =>
       @json.Json::object({
         "task_id": @json.Json::string(task_id.to_string()),
@@ -121,8 +127,10 @@ pub fn EventEnvelope::to_json(self : EventEnvelope) -> @json.Json {
         "reason": @json.Json::string(reason),
         "detail": @json.Json::string(detail),
       })
-    TaskCommented(comment~) => @json.Json::object({ "comment": comment_json(comment) })
-    TaskCommentEdited(comment~) => @json.Json::object({ "comment": comment_json(comment) })
+    TaskCommented(comment~) =>
+      @json.Json::object({ "comment": comment_json(comment) })
+    TaskCommentEdited(comment~) =>
+      @json.Json::object({ "comment": comment_json(comment) })
     TaskCommentRemoved(task_id~, comment_id~) =>
       @json.Json::object({
         "task_id": @json.Json::string(task_id.to_string()),
@@ -173,6 +181,7 @@ pub fn EventEnvelope::to_json(self : EventEnvelope) -> @json.Json {
   })
 }
 
+///|
 /// Decode only the envelope fields the web client needs. Events are rendered
 /// from their `data` payload, so the client keeps the payload as `Json`
 /// instead of duplicating every server-side constructor.
@@ -184,6 +193,7 @@ pub(all) struct WireEvent {
   data : @json.Json
 }
 
+///|
 pub fn WireEvent::from_json(value : @json.Json) -> WireEvent? {
   guard value is Object(fields) else { return None }
   let id = match fields.get("id") {
@@ -203,9 +213,10 @@ pub fn WireEvent::from_json(value : @json.Json) -> WireEvent? {
     _ => return None
   }
   let data = fields.get("data").unwrap_or(@json.null)
-  Some({ id, timestamp, actor, kind, data })
+  Some({ id, timestamp, actor, kind, data, })
 }
 
+///|
 pub fn WireEvent::to_json(self : WireEvent) -> @json.Json {
   @json.Json::object({
     "id": @json.Json::number(self.id.to_double()),
@@ -216,6 +227,7 @@ pub fn WireEvent::to_json(self : WireEvent) -> @json.Json {
   })
 }
 
+///|
 fn ids_json(ids : Array[Int64]) -> @json.Json {
   let items : Array[@json.Json] = []
   for id in ids {
@@ -224,6 +236,7 @@ fn ids_json(ids : Array[Int64]) -> @json.Json {
   @json.Json::array(items)
 }
 
+///|
 pub fn project_json(project : Project) -> @json.Json {
   @json.Json::object({
     "id": @json.Json::number(project.id.to_double()),
@@ -231,6 +244,7 @@ pub fn project_json(project : Project) -> @json.Json {
   })
 }
 
+///|
 pub fn repo_json(repo : Repo) -> @json.Json {
   @json.Json::object({
     "id": @json.Json::number(repo.id.to_double()),
@@ -239,6 +253,7 @@ pub fn repo_json(repo : Repo) -> @json.Json {
   })
 }
 
+///|
 pub fn task_json(task : Task) -> @json.Json {
   let fields = {
     "id": @json.Json::string(task.id.to_string()),
@@ -260,6 +275,7 @@ pub fn task_json(task : Task) -> @json.Json {
   @json.Json::object(fields)
 }
 
+///|
 pub fn session_json(session : Session) -> @json.Json {
   let fields = {
     "id": @json.Json::string(session.id),
@@ -275,6 +291,7 @@ pub fn session_json(session : Session) -> @json.Json {
   @json.Json::object(fields)
 }
 
+///|
 pub fn comment_json(comment : Comment) -> @json.Json {
   let fields = {
     "id": @json.Json::number(comment.id.to_double()),
@@ -290,6 +307,7 @@ pub fn comment_json(comment : Comment) -> @json.Json {
   @json.Json::object(fields)
 }
 
+///|
 pub fn activity_json(activity : Activity) -> @json.Json {
   let fields = {
     "id": @json.Json::number(activity.id.to_double()),
@@ -307,4 +325,15 @@ pub fn activity_json(activity : Activity) -> @json.Json {
     None => ()
   }
   @json.Json::object(fields)
+}
+
+///|
+/// The event payload without the envelope fields. Activity rows store the
+/// same object in their `data` column.
+pub fn DomainEvent::data_json(self : DomainEvent) -> @json.Json {
+  match
+    EventEnvelope::{ id: 0L, timestamp: 0L, actor: "", event: self, }.to_json() {
+    @json.Json::Object(fields) => fields.get("data").unwrap_or(@json.null)
+    _ => @json.null
+  }
 }

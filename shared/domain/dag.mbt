@@ -1,5 +1,5 @@
+///|
 /// Pure dependency DAG operations.
-
 #derive(Eq, @debug.Debug)
 pub(all) enum DependencyError {
   SelfDependency
@@ -7,7 +7,12 @@ pub(all) enum DependencyError {
   MissingTask
 }
 
-pub fn dependency_exists(edges : Array[Dependency], task : TaskId, dep : TaskId) -> Bool {
+///|
+pub fn dependency_exists(
+  edges : Array[Dependency],
+  task : TaskId,
+  dep : TaskId,
+) -> Bool {
   for edge in edges {
     if edge.task_id == task && edge.depends_on == dep {
       return true
@@ -16,9 +21,14 @@ pub fn dependency_exists(edges : Array[Dependency], task : TaskId, dep : TaskId)
   false
 }
 
+///|
 /// `dep` can reach `target` by following `depends_on` edges. Adding
 /// `task -> dep` is safe exactly when `dep` cannot already reach `task`.
-pub fn reaches(edges : Array[Dependency], from : TaskId, target : TaskId) -> Bool {
+pub fn reaches(
+  edges : Array[Dependency],
+  from : TaskId,
+  target : TaskId,
+) -> Bool {
   if from == target {
     return true
   }
@@ -49,6 +59,7 @@ pub fn reaches(edges : Array[Dependency], from : TaskId, target : TaskId) -> Boo
   false
 }
 
+///|
 /// Add `task -> depends_on`, rejecting self edges and cycles. Repeating an
 /// existing edge is a no-op that returns the original graph.
 pub fn add_dependency(
@@ -66,10 +77,11 @@ pub fn add_dependency(
     return Err(Cycle)
   }
   let next = edges.copy()
-  next.push({ task_id: task, depends_on })
+  next.push({ task_id: task, depends_on, })
   Ok(next)
 }
 
+///|
 pub fn remove_dependency(
   edges : Array[Dependency],
   task : TaskId,
@@ -84,6 +96,7 @@ pub fn remove_dependency(
   next
 }
 
+///|
 pub fn blockers_of(edges : Array[Dependency], task : TaskId) -> Array[TaskId] {
   let result : Array[TaskId] = []
   for edge in edges {
@@ -94,6 +107,7 @@ pub fn blockers_of(edges : Array[Dependency], task : TaskId) -> Array[TaskId] {
   result
 }
 
+///|
 /// Every direct blocker is in-review or done.
 pub fn dependencies_clear(
   edges : Array[Dependency],
@@ -110,10 +124,7 @@ pub fn dependencies_clear(
         }
       }
       match blocker_status {
-        Some(status) =>
-          if !status.clears_dependency() {
-            return false
-          }
+        Some(status) => if !status.clears_dependency() { return false }
         None => return false
       }
     }
@@ -121,6 +132,7 @@ pub fn dependencies_clear(
   true
 }
 
+///|
 /// A task may be reserved when it is in a todo leaf, has no open attempt and
 /// every direct blocker is in-review or done.
 pub fn dispatch_eligible(
