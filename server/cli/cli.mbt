@@ -440,7 +440,9 @@ async fn execute(options : Options) -> Unit raise @protocol.AppError {
       let approve = if command == "changes" {
         false
       } else {
-        command == "approve" || has_flag(options, "approve") || !has_flag(options, "changes")
+        command == "approve" ||
+        has_flag(options, "approve") ||
+        !has_flag(options, "changes")
       }
       let entries : Array[(String, @json.Json)] = [
         ("id", str(id)),

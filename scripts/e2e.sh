@@ -29,8 +29,12 @@ export GILIR_URL="$base"
 curl -fsS "$base/" | grep -q 'assets/app.js'
 curl -sS -H 'Origin: https://evil.example' -H 'content-type: application/json' \
   -d '{"id":"x","command":"task.list","args":{}}' "$base/api/v1/rpc" | grep -q forbidden
-events="$(timeout 2 curl -sS -N "$base/api/v1/events" 2>/dev/null || true)"
-printf '%s' "$events" | grep -q 'id: 1'
+# A fresh EventSource starts at the live edge; an explicit Last-Event-ID
+# replays from the event log.
+live="$(timeout 2 curl -sS -N "$base/api/v1/events" 2>/dev/null || true)"
+if printf '%s' "$live" | grep -q 'id: 1'; then echo "e2e: fresh SSE replayed history" >&2; exit 1; fi
+replay="$(timeout 2 curl -sS -N -H 'Last-Event-ID: 0' "$base/api/v1/events" 2>/dev/null || true)"
+printf '%s' "$replay" | grep -q 'id: 1'
 
 kill "$pid"
 wait "$pid" || true

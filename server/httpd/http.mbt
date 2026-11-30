@@ -222,12 +222,14 @@ async fn handle_events(
     )
     return
   }
+  // A reconnecting client resumes exactly after Last-Event-ID. A fresh client
+  // starts at the live edge instead of replaying the whole event history.
   let mut cursor = match header(req.headers, "last-event-id") {
     Some(value) => {
       let parsed = @string.parse_int(value.trim()) catch { _ => 0 }
       parsed.to_int64()
     }
-    None => 0L
+    None => store.latest_event_id() catch { _ => 0L }
   }
   let headers : Map[String, String] = Map::new()
   headers["content-type"] = "text/event-stream; charset=utf-8"
