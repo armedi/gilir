@@ -374,6 +374,15 @@ test "origin validation allows CLI and loopback browsers" {
   assert_true(origin_allowed(Some("http://localhost:3000")))
   assert_false(origin_allowed(Some("https://evil.example")))
   assert_false(origin_allowed(Some("null")))
+  // Prefix lookalikes must not pass.
+  assert_false(origin_allowed(Some("http://localhost.evil.example")))
+  assert_false(origin_allowed(Some("http://127.0.0.1.attacker.test")))
+  assert_false(origin_allowed(Some("http://[::1].evil")))
+  assert_false(origin_allowed(Some("http://localhost:")))
+  assert_false(origin_allowed(Some("http://localhost:12x")))
+  assert_false(origin_allowed(Some("file://localhost")))
+  assert_true(origin_allowed(Some("http://[::1]:44547")))
+  assert_true(origin_allowed(Some("http://localhost:44547")))
 }
 
 ///|

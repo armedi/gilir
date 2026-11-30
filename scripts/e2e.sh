@@ -27,8 +27,16 @@ export GILIR_URL="$base"
 "$bin" show GILIR-1 | grep -q '"status": "in-review"'
 
 curl -fsS "$base/" | grep -q 'assets/app.js'
-curl -sS -H 'Origin: https://evil.example' -H 'content-type: application/json' \
-  -d '{"id":"x","command":"task.list","args":{}}' "$base/api/v1/rpc" | grep -q forbidden
+for origin in https://evil.example http://localhost.evil.example http://127.0.0.1.attacker.test; do
+  code="$(curl -sS -o /dev/null -w '%{http_code}' -H "Origin: $origin" \
+    -H 'content-type: application/json' \
+    -d '{"id":"x","command":"task.list","args":{}}' "$base/api/v1/rpc")"
+  test "$code" = "403" || { echo "e2e: origin $origin was not rejected ($code)" >&2; exit 1; }
+done
+code="$(curl -sS -o /dev/null -w '%{http_code}' -X OPTIONS -H 'Origin: https://evil.example' "$base/api/v1/rpc")"
+test "$code" = "403" || { echo "e2e: evil preflight was not rejected" >&2; exit 1; }
+code="$(curl -sS -o /dev/null -w '%{http_code}' -H 'Last-Event-ID: not-a-number' "$base/api/v1/events")"
+test "$code" = "400" || { echo "e2e: malformed Last-Event-ID was not rejected" >&2; exit 1; }
 # A fresh EventSource starts at the live edge; an explicit Last-Event-ID
 # replays from the event log.
 live="$(timeout 2 curl -sS -N "$base/api/v1/events" 2>/dev/null || true)"

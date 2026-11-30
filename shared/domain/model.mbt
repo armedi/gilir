@@ -430,27 +430,76 @@ pub fn SemVer::is_newer(self : SemVer, than : SemVer) -> Bool {
 ///|
 /// Browser request origin policy. Requests without an Origin header (CLI,
 /// curl) are allowed; browser origins must be loopback hosts.
+/// Origin policy for browser requests.
+///
+/// A missing Origin means a non-browser client (CLI, curl) and is allowed.
+/// A present Origin must parse exactly into scheme, loopback host, and
+/// optional numeric port: prefix matching would accept
+/// `http://localhost.evil.example` or `http://127.0.0.1.attacker.test`.
 pub fn origin_allowed(origin : String?) -> Bool {
   match origin {
     None => true
     Some(value) => {
       let text = ascii_lower(value.trim().to_string())
-      if text == "null" {
+      if text == "null" || text.length() == 0 {
         return false
       }
-      if text.has_prefix("http://127.0.0.1") ||
-        text.has_prefix("http://localhost") ||
-        text.has_prefix("http://[::1]") {
-        return true
+      let rest : String = if text.has_prefix("http://") {
+        text.substring(start=7)
+      } else if text.has_prefix("https://") {
+        text.substring(start=8)
+      } else {
+        return false
       }
-      if text.has_prefix("https://127.0.0.1") ||
-        text.has_prefix("https://localhost") ||
-        text.has_prefix("https://[::1]") {
-        return true
+      // Browsers send a bare authority; anything else is not a browser origin.
+      if rest.contains_char('/') ||
+        rest.contains_char('?') ||
+        rest.contains_char('#') {
+        return false
       }
-      false
+      authority_is_loopback(rest)
     }
   }
+}
+
+///|
+fn authority_is_loopback(rest : String) -> Bool {
+  if rest.has_prefix("[") {
+    // IPv6 literal: only `[::1]` with an optional numeric port.
+    match rest.split_once("]") {
+      None => false
+      Some((bracketed, tail)) =>
+        if bracketed.to_string().substring(start=1) != "::1" {
+          false
+        } else if tail.length() == 0 {
+          true
+        } else {
+          port_is_numeric(tail.to_string().substring(start=1))
+        }
+    }
+  } else {
+    match rest.split_once(":") {
+      None => rest == "localhost" || rest == "127.0.0.1"
+      Some((name, port)) => {
+        let host = name.to_string()
+        (host == "localhost" || host == "127.0.0.1") && port_is_numeric(port)
+      }
+    }
+  }
+}
+
+///|
+fn port_is_numeric(port : StringView) -> Bool {
+  if port.length() == 0 {
+    return false
+  }
+  for i = 0; i < port.length(); i = i + 1 {
+    let ch = port.get_char(i).unwrap()
+    if ch < '0' || ch > '9' {
+      return false
+    }
+  }
+  true
 }
 
 ///|

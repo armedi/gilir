@@ -113,6 +113,22 @@ async fn send_text(
 }
 
 ///|
+/// Largest accepted RPC body. Commands are small JSON objects; a body larger
+/// than this is a bug or an abuse attempt, not a legitimate request.
+const MAX_RPC_BODY : Int32 = 1 << 20
+
+///|
+fn bad_request(message : String) -> @json.Json {
+  @json.Json::object({
+    "ok": @json.Json::boolean(false),
+    "error": @json.Json::object({
+      "code": @json.Json::string("invalid"),
+      "message": @json.Json::string(message),
+    }),
+  })
+}
+
+///|
 async fn handle_rpc(
   app : App,
   req : @http.Request,
@@ -136,7 +152,40 @@ async fn handle_rpc(
     )
     return
   }
-  let text = body.read_all().text() catch { _ => "" }
+  // Bound the request body so a local process cannot exhaust memory before
+  // the JSON decoder rejects it.
+  let buffer : Array[Byte] = []
+  let mut overflow = false
+  let read_ok = try {
+    while true {
+      match body.read_some(max_len=MAX_RPC_BODY) {
+        None => break
+        Some(chunk) => {
+          if buffer.length() + chunk.length() > MAX_RPC_BODY {
+            overflow = true
+            break
+          }
+          for i = 0; i < chunk.length(); i = i + 1 {
+            buffer.push(chunk[i])
+          }
+        }
+      }
+    }
+    true
+  } catch {
+    _ => false
+  }
+  if !read_ok || overflow {
+    send_json(
+      conn,
+      413,
+      "Payload Too Large",
+      origin,
+      bad_request("request body is too large"),
+    )
+    return
+  }
+  let text = @utf8.decode(Bytes::from_array(buffer)[:]) catch { _ => "" }
   let value = @json.parse(text) catch {
     _ => {
       send_json(
@@ -225,10 +274,16 @@ async fn handle_events(
   // A reconnecting client resumes exactly after Last-Event-ID. A fresh client
   // starts at the live edge instead of replaying the whole event history.
   let mut cursor = match header(req.headers, "last-event-id") {
-    Some(value) => {
-      let parsed = @string.parse_int(value.trim()) catch { _ => 0 }
-      parsed.to_int64()
-    }
+    Some(value) =>
+      @string.parse_int64(value.trim()) catch {
+        // A malformed cursor is rejected rather than silently replaying.
+        _ => {
+          send_text(
+            conn, 400, "Bad Request", "text/plain", "invalid Last-Event-ID\n", false,
+          )
+          return
+        }
+      }
     None => store.latest_event_id() catch { _ => 0L }
   }
   let headers : Map[String, String] = Map::new()
@@ -363,6 +418,12 @@ async fn handle(
         }),
       )
     (@http.RequestMethod::Options, _) => {
+      if !@domain.origin_allowed(header(req.headers, "origin")) {
+        send_text(
+          conn, 403, "Forbidden", "text/plain", "origin is not allowed\n", false,
+        )
+        return
+      }
       let headers : Map[String, String] = Map::new()
       headers["access-control-allow-methods"] = "GET, POST, OPTIONS"
       headers["access-control-allow-headers"] = "content-type, last-event-id"
