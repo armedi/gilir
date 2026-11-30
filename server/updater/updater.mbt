@@ -5,6 +5,11 @@
 pub const DEFAULT_RELEASE_BASE : String = "https://github.com/armedi/gilir/releases/latest/download"
 
 ///|
+/// GitHub Release assets redirect to object storage once, so a few hops are
+/// normal; more than this is a misconfigured or hostile endpoint.
+pub const MAX_REDIRECTS : Int32 = 5
+
+///|
 fn ascii_lower(text : String) -> String {
   let out = StringBuilder::new()
   for i = 0; i < text.length(); i = i + 1 {
@@ -62,27 +67,107 @@ async fn platform_asset() -> String raise @protocol.AppError {
 }
 
 ///|
-async fn fetch_text(url : String) -> String raise @protocol.AppError {
-  let (response, body) = @http.get(url) catch {
-    _ => raise @protocol.Internal("cannot reach \{url}")
+/// Errors on a network failure, a non-success status, or a redirect beyond the
+/// hop limit. `GILIR_RELEASE_ALLOW_HTTP=1` permits plain HTTP only for a local
+/// test server; release installs must be HTTPS.
+fn ensure_scheme_allowed(url : String) -> Unit raise @protocol.AppError {
+  let lower = ascii_lower(url)
+  if lower.has_prefix("https://") {
+    return
   }
-  if response.code < 200 || response.code >= 300 {
-    raise @protocol.Internal("download failed: HTTP \{response.code}")
+  let allow_http = @env.get_env_var("GILIR_RELEASE_ALLOW_HTTP").unwrap_or("") ==
+    "1"
+  if allow_http && lower.has_prefix("http://") {
+    return
   }
-  body.text() catch {
-    _ => raise @protocol.Internal("download failed")
+  raise @protocol.Internal("release URL must use https: \{url}")
+}
+
+///|
+/// One HTTP GET following at most `MAX_REDIRECTS` redirects. GitHub Release
+/// assets answer with a 302 to object storage, which a single request would
+/// otherwise treat as a failure.
+async fn fetch(url : String) -> (String, String) raise @protocol.AppError {
+  let mut target = url
+  let mut hops = 0
+  while hops <= MAX_REDIRECTS {
+    ensure_scheme_allowed(target)
+    let (response, body) = @http.get(target) catch {
+      _ => raise @protocol.Internal("cannot reach \{target}")
+    }
+    if response.code >= 300 && response.code < 400 {
+      let location = match
+        response.headers.get(@http.CaseInsensitiveString("location")) {
+        Some(value) => value
+        None =>
+          raise @protocol.Internal("redirect without Location from \{target}")
+      }
+      target = resolve_location(target, location)
+      hops = hops + 1
+      continue
+    }
+    if response.code < 200 || response.code >= 300 {
+      raise @protocol.Internal("download failed: HTTP \{response.code}")
+    }
+    let text = body.text() catch {
+      _ => raise @protocol.Internal("download failed")
+    }
+    return (target, text)
   }
+  raise @protocol.Internal("too many redirects for \{url}")
 }
 
 ///|
 async fn fetch_bytes(url : String) -> Bytes raise @protocol.AppError {
-  let (response, body) = @http.get(url) catch {
-    _ => raise @protocol.Internal("cannot reach \{url}")
+  let mut target = url
+  let mut hops = 0
+  while hops <= MAX_REDIRECTS {
+    ensure_scheme_allowed(target)
+    let (response, body) = @http.get(target) catch {
+      _ => raise @protocol.Internal("cannot reach \{target}")
+    }
+    if response.code >= 300 && response.code < 400 {
+      let location = match
+        response.headers.get(@http.CaseInsensitiveString("location")) {
+        Some(value) => value
+        None =>
+          raise @protocol.Internal("redirect without Location from \{target}")
+      }
+      target = resolve_location(target, location)
+      hops = hops + 1
+      continue
+    }
+    if response.code < 200 || response.code >= 300 {
+      raise @protocol.Internal("download failed: HTTP \{response.code}")
+    }
+    return body.binary()
   }
-  if response.code < 200 || response.code >= 300 {
-    raise @protocol.Internal("download failed: HTTP \{response.code}")
+  raise @protocol.Internal("too many redirects for \{url}")
+}
+
+///|
+/// Resolve a redirect against the request URL. Relative locations keep the
+/// scheme and authority.
+fn resolve_location(base : String, location : String) -> String {
+  let trimmed = location.trim().to_string()
+  let lower = ascii_lower(trimmed)
+  if lower.has_prefix("https://") || lower.has_prefix("http://") {
+    return trimmed
   }
-  body.binary()
+  let authority_end = match base.split_once("://") {
+    None => return trimmed
+    Some((scheme, rest)) =>
+      match rest.split_once("/") {
+        None => return base + trimmed
+        Some((authority, _)) =>
+          scheme.to_string() + "://" + authority.to_string()
+      }
+  }
+  if trimmed.has_prefix("/") {
+    authority_end + trimmed
+  } else {
+    authority_end + "/" + trimmed
+  }
 }
 
 ///|
@@ -104,7 +189,7 @@ pub async fn self_update(check_only : Bool) -> Unit raise @protocol.AppError {
   let base = @env.get_env_var("GILIR_RELEASE_BASE").unwrap_or(
     DEFAULT_RELEASE_BASE,
   )
-  let remote_text = fetch_text(base + "/VERSION")
+  let (_, remote_text) = fetch(base + "/VERSION")
   let remote = match @domain.SemVer::parse(remote_text) {
     Some(value) => value
     None => raise @protocol.Internal("release VERSION is not valid semver")
@@ -124,7 +209,7 @@ pub async fn self_update(check_only : Bool) -> Unit raise @protocol.AppError {
     return
   }
   let asset = platform_asset()
-  let sums = fetch_text(base + "/SHA256SUMS")
+  let (_, sums) = fetch(base + "/SHA256SUMS")
   let expected = match expected_hash(sums, asset) {
     Some(value) => value
     None => raise @protocol.Internal("SHA256SUMS has no entry for \{asset}")
@@ -134,14 +219,45 @@ pub async fn self_update(check_only : Bool) -> Unit raise @protocol.AppError {
   if actual != expected {
     raise @protocol.Internal("checksum mismatch for \{asset}")
   }
-  let temp = @env.get_env_var("TMPDIR").unwrap_or("/tmp") +
-    "/gilir-update-" +
-    store_time()
-  try {
-    @fs.write_file(temp, bytes)
-    @fs.chmod(temp, 0o755)
+  let exe = current_executable()
+  let staging_dir = parent_dir(exe)
+  let temp = staging_dir +
+    "/.gilir-update-" +
+    store_time() +
+    "-" +
+    random_suffix()
+  // Create the staging file exclusively next to the target so the final
+  // rename stays on one filesystem and cannot clobber a concurrent update.
+  let file = @fs.open(
+    temp,
+    mode=@fs.Mode::WriteOnly,
+    create_mode=@fs.CreateMode::CreateNew,
+    permission=0o700,
+  ) catch {
+    _ => raise @protocol.Internal("cannot create a staging file next to \{exe}")
+  }
+  let written = try {
+    file.write(bytes)
+    file.sync()
+    file.close()
+    true
   } catch {
-    _ => raise @protocol.Internal("cannot write the downloaded binary")
+    _ => {
+      file.close() catch {
+        _ => ()
+      }
+      false
+    }
+  }
+  if !written {
+    @fs.remove(temp, allow_missing=true) catch {
+      _ => ()
+    }
+    raise @protocol.Internal("cannot write the downloaded binary")
+  }
+  @fs.chmod(temp, 0o755) catch {
+    _ =>
+      raise @protocol.Internal("cannot make the downloaded binary executable")
   }
   let (code, _, _) = @process.collect_output(temp, ["--version"]) catch {
     _ => {
@@ -159,25 +275,113 @@ pub async fn self_update(check_only : Bool) -> Unit raise @protocol.AppError {
       "downloaded binary failed its --version smoke test",
     )
   }
-  let exe = match @env.args() {
-    [first, ..] => first
-    [] => raise @protocol.Internal("cannot determine the current executable")
-  }
   try {
     @fs.rename(temp, exe, replace=true)
     @fs.chmod(exe, 0o755)
   } catch {
-    _ => raise @protocol.Internal("cannot replace \{exe}")
+    _ => {
+      @fs.remove(temp, allow_missing=true) catch {
+        _ => ()
+      }
+      raise @protocol.Internal("cannot replace \{exe}")
+    }
   }
   println("updated gilir to \{remote.to_string()}")
 }
 
 ///|
 fn cli_version() -> String {
-  @env.get_env_var("GILIR_VERSION").unwrap_or("0.5.0")
+  @version.VERSION
 }
 
 ///|
 fn store_time() -> String {
   @async.now().to_string()
+}
+
+///|
+/// The path of the running executable. `argv[0]` may be a bare name found on
+/// PATH, which would make the rename target unresolvable.
+async fn current_executable() -> String raise @protocol.AppError {
+  match @env.args() {
+    [first, ..] => {
+      let path = first.to_string()
+      if path.contains_char('/') {
+        absolute(path)
+      } else {
+        // Resolve a bare name through PATH before replacing it.
+        match @env.get_env_var("PATH") {
+          Some(value) => {
+            for dir in value.split(":") {
+              let candidate = dir.to_string() + "/" + path
+              let found = file_exists(candidate) catch { _ => false }
+              if found {
+                return absolute(candidate)
+              }
+            }
+            raise @protocol.Internal("cannot resolve \{path} on PATH")
+          }
+          None =>
+            raise @protocol.Internal("cannot determine the current executable")
+        }
+      }
+    }
+    [] => raise @protocol.Internal("cannot determine the current executable")
+  }
+}
+
+///|
+async fn file_exists(path : String) -> Bool {
+  let file = @fs.open(
+    path,
+    mode=@fs.Mode::ReadOnly,
+    create_mode=@fs.CreateMode::OpenExisting,
+  ) catch {
+    _ => return false
+  }
+  file.close()
+  true
+}
+
+///|
+fn absolute(path : String) -> String {
+  if path.has_prefix("/") {
+    path
+  } else {
+    match @env.current_dir() {
+      Some(dir) => dir + "/" + path
+      None => path
+    }
+  }
+}
+
+///|
+fn parent_dir(path : String) -> String {
+  let mut slash = -1
+  for i = 0; i < path.length(); i = i + 1 {
+    if path.get_char(i).unwrap() == '/' {
+      slash = i
+    }
+  }
+  if slash <= 0 {
+    "."
+  } else {
+    path.substring(end=slash)
+  }
+}
+
+///|
+fn random_suffix() -> String {
+  match @env.rand(8) {
+    Some(bytes) => {
+      let out = StringBuilder::new()
+      for byte in bytes {
+        out.write_char(
+          "0123456789abcdef".get_char(byte.to_int() & 0xF).unwrap(),
+        )
+      }
+      out.to_string()
+    }
+    None => @async.now().to_string()
+  }
 }

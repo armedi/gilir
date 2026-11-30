@@ -19,10 +19,10 @@ jobs:
           - runner: ubuntu-24.04-arm
             os: linux
             arch: arm64
-          - runner: macos-13
+          - runner: macos-15-intel
             os: macos
             arch: x64
-          - runner: macos-14
+          - runner: macos-15
             os: macos
             arch: arm64
     runs-on: ${{ matrix.runner }}
@@ -31,6 +31,8 @@ jobs:
       - uses: hustcer/setup-moonbit@v1
         with:
           version: "0.1.20261126"
+      - name: Stamp version
+        run: scripts/stamp_version.sh "${GITHUB_REF_NAME#v}"
       - name: Build dashboard
         run: moon build client/app --target js --release
       - name: Embed dashboard
@@ -46,7 +48,12 @@ jobs:
           test -n "$bin"
           cp "$bin" "gilir-${{ matrix.os }}-${{ matrix.arch }}"
           chmod 0755 "gilir-${{ matrix.os }}-${{ matrix.arch }}"
-          "./gilir-${{ matrix.os }}-${{ matrix.arch }}" --version
+          # The stamped binary must report the tag it was built from.
+          out="$("./gilir-${{ matrix.os }}-${{ matrix.arch }}" --version)"
+          test "$out" = "gilir ${GITHUB_REF_NAME#v}" || {
+            echo "version mismatch: $out" >&2
+            exit 1
+          }
       - uses: actions/upload-artifact@v4
         with:
           name: gilir-${{ matrix.os }}-${{ matrix.arch }}

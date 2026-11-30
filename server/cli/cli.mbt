@@ -1,7 +1,7 @@
 ///|
 /// Command-line surface. Mutating commands speak the same typed JSON RPC as
 /// the web client, so the CLI needs no database access of its own.
-pub const VERSION : String = "0.5.0"
+pub const VERSION : String = @version.VERSION
 
 ///|
 pub struct Options {
