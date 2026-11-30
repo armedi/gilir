@@ -82,22 +82,12 @@ gilir delete '<task_id>'
 
 ### Writing task bodies
 
-The body becomes the implementer's brief. The implementer is usually a smaller
-model with none of your context and weaker judgement than yours, so write a
-self-contained brief that leaves it no design decisions. Record every decision
-already made, with its reason, so it is carried out rather than reopened:
-
-- **Decisions:** approach, naming, data shapes, API and CLI surface, and
-  rejected alternatives with why.
-- **Where:** exact files, functions, types, and existing code to pattern after.
-- **Steps:** in order, when the change spans more than one place.
-- **Constraints:** what must not change, conventions, known pitfalls.
-- **Out of scope:** adjacent work to leave alone.
-- **Done when:** tests to add or update, and commands that must pass.
-- **Open questions:** anything undecided, with an instruction to block the task
-  until a human answers.
-
-A long brief beats a guess.
+The body becomes the implementer's brief. The implementer has none of your
+context and weaker judgement than yours, so the brief leaves it no design
+decisions. Carry over every decision already made with its reason, rejected
+alternatives included, so it is carried out rather than reopened. Name the exact
+files and the existing code to pattern after. Settle open questions with the
+human before creating the task. A long brief beats a guess.
 
 ## Human-requested reviews
 
