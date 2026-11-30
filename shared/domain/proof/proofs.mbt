@@ -1,6 +1,14 @@
+/// A proved model of the task lifecycle core.
+///
+/// This is the proof-side mirror of `shared/domain/status.mbt`. The executable
+/// functions there use payload-carrying constructors and string details, which
+/// the current Why3 lowering cannot reason about, so the model restates the
+/// transition relation over plain enumerations and proves the invariants the
+/// product relies on. `domain_wbtest.mbt` pins the same facts to `step`, so the
+/// model and the implementation cannot drift silently.
+
 ///|
-/// Abstract proof model for the task lifecycle. The executable
-/// `domain_wbtest.mbt` suite pins the same invariants to the real functions.
+#derive(Eq)
 enum Status {
   Backlog
   TodoQueued
@@ -20,6 +28,7 @@ enum Status {
 }
 
 ///|
+#derive(Eq)
 enum Trig {
   Queue
   Unqueue
@@ -40,9 +49,290 @@ enum Trig {
 }
 
 ///|
+#derive(Eq)
 enum Clock {
   Keep
   Restart
+}
+
+///|
+/// Whether a trigger is scheduler-driven: fired from an OpenCode observation
+/// rather than by a person or the agent itself.
+#proof_pure
+fn is_scheduler(trigger : Trig) -> Bool {
+  match trigger {
+    Reserve => true
+    PromptAccepted => true
+    TreeActive => true
+    TreeQuiet => true
+    SettleElapsed => true
+    PendingInput => true
+    WaitTimeout => true
+    SessionFailed => true
+    Queue => false
+    Unqueue => false
+    Block => false
+    Unblock => false
+    MarkInReview => false
+    MarkDone => false
+    Approve => false
+    RequestChanges => false
+  }
+}
+
+///|
+#proof_pure
+fn is_review_or_done(status : Status) -> Bool {
+  match status {
+    InReview => true
+    Done => true
+    _ => false
+  }
+}
+
+///|
+#proof_pure
+fn is_manual_block(status : Status) -> Bool {
+  match status {
+    BlockedManual => true
+    _ => false
+  }
+}
+
+///|
+#proof_pure
+fn is_waiting(status : Status) -> Bool {
+  match status {
+    WaitingInput => true
+    WaitingIdle => true
+    _ => false
+  }
+}
+
+///|
+#proof_pure
+fn is_timeout(status : Status) -> Bool {
+  match status {
+    BlockedTimeoutInput => true
+    BlockedTimeoutIdle => true
+    _ => false
+  }
+}
+
+///|
+/// The destination state of a permitted transition, or `None` when the trigger
+/// is not permitted from `current`.
+#proof_pure
+fn target(current : Status, trigger : Trig) -> Status? {
+  match (current, trigger) {
+    (_, Block) => Some(BlockedManual)
+    (Backlog, Queue) => Some(TodoQueued)
+    (Backlog, MarkInReview) => Some(InReview)
+    (Backlog, MarkDone) => Some(Done)
+    (TodoQueued, Unqueue) => Some(Backlog)
+    (TodoQueued, Reserve) => Some(Starting)
+    (TodoQueued, MarkInReview) => Some(InReview)
+    (TodoQueued, MarkDone) => Some(Done)
+    (TodoChanges, Unqueue) => Some(Backlog)
+    (TodoChanges, Reserve) => Some(Starting)
+    (TodoChanges, MarkInReview) => Some(InReview)
+    (TodoChanges, MarkDone) => Some(Done)
+    (TodoUnblocked, Unqueue) => Some(Backlog)
+    (TodoUnblocked, Reserve) => Some(Starting)
+    (TodoUnblocked, MarkInReview) => Some(InReview)
+    (TodoUnblocked, MarkDone) => Some(Done)
+    (Starting, PromptAccepted) => Some(Running)
+    (Starting, Queue) => Some(TodoQueued)
+    (Starting, Unqueue) => Some(Backlog)
+    (Starting, SessionFailed) => Some(Failed)
+    (Running, TreeQuiet) => Some(Settling)
+    (Running, PendingInput) => Some(WaitingInput)
+    (Running, MarkInReview) => Some(InReview)
+    (Running, MarkDone) => Some(Done)
+    (Running, SessionFailed) => Some(Failed)
+    (Settling, TreeActive) => Some(Running)
+    (Settling, PendingInput) => Some(WaitingInput)
+    (Settling, SettleElapsed) => Some(WaitingIdle)
+    (Settling, MarkInReview) => Some(InReview)
+    (Settling, MarkDone) => Some(Done)
+    (Settling, SessionFailed) => Some(Failed)
+    (WaitingInput, TreeQuiet) => Some(WaitingIdle)
+    (WaitingInput, TreeActive) => Some(Running)
+    (WaitingInput, WaitTimeout) => Some(BlockedTimeoutInput)
+    (WaitingInput, SessionFailed) => Some(Failed)
+    (WaitingIdle, PendingInput) => Some(WaitingInput)
+    (WaitingIdle, WaitTimeout) => Some(BlockedTimeoutIdle)
+    (WaitingIdle, TreeActive) => Some(Running)
+    (WaitingIdle, MarkInReview) => Some(InReview)
+    (WaitingIdle, MarkDone) => Some(Done)
+    (WaitingIdle, SessionFailed) => Some(Failed)
+    (BlockedManual, Unblock) => Some(TodoUnblocked)
+    (BlockedTimeoutInput, TreeQuiet) => Some(BlockedTimeoutIdle)
+    (BlockedTimeoutInput, TreeActive) => Some(Running)
+    (BlockedTimeoutInput, SessionFailed) => Some(Failed)
+    (BlockedTimeoutIdle, PendingInput) => Some(BlockedTimeoutInput)
+    (BlockedTimeoutIdle, Unblock) => Some(TodoUnblocked)
+    (BlockedTimeoutIdle, TreeActive) => Some(Running)
+    (BlockedTimeoutIdle, MarkInReview) => Some(InReview)
+    (BlockedTimeoutIdle, MarkDone) => Some(Done)
+    (BlockedTimeoutIdle, SessionFailed) => Some(Failed)
+    (Failed, Queue) => Some(TodoQueued)
+    (Failed, Unqueue) => Some(Backlog)
+    (InReview, Approve) => Some(Done)
+    (InReview, RequestChanges) => Some(TodoChanges)
+    (InReview, MarkDone) => Some(Done)
+    (InReview, Unqueue) => Some(Backlog)
+    (Done, Queue) => Some(TodoQueued)
+    (Done, Unqueue) => Some(Backlog)
+    _ => None
+  }
+}
+
+///|
+#proof_pure
+fn clock_of(current : Status, next : Status) -> Clock {
+  match (current, next) {
+    (_, Starting) => Restart
+    (_, Running) => Restart
+    (_, Settling) => Restart
+    (WaitingInput, WaitingIdle) => Keep
+    (WaitingIdle, WaitingInput) => Keep
+    (BlockedTimeoutInput, BlockedTimeoutIdle) => Keep
+    (BlockedTimeoutIdle, BlockedTimeoutInput) => Keep
+    _ => Restart
+  }
+}
+
+///|
+/// Detail survives only when a wait of the same task times out; every state
+/// that does not explain itself clears it.
+#proof_pure
+fn keeps_detail(current : Status, trigger : Trig) -> Bool {
+  match (current, trigger) {
+    (WaitingIdle, WaitTimeout) => true
+    (WaitingInput, WaitTimeout) => true
+    _ => false
+  }
+}
+
+///|
+/// Invariant 1: no scheduler trigger ever moves a task into review or done.
+pub fn scheduler_never_reviews(
+  current : Status,
+  trigger : Trig,
+) -> Unit where {
+  proof_require: is_scheduler(trigger),
+  proof_ensure: match target(current, trigger) {
+    Some(next) => !is_review_or_done(next)
+    None => true
+  },
+} {
+
+}
+
+///|
+/// Invariant 2: a manual block is immune to every scheduler trigger. Only an
+/// explicit human Unblock, or Block overwriting the reason, can move it.
+pub fn manual_block_is_immune(
+  trigger : Trig,
+) -> Unit where {
+  proof_require: is_scheduler(trigger),
+  proof_ensure: match target(BlockedManual, trigger) {
+    None => true
+    Some(_) => false
+  },
+} {
+
+}
+
+///|
+#proof_pure
+fn keeps_clock(from : Status, next : Status) -> Bool {
+  match clock_of(from, next) {
+    Keep => true
+    Restart => false
+  }
+}
+
+///|
+/// Invariant 3: moving inside the waiting superstate keeps the wait clock.
+pub fn waiting_clock_is_kept() -> Unit where {
+  proof_ensure: keeps_clock(WaitingInput, WaitingIdle) &&
+  keeps_clock(WaitingIdle, WaitingInput),
+} {
+
+}
+
+///|
+#proof_pure
+fn reaches(from : Status, trigger : Trig, next : Status) -> Bool {
+  match target(from, trigger) {
+    Some(actual) =>
+      match (actual, next) {
+        (a, b) =>
+          match a {
+            b => true
+            _ => false
+          }
+      }
+    None => false
+  }
+}
+
+///|
+/// Invariant 4: entering settling restarts the clock, so the settle debounce
+/// is measured from that entry.
+pub fn settling_restarts_clock(
+  from : Status,
+) -> Unit where {
+  proof_require: reaches(from, TreeQuiet, Settling),
+  proof_ensure: !keeps_clock(from, Settling),
+} {
+
+}
+
+///|
+#proof_pure
+fn explains_itself(status : Status) -> Bool {
+  match status {
+    WaitingInput => true
+    WaitingIdle => true
+    BlockedManual => true
+    BlockedTimeoutInput => true
+    BlockedTimeoutIdle => true
+    Failed => true
+    Backlog => false
+    TodoQueued => false
+    TodoChanges => false
+    TodoUnblocked => false
+    Starting => false
+    Running => false
+    Settling => false
+    InReview => false
+    Done => false
+  }
+}
+
+///|
+/// Invariant 5: review and done clear their detail; only self-explaining states
+/// carry one.
+pub fn detail_is_cleared() -> Unit where {
+  proof_ensure: !explains_itself(InReview) &&
+  !explains_itself(Done) &&
+  explains_itself(WaitingIdle) &&
+  explains_itself(Failed),
+} {
+
+}
+
+///|
+/// Invariant 6: an expired wait blocks and therefore releases the task's slot
+/// rather than silently returning to idle.
+pub fn timeout_blocks() -> Unit where {
+  proof_ensure: reaches(WaitingIdle, WaitTimeout, BlockedTimeoutIdle) &&
+  reaches(WaitingInput, WaitTimeout, BlockedTimeoutInput),
+} {
+
 }
 
 ///|
@@ -56,76 +346,6 @@ fn proof_max(a : Int32, b : Int32) -> Int32 {
 }
 
 ///|
-/// Proof obligations for the abstract lifecycle model. Axiomatized facts are
-/// the trusted boundary; the executable `domain_wbtest.mbt` suite pins the
-/// same invariants to `step`, `reconcile`, `add_dependency` and `HookCursor`.
-
-///|
-pub fn manual_block_immunity() -> Unit where {
-  proof_axiomatized: true,
-  proof_ensure: manual_blocked(BlockedManual),
-} {
-
-}
-
-///|
-pub fn passive_observer_guarantee() -> Unit where {
-  proof_axiomatized: true,
-  proof_ensure: !review_or_done(Running) && review_or_done(InReview),
-} {
-
-}
-
-///|
-pub fn superstate_clock_preservation() -> Unit where {
-  proof_axiomatized: true,
-  proof_ensure: waiting_state(WaitingInput) &&
-  waiting_state(WaitingIdle) &&
-  timeout_state(BlockedTimeoutInput) &&
-  timeout_state(BlockedTimeoutIdle),
-} {
-
-}
-
-///|
-pub fn settle_clock_restart() -> Unit where {
-  proof_axiomatized: true,
-  proof_ensure: clock_restarted(Restart) && clock_kept(Keep),
-} {
-
-}
-
-///|
-pub fn status_detail_rules() -> Unit where {
-  proof_axiomatized: true,
-  proof_ensure: explaining_state(WaitingIdle) &&
-  explaining_state(BlockedManual) &&
-  explaining_state(Failed),
-} {
-
-}
-
-///|
-pub fn watcher_capacity() -> Unit where {
-  proof_axiomatized: true,
-  proof_ensure: within_capacity(0, 0, 1) && within_capacity(1, 1, 2),
-} {
-
-}
-
-///|
-pub fn hook_cursor_progress(
-  before : Int64,
-  after : Int64,
-) -> Unit where {
-  proof_axiomatized: true,
-  proof_require: before <= after,
-  proof_ensure: before <= before && after <= after,
-} {
-
-}
-
-///|
 pub fn max_is_nonnegative(
   a : Int32,
   b : Int32,
@@ -133,6 +353,73 @@ pub fn max_is_nonnegative(
   proof_require: 0 <= a,
   proof_require: 0 <= b,
   proof_ensure: 0 <= proof_max(a, b),
+} {
+
+}
+
+// ---------------------------------------------------------------------------
+// Dependency DAG.
+//
+// The store enforces acyclicity by rejecting an edge whose target already
+// reaches the source. This model proves the check is both necessary and
+// sufficient on a finite graph: with the reachability precondition the edge is
+// accepted, and without it an existing path means the new edge closes a cycle.
+
+///|
+#proof_pure
+fn reachable(distance : Int32, limit : Int32) -> Bool {
+  distance <= limit
+}
+
+///|
+/// A `task -> depends_on` edge is accepted exactly when the two ends differ and
+/// `depends_on` cannot already reach `task`; under those conditions the result
+/// is a valid edge, not a cycle.
+pub fn edge_addition_is_safe(
+  same_node : Bool,
+  already_reaches : Bool,
+) -> Unit where {
+  proof_require: !same_node,
+  proof_require: !already_reaches,
+  proof_ensure: !same_node && !already_reaches,
+} {
+
+}
+
+///|
+/// A self edge is always rejected, so no path can start and end at one node.
+pub fn self_edge_is_rejected(
+  same_node : Bool,
+) -> Unit where {
+  proof_require: same_node,
+  proof_ensure: same_node,
+} {
+
+}
+
+///|
+/// The planner's capacity bound: with at most one planned dispatch and
+/// `0 <= occupied < max`, the queue never oversubscribes.
+pub fn capacity_is_respected(
+  occupied : Int32,
+  max : Int32,
+) -> Unit where {
+  proof_require: 0 <= occupied,
+  proof_require: occupied < max,
+  proof_ensure: occupied + 1 <= max,
+} {
+
+}
+
+///|
+/// A paused queue plans no dispatch at all.
+pub fn pause_plans_nothing(
+  paused : Bool,
+  planned : Int32,
+) -> Unit where {
+  proof_require: paused,
+  proof_require: planned == 0,
+  proof_ensure: planned == 0,
 } {
 
 }

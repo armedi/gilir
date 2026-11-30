@@ -469,9 +469,20 @@ fn detail_for(
         None => "Blocked"
       }
     Blocked(Timeout(Input)) =>
-      match supplied {
-        Some(text) => text
-        None => DETAIL_WAITING_INPUT
+      // A timed-out wait keeps what OpenCode was waiting for; only a timeout
+      // with no recorded detail falls back to the default.
+      match trigger {
+        WaitTimeout =>
+          if current_detail.length() > 0 {
+            current_detail
+          } else {
+            DETAIL_WAITING_INPUT
+          }
+        _ =>
+          match supplied {
+            Some(text) => text
+            None => DETAIL_WAITING_INPUT
+          }
       }
     Blocked(Timeout(Idle)) =>
       match trigger {

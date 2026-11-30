@@ -484,3 +484,72 @@ test "a running task is never timed out by a stale wait clock" {
     }
   }
 }
+
+///|
+/// Cross-check the proof model against the implementation: for every leaf and
+/// every trigger, the real `step` may only reach review or done for a human
+/// trigger, and never from a scheduler one.
+test "scheduler triggers never reach review or done (exhaustive)" {
+  let ctx : StepContext = { has_open_attempt: true, }
+  let scheduler : Array[Trigger] = [
+    Reserve,
+    PromptAccepted,
+    TreeActive,
+    TreeQuiet,
+    SettleElapsed,
+    PendingInput(None),
+    WaitTimeout,
+    SessionFailed(None),
+  ]
+  for status in all_leaf_statuses() {
+    for trigger in scheduler {
+      match step(ctx, status, "", trigger) {
+        Changed(next) => {
+          assert_false(next.status == InReview)
+          assert_false(next.status == Done)
+        }
+        _ => ()
+      }
+    }
+  }
+}
+
+///|
+test "a manual block ignores every scheduler trigger (exhaustive)" {
+  let ctx : StepContext = { has_open_attempt: true, }
+  let scheduler : Array[Trigger] = [
+    Reserve,
+    PromptAccepted,
+    TreeActive,
+    TreeQuiet,
+    SettleElapsed,
+    PendingInput(Some("form")),
+    WaitTimeout,
+    SessionFailed(Some("boom")),
+  ]
+  for trigger in scheduler {
+    match step(ctx, Blocked(Manual), "kept", trigger) {
+      Changed(next) => fail("scheduler trigger moved a manual block")
+      Ignored => ()
+      NotPermitted => ()
+    }
+  }
+}
+
+///|
+test "every wait timeout blocks and preserves its detail" {
+  let ctx : StepContext = { has_open_attempt: true, }
+  for
+    (status, expected) in [
+      (Waiting(Input), Blocked(Timeout(Input))),
+      (Waiting(Idle), Blocked(Timeout(Idle))),
+    ] {
+    match step(ctx, status, "waiting on a form", WaitTimeout) {
+      Changed(next) => {
+        assert_eq(next.status, expected)
+        assert_eq(next.detail, "waiting on a form")
+      }
+      _ => fail("a wait timeout must block")
+    }
+  }
+}
