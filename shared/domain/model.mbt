@@ -249,6 +249,9 @@ pub(all) struct OpenCodeObservation {
   active_trees : Int32
   /// Per open attempt: the attempt ID and the tree activity observed.
   attempts : Array[AttemptObservation]
+  /// The OpenCode server process observed this tick, when known. A reservation
+  /// bound to a different pid must not be resumed against this server.
+  server_pid : Int64?
 }
 
 ///|

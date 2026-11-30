@@ -223,6 +223,7 @@ test "watcher fails closed when observation is unavailable" {
     health: Unavailable(message="connection refused"),
     active_trees: 0,
     attempts: [],
+    server_pid: None,
   }
   let plan = reconcile(snapshot, observation, 0L)
   assert_false(plan.will_reserve())
@@ -255,6 +256,7 @@ test "watcher pauses with the queue and honors capacity" {
     health: Available,
     active_trees: 0,
     attempts: [],
+    server_pid: None,
   }
   assert_false(reconcile(snapshot, observation, 0L).will_reserve())
   let unpaused : StoreSnapshot = {
@@ -313,6 +315,7 @@ test "a pending input expires into a timeout" {
   let observation : OpenCodeObservation = {
     health: Available,
     active_trees: 1,
+    server_pid: None,
     attempts: [
       {
         attempt_id: "att-1",
@@ -492,6 +495,7 @@ test "a running task is never timed out by a stale wait clock" {
   let observation : OpenCodeObservation = {
     health: Available,
     active_trees: 1,
+    server_pid: None,
     attempts: [
       {
         attempt_id: "att-1",
@@ -634,6 +638,7 @@ test "waiting.idle also expires into a timeout" {
   let observation : OpenCodeObservation = {
     health: Available,
     active_trees: 0,
+    server_pid: None,
     attempts: [
       {
         attempt_id: "att-1",
@@ -703,6 +708,7 @@ test "an unavailable observation leaves every attempt untouched" {
     health: Unavailable(message="connection refused"),
     active_trees: 0,
     attempts: [],
+    server_pid: None,
   }
   let plan = reconcile(snapshot, observation, 0L)
   // Nothing may be read as "the session vanished".

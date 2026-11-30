@@ -36,6 +36,7 @@ pub async fn tick(
         health: @domain.Unavailable(message=error.message()),
         active_trees: 0,
         attempts: [],
+        server_pid: None,
       }
   }
   let snapshot : StoreSnapshot = {
@@ -44,6 +45,34 @@ pub async fn tick(
     dependencies,
     queue,
     in_review_blockers: [],
+  }
+  // A task that is still in-progress.starting has a reserved attempt whose
+  // bootstrap did not finish (a crash or restart between reservation and
+  // PromptAccepted). Resume it with the same IDs instead of leaving it stuck:
+  // every step below is idempotent, so re-running is safe.
+  match observation.health {
+    @domain.Available =>
+      for attempt in attempts {
+        if attempt.task_status == @domain.InProgress(@domain.Starting) &&
+          attempt.state == @domain.AttemptState::Reserved {
+          // Only resume when the server is still the one that reserved it.
+          let pid = observation.server_pid
+          let same_server = match pid {
+            Some(current) => current == attempt.server_pid
+            None => false
+          }
+          if same_server {
+            match find_task(tasks, attempt.task_id) {
+              Some(task) =>
+                if task.status == @domain.InProgress(@domain.Starting) {
+                  start_attempt(store, client, attempt, attempt.task_id)
+                }
+              None => ()
+            }
+          }
+        }
+      }
+    _ => ()
   }
   let plan = @domain.reconcile(snapshot, observation, @store.Store::now())
   for decision in plan.decisions {
@@ -150,6 +179,16 @@ fn close_if_departed(
   })() catch {
     _ => None
   }
+}
+
+///|
+fn find_task(tasks : Array[@domain.Task], id : @domain.TaskId) -> @domain.Task? {
+  for task in tasks {
+    if task.id == id {
+      return Some(task)
+    }
+  }
+  None
 }
 
 ///|

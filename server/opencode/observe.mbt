@@ -113,5 +113,15 @@ pub async fn observe(
       outcome,
     })
   }
-  { health: @domain.Available, active_trees, attempts: observations, }
+  let pid = client.server_pid() catch { _ => 0L }
+  {
+    health: @domain.Available,
+    active_trees,
+    attempts: observations,
+    server_pid: if pid > 0L {
+      Some(pid)
+    } else {
+      None
+    },
+  }
 }
