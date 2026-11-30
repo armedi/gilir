@@ -83,11 +83,9 @@ gilir delete '<task_id>'
 ### Writing task bodies
 
 The body becomes the implementer's brief. The implementer has none of your
-context and weaker judgement than yours, so the brief leaves it no design
-decisions. Carry over every decision already made with its reason, rejected
-alternatives included, so it is carried out rather than reopened. Name the exact
-files and the existing code to pattern after. Settle open questions with the
-human before creating the task. A long brief beats a guess.
+context and weaker judgement than yours, so the brief leaves it nothing to find
+or decide again: the outcome, the files and facts it needs, every decision
+already made with its reason, constraints, and completion criteria.
 
 ## Human-requested reviews
 

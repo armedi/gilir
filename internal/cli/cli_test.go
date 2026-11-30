@@ -658,7 +658,7 @@ func TestRunSkillObservableContract(t *testing.T) {
 		"gilir create \"Fix rounding\" --repo 1 --status todo --priority high",
 		"gilir depend '<task_id>' '<blocker_task_id>'",
 		"### Writing task bodies",
-		"leaves it no design decisions",
+		"leaves it nothing to find or decide again",
 		"gilir block \"$task_id\" --message",
 		"gilir unblock \"$task_id\"",
 		"gilir request-changes '<task_id>' --message",
