@@ -9,30 +9,21 @@ invariants; for flags and arguments, run `gilir --help` or
 `<task_id>` is the full task ID, including the `GILIR-` prefix. Project,
 repository and comment IDs are bare positive integers.
 
-## Seeing a task
-
-Run `gilir show <task_id>` to read a task, its blockers, sessions, and activity.
-
 ## Working a task
 
-### Dispatched tasks
-
-Use the task brief in your opening message when it’s included. Run
-`gilir show <task_id>` if the brief is missing or you need current details or
-comments. When resuming a prior attempt, use `gilir show` to read `sessions`
-and `activity` before editing.
+The brief in your opening message is the task as dispatched. Run
+`gilir show <task_id>` for later comments, and when resuming a prior attempt,
+read its `sessions` and `activity` before editing.
 
 Work in the OpenCode worktree listed on the task's latest session, not in the
 repository's main checkout. Gilir neither creates nor tracks branches. The
-worktree is reused for every attempt, and Gilir never deletes it, even when the
-task is done or deleted.
+worktree is reused for every attempt, and Gilir never deletes it.
 
 ### Updating a task
 
-Tag every write with your own actor so the audit trail is attributable. Comment
-edit and removal require the actor that wrote the comment. If you’re the
-dispatched parent and need your session ID, read it from `sessions` in
-`gilir show <task_id>`. A subagent uses its own session ID.
+Tag every write with your own actor. Comment edit and removal require the actor
+that wrote the comment. A dispatched parent reads its session ID from
+`sessions` in `gilir show <task_id>`; a subagent uses its own.
 
 ```sh
 task_id='<task_id>'
@@ -44,18 +35,13 @@ If you cannot continue, block the task instead of finishing it:
 
 ```sh
 gilir block "$task_id" --message "Waiting on the **ledger** migration." --actor "agent:$session_id"
-```
-
-A blocked task is never dispatched, and a run that finishes while the task is
-blocked stays `in-progress` instead of moving to review, so its dependents stay
-held. Clearing the block takes an optional message:
-
-```sh
 gilir unblock "$task_id" --message "Migration landed." --actor "agent:$session_id"
 ```
 
-Unblocking an idle `in-progress` task returns it to `todo`, queued ahead of
-other tasks at the same priority.
+A blocked task is never dispatched, and a run that finishes while the task is
+blocked stays `in-progress`, so its dependents stay held. Unblocking an idle
+`in-progress` task returns it to `todo`, ahead of other tasks at the same
+priority.
 
 When the work is ready, move the task to review:
 
@@ -63,8 +49,8 @@ When the work is ready, move the task to review:
 gilir update "$task_id" --status in-review --actor "agent:$session_id"
 ```
 
-A successful dispatch also moves the task to `in-review`; a failed one leaves it
-`in-progress` with the `error` marking. Moving it back to `todo` retries it.
+A successful run also moves the task to `in-review`; a failed one leaves it
+`in-progress` marked `error`, and moving it back to `todo` retries it.
 
 ## Human-requested queue and planning work
 
@@ -91,10 +77,27 @@ gilir delete '<task_id>'
 - Queue controls run only on the machine hosting the service, never through a
   remote `GILIR_URL`: `gilir service status`, `gilir service pause`,
   `gilir service resume`, `gilir service concurrency 2`.
-- `gilir self-update` is a human-only maintenance command. Do not run it
-  unprompted, and never run it to "fix" a version mismatch: it replaces the
-  binary out from under the running service. If a task needs a newer release,
-  say so and let the human run it.
+- `gilir self-update` replaces the binary under the running service. When a
+  task needs a newer release, tell the human rather than running it.
+
+### Writing task bodies
+
+The body becomes the implementer's brief. The implementer is usually a smaller
+model with none of your context and weaker judgement than yours, so write a
+self-contained brief that leaves it no design decisions. Record every decision
+already made, with its reason, so it is carried out rather than reopened:
+
+- **Decisions:** approach, naming, data shapes, API and CLI surface, and
+  rejected alternatives with why.
+- **Where:** exact files, functions, types, and existing code to pattern after.
+- **Steps:** in order, when the change spans more than one place.
+- **Constraints:** what must not change, conventions, known pitfalls.
+- **Out of scope:** adjacent work to leave alone.
+- **Done when:** tests to add or update, and commands that must pass.
+- **Open questions:** anything undecided, with an instruction to block the task
+  until a human answers.
+
+A long brief beats a guess.
 
 ## Human-requested reviews
 
