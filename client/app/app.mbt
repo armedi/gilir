@@ -404,7 +404,9 @@ fn cmd_action(
   @rabbita.attempt(
     fn(result : Result[@json.Json, @protocol.AppError]) {
       match result {
-        Ok(_) => @rabbita.batch([emit(done), emit(Refresh)])
+        // `done` callers already ask for a refresh, so only refresh here when
+        // the message is a completion marker that does not.
+        Ok(_) => emit(done)
         Err(error) => emit(Failed(error.message()))
       }
     },
@@ -499,7 +501,11 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
         )
       }
     }
-    Created => ({ ..model, title: "", body: "", view: Queue, }, @rabbita.none)
+    Created =>
+      (
+        { ..model, title: "", body: "", view: Queue, comment: "", },
+        cmd_load(emit),
+      )
     BlockRequested =>
       match (model.selected, model.message.trim().length()) {
         (Some(id), n) if n > 0 =>
@@ -601,7 +607,14 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
     // The SSE stream is the primary signal. If it is unavailable (a proxy that
     // buffers it), this fallback must still refresh real data; the previous
     // version scanned task-list rows for a numeric id they never carry.
-    EventTick => (model, cmd_load(emit))
+    EventTick =>
+      // Polling must refresh the open detail too, or blockers and comments go
+      // stale whenever SSE is unavailable.
+      match model.selected {
+        Some(selected) =>
+          (model, @rabbita.batch([cmd_load(emit), cmd_detail(emit, selected)]))
+        None => (model, cmd_load(emit))
+      }
     EventsSeen(id) => ({ ..model, last_event: id, }, cmd_load(emit))
     CommentChanged(value) => ({ ..model, comment: value, }, @rabbita.none)
     DependencyChanged(value) =>
