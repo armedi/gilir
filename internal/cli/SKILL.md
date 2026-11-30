@@ -91,6 +91,10 @@ gilir delete '<task_id>'
 - Queue controls run only on the machine hosting the service, never through a
   remote `GILIR_URL`: `gilir service status`, `gilir service pause`,
   `gilir service resume`, `gilir service concurrency 2`.
+- `gilir self-update` is a human-only maintenance command. Do not run it
+  unprompted, and never run it to "fix" a version mismatch: it replaces the
+  binary out from under the running service. If a task needs a newer release,
+  say so and let the human run it.
 
 ## Human-requested reviews
 

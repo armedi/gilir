@@ -17,6 +17,7 @@ const (
 	executeCommand commandKind = iota
 	skillCommand
 	versionCommand
+	selfUpdateCommand
 )
 
 type command struct {
@@ -26,8 +27,15 @@ type command struct {
 	usage       string
 	summary     string
 	positionals []string
-	flags       []string
-	required    []string
+	// optional counts positionals accepted after the required ones. Every
+	// command defaults to zero, so positional counts stay strict unless a
+	// command opts in.
+	optional int
+	flags    []string
+	// boolFlags are presence-only flags such as --check. They take no value,
+	// so `--check=false` is rejected instead of silently ignored.
+	boolFlags []string
+	required  []string
 	// noJSON rejects the global --json flag, for commands whose result is not
 	// a value (a foreground server, for example).
 	noJSON bool
@@ -491,6 +499,17 @@ var commandSpecs = []command{
 		summary: "Print the agent manual: workflows and invariants --help omits.",
 	},
 	{
+		path:      "self-update",
+		kind:      selfUpdateCommand,
+		wire:      "self.update",
+		usage:     "gilir self-update [<version>] [--check]",
+		summary:   "Update a standalone install.sh binary from GitHub Releases (macOS and Linux).",
+		optional:  1,
+		boolFlags: []string{"check"},
+		build:     buildSelfUpdate,
+		human:     writeSelfUpdate,
+	},
+	{
 		path:    "version",
 		kind:    versionCommand,
 		usage:   "gilir version",
@@ -538,6 +557,16 @@ var knownCommandFlags = func() map[string]bool {
 	return flags
 }()
 
+var knownBooleanCommandFlags = func() map[string]bool {
+	flags := make(map[string]bool)
+	for _, spec := range commandSpecs {
+		for _, flag := range spec.boolFlags {
+			flags[flag] = true
+		}
+	}
+	return flags
+}()
+
 func (c *command) validate(positionals []string, inv *arguments) error {
 	if c.noJSON && inv.json {
 		return fmt.Errorf("%s: flag --json is not valid", c.path)
@@ -545,11 +574,14 @@ func (c *command) validate(positionals []string, inv *arguments) error {
 	if len(positionals) < len(c.positionals) {
 		return fmt.Errorf("%s: missing %s", c.path, c.positionals[len(positionals)])
 	}
-	if len(positionals) > len(c.positionals) {
-		return fmt.Errorf("%s: unexpected argument %q", c.path, positionals[len(c.positionals)])
+	if max := len(c.positionals) + c.optional; len(positionals) > max {
+		return fmt.Errorf("%s: unexpected argument %q", c.path, positionals[max])
 	}
-	allowed := make(map[string]bool, len(c.flags))
+	allowed := make(map[string]bool, len(c.flags)+len(c.boolFlags))
 	for _, flag := range c.flags {
+		allowed[flag] = true
+	}
+	for _, flag := range c.boolFlags {
 		allowed[flag] = true
 	}
 	for _, flag := range inv.flagOrder {

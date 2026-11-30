@@ -93,7 +93,7 @@ func parseArguments(argv []string) (*arguments, error) {
 			inv.actorSet = true
 		default:
 			flag := strings.TrimPrefix(name, "--")
-			if !knownCommandFlags[flag] {
+			if !knownCommandFlags[flag] && !knownBooleanCommandFlags[flag] {
 				fail(fmt.Errorf("unknown flag %s", name))
 				continue
 			}
@@ -102,6 +102,17 @@ func parseArguments(argv []string) (*arguments, error) {
 				continue
 			}
 			seen[name] = true
+			// A boolean flag is a presence marker: it takes no value and stores
+			// "true" so a command build sees it beside its value flags.
+			if knownBooleanCommandFlags[flag] {
+				if hasValue {
+					fail(fmt.Errorf("flag %s does not take a value", name))
+					continue
+				}
+				inv.flags[flag] = "true"
+				inv.flagOrder = append(inv.flagOrder, flag)
+				continue
+			}
 			flagValue, ok := takeValue(argv, &i, value, hasValue)
 			if !ok {
 				fail(fmt.Errorf("flag %s requires a value", name))

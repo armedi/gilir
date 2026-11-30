@@ -40,6 +40,23 @@ running. To uninstall, delete `gilir` from that directory (`~/.local/bin/gilir`
 by default). Releases before `SHA256SUMS` existed are verified against the
 per-asset digest the GitHub API reports, so v0.3.6 installs too.
 
+Once installed, `gilir` can update itself in place:
+
+```sh
+gilir self-update              # latest release, upgrades only
+gilir self-update --check      # report only; changes nothing
+gilir self-update 0.3.5        # pin or roll back to one release
+```
+
+`self-update` downloads the matching release asset, verifies it against the
+release's `SHA256SUMS`, runs it once to confirm it works, and replaces the
+binary atomically. It never stops or restarts the service: if one is running it
+reminds you to run `gilir service restart`. It refuses on Windows, on
+non-release builds (`go build`, `go install`, `dev`), and on npm-managed
+installs, pointing at the right command instead. It is a human-only maintenance
+command: it replaces the binary under a running service, so coding agents should
+not run it unprompted.
+
 Windows is not covered by this script. Use npm below, or download
 `gilir-win32-<arch>.exe` and `SHA256SUMS` from the release and compare
 `(Get-FileHash .\gilir-win32-x64.exe).Hash` with the file's line for that binary.
@@ -237,9 +254,9 @@ the service must be running. If it cannot be reached, the command exits with an
 error naming the target and never opens a local database or retries the
 request. `gilir serve` runs the service itself. `service start|stop|restart|status`
 and the host-local queue controls (`service pause|resume|concurrency`) read the
-local service record and never use `GILIR_URL`; `--help`, `gilir skill`, and
-`gilir version` use no service. Add `--json` to get machine-readable output on
-stdout.
+local service record and never use `GILIR_URL`; `--help`, `gilir skill`,
+`gilir version`, and `gilir self-update` use no service. Add `--json` to get
+machine-readable output on stdout.
 
 ```sh
 gilir project create Payments                    # -> id 1
@@ -266,6 +283,8 @@ gilir service pause
 gilir service resume
 gilir service concurrency 2
 gilir delete GILIR-1                             # keep the audit history
+gilir self-update --check                        # newer release? changes nothing
+gilir self-update                                # replace an install.sh binary in place
 gilir --help
 gilir skill                                      # embedded agent manual
 gilir --version                                  # or: gilir -v, gilir version

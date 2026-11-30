@@ -13,10 +13,12 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"github.com/armedi/gilir/internal/cli"
 )
@@ -32,7 +34,12 @@ func main() {
 		}
 		return
 	}
-	os.Exit(cli.Run(context.Background(), os.Args[1:], os.Stdout, os.Stderr, strings.TrimSpace(os.Getenv("GILIR_ACTOR")), execute))
+	// A local command that stages files (self-update) must unwind and clean up
+	// on Ctrl-C. Commands that own their own shutdown (serve) use the same
+	// context, and a cancelled context is what they already handle.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	os.Exit(cli.Run(ctx, os.Args[1:], os.Stdout, os.Stderr, strings.TrimSpace(os.Getenv("GILIR_ACTOR")), execute))
 }
 
 // execute routes one parsed CLI command. `serve` runs in-process; service
@@ -93,6 +100,11 @@ func execute(ctx context.Context, command, actor string, args map[string]any) (a
 		return updateServiceQueue(ctx, actor, map[string]any{"paused": false}, "resume")
 	case "service.concurrency":
 		return updateServiceQueue(ctx, actor, map[string]any{"max_concurrency": args["max_concurrency"]}, "concurrency")
+	case "self.update":
+		// Local: self-update reads GitHub Releases and replaces the running
+		// binary. It must never reach the service, which would if this case
+		// were missing.
+		return runSelfUpdate(ctx, newSelfUpdateDeps(), args)
 	}
 	return postCommand(ctx, command, actor, args)
 }

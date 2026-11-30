@@ -513,6 +513,17 @@ func TestCommandFlagsHaveHelpMetadata(t *testing.T) {
 			if flagPlaceholders[flag] == "" {
 				t.Errorf("%s: flag --%s has no placeholder", spec.path, flag)
 			}
+			if knownBooleanCommandFlags[flag] {
+				t.Errorf("%s: flag --%s is both a value flag and a switch", spec.path, flag)
+			}
+		}
+		for _, flag := range spec.boolFlags {
+			if flagDescriptions[flag] == "" {
+				t.Errorf("%s: switch --%s has no description", spec.path, flag)
+			}
+			if knownCommandFlags[flag] {
+				t.Errorf("%s: switch --%s is also a value flag elsewhere", spec.path, flag)
+			}
 		}
 		for _, flag := range spec.required {
 			if !containsFlag(spec.flags, flag) {
