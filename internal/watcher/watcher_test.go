@@ -612,6 +612,30 @@ func TestExternalTreesNeverFillTheCapAndBootstrapLinksBeforePrompt(t *testing.T)
 	wantNoSteering(t, e)
 }
 
+func TestPrePromptActiveTreeHoldsTheStartingAttemptsSlot(t *testing.T) {
+	e := setup(t, 2, 1)
+	stranded, err := e.st.Reserve(e.ctx, e.url, 100)
+	if err != nil || stranded == nil {
+		t.Fatalf("Reserve = %+v, %v", stranded, err)
+	}
+	// The session started before the attempt was linked; only its subagent
+	// is still running. The attempt has no prompt to observe, but the tree
+	// belongs to it and must keep the only slot.
+	sid := SessionID(stranded.ID)
+	e.oc.external(sid, "", false)
+	e.oc.external("ses_started_child", sid, true)
+
+	w := e.watcher()
+	e.tick(t, w)
+	wantOccupied(t, w, 1)
+	if got := e.status(t, 1); got != store.StatusTodoQueued {
+		t.Fatalf("task 1 dispatched past the starting tree: status %s", got)
+	}
+	if n := e.oc.createCount(); n != 0 {
+		t.Fatalf("creates = %d, want none while the starting tree runs", n)
+	}
+}
+
 func TestRecoveryWaitsForCapacityBehindRunningAndQueuedWork(t *testing.T) {
 	e := setup(t, 3, 2)
 	w := e.watcher()
@@ -838,7 +862,15 @@ func TestUncertainCandidateRetriesBehindCapacityBlockedOlderOne(t *testing.T) {
 		t.Fatal(err)
 	}
 	e.oc.set(func(f *fakeOC) { f.sessions[older].inbox = nil })
+	// The refused send released its claim; without that release, ClaimPrompt
+	// alone would stop a wrongly admitted retry and hide a slot-count bug.
+	if err := e.st.ReleasePrompt(e.ctx, strings.TrimPrefix(older, "ses_gilir_")); err != nil {
+		t.Fatal(err)
+	}
 	e.tick(t, w)
+	// The retry kept the slot task 2 already held; it does not drop out of the
+	// published count on the tick that succeeds.
+	wantOccupied(t, w, 2)
 
 	var olderPrompts, newerPrompts []any
 	for _, p := range e.oc.promptBodies() {
@@ -859,7 +891,7 @@ func TestUncertainCandidateRetriesBehindCapacityBlockedOlderOne(t *testing.T) {
 func TestExternalActivityLeavesTheSnapshotUntouched(t *testing.T) {
 	e := setup(t, 2, 1)
 	w := e.watcher()
-	dispatched(t, e, w)
+	sid := dispatched(t, e, w)
 	wantOccupied(t, w, 1)
 	before := w.Snapshot()
 
@@ -884,6 +916,18 @@ func TestExternalActivityLeavesTheSnapshotUntouched(t *testing.T) {
 	}
 	wantHeld(t, e, store.StatusInProgressRunning)
 	wantNoSteering(t, e)
+
+	// Positive control: the captured channel does close on a real slot change,
+	// so the quiet checks above are not passing on a nil channel.
+	e.agentReviews(t, 0, sid)
+	e.oc.settle(sid, "succeeded")
+	e.tick(t, w)
+	wantOccupied(t, w, 0)
+	select {
+	case <-before.Changed:
+	default:
+		t.Fatal("captured channel did not close on a real occupancy change")
+	}
 }
 
 // A finished attempt's session that a person resumes by hand is not Gilir's

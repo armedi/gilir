@@ -233,7 +233,11 @@ func (w *Watcher) tick(ctx context.Context) (tickView, error) {
 		if err != nil {
 			return tickView{}, err
 		}
-		if st == occupying || st == unprompted && w.uncertain[a.ID] {
+		// An attempt whose prompt was never confirmed still holds a slot when
+		// its own session tree is already active, even if the link was not
+		// persisted before the session started. bootstrap skips such a tree,
+		// so this is the only place its slot is counted.
+		if st == occupying || st == unprompted && (w.uncertain[a.ID] || busy(trees, SessionID(a.ID))) {
 			occupied++
 		}
 		if st == unprompted {
@@ -253,7 +257,8 @@ func (w *Watcher) tick(ctx context.Context) (tickView, error) {
 	blocked := false
 	for _, a := range candidates {
 		others := occupied
-		if w.uncertain[a.ID] {
+		retried := w.uncertain[a.ID]
+		if retried {
 			others-- // its own slot is already counted
 		}
 		if others >= settings.MaxConcurrency {
@@ -262,7 +267,12 @@ func (w *Watcher) tick(ctx context.Context) (tickView, error) {
 		}
 		done, err := w.bootstrap(ctx, oc, a, others, trees)
 		if err != nil || !done {
+			// A retry keeps the slot it already held; a fresh admission is
+			// counted from the next tick, as before.
 			view.occupied = others
+			if retried {
+				view.occupied = occupied
+			}
 			return view, err
 		}
 		occupied = others

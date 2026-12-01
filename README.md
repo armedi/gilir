@@ -347,9 +347,9 @@ always the exact leaf, such as `todo.changes_requested` or `waiting.input`, and
 | --- | --- | --- |
 | `backlog` | `backlog` | no |
 | `todo` | `todo.queued`, `todo.changes_requested`, `todo.unblocked` | no |
-| `in-progress` | `in-progress.starting`, `in-progress.running`, `in-progress.settling` | yes (`starting` only while its prompt is unconfirmed) |
+| `in-progress` | `in-progress.starting`, `in-progress.running`, `in-progress.settling` | yes (`starting` only while its prompt is unconfirmed or its session tree is already active) |
 | `waiting` | `waiting.input`, `waiting.idle` | yes |
-| `blocked` | `blocked.manual`, `blocked.timeout_input`, `blocked.timeout_idle` | only `blocked.manual` while its session still runs |
+| `blocked` | `blocked.manual`, `blocked.timeout_input`, `blocked.timeout_idle` | only `blocked.manual` while its session tree or worktree shells are active |
 | `failed` | `failed` | no |
 | `in-review` | `in-review` | no |
 | `done` | `done` | no |
@@ -390,12 +390,12 @@ always the exact leaf, such as `todo.changes_requested` or `waiting.input`, and
   only from Gilir's own open dispatch attempts in this database: tasks in
   `in-progress.running`, `in-progress.settling` or `waiting`, a reservation
   whose prompt is unconfirmed or whose session started before the prompt was
-  sent, and a `blocked.manual` task whose session tree is still active.
-  OpenCode sessions Gilir did not dispatch, including ones you started by hand
-  and a finished attempt's session you resumed later, never take a slot. A
-  timed-out task never holds a slot, even while OpenCode still lists its paused
-  session. Gilir only waits for free capacity. If it cannot read OpenCode
-  state, it dispatches nothing.
+  sent, and a `blocked.manual` task whose session tree or worktree shells are
+  still active. OpenCode sessions outside this database's open attempts,
+  including ones you started by hand and a finished attempt's session you
+  resumed later, never take a slot. A timed-out task never holds a slot, even
+  while OpenCode still lists its paused session. Gilir only waits for free
+  capacity. If it cannot read OpenCode state, it dispatches nothing.
 - Every dispatch gets its own OpenCode session inside the task's worktree.
   Sessions from earlier attempts and review cycles stay in the task's history.
   See [Worktrees](#worktrees).
