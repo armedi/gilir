@@ -18,16 +18,13 @@ import (
 	"github.com/armedi/gilir/internal/taskid"
 )
 
-// Snapshot is the dynamic watch state of a running service. ActiveParents is
-// the number of active root session trees on the OpenCode server (a tree is
-// active while any of its sessions runs); it is nil when watcher health is
-// unknown, and zero is a known count of zero. Instance
-// identifies the process serving the database so lifecycle commands cannot
-// mistake a different service that reused the same port for their own.
+// Snapshot is the dynamic watch state of a running service. Occupied is the
+// number of dispatch slots held by this database's open attempts, the value
+// max_concurrency is compared with; it is nil when watcher health is unknown,
+// and zero is a known count of zero. Instance identifies the process serving
+// the database so lifecycle commands cannot mistake a different service that
+// reused the same port for their own.
 type Snapshot struct {
-	ActiveParents *int
-	// Occupied is the number of dispatch slots in use, the value
-	// max_concurrency is compared with.
 	Occupied     *int
 	WatcherError string
 	Instance     string
@@ -44,7 +41,7 @@ type Service struct {
 }
 
 // New returns a command service. status is optional; without it
-// service.status reports an unknown (null) active parent count.
+// service.status reports an unknown (null) occupied slot count.
 func New(st *store.Store, status func() Snapshot) *Service {
 	return &Service{
 		store: st, status: status,
@@ -391,7 +388,6 @@ func (s *Service) Execute(ctx context.Context, command, actor string, args json.
 		}
 		if s.status != nil {
 			snapshot := s.status()
-			status.ActiveParents = snapshot.ActiveParents
 			status.Occupied = snapshot.Occupied
 			status.WatcherError = snapshot.WatcherError
 			status.Instance = snapshot.Instance
@@ -630,7 +626,6 @@ type serviceStatus struct {
 	Running        bool   `json:"running"`
 	Paused         bool   `json:"paused"`
 	MaxConcurrency int    `json:"max_concurrency"`
-	ActiveParents  *int   `json:"active_parents"`
 	Occupied       *int   `json:"occupied"`
 	WatcherError   string `json:"watcher_error,omitempty"`
 	Instance       string `json:"instance,omitempty"`

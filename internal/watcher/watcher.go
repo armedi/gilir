@@ -61,19 +61,17 @@ type Connection interface {
 	Redact(text string) string
 }
 
-// Snapshot is the watcher's latest view for the service. ActiveParents is the
-// number of active root session trees observed on the server (a tree is active
-// while any session in it runs), including ones Gilir did not start; Occupied
-// is the number of dispatch slots those trees and Gilir's own attempts use, the
-// value max_concurrency is compared with. Both are nil when the last tick could
-// not establish them. Error is the last tick's error, already redacted and
-// phrased for humans.
+// Snapshot is the watcher's latest view for the service. Occupied is the
+// number of dispatch slots held by Gilir's own open attempts in this database,
+// the value max_concurrency is compared with; OpenCode sessions Gilir did not
+// dispatch never count. It is nil when the last tick could not establish it.
+// Error is the last tick's error, already redacted and phrased for humans.
+// Revision advances only when Occupied or Error changes.
 type Snapshot struct {
-	ActiveParents *int
-	Occupied      *int
-	Error         string
-	Revision      uint64
-	Changed       <-chan struct{}
+	Occupied *int
+	Error    string
+	Revision uint64
+	Changed  <-chan struct{}
 }
 
 // Watcher schedules queued tasks onto one OpenCode server. Run one instance
@@ -133,10 +131,6 @@ func (w *Watcher) Snapshot() Snapshot {
 	defer w.mu.Unlock()
 	s := w.snap
 	s.Changed = w.changed
-	if s.ActiveParents != nil {
-		n := *s.ActiveParents
-		s.ActiveParents = &n
-	}
 	if s.Occupied != nil {
 		n := *s.Occupied
 		s.Occupied = &n
@@ -169,7 +163,7 @@ func (w *Watcher) Tick(ctx context.Context) error {
 	if err != nil && w.conn.Failed(err) {
 		view, err = w.tick(ctx)
 	}
-	next := Snapshot{ActiveParents: &view.trees, Occupied: &view.occupied}
+	next := Snapshot{Occupied: &view.occupied}
 	if err != nil {
 		message := w.conn.Redact(opencode.Describe(err))
 		next = Snapshot{Error: message}
@@ -178,12 +172,9 @@ func (w *Watcher) Tick(ctx context.Context) error {
 
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	before, after := w.snap.ActiveParents, next.ActiveParents
-	beforeSlots, afterSlots := w.snap.Occupied, next.Occupied
+	before, after := w.snap.Occupied, next.Occupied
 	if w.snap.Error != next.Error || (before == nil) != (after == nil) ||
-		(before != nil && after != nil && *before != *after) ||
-		(beforeSlots == nil) != (afterSlots == nil) ||
-		(beforeSlots != nil && afterSlots != nil && *beforeSlots != *afterSlots) {
+		(before != nil && after != nil && *before != *after) {
 		next.Revision = w.snap.Revision + 1
 		w.snap = next
 		close(w.changed)
@@ -203,8 +194,6 @@ const (
 
 // tickView is what one tick observed and settled, reported through Snapshot.
 type tickView struct {
-	// trees is the number of active root session trees on the server.
-	trees int
 	// occupied is the number of dispatch slots in use, the value compared
 	// with max_concurrency.
 	occupied int
@@ -227,23 +216,17 @@ func (w *Watcher) tick(ctx context.Context) (tickView, error) {
 	if err != nil {
 		return tickView{}, err
 	}
-	gilirRoots := map[string]bool{}
 	for _, a := range attempts {
 		if a.ServerURL != serverURL {
 			return tickView{}, fmt.Errorf("watcher: attempt %s for task %s belongs to OpenCode server %s, not %s", a.ID, a.TaskID, a.ServerURL, serverURL)
 		}
-		gilirRoots[SessionID(a.ID)] = true
 	}
 
 	// Pass 1: observe every attempt, drive its task state machine and settle
-	// outcomes. Nothing is sent to OpenCode. Every active tree Gilir did not
-	// start takes a slot; Gilir's own attempts are counted by their state.
+	// outcomes. Nothing is sent to OpenCode. Only Gilir's own open attempts
+	// take slots, counted by their state; sessions Gilir did not dispatch,
+	// including closed attempts' sessions resumed by hand, never do.
 	occupied := 0
-	for root := range trees {
-		if !gilirRoots[root] {
-			occupied++
-		}
-	}
 	var candidates []store.DispatchAttempt
 	for _, a := range attempts {
 		st, err := w.observe(ctx, oc, a, trees, sessions, pid)
@@ -260,7 +243,7 @@ func (w *Watcher) tick(ctx context.Context) (tickView, error) {
 
 	// Pass 2: with every slot counted, bootstrap the oldest candidate, or
 	// reserve a fresh task when no candidate remains.
-	view := tickView{trees: len(trees), occupied: occupied}
+	view := tickView{occupied: occupied}
 	settings, err := w.store.QueueSettings(ctx)
 	if err != nil || settings.Paused {
 		return view, err

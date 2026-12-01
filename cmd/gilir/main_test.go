@@ -1135,7 +1135,7 @@ func TestStopWaitsForDatabaseLockRelease(t *testing.T) {
 	// than trust the failed control request.
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		io.WriteString(w, `{"data":{"running":true,"paused":false,"max_concurrency":1,"instance":"inst-1","active_parents":0}}`)
+		io.WriteString(w, `{"data":{"running":true,"paused":false,"max_concurrency":1,"instance":"inst-1","occupied":0}}`)
 	}))
 	defer server.Close()
 	if err := writeServiceState(paths, serviceState{

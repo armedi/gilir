@@ -243,7 +243,7 @@ read -rsp 'OpenCode password: ' OPENCODE_PASSWORD && echo && export OPENCODE_PAS
 ```
 
 The CLI and API still work when OpenCode cannot be reached. In that case
-`gilir service status` shows `active_parents: null` and a `watcher_error`. Once
+`gilir service status` shows `occupied: null` and a `watcher_error`. Once
 connected, each dispatched task shows a session link in the dashboard. The
 link opens the session in OpenCode Web.
 
@@ -386,14 +386,16 @@ always the exact leaf, such as `todo.changes_requested` or `waiting.input`, and
 - A failed, vanished or orphaned session (OpenCode error, interrupted run,
   missing session, refused request, server restart) moves the task to `failed`
   with the reason in `status_detail`. To retry, move it back to `todo`.
-- `max_concurrency` (default 1) is compared with the occupied slots: every
-  active session tree on the OpenCode server that Gilir did not start (including
-  sessions you started by hand), plus Gilir's own tasks in
+- `max_concurrency` (default 1) is compared with the occupied slots, counted
+  only from Gilir's own open dispatch attempts in this database: tasks in
   `in-progress.running`, `in-progress.settling` or `waiting`, a reservation
-  whose prompt is unconfirmed, and a `blocked.manual` task whose session tree is
-  still active. A timed-out task never holds a slot, even while OpenCode still
-  lists its paused session. Gilir only waits for free capacity. If it cannot
-  read OpenCode state, it dispatches nothing.
+  whose prompt is unconfirmed or whose session started before the prompt was
+  sent, and a `blocked.manual` task whose session tree is still active.
+  OpenCode sessions Gilir did not dispatch, including ones you started by hand
+  and a finished attempt's session you resumed later, never take a slot. A
+  timed-out task never holds a slot, even while OpenCode still lists its paused
+  session. Gilir only waits for free capacity. If it cannot read OpenCode
+  state, it dispatches nothing.
 - Every dispatch gets its own OpenCode session inside the task's worktree.
   Sessions from earlier attempts and review cycles stay in the task's history.
   See [Worktrees](#worktrees).
@@ -413,8 +415,8 @@ always the exact leaf, such as `todo.changes_requested` or `waiting.input`, and
   `gilir update GILIR-<n> --status todo --message "..."` from `in-review`. The
   store enforces both paths, so CLI and HTTP callers cannot request changes
   without a message.
-- `gilir service status` reports `active_parents`, the number of active root
-  session trees on the OpenCode server.
+- `gilir service status` reports `occupied`, the number of slots in use as
+  counted above, or `null` while the watcher cannot read OpenCode.
 
 ## Worktrees
 

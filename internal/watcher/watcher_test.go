@@ -527,48 +527,40 @@ func (e *env) setPaused(t *testing.T, paused bool) {
 	}
 }
 
-func wantActive(t *testing.T, w *Watcher, want int) {
+// wantOccupied asserts the last tick succeeded and counted want slots.
+func wantOccupied(t *testing.T, w *Watcher, want int) {
 	t.Helper()
 	s := w.Snapshot()
-	if s.Error != "" || s.ActiveParents == nil || *s.ActiveParents != want {
-		t.Fatalf("snapshot = %+v (active %v), want %d running parents", s, s.ActiveParents, want)
+	if s.Error != "" || s.Occupied == nil || *s.Occupied != want {
+		t.Fatalf("snapshot = %+v (occupied %v), want %d occupied slots", s, s.Occupied, want)
 	}
 }
 
-func TestCapCountsExternalTreesWithTheirChildrenAndLinksBeforePrompt(t *testing.T) {
+func TestExternalTreesNeverFillTheCapAndBootstrapLinksBeforePrompt(t *testing.T) {
 	e := setup(t, 2, 1)
 	w := e.watcher()
+	// A session tree Gilir did not start runs on the server, with a subagent.
 	e.oc.external("ses_ext", "", true)
+	e.oc.external("ses_ext_child", "ses_ext", true)
 
+	// An unreadable active list still fails closed, whoever's sessions it holds.
 	e.oc.set(func(f *fakeOC) { f.badState = true })
 	if err := w.Tick(e.ctx); err == nil {
 		t.Fatal("Tick with unknown active state succeeded, want fail closed")
 	}
-	if s := w.Snapshot(); s.ActiveParents != nil || s.Error == "" {
+	if s := w.Snapshot(); s.Occupied != nil || s.Error == "" {
 		t.Fatalf("snapshot after unknown state = %+v, want nil count and error", s)
+	}
+	if n := e.oc.createCount(); n != 0 {
+		t.Fatalf("creates after a fail-closed tick = %d, want none", n)
 	}
 	e.oc.set(func(f *fakeOC) { f.badState = false })
 
-	e.tick(t, w)
-	wantActive(t, w, 1)
-	if got := e.status(t, 0); got != store.StatusTodoQueued {
-		t.Fatalf("task dispatched past a full cap: status %s", got)
-	}
-
-	// Only a child of the external parent keeps running: its tree is still
-	// active and still fills the cap.
-	e.oc.external("ses_ext", "", false)
-	e.oc.external("ses_ext_child", "ses_ext", true)
-	e.tick(t, w)
-	wantActive(t, w, 1)
-	if got := e.status(t, 0); got != store.StatusTodoQueued {
-		t.Fatalf("task dispatched while an external subagent runs: status %s", got)
-	}
-
-	e.oc.external("ses_ext_child", "ses_ext", false)
+	// The external tree holds no slot: the only slot goes to task 0.
 	var linkedAtPrompt []store.Session
 	e.oc.onPrompt = func(string) { linkedAtPrompt = e.task(t, 0).Sessions }
 	e.tick(t, w)
+	wantOccupied(t, w, 0) // the bootstrap is counted from the next tick
 
 	sid := e.sessionOf(t, 0)
 	prompts := e.oc.promptBodies()
@@ -604,9 +596,10 @@ func TestCapCountsExternalTreesWithTheirChildrenAndLinksBeforePrompt(t *testing.
 		t.Fatalf("sessions linked when prompt arrived = %+v, want %s at %s", linkedAtPrompt, sid, e.client.Link(sid))
 	}
 
-	// The bootstrap is queued but not running: it still fills the cap.
+	// The bootstrap is queued but not running: it fills the cap on its own,
+	// and the external tree still adds nothing.
 	e.tick(t, w)
-	wantActive(t, w, 0)
+	wantOccupied(t, w, 1)
 	if got := e.status(t, 0); got != store.StatusInProgressRunning {
 		t.Fatalf("bootstrapped task status = %s, want in-progress.running", got)
 	}
@@ -616,34 +609,39 @@ func TestCapCountsExternalTreesWithTheirChildrenAndLinksBeforePrompt(t *testing.
 	if n := len(e.oc.promptBodies()); n != 1 {
 		t.Fatalf("prompts = %d, want 1", n)
 	}
+	wantNoSteering(t, e)
 }
 
 func TestRecoveryWaitsForCapacityBehindRunningAndQueuedWork(t *testing.T) {
-	e := setup(t, 2, 2)
+	e := setup(t, 3, 2)
 	w := e.watcher()
 	e.tick(t, w) // task 0 bootstrapped; its prompt stays queued
+	e.tick(t, w) // task 1 bootstrapped into the second slot
+	running := e.sessionOf(t, 1)
+	e.oc.deliver(running)
 
-	// Simulate a crash right after reserving task 1, then an external run.
+	// Simulate a crash right after reserving task 2.
 	stranded, err := e.st.Reserve(e.ctx, e.url, 100)
-	if err != nil || stranded == nil || stranded.TaskID != e.tasks[1] {
+	if err != nil || stranded == nil || stranded.TaskID != e.tasks[2] {
 		t.Fatalf("Reserve = %+v, %v", stranded, err)
 	}
-	e.oc.external("ses_ext", "", true)
 
 	w = e.watcher()
 	e.tick(t, w)
-	wantActive(t, w, 1)
-	if n := e.oc.createCount(); n != 1 {
+	wantOccupied(t, w, 2) // task 0 queued and task 1 running; the reservation is a candidate
+	if n := e.oc.createCount(); n != 2 {
 		t.Fatalf("creates = %d, want stranded attempt held back by full cap", n)
 	}
 
-	e.oc.external("ses_ext", "", false)
+	// Task 1 hands off for review and goes quiet, freeing its slot.
+	e.agentReviews(t, 1, running)
+	e.oc.settle(running, "succeeded")
 	e.tick(t, w)
-	if sid := e.sessionOf(t, 1); sid != SessionID(stranded.ID) {
+	if sid := e.sessionOf(t, 2); sid != SessionID(stranded.ID) {
 		t.Fatalf("recovered session = %s, want %s", sid, SessionID(stranded.ID))
 	}
-	if n := len(e.oc.promptBodies()); n != 2 {
-		t.Fatalf("prompts = %d, want 2", n)
+	if n := len(e.oc.promptBodies()); n != 3 {
+		t.Fatalf("prompts = %d, want 3", n)
 	}
 }
 
@@ -656,7 +654,7 @@ func TestRecreatedWatcherRestoresRunAndSettlesWhilePaused(t *testing.T) {
 	w := e.watcher()
 	e.setPaused(t, true)
 	e.tick(t, w)
-	wantActive(t, w, 1)
+	wantOccupied(t, w, 1)
 	if got := e.status(t, 0); got != store.StatusInProgressRunning {
 		t.Fatalf("running task status = %s", got)
 	}
@@ -667,7 +665,7 @@ func TestRecreatedWatcherRestoresRunAndSettlesWhilePaused(t *testing.T) {
 	}
 	e.oc.settle(sid, "succeeded")
 	e.tick(t, w)
-	wantActive(t, w, 0)
+	wantOccupied(t, w, 0)
 	if got, next := e.status(t, 0), e.status(t, 1); got != store.StatusInReview || next != store.StatusTodoQueued {
 		t.Fatalf("after success while paused: task 0 %s, task 1 %s; want in-review, todo.queued", got, next)
 	}
@@ -821,19 +819,25 @@ func TestServerRestartSettlesUnpromptedReservationWhilePaused(t *testing.T) {
 }
 
 func TestUncertainCandidateRetriesBehindCapacityBlockedOlderOne(t *testing.T) {
-	e := setup(t, 2, 2)
+	e := setup(t, 3, 3)
 	w := e.watcher()
 	e.tick(t, w) // task 0 prompted and queued
+	e.tick(t, w) // task 1 prompted and queued
+	e.oc.deliver(e.sessionOf(t, 1))
 	e.oc.set(func(f *fakeOC) { f.promptFault = "503" })
 	if err := w.Tick(e.ctx); err == nil {
 		t.Fatal("Tick with refused prompt succeeded, want error")
 	}
-	older, newer := e.sessionOf(t, 0), e.sessionOf(t, 1)
+	older, newer := e.sessionOf(t, 0), e.sessionOf(t, 2)
 
-	// The server drops task 0's queued prompt, so the older attempt is
-	// unprompted again, and an external run takes the remaining slot.
+	// A person lowers the cap to 2, and the server drops task 0's queued
+	// prompt, so the older attempt is unprompted again. Task 1's running
+	// attempt and task 2's uncertain one now fill both slots.
+	limit := 2
+	if _, err := e.st.UpdateQueueSettings(e.ctx, "alice", store.QueueSettingsPatch{MaxConcurrency: &limit}); err != nil {
+		t.Fatal(err)
+	}
 	e.oc.set(func(f *fakeOC) { f.sessions[older].inbox = nil })
-	e.oc.external("ses_ext", "", true)
 	e.tick(t, w)
 
 	var olderPrompts, newerPrompts []any
@@ -848,6 +852,78 @@ func TestUncertainCandidateRetriesBehindCapacityBlockedOlderOne(t *testing.T) {
 	if len(olderPrompts) != 1 || len(newerPrompts) != 2 {
 		t.Fatalf("prompts older=%d newer=%d, want 1 and a same-ID retry (2)", len(olderPrompts), len(newerPrompts))
 	}
+}
+
+// External session activity never moves the slot count, so it neither bumps
+// the snapshot revision nor wakes status listeners.
+func TestExternalActivityLeavesTheSnapshotUntouched(t *testing.T) {
+	e := setup(t, 2, 1)
+	w := e.watcher()
+	dispatched(t, e, w)
+	wantOccupied(t, w, 1)
+	before := w.Snapshot()
+
+	for _, step := range []func(){
+		func() { e.oc.external("ses_ext", "", true) },
+		func() { e.oc.external("ses_ext_child", "ses_ext", true) },
+		func() { e.oc.external("ses_ext_two", "", true) },
+		func() { e.oc.external("ses_ext", "", false); e.oc.external("ses_ext_child", "ses_ext", false) },
+		func() { e.oc.external("ses_ext_two", "", false) },
+	} {
+		step()
+		e.tick(t, w)
+		wantOccupied(t, w, 1)
+		if got := w.Snapshot().Revision; got != before.Revision {
+			t.Fatalf("revision = %d, want %d: external activity is not a status change", got, before.Revision)
+		}
+		select {
+		case <-before.Changed:
+			t.Fatal("status listeners woken by external session activity")
+		default:
+		}
+	}
+	wantHeld(t, e, store.StatusInProgressRunning)
+	wantNoSteering(t, e)
+}
+
+// A finished attempt's session that a person resumes by hand is not Gilir's
+// run any more: it never takes a slot from the queue.
+func TestResumedClosedAttemptSessionHoldsNoSlot(t *testing.T) {
+	e := setup(t, 3, 1)
+	w := e.watcher()
+	first := dispatched(t, e, w)
+	e.agentReviews(t, 0, first)
+	e.oc.settle(first, "succeeded")
+	e.tick(t, w) // closes task 0's attempt and bootstraps task 1
+	if d := e.task(t, 0); d.Task.Status != store.StatusInReview || d.Attempt != nil {
+		t.Fatalf("task 0 = %s attempt %+v, want in-review and closed", d.Task.Status, d.Attempt)
+	}
+	second := e.sessionOf(t, 1)
+	e.oc.deliver(second)
+	e.tick(t, w)
+	wantOccupied(t, w, 1)
+	revision := w.Snapshot().Revision
+
+	// Someone continues task 0's old session in OpenCode, with a subagent.
+	e.oc.wake(first)
+	e.oc.child(first, "ses_followup", true)
+	e.tick(t, w)
+	wantOccupied(t, w, 1)
+	if got := w.Snapshot().Revision; got != revision {
+		t.Fatalf("revision = %d, want %d", got, revision)
+	}
+
+	// Task 1 finishes: its slot goes to task 2 although the old session runs.
+	e.agentReviews(t, 1, second)
+	e.oc.settle(second, "succeeded")
+	e.tick(t, w)
+	if got := e.status(t, 2); !got.In(store.StatusInProgress) {
+		t.Fatalf("task 2 = %s, want dispatched past the resumed session", got)
+	}
+	if got := e.status(t, 0); got != store.StatusInReview {
+		t.Fatalf("task 0 = %s, want in-review untouched", got)
+	}
+	wantNoSteering(t, e)
 }
 
 // worktreeCreates returns the recorded POST /api/worktree bodies.

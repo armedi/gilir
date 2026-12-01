@@ -96,15 +96,12 @@ export default function Header(props) {
 
   const status = () => props.service;
   const state = () => stateOf(status());
-  // occupied counts the dispatch slots in use (Gilir's own attempts in a
-  // running or waiting state plus session trees Gilir did not start), which is
-  // the value max_concurrency is compared with. active_parents counts active
-  // root session trees and is only a fallback for an older service.
+  // occupied counts the dispatch slots held by Gilir's own open attempts, the
+  // value max_concurrency is compared with. OpenCode sessions Gilir did not
+  // dispatch never count. null means watcher health is unknown.
   const activeNum = () => {
-    const current = status();
-    if (typeof current?.occupied === 'number') return current.occupied;
-    if (typeof current?.active_parents === 'number') return current.active_parents;
-    return null;
+    const occupied = status()?.occupied;
+    return typeof occupied === 'number' ? occupied : null;
   };
   const maxNum = () =>
     typeof status()?.max_concurrency === 'number' ? status().max_concurrency : null;

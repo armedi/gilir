@@ -707,7 +707,7 @@ func TestManagedServiceRunningReadsLocalState(t *testing.T) {
 	dbPath := filepath.Join(topLevel, "gilir.sqlite")
 
 	var payload atomic.Value
-	payload.Store(`{"data":{"paused":false,"max_concurrency":2,"active_parents":0,"watcher_error":"","instance":"inst-1"}}`)
+	payload.Store(`{"data":{"paused":false,"max_concurrency":2,"occupied":0,"watcher_error":"","instance":"inst-1"}}`)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/api/v1/command" || r.Method != http.MethodPost {
 			http.NotFound(w, r)

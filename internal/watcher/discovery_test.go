@@ -120,8 +120,8 @@ func TestWatcherStaysFailClosedWhileOpenCodeIsStopped(t *testing.T) {
 		t.Fatal("Tick while stopped succeeded, want an error")
 	}
 	snap := w.Snapshot()
-	if snap.ActiveParents != nil {
-		t.Fatalf("active parents while stopped = %v, want nil", snap.ActiveParents)
+	if snap.Occupied != nil {
+		t.Fatalf("occupied while stopped = %v, want nil", *snap.Occupied)
 	}
 	if !strings.Contains(snap.Error, "OpenCode is not running") {
 		t.Fatalf("snapshot error = %q, want an OpenCode-not-running warning", snap.Error)
@@ -138,7 +138,7 @@ func TestWatcherRecoversFromPasswordRotation(t *testing.T) {
 	e, auth, d := discoverySetup(t, 1, 1, "old")
 	w := e.discoveryWatcher(t, d)
 	e.tick(t, w)
-	wantActive(t, w, 0)
+	wantOccupied(t, w, 0) // the bootstrap is counted from the next tick
 	if got := e.status(t, 0); !got.In(store.StatusInProgress) {
 		t.Fatalf("initial dispatch status = %s", got)
 	}
@@ -154,7 +154,7 @@ func TestWatcherRecoversFromPasswordRotation(t *testing.T) {
 	if err := w.Tick(e.ctx); err != nil {
 		t.Fatalf("Tick across a password rotation = %v, want a clean retry", err)
 	}
-	wantActive(t, w, 0)
+	wantOccupied(t, w, 1)
 	if snap := w.Snapshot(); snap.Error != "" {
 		t.Fatalf("snapshot error after rotation = %q, want none", snap.Error)
 	}
@@ -174,8 +174,8 @@ func TestWatcherReportsUnauthorizedWithoutLeakingPassword(t *testing.T) {
 		t.Fatal("Tick with a rejected password succeeded, want an error")
 	}
 	snap := w.Snapshot()
-	if snap.ActiveParents != nil {
-		t.Fatalf("active parents = %v, want nil after a failed tick", *snap.ActiveParents)
+	if snap.Occupied != nil {
+		t.Fatalf("occupied = %v, want nil after a failed tick", *snap.Occupied)
 	}
 	if !strings.Contains(snap.Error, "cannot authenticate to OpenCode") {
 		t.Fatalf("snapshot error = %q, want a clear authentication message", snap.Error)
