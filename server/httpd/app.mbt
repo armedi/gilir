@@ -1,14 +1,12 @@
 ///|
 /// Application service: maps typed commands to store operations and reports
 /// dynamic service state alongside persisted queue settings.
-using @domain {type TaskStatus, type StatusFilter}
 
 ///|
 pub struct App {
   store : @store.Store
   instance : String
   started_at : Int64
-  mut active_parents : Int32?
   mut occupied : Int32?
   mut watcher_error : String
 }
@@ -19,7 +17,6 @@ pub fn App::new(store : @store.Store) -> App raise @protocol.AppError {
     store,
     instance: store.database_id(),
     started_at: @store.Store::now(),
-    active_parents: None,
     occupied: None,
     watcher_error: "",
   }
@@ -125,7 +122,6 @@ pub fn App::execute(
         running: true,
         paused: settings.paused,
         max_concurrency: settings.max_concurrency,
-        active_parents: self.active_parents,
         occupied: self.occupied,
         watcher_error: self.watcher_error,
         instance: self.instance,
@@ -139,23 +135,10 @@ pub fn App::execute(
 }
 
 ///|
-/// Recompute the dynamic counters reported by `service.status`.
-pub fn App::refresh_runtime(self : App) -> Unit raise @protocol.AppError {
-  let attempts = self.store.list_open_attempts()
-  let mut occupied = 0
-  for attempt in attempts {
-    if attempt.task_status.holds_slot() {
-      occupied = occupied + 1
-    } else if attempt.task_status == @domain.InProgress(@domain.Starting) &&
-      attempt.prompt_claimed {
-      occupied = occupied + 1
-    }
-  }
-  self.occupied = Some(occupied)
-  self.active_parents = None
-}
-
-///|
-pub fn App::set_watcher_error(self : App, message : String) -> Unit {
-  self.watcher_error = message
+/// Publish one watcher tick for `service.status`: the slots in use and, when
+/// the tick could not read OpenCode, why the count is unknown. `None` means
+/// watcher health is unknown; zero is a known count of no slots in use.
+pub fn App::set_runtime(self : App, occupied : Int32?, error : String) -> Unit {
+  self.occupied = occupied
+  self.watcher_error = error
 }

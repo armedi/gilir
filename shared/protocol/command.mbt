@@ -149,7 +149,8 @@ pub(all) struct ServiceStatus {
   running : Bool
   paused : Bool
   max_concurrency : Int32
-  active_parents : Int32?
+  /// Slots held by this database's open attempts, the value `max_concurrency`
+  /// is compared with. `None` means watcher health is unknown.
   occupied : Int32?
   watcher_error : String
   instance : String
@@ -427,16 +428,14 @@ pub fn status_json(status : ServiceStatus) -> @json.Json {
     "running": @json.Json::boolean(status.running),
     "paused": @json.Json::boolean(status.paused),
     "max_concurrency": @json.Json::number(status.max_concurrency.to_double()),
+    // Always present: `null` says watcher health is unknown, which is different
+    // from a healthy worker with no slots in use.
+    "occupied": match status.occupied {
+      Some(n) => @json.Json::number(n.to_double())
+      None => @json.Json::null()
+    },
     "watcher_error": @json.Json::string(status.watcher_error),
     "instance": @json.Json::string(status.instance),
-  }
-  match status.active_parents {
-    Some(n) => fields["active_parents"] = @json.Json::number(n.to_double())
-    None => ()
-  }
-  match status.occupied {
-    Some(n) => fields["occupied"] = @json.Json::number(n.to_double())
-    None => ()
   }
   @json.Json::object(fields)
 }

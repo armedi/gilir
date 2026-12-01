@@ -61,16 +61,15 @@ async fn serve_run(options : Options) -> Unit raise @protocol.AppError {
     @async.with_task_group(async fn(group) {
       group.spawn_bg(async fn() { bound.serve(app, store) })
       group.spawn_bg(async fn() {
-        @watcher.run(store, client, service_url, 500)
+        // The watcher owns the published `occupied` count: it is the number the
+        // scheduler actually compares with `max_concurrency`, and only its own
+        // tick can tell whether the count is known.
+        @watcher.run(store, client, service_url, 500, fn(status) {
+          app.set_runtime(status.occupied, status.error)
+        })
       })
       group.spawn_bg(async fn() {
         @hooks.run(store, hooks_configs, service_url)
-      })
-      group.spawn_bg(async fn() {
-        while true {
-          @async.sleep(1000)
-          let _ = app.refresh_runtime() catch { _ => () }
-        }
       })
     })
     0

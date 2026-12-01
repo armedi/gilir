@@ -18,31 +18,70 @@ fn observation_for(
 }
 
 ///|
+/// The observation recorded for one attempt, when this tick has one.
+pub fn OpenCodeObservation::attempt(
+  self : OpenCodeObservation,
+  attempt_id : String,
+) -> AttemptObservation? {
+  observation_for(self, attempt_id)
+}
+
+///|
+/// Whether one open attempt holds a dispatch slot, given what the watcher saw
+/// of its session tree. `observed` is `None` when there is no observation for
+/// the attempt; a manual block then keeps its slot, because a failed lookup
+/// must never free a slot that is really in use.
+///
+/// The rules, shared with `Store::open_slot_count` so the scheduler and the
+/// pre-reservation recheck cannot drift:
+///   * waiting, in-progress.running and in-progress.settling always hold one;
+///   * in-progress.starting holds one once its prompt may be in flight, or as
+///     soon as its own session tree runs (the link may not be persisted yet);
+///   * blocked.manual holds one only while its session tree or worktree shells
+///     are active;
+///   * a timed-out block never holds one.
+pub fn attempt_holds_slot(
+  attempt : DispatchAttempt,
+  observed : AttemptObservation?,
+) -> Bool {
+  if attempt.state != Reserved {
+    return false
+  }
+  if attempt.task_status.holds_slot() {
+    return true
+  }
+  let tree_active = match observed {
+    Some(item) => item.tree_active
+    None => false
+  }
+  let own_tree_active = match observed {
+    Some(item) => item.own_tree_active
+    None => false
+  }
+  match attempt.task_status {
+    InProgress(Starting) => attempt.prompt_claimed || own_tree_active
+    Blocked(Manual) =>
+      match observed {
+        Some(_) => tree_active
+        None => true
+      }
+    _ => false
+  }
+}
+
+///|
+/// Slots held by this database's open attempts, the value `max_concurrency` is
+/// compared with. OpenCode sessions Gilir did not dispatch never count, so
+/// interactive chats and a finished attempt's session resumed by hand can
+/// never stall the queue.
 fn occupied_slots(
   snapshot : StoreSnapshot,
   observation : OpenCodeObservation,
 ) -> Int32 {
   let mut occupied = 0
   for attempt in snapshot.attempts {
-    if attempt.state != Reserved {
-      continue
-    }
-    // Waiting, in-progress.running/settling always hold a slot.
-    if attempt.task_status.holds_slot() {
+    if attempt_holds_slot(attempt, observation.attempt(attempt.id)) {
       occupied = occupied + 1
-      continue
-    }
-    // Starting holds a slot only once its first prompt may be in flight.
-    if attempt.task_status == InProgress(Starting) && attempt.prompt_claimed {
-      occupied = occupied + 1
-      continue
-    }
-    // A manual block holds a slot only while its session tree is active.
-    if attempt.task_status == Blocked(Manual) {
-      match observation_for(observation, attempt.id) {
-        Some(item) => if item.tree_active { occupied = occupied + 1 }
-        None => ()
-      }
     }
   }
   occupied
@@ -185,13 +224,7 @@ pub fn reconcile(
       }
   }
 
-  {
-    fail,
-    decisions,
-    reserve_task,
-    occupied,
-    active_trees: observation.active_trees,
-  }
+  { fail, decisions, reserve_task, occupied, }
 }
 
 ///|

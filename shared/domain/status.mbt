@@ -217,6 +217,11 @@ pub fn TaskStatus::scheduler_owned(self : TaskStatus) -> Bool {
 }
 
 ///|
+/// Whether an open attempt in this state always occupies a dispatch slot.
+/// `in-progress.starting` holds one only while its prompt is unconfirmed or its
+/// own session tree is already active, `blocked.manual` only while its session
+/// tree or worktree shells are active, and `blocked.timeout_*` never does; the
+/// scheduler accounts for those separately in `attempt_holds_slot`.
 pub fn TaskStatus::holds_slot(self : TaskStatus) -> Bool {
   match self {
     InProgress(Running) | InProgress(Settling) | Waiting(_) => true

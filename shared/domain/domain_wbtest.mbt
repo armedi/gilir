@@ -221,7 +221,6 @@ test "watcher fails closed when observation is unavailable" {
   }
   let observation : OpenCodeObservation = {
     health: Unavailable(message="connection refused"),
-    active_trees: 0,
     attempts: [],
     server_pid: None,
   }
@@ -254,7 +253,6 @@ test "watcher pauses with the queue and honors capacity" {
   }
   let observation : OpenCodeObservation = {
     health: Available,
-    active_trees: 0,
     attempts: [],
     server_pid: None,
   }
@@ -314,12 +312,12 @@ test "a pending input expires into a timeout" {
   }
   let observation : OpenCodeObservation = {
     health: Available,
-    active_trees: 1,
     server_pid: None,
     attempts: [
       {
         attempt_id: "att-1",
         tree_active: true,
+        own_tree_active: true,
         pending_input: true,
         quiet: false,
         failed: false,
@@ -344,6 +342,7 @@ test "a pending input expires into a timeout" {
       {
         attempt_id: "att-1",
         tree_active: true,
+        own_tree_active: true,
         pending_input: true,
         quiet: false,
         failed: false,
@@ -494,12 +493,12 @@ test "a running task is never timed out by a stale wait clock" {
   }
   let observation : OpenCodeObservation = {
     health: Available,
-    active_trees: 1,
     server_pid: None,
     attempts: [
       {
         attempt_id: "att-1",
         tree_active: true,
+        own_tree_active: true,
         pending_input: false,
         quiet: false,
         failed: false,
@@ -637,12 +636,12 @@ test "waiting.idle also expires into a timeout" {
   }
   let observation : OpenCodeObservation = {
     health: Available,
-    active_trees: 0,
     server_pid: None,
     attempts: [
       {
         attempt_id: "att-1",
         tree_active: false,
+        own_tree_active: false,
         pending_input: false,
         quiet: true,
         failed: false,
@@ -706,7 +705,6 @@ test "an unavailable observation leaves every attempt untouched" {
   }
   let observation : OpenCodeObservation = {
     health: Unavailable(message="connection refused"),
-    active_trees: 0,
     attempts: [],
     server_pid: None,
   }
@@ -823,4 +821,158 @@ test "unblock resumes or requeues depending on the open attempt" {
     Changed(next) => assert_eq(next.status, Todo(Unblocked))
     _ => fail("no attempt requeues")
   }
+}
+
+///|
+fn slot_task(id : Int32, status : TaskStatus) -> Task {
+  {
+    id: TaskId::new(id.to_int()).unwrap(),
+    project_id: 1L,
+    repo_id: 1L,
+    title: "task " + id.to_string(),
+    body: "",
+    status,
+    status_detail: "",
+    status_since: 0L,
+    priority: Medium,
+    worktree: None,
+    created_at: 0L,
+    updated_at: 0L,
+  }
+}
+
+///|
+fn slot_attempt(task : Task, prompt_claimed : Bool) -> DispatchAttempt {
+  {
+    id: "att-" + task.id.value.to_string(),
+    task_id: task.id,
+    repo_path: "/tmp/repo",
+    worktree: None,
+    server_url: "http://127.0.0.1:1",
+    server_pid: 1L,
+    state: Reserved,
+    outcome: None,
+    detail: "",
+    session_id: None,
+    created_at: 0L,
+    finished_at: None,
+    prompt_claimed,
+    task_status: task.status,
+    task_status_detail: "",
+    task_status_since: 0L,
+  }
+}
+
+///|
+fn slot_observation(
+  attempt_id : String,
+  tree_active : Bool,
+  own_tree_active : Bool,
+) -> AttemptObservation {
+  {
+    attempt_id,
+    tree_active,
+    own_tree_active,
+    pending_input: false,
+    quiet: !tree_active && !own_tree_active,
+    failed: false,
+    settle_elapsed: false,
+    wait_elapsed: false,
+    idle_at: None,
+    outcome: None,
+    session_id: None,
+    session_url: None,
+    failure_detail: None,
+  }
+}
+
+///|
+/// A bootstrap can create and start its deterministic session before the
+/// prompt claim reaches the database. That tree already holds the attempt's
+/// slot, so `max_concurrency` must not admit a second task while it works.
+test "a starting attempt holds its slot once its own tree runs" {
+  let starting = slot_task(1, InProgress(Starting))
+  let queued = slot_task(2, Todo(Queued))
+  let attempt = slot_attempt(starting, false)
+  let snapshot : StoreSnapshot = {
+    tasks: [starting, queued],
+    attempts: [attempt],
+    dependencies: [],
+    queue: { paused: false, max_concurrency: 1, updated_at: 0L, },
+    in_review_blockers: [],
+  }
+  let quiet : OpenCodeObservation = {
+    health: Available,
+    attempts: [slot_observation(attempt.id, false, false)],
+    server_pid: None,
+  }
+  let cold = reconcile(snapshot, quiet, 0L)
+  assert_eq(cold.occupied, 0)
+  assert_true(cold.will_reserve())
+  let running : OpenCodeObservation = {
+    health: Available,
+    attempts: [slot_observation(attempt.id, true, true)],
+    server_pid: None,
+  }
+  let hot = reconcile(snapshot, running, 0L)
+  assert_eq(hot.occupied, 1)
+  assert_false(hot.will_reserve())
+}
+
+///|
+/// Only this database's open attempts take slots: a manual block keeps one
+/// only while its own work still runs, a timed-out attempt never does, and a
+/// closed attempt's resumed session is invisible to the cap.
+test "only open attempts with live work hold slots" {
+  let manual = slot_task(1, Blocked(Manual))
+  let timed_out = slot_task(2, Blocked(Timeout(Input)))
+  let closed = slot_task(3, InProgress(Running))
+  let queued = slot_task(4, Todo(Queued))
+  let manual_attempt = slot_attempt(manual, true)
+  let timeout_attempt = slot_attempt(timed_out, true)
+  let closed_attempt : DispatchAttempt = {
+    ..slot_attempt(closed, true),
+    state: AttemptState::Success,
+  }
+  let snapshot : StoreSnapshot = {
+    tasks: [manual, timed_out, closed, queued],
+    attempts: [manual_attempt, timeout_attempt],
+    dependencies: [],
+    queue: { paused: false, max_concurrency: 1, updated_at: 0L, },
+    in_review_blockers: [],
+  }
+  // The manual block's tree still runs: it holds the only slot.
+  let busy : OpenCodeObservation = {
+    health: Available,
+    attempts: [
+      slot_observation(manual_attempt.id, true, true),
+      slot_observation(timeout_attempt.id, true, true),
+      slot_observation(closed_attempt.id, true, true),
+    ],
+    server_pid: None,
+  }
+  let held = reconcile(snapshot, busy, 0L)
+  assert_eq(held.occupied, 1)
+  assert_false(held.will_reserve())
+  // Nothing of the manual block's is left running, and a timed-out attempt
+  // never holds a slot: the queue is free again.
+  let quiet : OpenCodeObservation = {
+    health: Available,
+    attempts: [
+      slot_observation(manual_attempt.id, false, false),
+      slot_observation(timeout_attempt.id, false, false),
+      slot_observation(closed_attempt.id, true, true),
+    ],
+    server_pid: None,
+  }
+  let free = reconcile(snapshot, quiet, 0L)
+  assert_eq(free.occupied, 0)
+  assert_true(free.will_reserve())
+  // A closed attempt's session is not Gilir's open work, whatever it does.
+  assert_false(
+    attempt_holds_slot(
+      closed_attempt,
+      Some(slot_observation(closed_attempt.id, true, true)),
+    ),
+  )
 }

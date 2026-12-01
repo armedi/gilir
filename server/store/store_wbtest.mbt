@@ -448,3 +448,61 @@ test "legacy edit and removal replay to their final state" {
   assert_eq(store.comments_for_task(task.id).length(), 0)
   store.close()
 }
+
+///|
+/// `open_slot_count` is the recheck the watcher runs before reserving, so it
+/// must apply the same rules as the pure planner: an unconfirmed prompt holds
+/// its slot once its own session tree runs, none of it depends on sessions
+/// Gilir did not dispatch, and a timed-out attempt never holds one.
+test "slot counting follows the planner's rules" {
+  let path = "/tmp/opencode/gilir-slot-test-" +
+    @env.now().to_string() +
+    ".sqlite"
+  let store = test_store(path)
+  let project = store.create_project("user", "S")
+  let repo = store.add_repo("user", Some(project.id), "/tmp/opencode/slot-repo")
+  let task = store.create_task("user", {
+    project_id: None,
+    repo_id: repo.id,
+    title: "slot",
+    body: "",
+    status: Some(Todo(Queued)),
+    priority: None,
+  })
+  let attempt = match store.reserve("http://127.0.0.1:1", 1L, task.id) {
+    Some(attempt) => attempt
+    None => fail("expected a reservation")
+  }
+  let observed : @domain.AttemptObservation = {
+    attempt_id: attempt.id,
+    tree_active: false,
+    own_tree_active: false,
+    pending_input: false,
+    quiet: true,
+    failed: false,
+    settle_elapsed: false,
+    wait_elapsed: false,
+    idle_at: None,
+    outcome: None,
+    session_id: None,
+    session_url: None,
+    failure_detail: None,
+  }
+  let observation : @domain.OpenCodeObservation = {
+    health: @domain.Available,
+    attempts: [observed],
+    server_pid: None,
+  }
+  // Reserved, prompt unclaimed, nothing running: a bootstrap candidate.
+  assert_eq(store.open_slot_count(observation), 0)
+  // Its deterministic session already runs before the link was persisted.
+  let running : @domain.OpenCodeObservation = {
+    ..observation,
+    attempts: [{ ..observed, tree_active: true, own_tree_active: true, }],
+  }
+  assert_eq(store.open_slot_count(running), 1)
+  // A claimed prompt may be in flight even while no tree is visible yet.
+  store.mark_prompt_claimed(attempt.id)
+  assert_eq(store.open_slot_count(observation), 1)
+  store.close()
+}

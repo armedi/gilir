@@ -35,7 +35,6 @@ pub async fn tick(
     error =>
       {
         health: @domain.Unavailable(message=error.message()),
-        active_trees: 0,
         attempts: [],
         server_pid: None,
       }
@@ -64,7 +63,16 @@ pub async fn tick(
             None => false
           }
           let same_server = same_pid && client.url() == attempt.server_url
-          if same_server {
+          // Never send a new prompt into a tree that is already running: a
+          // session that started before its link was persisted (or that a
+          // person resumed) must be followed, not steered. It keeps its slot
+          // through `attempt_holds_slot`; once the tree goes quiet the resume
+          // below can create, link and prompt idempotently.
+          let busy = match observation.attempt(attempt.id) {
+            Some(item) => item.own_tree_active
+            None => false
+          }
+          if same_server && !busy {
             match find_task(tasks, attempt.task_id) {
               Some(task) =>
                 if task.status == @domain.InProgress(@domain.Starting) {
@@ -132,6 +140,11 @@ pub async fn tick(
       @domain.Idle => ()
     }
   }
+  // The decisions above may have released or resumed work (a wait timeout
+  // frees a slot, TreeActive keeps one), so both the capacity check and the
+  // published count use the state as it is now, not as it was planned.
+  let occupied = store.open_slot_count(observation) catch { _ => return plan }
+  let plan = { ..plan, occupied, }
   match plan.reserve_task {
     Some(task_id) => {
       // A failed identity lookup means the server is not verifiably the one
@@ -141,12 +154,6 @@ pub async fn tick(
           let _ = error
           return plan
         }
-      }
-      // The decisions above may have resumed a task (TreeActive moves a
-      // waiting task back to running), which consumes a slot. Recheck
-      // capacity against the state as it is now, not as it was planned.
-      let occupied = store.open_slot_count(observation) catch {
-        _ => return plan
       }
       let settings = store.queue_settings() catch { _ => return plan }
       if occupied < settings.max_concurrency {
@@ -333,7 +340,7 @@ async fn start_attempt_inner(
   }
   // 2. Create the session with a deterministic id so a retry cannot duplicate
   //    it, then link it before prompting.
-  let session_id = "ses_gilir_" + attempt.id
+  let session_id = @domain.attempt_session_id(attempt.id)
   let session = client.create_session(session_id, task.title, worktree)
   store.link_session(attempt.id, session.id, client.link(session.id), "active")
   if !attempt.prompt_claimed {
@@ -347,7 +354,7 @@ async fn start_attempt_inner(
     let review = store.review_feedback(task.id)
     client.prompt(
       session.id,
-      "msg_gilir_" + attempt.id,
+      @domain.attempt_message_id(attempt.id),
       brief(task, worktree, review, service_url, "agent:" + session.id),
     )
   }
@@ -388,20 +395,41 @@ fn basename(path : String) -> String {
 }
 
 ///|
-/// Run one tick every `interval_ms`. The server cancels this task on shutdown.
+/// What a tick publishes to `service.status`. `occupied` is the number of
+/// dispatch slots this database's open attempts hold, and `error` is the last
+/// tick's failure, already phrased for humans. `occupied` is `None` while
+/// watcher health is unknown, so the status stays honest instead of reporting
+/// a stale zero.
+pub(all) struct RuntimeStatus {
+  occupied : Int32?
+  error : String
+}
+
+///|
+/// Run one tick every `interval_ms`, reporting each result through `publish`.
+/// The server cancels this task on shutdown.
 pub async fn run(
   store : @store.Store,
   client : @opencode.Client,
   service_url : String,
   interval_ms : Int32,
+  publish : (RuntimeStatus) -> Unit,
 ) -> Unit {
   while true {
-    let _ = try {
-      let _plan = tick(store, client, service_url)
-      ()
+    let status : RuntimeStatus = try {
+      let plan = tick(store, client, service_url)
+      match plan.fail {
+        // An unreadable server says nothing about which slots are in use:
+        // report the error and leave the count unknown.
+        Some(ObservationUnavailable(reason~)) =>
+          { occupied: None, error: reason, }
+        _ => { occupied: Some(plan.occupied), error: "", }
+      }
     } catch {
-      _ => ()
+      (error : @protocol.AppError) =>
+        { occupied: None, error: error.message(), }
     }
+    publish(status)
     @async.sleep(interval_ms)
   }
 }

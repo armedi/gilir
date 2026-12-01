@@ -440,34 +440,14 @@ pub fn Store::open_slot_count(
   self : Store,
   observation : @domain.OpenCodeObservation,
 ) -> Int32 raise AppError {
-  // Same rule as the pure planner: waiting, running and settling always hold a
-  // slot; starting holds one once its prompt may be in flight; a manual block
-  // holds one only while its session tree is still active. Counting an idle
-  // manual block here would stall the queue against a slot nobody uses.
+  // The same `attempt_holds_slot` rule as the pure planner, so the recheck and
+  // the plan cannot drift. Only this database's open attempts are counted:
+  // OpenCode sessions Gilir did not dispatch never take a slot.
   let attempts = self.list_open_attempts()
   let mut occupied = 0
   for attempt in attempts {
-    if attempt.state != AttemptState::Reserved {
-      continue
-    }
-    if attempt.task_status.holds_slot() {
+    if @domain.attempt_holds_slot(attempt, observation.attempt(attempt.id)) {
       occupied = occupied + 1
-    } else if attempt.task_status == @domain.InProgress(@domain.Starting) &&
-      attempt.prompt_claimed {
-      occupied = occupied + 1
-    } else if attempt.task_status == @domain.Blocked(@domain.Manual) {
-      // A manual block is known idle only when the observation positively says
-      // its tree is quiet. Unknown counts as occupied so a failed lookup cannot
-      // free a slot that is really in use.
-      let mut known_idle = false
-      for item in observation.attempts {
-        if item.attempt_id == attempt.id && item.quiet && !item.tree_active {
-          known_idle = true
-        }
-      }
-      if !known_idle {
-        occupied = occupied + 1
-      }
     }
   }
   occupied

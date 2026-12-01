@@ -16,12 +16,10 @@ pub async fn observe(
   client : Client,
   attempts : Array[DispatchAttempt],
 ) -> OpenCodeObservation raise @protocol.AppError {
+  // Every active tree is still read: it is what proves a bootstrap's tree is
+  // already working and what keeps a manual block's slot honest. Only the
+  // count of roots Gilir did not start is gone — those never take a slot.
   let active = client.active_trees()
-  let mut active_trees = 0
-  for entry in active.trees {
-    let _ = entry
-    active_trees = active_trees + 1
-  }
   let observations : Array[AttemptObservation] = []
   let now = @async.now()
   for attempt in attempts {
@@ -52,6 +50,18 @@ pub async fn observe(
     } else {
       false
     }
+    // An attempt whose prompt was never confirmed can already have its own
+    // deterministic session running: the session is created and started before
+    // the link is persisted, so there is no `session_id` to look up yet. The
+    // slot must be counted from that tree, otherwise `max_concurrency` admits
+    // another task while this one works.
+    let deterministic_running = match
+      active.trees.get(@domain.attempt_session_id(attempt.id)) {
+      Some(members) => members.length() > 0
+      None => false
+    }
+    let own_tree_active = tree_running ||
+      (!attempt.prompt_claimed && deterministic_running)
     let tree_active = tree_running || shells.length() > 0
     // A quiet, failed or deleted root is absent from the active map, so fetch
     // it directly instead of assuming "not active" means "no information".
@@ -89,6 +99,7 @@ pub async fn observe(
     observations.push({
       attempt_id: attempt.id,
       tree_active,
+      own_tree_active,
       pending_input,
       quiet: !tree_active && !pending_input,
       failed,
@@ -115,7 +126,6 @@ pub async fn observe(
   let pid = client.server_pid() catch { _ => 0L }
   {
     health: @domain.Available,
-    active_trees,
     attempts: observations,
     server_pid: if pid > 0L {
       Some(pid)

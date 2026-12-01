@@ -55,7 +55,9 @@ gilir service stop
 - Manual blocks are human-owned: scheduler triggers must never change
   `Blocked(Manual)`. Passive observation must never reach `in-review`/`done`.
 - Queue dispatch is fail-closed: no reservation on unavailable OpenCode or a
-  paused queue, and never more than `max_concurrency`.
+  paused queue, and never more than `max_concurrency`. Slots are counted only
+  from this database's open attempts (`shared/domain.attempt_holds_slot`, shared
+  with `Store::open_slot_count`); sessions Gilir did not dispatch never count.
 - Use `moon ide doc` to verify stdlib and package APIs instead of guessing.
 - Add focused tests for behavior changes. Domain tests are white-box; store
   tests run native against a fresh SQLite file.

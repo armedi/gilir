@@ -53,13 +53,22 @@ flowchart TB
 1. The watcher collects a `StoreSnapshot` and an `OpenCodeObservation`.
 2. `reconcile` decides, purely: which attempts to advance, and whether one task
    may be reserved. It fails closed on an unavailable observation or a paused
-   queue, and never exceeds `max_concurrency`.
+   queue, and never exceeds `max_concurrency`. Slots are counted only from this
+   database's open attempts (`attempt_holds_slot`, shared with
+   `Store::open_slot_count`); OpenCode sessions Gilir did not dispatch never
+   count.
 3. The shell applies the decisions and, for a reservation, creates the worktree,
-   the session and the first prompt, then fires `PromptAccepted`.
+   the session and the first prompt, then fires `PromptAccepted`. The same tick
+   reports the slot count and its health to `service.status`.
 
 ## Invariants
 
 - A manual block is human-owned; scheduler triggers never move it.
 - Passive observation never moves a task to in-review or done.
 - Dependencies clear only when a blocker reaches in-review or done.
+- Only Gilir's own open attempts take concurrency slots; an OpenCode session it
+  did not dispatch, including a finished attempt's session resumed by hand,
+  never blocks dispatch.
+- `service.status` reports `occupied: null` while the watcher cannot read
+  OpenCode, never a stale count.
 - Hook cursors are monotonic over one ordered event feed.

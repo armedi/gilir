@@ -71,3 +71,41 @@ test "app errors map to HTTP statuses" {
   let internal : AppError = Internal("x")
   assert_eq(internal.http_status(), 500)
 }
+
+///|
+/// `service.status` reports exactly one slot count. `occupied` is always
+/// present: `null` means watcher health is unknown, which is different from a
+/// healthy worker with no slots in use.
+test "service status reports occupied as the only slot count" {
+  let known : ServiceStatus = {
+    running: true,
+    paused: false,
+    max_concurrency: 2,
+    occupied: Some(1),
+    watcher_error: "",
+    instance: "inst-1",
+  }
+  match status_json(known) {
+    @json.Json::Object(fields) => {
+      assert_eq(fields.length(), 6)
+      assert_eq(fields.get("occupied"), Some(@json.Json::number(1.0)))
+      assert_eq(fields.get("active_parents"), None)
+    }
+    _ => fail("status must encode as an object")
+  }
+  let unknown : ServiceStatus = {
+    ..known,
+    occupied: None,
+    watcher_error: "OpenCode is not reachable",
+  }
+  match status_json(unknown) {
+    @json.Json::Object(fields) => {
+      assert_eq(fields.get("occupied"), Some(@json.Json::null()))
+      assert_eq(
+        fields.get("watcher_error"),
+        Some(@json.Json::string("OpenCode is not reachable")),
+      )
+    }
+    _ => fail("status must encode as an object")
+  }
+}

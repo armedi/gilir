@@ -95,9 +95,26 @@ done
 ```
 
 A manual block is a human decision: passive OpenCode observation never lifts
-it. Dependencies clear when the blocker reaches `in-review` or `done`. Queue
-dispatch is fail-closed: it never dispatches when OpenCode is unavailable or
-the queue is paused, and never exceeds `max_concurrency`.
+it. Dependencies clear when the blocker reaches `in-review` or `done`.
+
+Queue dispatch is fail-closed: it never dispatches when OpenCode is unavailable
+or the queue is paused, and never exceeds `max_concurrency`. That limit is
+compared with the slots held by Gilir's own open attempts in this database:
+
+- `in-progress.running`, `in-progress.settling` and `waiting` always hold one.
+- `in-progress.starting` holds one once its first prompt may be in flight, or
+  as soon as its own session tree is already running, even when the prompt
+  acknowledgement was lost before the link was persisted.
+- `blocked.manual` holds one only while its session tree or worktree shells are
+  still active.
+- `blocked.timeout_input` and `blocked.timeout_idle` never hold one, even while
+  OpenCode still lists the paused session.
+
+OpenCode sessions outside this database's open attempts — an interactive chat
+you started, or the session of a finished attempt that you resumed by hand —
+never take a slot, so they can never stall the queue. `gilir service status`
+reports `occupied`, the number of slots in use, or `null` while the watcher
+cannot read OpenCode, together with a `watcher_error`.
 
 ## OpenCode
 

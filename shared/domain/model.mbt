@@ -210,6 +210,22 @@ pub(all) struct DispatchAttempt {
 }
 
 ///|
+/// The OpenCode session id an attempt always uses. It is derived from the
+/// attempt id so a retry reuses the session it already created instead of
+/// duplicating it, and so a session that started before its link was persisted
+/// can still be found on the server.
+pub fn attempt_session_id(attempt_id : String) -> String {
+  "ses_gilir_" + attempt_id
+}
+
+///|
+/// The deterministic id of an attempt's first prompt. Resending it is safe: the
+/// server answers with the message it already accepted.
+pub fn attempt_message_id(attempt_id : String) -> String {
+  "msg_gilir_" + attempt_id
+}
+
+///|
 pub(all) struct QueueSettings {
   paused : Bool
   max_concurrency : Int32
@@ -245,8 +261,6 @@ pub(all) enum ObservationHealth {
 ///|
 pub(all) struct OpenCodeObservation {
   health : ObservationHealth
-  /// Root session trees that are currently active.
-  active_trees : Int32
   /// Per open attempt: the attempt ID and the tree activity observed.
   attempts : Array[AttemptObservation]
   /// The OpenCode server process observed this tick, when known. A reservation
@@ -257,7 +271,15 @@ pub(all) struct OpenCodeObservation {
 ///|
 pub(all) struct AttemptObservation {
   attempt_id : String
+  /// The attempt's whole session tree is doing work: a running session, or a
+  /// background shell in its worktree.
   tree_active : Bool
+  /// The attempt's own session tree — the linked session, or the deterministic
+  /// `ses_gilir_*` session when the link was not persisted before the session
+  /// started — has running sessions. Only slot accounting reads this: an
+  /// `in-progress.starting` attempt whose prompt is not confirmed still holds
+  /// its slot while its tree runs.
+  own_tree_active : Bool
   pending_input : Bool
   quiet : Bool
   failed : Bool
@@ -310,7 +332,6 @@ pub(all) struct WatcherPlan {
   decisions : Array[DispatchDecision]
   reserve_task : TaskId?
   occupied : Int32
-  active_trees : Int32
 }
 
 ///|
