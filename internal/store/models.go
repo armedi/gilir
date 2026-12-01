@@ -135,9 +135,10 @@ func (s Status) SchedulerOwned() bool {
 }
 
 // HoldsSlot reports whether an open attempt in s always occupies a dispatch
-// slot. in-progress.starting holds one only while its prompt is uncertain,
-// blocked.manual only while its session tree is active, and blocked.timeout_*
-// never does; the scheduler accounts for those.
+// slot. in-progress.starting holds one only while its prompt is uncertain or
+// its own session tree is already active, blocked.manual only while its session
+// tree or worktree shells are active, and blocked.timeout_* never does; the
+// scheduler accounts for those separately.
 func (s Status) HoldsSlot() bool {
 	switch s {
 	case StatusInProgressRunning, StatusInProgressSettling, StatusWaitingInput, StatusWaitingIdle:

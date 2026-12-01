@@ -71,7 +71,7 @@ func TestSubagentKeepsParentRunningAndHoldsTheSlot(t *testing.T) {
 	for range 3 {
 		e.advance(time.Minute)
 		e.tick(t, w)
-		wantActive(t, w, 1)
+		wantOccupied(t, w, 1)
 		wantHeld(t, e, store.StatusInProgressRunning)
 	}
 
@@ -124,7 +124,7 @@ func TestWorktreeShellKeepsTaskRunning(t *testing.T) {
 	e.oc.settle(sid, "succeeded")
 	e.advance(time.Hour)
 	e.tick(t, w)
-	wantActive(t, w, 0)
+	wantOccupied(t, w, 1) // the shell keeps the slot though no session runs
 	wantHeld(t, e, store.StatusInProgressRunning)
 
 	// A shell in another directory is not this task's work.
@@ -233,7 +233,7 @@ func TestPendingInputWaitsThenTimesOutAndAutoResumes(t *testing.T) {
 			// The session stays active in OpenCode while it waits.
 			tc.ask(e, dir, sid)
 			e.tick(t, w)
-			wantActive(t, w, 1)
+			wantOccupied(t, w, 1)
 			wantHeld(t, e, store.StatusWaitingInput)
 			if got := e.task(t, 0).Task.StatusDetail; got != tc.detail {
 				t.Fatalf("waiting detail = %q, want %q", got, tc.detail)
@@ -244,7 +244,9 @@ func TestPendingInputWaitsThenTimesOutAndAutoResumes(t *testing.T) {
 
 			e.advance(2 * time.Second)
 			e.tick(t, w)
-			wantActive(t, w, 1)
+			// The timed-out attempt releases its slot although OpenCode still
+			// lists its session; task 1 is counted from the next tick.
+			wantOccupied(t, w, 0)
 			if got := e.status(t, 0); got != store.StatusBlockedTimeoutInput {
 				t.Fatalf("task 0 = %s, want blocked.timeout_input", got)
 			}

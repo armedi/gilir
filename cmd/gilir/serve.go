@@ -240,12 +240,11 @@ func serve(parent context.Context, listen listenConfig, dbPath string, managed b
 	service := commands.New(st, func() commands.Snapshot {
 		snap := w.Snapshot()
 		return commands.Snapshot{
-			ActiveParents: snap.ActiveParents,
-			Occupied:      snap.Occupied,
-			WatcherError:  snap.Error,
-			Instance:      instance,
-			Revision:      snap.Revision,
-			Changed:       snap.Changed,
+			Occupied:     snap.Occupied,
+			WatcherError: snap.Error,
+			Instance:     instance,
+			Revision:     snap.Revision,
+			Changed:      snap.Changed,
 		}
 	})
 	server := &http.Server{

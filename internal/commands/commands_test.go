@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -314,9 +316,9 @@ func TestRejectsUnknownArgsAndRemovedCommands(t *testing.T) {
 }
 
 func TestServiceStatusShape(t *testing.T) {
-	parents := 3
+	occupied := 3
 	f := newFixture(t, func() Snapshot {
-		return Snapshot{ActiveParents: &parents, WatcherError: "watcher crashed", Instance: "inst-1"}
+		return Snapshot{Occupied: &occupied, WatcherError: "watcher crashed", Instance: "inst-1"}
 	})
 
 	result, err := f.run(t, "service.status", map[string]any{})
@@ -340,9 +342,10 @@ func TestServiceStatusShape(t *testing.T) {
 	if decoded["max_concurrency"] != float64(1) {
 		t.Fatalf("max_concurrency = %v, want 1", decoded["max_concurrency"])
 	}
-	if decoded["active_parents"] != float64(3) {
-		t.Fatalf("active_parents = %v, want 3", decoded["active_parents"])
+	if decoded["occupied"] != float64(3) {
+		t.Fatalf("occupied = %v, want 3", decoded["occupied"])
 	}
+	wantStatusFields(t, encoded, "running", "paused", "max_concurrency", "occupied", "watcher_error", "instance")
 	if decoded["watcher_error"] != "watcher crashed" {
 		t.Fatalf("watcher_error = %v", decoded["watcher_error"])
 	}
@@ -371,9 +374,24 @@ func TestServiceStatusShape(t *testing.T) {
 	}
 }
 
+// wantStatusFields asserts the status document has exactly the want fields,
+// so occupied stays the only slot count it reports.
+func wantStatusFields(t *testing.T, encoded []byte, want ...string) {
+	t.Helper()
+	var decoded map[string]json.RawMessage
+	if err := json.Unmarshal(encoded, &decoded); err != nil {
+		t.Fatalf("decode status: %v", err)
+	}
+	got := slices.Sorted(maps.Keys(decoded))
+	slices.Sort(want)
+	if !slices.Equal(got, want) {
+		t.Fatalf("status fields = %v, want %v", got, want)
+	}
+}
+
 func TestServiceStatusUnknownHealthStaysNull(t *testing.T) {
 	f := newFixture(t, func() Snapshot {
-		return Snapshot{ActiveParents: nil, WatcherError: "watcher crashed"}
+		return Snapshot{Occupied: nil, WatcherError: "watcher crashed"}
 	})
 
 	result, err := f.run(t, "service.status", map[string]any{})
@@ -388,9 +406,10 @@ func TestServiceStatusUnknownHealthStaysNull(t *testing.T) {
 	if err := json.Unmarshal(encoded, &decoded); err != nil {
 		t.Fatalf("decode status: %v", err)
 	}
-	if string(decoded["active_parents"]) != "null" {
-		t.Fatalf("active_parents = %s, want null when watcher health is unknown", decoded["active_parents"])
+	if string(decoded["occupied"]) != "null" {
+		t.Fatalf("occupied = %s, want null when watcher health is unknown", decoded["occupied"])
 	}
+	wantStatusFields(t, encoded, "running", "paused", "max_concurrency", "occupied", "watcher_error")
 	if string(decoded["watcher_error"]) != `"watcher crashed"` {
 		t.Fatalf("watcher_error = %s", decoded["watcher_error"])
 	}
@@ -399,10 +418,10 @@ func TestServiceStatusUnknownHealthStaysNull(t *testing.T) {
 	}
 }
 
-func TestServiceStatusZeroParentsIsNotUnknown(t *testing.T) {
-	parents := 0
+func TestServiceStatusZeroOccupiedIsNotUnknown(t *testing.T) {
+	occupied := 0
 	f := newFixture(t, func() Snapshot {
-		return Snapshot{ActiveParents: &parents}
+		return Snapshot{Occupied: &occupied}
 	})
 
 	result, err := f.run(t, "service.status", map[string]any{})
@@ -417,15 +436,15 @@ func TestServiceStatusZeroParentsIsNotUnknown(t *testing.T) {
 	if err := json.Unmarshal(encoded, &decoded); err != nil {
 		t.Fatalf("decode status: %v", err)
 	}
-	if decoded["active_parents"] != float64(0) {
-		t.Fatalf("active_parents = %v, want 0", decoded["active_parents"])
+	if decoded["occupied"] != float64(0) {
+		t.Fatalf("occupied = %v, want 0", decoded["occupied"])
 	}
 	if _, present := decoded["watcher_error"]; present {
 		t.Fatalf("watcher_error = %v, want omitted", decoded["watcher_error"])
 	}
 }
 
-func TestServiceStatusWithoutProviderReportsNullParents(t *testing.T) {
+func TestServiceStatusWithoutProviderReportsNullOccupied(t *testing.T) {
 	f := newFixture(t, nil)
 
 	result, err := f.run(t, "service.status", map[string]any{})
@@ -440,9 +459,10 @@ func TestServiceStatusWithoutProviderReportsNullParents(t *testing.T) {
 	if err := json.Unmarshal(encoded, &decoded); err != nil {
 		t.Fatalf("decode status: %v", err)
 	}
-	if string(decoded["active_parents"]) != "null" {
-		t.Fatalf("active_parents = %s, want null", decoded["active_parents"])
+	if string(decoded["occupied"]) != "null" {
+		t.Fatalf("occupied = %s, want null", decoded["occupied"])
 	}
+	wantStatusFields(t, encoded, "running", "paused", "max_concurrency", "occupied")
 	if _, present := decoded["watcher_error"]; present {
 		t.Fatalf("watcher_error = %s, want omitted", decoded["watcher_error"])
 	}
