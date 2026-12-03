@@ -1,11 +1,13 @@
 package store
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 )
@@ -268,6 +270,209 @@ func nullableTextValue(value sql.NullString) string {
 		return *text
 	}
 	return ""
+}
+
+// resumeSessionBatch bounds the session IDs named in one IN clause, well under
+// SQLite's bound-parameter limit.
+const resumeSessionBatch = 400
+
+// resumeCandidate is one active session that belongs to a Gilir task, read with
+// its link order so the newest session of a task wins.
+type resumeCandidate struct {
+	SessionID  string
+	SessionSeq int64
+	TaskID     string
+	RepoPath   string
+	Worktree   sql.NullString
+}
+
+// ResumeSessions re-attaches tasks whose linked OpenCode sessions are active
+// again by hand, in one transaction. A person continuing any historical session
+// of a task means the work is running: the task moves to in-progress.running and
+// the session is re-pointed at a fresh reserved attempt so it occupies a
+// dispatch slot and follows the normal scheduler lifecycle.
+//
+// A task with an open (reserved) attempt is skipped, which keeps an agent's
+// wrap-up turn from bouncing the task back after it moved it to review, and
+// preserves the one-reserved-attempt-per-task index. A manual block and the
+// runtime states are skipped too: a block is a human decision OpenCode activity
+// never lifts, and a runtime task is already owned. Any linked session
+// qualifies; when several of a task's sessions are active at once the newest
+// (highest link sequence) is attached, so at most one attempt is opened.
+//
+// Sessions unknown to the sessions table are ignored. observedAt stamps the
+// transition and the new attempt; a zero value means now.
+func (s *Store) ResumeSessions(ctx context.Context, serverURL string, serverPID int64, sessionIDs []string, observedAt time.Time) ([]DispatchAttempt, error) {
+	serverURL = strings.TrimSpace(serverURL)
+	if serverURL == "" {
+		return nil, fmt.Errorf("%w: OpenCode server URL is required", ErrInvalid)
+	}
+	if serverPID <= 0 {
+		return nil, fmt.Errorf("%w: OpenCode server PID must be positive", ErrInvalid)
+	}
+	ids := make([]string, 0, len(sessionIDs))
+	seenID := make(map[string]bool, len(sessionIDs))
+	for _, id := range sessionIDs {
+		id = strings.TrimSpace(id)
+		if id == "" || seenID[id] {
+			continue
+		}
+		seenID[id] = true
+		ids = append(ids, id)
+	}
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	now := nowUTC()
+	if !observedAt.IsZero() {
+		now = observedAt.UTC().Truncate(time.Microsecond)
+	}
+
+	var resumed []DispatchAttempt
+	err := s.withTx(ctx, func(tx *transaction) error {
+		candidates, err := resumeCandidates(ctx, tx, ids)
+		if err != nil {
+			return err
+		}
+		slices.SortFunc(candidates, func(a, b resumeCandidate) int {
+			return cmp.Compare(b.SessionSeq, a.SessionSeq)
+		})
+
+		attached := map[string]bool{}
+		for _, candidate := range candidates {
+			if attached[candidate.TaskID] {
+				// An older active session of a task already moved it.
+				continue
+			}
+			open, err := hasOpenAttempt(ctx, tx, candidate.TaskID)
+			if err != nil {
+				return err
+			}
+			if open {
+				continue
+			}
+			task, err := taskByID(ctx, tx, candidate.TaskID)
+			if err != nil {
+				return err
+			}
+			if !canFire(task.Status, TriggerSessionResumed, fireArgs{}) {
+				continue
+			}
+
+			attemptID, err := insertReservedAttempt(ctx, tx, candidate.TaskID, candidate.RepoPath, serverURL, serverPID, now)
+			if err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx,
+				`UPDATE sessions SET attempt_id = ?, state = 'linked' WHERE id = ?`,
+				attemptID, candidate.SessionID,
+			); err != nil {
+				return fmt.Errorf("store: re-link session %s: %w", candidate.SessionID, err)
+			}
+			sessionID := candidate.SessionID
+			moved, changed, err := applyTransition(ctx, tx, ActorSystem, task, TriggerSessionResumed,
+				fireArgs{HasOpenAttempt: true}, now, map[string]any{
+					"attempt_id": attemptID,
+					"session_id": sessionID,
+				})
+			if err != nil {
+				return err
+			}
+			if !changed {
+				return fmt.Errorf("%w: task %s did not move to in-progress.running on session resume", ErrConflict, candidate.TaskID)
+			}
+			attached[candidate.TaskID] = true
+			resumed = append(resumed, DispatchAttempt{
+				ID:        attemptID,
+				TaskID:    candidate.TaskID,
+				RepoPath:  candidate.RepoPath,
+				Worktree:  nullableTextValue(candidate.Worktree),
+				ServerURL: serverURL,
+				ServerPID: serverPID,
+				State:     AttemptStateReserved,
+				CreatedAt: now,
+				SessionID: &sessionID,
+				// The session was already prompted by its original attempt; this
+				// attempt must never send a bootstrap prompt of its own.
+				PromptClaimed:    true,
+				TaskStatus:       moved.Status,
+				TaskStatusDetail: moved.StatusDetail,
+				TaskStatusSince:  moved.StatusSince,
+			})
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return resumed, nil
+}
+
+// resumeCandidates reads the active session IDs that are known to the sessions
+// table, with the task they belong to, in link order. IDs are queried in
+// bounded batches so a large active set cannot exceed SQLite's parameter limit.
+func resumeCandidates(ctx context.Context, tx *transaction, ids []string) ([]resumeCandidate, error) {
+	candidates := []resumeCandidate{}
+	for start := 0; start < len(ids); start += resumeSessionBatch {
+		end := min(start+resumeSessionBatch, len(ids))
+		batch := ids[start:end]
+		placeholders := strings.TrimSuffix(strings.Repeat("?, ", len(batch)), ", ")
+		args := make([]any, len(batch))
+		for i, id := range batch {
+			args[i] = id
+		}
+		rows, err := tx.QueryContext(ctx, `
+			SELECT s.id, s.seq, a.task_id, r.path, t.worktree
+			FROM sessions s
+			JOIN dispatch_attempts a ON a.id = s.attempt_id
+			JOIN tasks t ON t.id = a.task_id
+			JOIN repos r ON r.id = t.repo_id
+			WHERE s.id IN (`+placeholders+`)`,
+			args...,
+		)
+		if err != nil {
+			return nil, fmt.Errorf("store: select resumed sessions: %w", err)
+		}
+		for rows.Next() {
+			var candidate resumeCandidate
+			if err := rows.Scan(&candidate.SessionID, &candidate.SessionSeq, &candidate.TaskID,
+				&candidate.RepoPath, &candidate.Worktree); err != nil {
+				rows.Close()
+				return nil, fmt.Errorf("store: scan resumed session: %w", err)
+			}
+			candidates = append(candidates, candidate)
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("store: select resumed sessions: %w", err)
+		}
+		rows.Close()
+	}
+	return candidates, nil
+}
+
+// insertReservedAttempt creates a reserved attempt with an immediate prompt
+// claim, so it is never mistaken for an unprompted starting attempt.
+func insertReservedAttempt(ctx context.Context, tx *transaction, taskID, repoPath, serverURL string, serverPID int64, now time.Time) (string, error) {
+	for attempt := 0; attempt < 3; attempt++ {
+		candidate, err := randomHex(16)
+		if err != nil {
+			return "", err
+		}
+		_, err = tx.ExecContext(ctx, `
+			INSERT INTO dispatch_attempts
+				(id, task_id, repo_path, server_url, server_pid, state, detail, created_at, prompt_claimed_at)
+			VALUES (?, ?, ?, ?, ?, 'reserved', '', ?, ?)`,
+			candidate, taskID, repoPath, serverURL, serverPID, formatTime(now), formatTime(now),
+		)
+		if err == nil {
+			return candidate, nil
+		}
+		if !isConstraintError(err) {
+			return "", fmt.Errorf("store: create dispatch attempt: %w", err)
+		}
+	}
+	return "", errors.New("store: could not allocate a unique dispatch attempt ID")
 }
 
 // ListOpenAttempts returns unresolved attempts in reservation order.

@@ -33,6 +33,10 @@ const (
 	TriggerPendingInput   Trigger = "PENDING_INPUT"   // pending form or permission in the tree
 	TriggerWaitTimeout    Trigger = "WAIT_TIMEOUT"    // waiting for WaitTimeout -> blocked.timeout_*
 	TriggerSessionFailed  Trigger = "SESSION_FAILED"  // session failed, vanished or server restarted
+	// TriggerSessionResumed re-attaches a task to a linked OpenCode session a
+	// person continued by hand. It only lifts non-runtime states; a manual
+	// block is a human decision and is never lifted by OpenCode activity.
+	TriggerSessionResumed Trigger = "SESSION_RESUMED" // non-runtime -> in-progress.running
 )
 
 // Activity reasons recorded on task.status_changed events.
@@ -54,6 +58,7 @@ const (
 	ReasonPendingInput     = "pending_input"
 	ReasonWaitTimeout      = "wait_timeout"
 	ReasonSessionFailed    = "session_failed"
+	ReasonSessionResumed   = "session_resumed"
 )
 
 var triggerReasons = map[Trigger]string{
@@ -73,6 +78,7 @@ var triggerReasons = map[Trigger]string{
 	TriggerPendingInput:   ReasonPendingInput,
 	TriggerWaitTimeout:    ReasonWaitTimeout,
 	TriggerSessionFailed:  ReasonSessionFailed,
+	TriggerSessionResumed: ReasonSessionResumed,
 }
 
 // Default details for states that explain themselves when the caller gives
@@ -179,7 +185,8 @@ func newTaskMachine(target *stateTarget, now time.Time) *stateless.StateMachine 
 		OnEntry(clock).OnEntry(clearDetail).
 		Permit(TriggerQueue, StatusTodoQueued).
 		Permit(TriggerMarkInReview, StatusInReview).
-		Permit(TriggerMarkDone, StatusDone)
+		Permit(TriggerMarkDone, StatusDone).
+		Permit(TriggerSessionResumed, StatusInProgressRunning)
 
 	sm.Configure(StatusTodo).
 		OnEntry(clock).
@@ -187,7 +194,8 @@ func newTaskMachine(target *stateTarget, now time.Time) *stateless.StateMachine 
 		Permit(TriggerReserve, StatusInProgressStarting).
 		Permit(TriggerBlock, StatusBlockedManual).
 		Permit(TriggerMarkInReview, StatusInReview).
-		Permit(TriggerMarkDone, StatusDone)
+		Permit(TriggerMarkDone, StatusDone).
+		Permit(TriggerSessionResumed, StatusInProgressRunning)
 	for _, leaf := range []Status{StatusTodoQueued, StatusTodoChangesRequested, StatusTodoUnblocked} {
 		sm.Configure(leaf).SubstateOf(StatusTodo).OnEntry(clearDetail)
 	}
@@ -277,19 +285,22 @@ func newTaskMachine(target *stateTarget, now time.Time) *stateless.StateMachine 
 	sm.Configure(StatusFailed).
 		OnEntry(clock).OnEntry(detail(StatusFailed)).
 		Permit(TriggerQueue, StatusTodoQueued).
-		Permit(TriggerUnqueue, StatusBacklog)
+		Permit(TriggerUnqueue, StatusBacklog).
+		Permit(TriggerSessionResumed, StatusInProgressRunning)
 
 	sm.Configure(StatusInReview).
 		OnEntry(clock).OnEntry(clearDetail).
 		Permit(TriggerApprove, StatusDone).
 		Permit(TriggerRequestChanges, StatusTodoChangesRequested, hasMessage).
 		Permit(TriggerMarkDone, StatusDone).
-		Permit(TriggerUnqueue, StatusBacklog)
+		Permit(TriggerUnqueue, StatusBacklog).
+		Permit(TriggerSessionResumed, StatusInProgressRunning)
 
 	sm.Configure(StatusDone).
 		OnEntry(clock).OnEntry(clearDetail).
 		Permit(TriggerQueue, StatusTodoQueued).
-		Permit(TriggerUnqueue, StatusBacklog)
+		Permit(TriggerUnqueue, StatusBacklog).
+		Permit(TriggerSessionResumed, StatusInProgressRunning)
 
 	return sm
 }

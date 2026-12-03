@@ -33,6 +33,10 @@ substate below it.
 - `failed`: the session failed or vanished. Moving the task to `todo` retries
   it.
 
+Continuing any linked OpenCode session of a task moves it back to
+`in-progress` automatically, except when it is `blocked.manual`: a manual block
+is a human decision and OpenCode activity never lifts it.
+
 ## Working a task
 
 The brief in your opening message is the task as dispatched. Run
