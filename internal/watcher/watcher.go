@@ -472,9 +472,12 @@ func (w *Watcher) observe(ctx context.Context, oc *opencode.Client, a store.Disp
 	elapsed := w.now().Sub(t.since)
 
 	switch {
-	case !work.busy && ranAfterPrompt && (s.Outcome == "failed" || s.Outcome == "interrupted"):
+	case !work.busy && len(work.active) == 0 && ranAfterPrompt && (s.Outcome == "failed" || s.Outcome == "interrupted"):
 		// A failed or interrupted run is terminal even if it left a question
 		// or permission behind: the task is failed, not waiting on a person.
+		// An active tree means someone continued the session after that
+		// outcome, so the old outcome is stale and must not fail the task
+		// again; the pending or busy case below owns it.
 		return finished, w.finish(ctx, a, store.OutcomeFailure, "OpenCode session "+s.Outcome)
 
 	case work.busy:

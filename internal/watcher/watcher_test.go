@@ -1143,6 +1143,102 @@ func TestResumedSessionFollowsTheNormalLifecycle(t *testing.T) {
 		wantOccupied(t, w, 0)
 		wantNoSteering(t, e)
 	})
+
+	t.Run("closes when a person moves it to done", func(t *testing.T) {
+		e := setup(t, 1, 1)
+		w := e.watcher()
+		sid := e.closedInReview(t, w)
+		e.oc.wake(sid)
+		e.tick(t, w)
+
+		if _, err := e.st.UpdateTask(e.ctx, "alice", e.tasks[0], store.TaskPatch{Status: statusPointer(store.StatusDone)}); err != nil {
+			t.Fatalf("move to done: %v", err)
+		}
+		e.oc.settle(sid, "succeeded")
+		e.tick(t, w)
+		d := e.task(t, 0)
+		if d.Task.Status != store.StatusDone || d.Attempt != nil {
+			t.Fatalf("done resumed session = %s attempt %+v, want done and closed", d.Task.Status, d.Attempt)
+		}
+		wantOccupied(t, w, 0)
+	})
+
+	t.Run("interrupted session", func(t *testing.T) {
+		e := setup(t, 1, 1)
+		w := e.watcher()
+		sid := e.closedInReview(t, w)
+		e.oc.wake(sid)
+		e.tick(t, w)
+
+		e.oc.settle(sid, "interrupted")
+		e.tick(t, w)
+		d := e.task(t, 0)
+		if d.Task.Status != store.StatusFailed || d.Attempt != nil {
+			t.Fatalf("interrupted resumed session = %s attempt %+v, want failed and closed", d.Task.Status, d.Attempt)
+		}
+		wantOccupied(t, w, 0)
+	})
+
+	t.Run("server restart", func(t *testing.T) {
+		e := setup(t, 1, 1)
+		w := e.watcher()
+		sid := e.closedInReview(t, w)
+		e.oc.wake(sid)
+		e.tick(t, w)
+
+		e.oc.set(func(f *fakeOC) {
+			f.pid = 200
+			delete(f.active, sid)
+		})
+		e.tick(t, w)
+		d := e.task(t, 0)
+		if d.Task.Status != store.StatusFailed || d.Attempt != nil {
+			t.Fatalf("resumed session after server restart = %s attempt %+v, want failed and closed", d.Task.Status, d.Attempt)
+		}
+		wantOccupied(t, w, 0)
+	})
+}
+
+// A session whose previous run failed keeps that stale outcome while a person
+// continues it. When the new turn waits on input, the old outcome must not fail
+// the task again on every tick.
+func TestResumedFailedSessionWaitingForInputDoesNotLoop(t *testing.T) {
+	e := setup(t, 1, 1)
+	w := e.watcher()
+	sid := e.closedSessionInStatus(t, w, store.StatusFailed)
+	worktree := *e.task(t, 0).Task.Worktree
+
+	e.oc.wake(sid)
+	e.oc.addForm(worktree, "frm_resume_failed", sid, "Continue?")
+	for tick := 1; tick <= 5; tick++ {
+		e.tick(t, w)
+		if got := e.status(t, 0); got != store.StatusWaitingInput {
+			t.Fatalf("tick %d: task = %s, want waiting.input", tick, got)
+		}
+	}
+
+	open, err := e.st.ListOpenAttempts(e.ctx)
+	if err != nil || len(open) != 1 {
+		t.Fatalf("open attempts = %+v, %v; want exactly one", open, err)
+	}
+	resumed := 0
+	for _, event := range e.task(t, 0).Activity {
+		if event.Type == store.ActivityTaskStatusChanged && event.Data["reason"] == store.ReasonSessionResumed {
+			resumed++
+		}
+	}
+	if resumed != 1 {
+		t.Fatalf("session_resumed events = %d, want one", resumed)
+	}
+	wantOccupied(t, w, 1)
+
+	// The shared waiting clock still turns a pending answer into a timeout.
+	e.advance(WaitTimeout + time.Second)
+	e.tick(t, w)
+	if got := e.status(t, 0); got != store.StatusBlockedTimeoutInput {
+		t.Fatalf("after wait timeout = %s, want blocked.timeout_input", got)
+	}
+	wantOccupied(t, w, 0)
 }
 
 func TestResumedSessionAttachesWhilePaused(t *testing.T) {
