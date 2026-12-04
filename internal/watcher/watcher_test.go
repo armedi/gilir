@@ -930,44 +930,482 @@ func TestExternalActivityLeavesTheSnapshotUntouched(t *testing.T) {
 	}
 }
 
-// A finished attempt's session that a person resumes by hand is not Gilir's
-// run any more: it never takes a slot from the queue.
-func TestResumedClosedAttemptSessionHoldsNoSlot(t *testing.T) {
+// closedInReview drives task 0 through a dispatch and a clean review hand-off,
+// leaving its attempt closed and the task in-review. It returns the historical
+// session ID.
+func (e *env) closedInReview(t *testing.T, w *Watcher) string {
+	t.Helper()
+	e.tick(t, w)
+	sid := e.sessionOf(t, 0)
+	e.oc.deliver(sid)
+	e.tick(t, w)
+	e.agentReviews(t, 0, sid)
+	e.oc.settle(sid, "succeeded")
+	e.tick(t, w)
+	if d := e.task(t, 0); d.Task.Status != store.StatusInReview || d.Attempt != nil {
+		t.Fatalf("closed session task = %s attempt %+v, want in-review and closed", d.Task.Status, d.Attempt)
+	}
+	return sid
+}
+
+// closedSessionInStatus leaves task 0 with a closed attempt and a linked
+// session in status. It returns the session ID.
+func (e *env) closedSessionInStatus(t *testing.T, w *Watcher, status store.Status) string {
+	t.Helper()
+	if status == store.StatusFailed {
+		e.tick(t, w)
+		sid := e.sessionOf(t, 0)
+		e.oc.deliver(sid)
+		e.tick(t, w)
+		e.oc.settle(sid, "failed")
+		e.tick(t, w)
+		if d := e.task(t, 0); d.Task.Status != store.StatusFailed || d.Attempt != nil {
+			t.Fatalf("failed session task = %s attempt %+v, want failed and closed", d.Task.Status, d.Attempt)
+		}
+		return sid
+	}
+	sid := e.closedInReview(t, w)
+	switch status {
+	case store.StatusInReview:
+	case store.StatusDone:
+		if _, err := e.st.UpdateTask(e.ctx, "alice", e.tasks[0], store.TaskPatch{Status: statusPointer(store.StatusDone)}); err != nil {
+			t.Fatalf("move to done: %v", err)
+		}
+	case store.StatusTodoChangesRequested:
+		if _, err := e.st.Review(e.ctx, "alice", e.tasks[0], store.ReviewRequestChanges, "more"); err != nil {
+			t.Fatalf("request changes: %v", err)
+		}
+	case store.StatusTodoQueued:
+		if _, err := e.st.UpdateTask(e.ctx, "alice", e.tasks[0], store.TaskPatch{Status: statusPointer(store.StatusBacklog)}); err != nil {
+			t.Fatalf("move to backlog: %v", err)
+		}
+		if _, err := e.st.UpdateTask(e.ctx, "alice", e.tasks[0], store.TaskPatch{Status: statusPointer(store.StatusTodo)}); err != nil {
+			t.Fatalf("move to todo: %v", err)
+		}
+	case store.StatusBacklog:
+		if _, err := e.st.UpdateTask(e.ctx, "alice", e.tasks[0], store.TaskPatch{Status: statusPointer(store.StatusBacklog)}); err != nil {
+			t.Fatalf("move to backlog: %v", err)
+		}
+	default:
+		t.Fatalf("unsupported status %s", status)
+	}
+	d := e.task(t, 0)
+	if d.Task.Status != status || d.Attempt != nil {
+		t.Fatalf("prepared task = %s attempt %+v, want %s and closed", d.Task.Status, d.Attempt, status)
+	}
+	return sid
+}
+
+func TestResumedClosedSessionsReattachFromEveryEligibleState(t *testing.T) {
+	for _, status := range []store.Status{
+		store.StatusBacklog, store.StatusTodoQueued, store.StatusTodoChangesRequested,
+		store.StatusFailed, store.StatusInReview, store.StatusDone,
+	} {
+		t.Run(string(status), func(t *testing.T) {
+			e := setup(t, 1, 1)
+			w := e.watcher()
+			sid := e.closedSessionInStatus(t, w, status)
+
+			e.oc.wake(sid)
+			e.tick(t, w)
+			wantOccupied(t, w, 1)
+			d := e.task(t, 0)
+			if d.Task.Status != store.StatusInProgressRunning || d.Task.StatusDetail != "" {
+				t.Fatalf("resumed task = %s %q, want in-progress.running with no detail", d.Task.Status, d.Task.StatusDetail)
+			}
+			if d.Attempt == nil || d.Attempt.SessionID == nil || *d.Attempt.SessionID != sid {
+				t.Fatalf("resumed attempt = %+v, want session %s", d.Attempt, sid)
+			}
+			if len(d.Sessions) != 1 || d.Sessions[0].ID != sid || d.Sessions[0].AttemptID != d.Attempt.ID {
+				t.Fatalf("sessions = %+v, want the single re-pointed %s", d.Sessions, sid)
+			}
+			wantNoSteering(t, e)
+		})
+	}
+}
+
+// A resumed session pushes occupancy past max_concurrency rather than being
+// dropped, and Pass 2 keeps new dispatch back until capacity frees up.
+func TestResumedSessionAllowsOverConcurrency(t *testing.T) {
 	e := setup(t, 3, 1)
 	w := e.watcher()
-	first := dispatched(t, e, w)
-	e.agentReviews(t, 0, first)
-	e.oc.settle(first, "succeeded")
-	e.tick(t, w) // closes task 0's attempt and bootstraps task 1
-	if d := e.task(t, 0); d.Task.Status != store.StatusInReview || d.Attempt != nil {
-		t.Fatalf("task 0 = %s attempt %+v, want in-review and closed", d.Task.Status, d.Attempt)
-	}
+	first := e.closedInReview(t, w) // also bootstraps task 1 into the only slot
 	second := e.sessionOf(t, 1)
 	e.oc.deliver(second)
 	e.tick(t, w)
 	wantOccupied(t, w, 1)
-	revision := w.Snapshot().Revision
 
-	// Someone continues task 0's old session in OpenCode, with a subagent.
 	e.oc.wake(first)
-	e.oc.child(first, "ses_followup", true)
 	e.tick(t, w)
-	wantOccupied(t, w, 1)
-	if got := w.Snapshot().Revision; got != revision {
-		t.Fatalf("revision = %d, want %d", got, revision)
+	wantOccupied(t, w, 2) // over the cap: resumed work is never dropped
+	if got := e.status(t, 0); got != store.StatusInProgressRunning {
+		t.Fatalf("task 0 = %s, want in-progress.running", got)
+	}
+	if got := e.status(t, 2); got != store.StatusTodoQueued {
+		t.Fatalf("task 2 = %s, want todo.queued while over capacity", got)
+	}
+	if n := e.oc.createCount(); n != 2 {
+		t.Fatalf("sessions created = %d, want no third session", n)
 	}
 
-	// Task 1 finishes: its slot goes to task 2 although the old session runs.
+	// Freeing both running slots lets the queue continue normally.
+	e.agentReviews(t, 0, first)
+	e.oc.settle(first, "succeeded")
+	e.tick(t, w)
+	if got := e.status(t, 2); got != store.StatusTodoQueued {
+		t.Fatalf("task 2 = %s, want held while task 1 still runs", got)
+	}
 	e.agentReviews(t, 1, second)
 	e.oc.settle(second, "succeeded")
 	e.tick(t, w)
 	if got := e.status(t, 2); !got.In(store.StatusInProgress) {
-		t.Fatalf("task 2 = %s, want dispatched past the resumed session", got)
-	}
-	if got := e.status(t, 0); got != store.StatusInReview {
-		t.Fatalf("task 0 = %s, want in-review untouched", got)
+		t.Fatalf("task 2 = %s, want dispatched once capacity freed", got)
 	}
 	wantNoSteering(t, e)
+}
+
+func TestResumedSessionFollowsTheNormalLifecycle(t *testing.T) {
+	t.Run("settles to idle and times out", func(t *testing.T) {
+		e := setup(t, 1, 1)
+		w := e.watcher()
+		sid := e.closedInReview(t, w)
+		e.oc.wake(sid)
+		e.tick(t, w)
+		wantOccupied(t, w, 1)
+
+		e.oc.settle(sid, "succeeded")
+		e.tick(t, w)
+		if got := e.status(t, 0); got != store.StatusInProgressSettling {
+			t.Fatalf("after quiet = %s, want in-progress.settling", got)
+		}
+		wantOccupied(t, w, 1)
+		e.advance(SettleTimeout + time.Second)
+		e.tick(t, w)
+		if got := e.status(t, 0); got != store.StatusWaitingIdle {
+			t.Fatalf("after settle timeout = %s, want waiting.idle", got)
+		}
+		wantOccupied(t, w, 1)
+		e.advance(WaitTimeout + time.Second)
+		e.tick(t, w)
+		if got := e.status(t, 0); got != store.StatusBlockedTimeoutIdle {
+			t.Fatalf("after wait timeout = %s, want blocked.timeout_idle", got)
+		}
+		wantOccupied(t, w, 0)
+		wantNoSteering(t, e)
+	})
+
+	t.Run("waiting for input", func(t *testing.T) {
+		e := setup(t, 1, 1)
+		w := e.watcher()
+		sid := e.closedInReview(t, w)
+		e.oc.wake(sid)
+		e.tick(t, w)
+
+		worktree := *e.task(t, 0).Task.Worktree
+		e.oc.addForm(worktree, "frm_resume", sid, "Pick a database")
+		e.tick(t, w)
+		if got := e.status(t, 0); got != store.StatusWaitingInput {
+			t.Fatalf("after a pending form = %s, want waiting.input", got)
+		}
+		wantOccupied(t, w, 1)
+	})
+
+	t.Run("failed session", func(t *testing.T) {
+		e := setup(t, 1, 1)
+		w := e.watcher()
+		sid := e.closedInReview(t, w)
+		e.oc.wake(sid)
+		e.tick(t, w)
+
+		e.oc.settle(sid, "failed")
+		e.tick(t, w)
+		d := e.task(t, 0)
+		if d.Task.Status != store.StatusFailed || d.Attempt != nil {
+			t.Fatalf("failed resumed session = %s attempt %+v, want failed and closed", d.Task.Status, d.Attempt)
+		}
+		wantOccupied(t, w, 0)
+	})
+
+	t.Run("closes when the agent reviews", func(t *testing.T) {
+		e := setup(t, 1, 1)
+		w := e.watcher()
+		sid := e.closedInReview(t, w)
+		e.oc.wake(sid)
+		e.tick(t, w)
+
+		e.agentReviews(t, 0, sid)
+		e.oc.settle(sid, "succeeded")
+		e.tick(t, w)
+		d := e.task(t, 0)
+		if d.Task.Status != store.StatusInReview || d.Attempt != nil {
+			t.Fatalf("reviewed resumed session = %s attempt %+v, want in-review and closed", d.Task.Status, d.Attempt)
+		}
+		wantOccupied(t, w, 0)
+		wantNoSteering(t, e)
+	})
+
+	t.Run("closes when a person moves it to done", func(t *testing.T) {
+		e := setup(t, 1, 1)
+		w := e.watcher()
+		sid := e.closedInReview(t, w)
+		e.oc.wake(sid)
+		e.tick(t, w)
+
+		if _, err := e.st.UpdateTask(e.ctx, "alice", e.tasks[0], store.TaskPatch{Status: statusPointer(store.StatusDone)}); err != nil {
+			t.Fatalf("move to done: %v", err)
+		}
+		e.oc.settle(sid, "succeeded")
+		e.tick(t, w)
+		d := e.task(t, 0)
+		if d.Task.Status != store.StatusDone || d.Attempt != nil {
+			t.Fatalf("done resumed session = %s attempt %+v, want done and closed", d.Task.Status, d.Attempt)
+		}
+		wantOccupied(t, w, 0)
+	})
+
+	t.Run("interrupted session", func(t *testing.T) {
+		e := setup(t, 1, 1)
+		w := e.watcher()
+		sid := e.closedInReview(t, w)
+		e.oc.wake(sid)
+		e.tick(t, w)
+
+		e.oc.settle(sid, "interrupted")
+		e.tick(t, w)
+		d := e.task(t, 0)
+		if d.Task.Status != store.StatusFailed || d.Attempt != nil {
+			t.Fatalf("interrupted resumed session = %s attempt %+v, want failed and closed", d.Task.Status, d.Attempt)
+		}
+		wantOccupied(t, w, 0)
+	})
+
+	t.Run("server restart", func(t *testing.T) {
+		e := setup(t, 1, 1)
+		w := e.watcher()
+		sid := e.closedInReview(t, w)
+		e.oc.wake(sid)
+		e.tick(t, w)
+
+		e.oc.set(func(f *fakeOC) {
+			f.pid = 200
+			delete(f.active, sid)
+		})
+		e.tick(t, w)
+		d := e.task(t, 0)
+		if d.Task.Status != store.StatusFailed || d.Attempt != nil {
+			t.Fatalf("resumed session after server restart = %s attempt %+v, want failed and closed", d.Task.Status, d.Attempt)
+		}
+		wantOccupied(t, w, 0)
+	})
+}
+
+// A session whose previous run failed keeps that stale outcome while a person
+// continues it. When the new turn waits on input, the old outcome must not fail
+// the task again on every tick.
+func TestResumedFailedSessionWaitingForInputDoesNotLoop(t *testing.T) {
+	e := setup(t, 1, 1)
+	w := e.watcher()
+	sid := e.closedSessionInStatus(t, w, store.StatusFailed)
+	worktree := *e.task(t, 0).Task.Worktree
+
+	e.oc.wake(sid)
+	e.oc.addForm(worktree, "frm_resume_failed", sid, "Continue?")
+	for tick := 1; tick <= 5; tick++ {
+		e.tick(t, w)
+		if got := e.status(t, 0); got != store.StatusWaitingInput {
+			t.Fatalf("tick %d: task = %s, want waiting.input", tick, got)
+		}
+	}
+
+	open, err := e.st.ListOpenAttempts(e.ctx)
+	if err != nil || len(open) != 1 {
+		t.Fatalf("open attempts = %+v, %v; want exactly one", open, err)
+	}
+	resumed := 0
+	for _, event := range e.task(t, 0).Activity {
+		if event.Type == store.ActivityTaskStatusChanged && event.Data["reason"] == store.ReasonSessionResumed {
+			resumed++
+		}
+	}
+	if resumed != 1 {
+		t.Fatalf("session_resumed events = %d, want one", resumed)
+	}
+	wantOccupied(t, w, 1)
+
+	// The shared waiting clock still turns a pending answer into a timeout.
+	e.advance(WaitTimeout + time.Second)
+	e.tick(t, w)
+	if got := e.status(t, 0); got != store.StatusBlockedTimeoutInput {
+		t.Fatalf("after wait timeout = %s, want blocked.timeout_input", got)
+	}
+	wantOccupied(t, w, 0)
+}
+
+func TestResumedSessionAttachesWhilePaused(t *testing.T) {
+	e := setup(t, 1, 1)
+	w := e.watcher()
+	sid := e.closedInReview(t, w)
+	e.setPaused(t, true)
+
+	e.oc.wake(sid)
+	e.tick(t, w)
+	wantOccupied(t, w, 1)
+	if got := e.status(t, 0); got != store.StatusInProgressRunning {
+		t.Fatalf("paused resumed task = %s, want in-progress.running", got)
+	}
+	if n := e.oc.createCount(); n != 1 {
+		t.Fatalf("sessions created = %d, want no new dispatch while paused", n)
+	}
+}
+
+func TestBlockedManualSessionWakingDoesNotReattach(t *testing.T) {
+	e := setup(t, 1, 1)
+	w := e.watcher()
+	sid := e.closedInReview(t, w)
+	if _, err := e.st.UpdateTask(e.ctx, "alice", e.tasks[0], store.TaskPatch{Status: statusPointer(store.StatusBacklog)}); err != nil {
+		t.Fatalf("move to backlog: %v", err)
+	}
+	if _, err := e.st.UpdateTask(e.ctx, "alice", e.tasks[0], store.TaskPatch{Status: statusPointer(store.StatusTodo)}); err != nil {
+		t.Fatalf("move to todo: %v", err)
+	}
+	if _, err := e.st.Block(e.ctx, "alice", e.tasks[0], "hold"); err != nil {
+		t.Fatalf("Block: %v", err)
+	}
+
+	e.oc.wake(sid)
+	e.tick(t, w)
+	d := e.task(t, 0)
+	if d.Task.Status != store.StatusBlockedManual || d.Task.StatusDetail != "hold" || d.Attempt != nil {
+		t.Fatalf("manual block after session wake = %s %q attempt %+v, want it untouched", d.Task.Status, d.Task.StatusDetail, d.Attempt)
+	}
+	wantOccupied(t, w, 0)
+	if n := e.oc.createCount(); n != 1 {
+		t.Fatalf("sessions created = %d, want none", n)
+	}
+}
+
+func TestUnrelatedSessionsNeverAttachOrTakeASlot(t *testing.T) {
+	e := setup(t, 0, 1)
+	w := e.watcher()
+	e.oc.external("ses_unrelated", "", true)
+	e.oc.external("ses_unrelated_child", "ses_unrelated", true)
+
+	e.tick(t, w)
+	wantOccupied(t, w, 0)
+	if open, err := e.st.ListOpenAttempts(e.ctx); err != nil || len(open) != 0 {
+		t.Fatalf("open attempts = %+v, %v; want none for an unrelated session", open, err)
+	}
+	if n := e.oc.createCount(); n != 0 {
+		t.Fatalf("sessions created = %d, want none", n)
+	}
+}
+
+// An agent that marks a task in-review while its attempt is still open is
+// finishing its turn, not resuming old work: the task must not bounce back.
+func TestWrapUpTurnDoesNotBounceBackToInProgress(t *testing.T) {
+	e := setup(t, 1, 1)
+	w := e.watcher()
+	e.tick(t, w)
+	sid := e.sessionOf(t, 0)
+	e.oc.deliver(sid)
+	e.tick(t, w)
+	attemptID := e.task(t, 0).Attempt.ID
+
+	e.agentReviews(t, 0, sid)
+	e.tick(t, w)
+	d := e.task(t, 0)
+	if d.Task.Status != store.StatusInReview {
+		t.Fatalf("wrap-up task = %s, want in-review", d.Task.Status)
+	}
+	if d.Attempt == nil || d.Attempt.ID != attemptID {
+		t.Fatalf("wrap-up attempt = %+v, want the still-open %s", d.Attempt, attemptID)
+	}
+
+	e.oc.settle(sid, "succeeded")
+	e.tick(t, w)
+	if d := e.task(t, 0); d.Task.Status != store.StatusInReview || d.Attempt != nil {
+		t.Fatalf("after wrap-up settled = %s attempt %+v, want closed in-review", d.Task.Status, d.Attempt)
+	}
+}
+
+// Resuming an older historical session must open the task's newest attempt, so
+// a later failure still fails the task.
+func TestResumedOlderHistoricalSessionThenFailure(t *testing.T) {
+	e := setup(t, 1, 1)
+	w := e.watcher()
+	older := e.closedInReview(t, w)
+	if _, err := e.st.Review(e.ctx, "alice", e.tasks[0], store.ReviewRequestChanges, "again"); err != nil {
+		t.Fatalf("Review: %v", err)
+	}
+	e.tick(t, w) // dispatch a second attempt for the re-queued task
+	sessions := e.task(t, 0).Sessions
+	if len(sessions) != 2 {
+		t.Fatalf("sessions = %+v, want the second attempt linked", sessions)
+	}
+	newer := sessions[1].ID
+	e.oc.deliver(newer)
+	e.tick(t, w)
+	e.agentReviews(t, 0, newer)
+	e.oc.settle(newer, "succeeded")
+	e.tick(t, w)
+	if d := e.task(t, 0); d.Task.Status != store.StatusInReview || d.Attempt != nil {
+		t.Fatalf("second review = %s attempt %+v", d.Task.Status, d.Attempt)
+	}
+
+	e.oc.wake(older)
+	e.tick(t, w)
+	d := e.task(t, 0)
+	if d.Task.Status != store.StatusInProgressRunning || d.Attempt == nil ||
+		d.Attempt.SessionID == nil || *d.Attempt.SessionID != older {
+		t.Fatalf("older resume = %s attempt %+v, want running on %s", d.Task.Status, d.Attempt, older)
+	}
+
+	// The resumed attempt is the latest, so its failure fails the task.
+	e.oc.set(func(f *fakeOC) {
+		delete(f.sessions, older)
+		delete(f.active, older)
+	})
+	e.tick(t, w)
+	d = e.task(t, 0)
+	if d.Task.Status != store.StatusFailed || d.Attempt != nil {
+		t.Fatalf("older resume failure = %s attempt %+v, want failed and closed", d.Task.Status, d.Attempt)
+	}
+}
+
+func TestTwoActiveHistoricalSessionsAttachOnceNewestWins(t *testing.T) {
+	e := setup(t, 1, 1)
+	w := e.watcher()
+	older := e.closedInReview(t, w)
+	if _, err := e.st.Review(e.ctx, "alice", e.tasks[0], store.ReviewRequestChanges, "again"); err != nil {
+		t.Fatalf("Review: %v", err)
+	}
+	e.tick(t, w)
+	sessions := e.task(t, 0).Sessions
+	if len(sessions) != 2 {
+		t.Fatalf("sessions = %+v, want two", sessions)
+	}
+	newer := sessions[1].ID
+	e.oc.deliver(newer)
+	e.tick(t, w)
+	e.agentReviews(t, 0, newer)
+	e.oc.settle(newer, "succeeded")
+	e.tick(t, w)
+
+	e.oc.wake(older)
+	e.oc.wake(newer)
+	e.tick(t, w)
+	d := e.task(t, 0)
+	if d.Task.Status != store.StatusInProgressRunning || d.Attempt == nil ||
+		d.Attempt.SessionID == nil || *d.Attempt.SessionID != newer {
+		t.Fatalf("two active sessions = %s attempt %+v, want running on the newest %s", d.Task.Status, d.Attempt, newer)
+	}
+	if len(d.Sessions) != 2 {
+		t.Fatalf("sessions = %+v, want no duplicate", d.Sessions)
+	}
+	open, err := e.st.ListOpenAttempts(e.ctx)
+	if err != nil || len(open) != 1 || open[0].TaskID != e.tasks[0] {
+		t.Fatalf("open attempts = %+v, %v; want exactly one", open, err)
+	}
 }
 
 // worktreeCreates returns the recorded POST /api/worktree bodies.

@@ -13,6 +13,7 @@ var allTriggers = []Trigger{
 	TriggerQueue, TriggerUnqueue, TriggerBlock, TriggerUnblock, TriggerMarkInReview, TriggerMarkDone,
 	TriggerApprove, TriggerRequestChanges, TriggerReserve, TriggerPromptAccepted, TriggerTreeActive,
 	TriggerTreeQuiet, TriggerSettleElapsed, TriggerPendingInput, TriggerWaitTimeout, TriggerSessionFailed,
+	TriggerSessionResumed,
 }
 
 // transitionTable is the complete statechart: for every leaf, each permitted
@@ -23,6 +24,7 @@ var allTriggers = []Trigger{
 var transitionTable = map[Status]map[Trigger]Status{
 	StatusBacklog: {
 		TriggerQueue: StatusTodoQueued, TriggerMarkInReview: StatusInReview, TriggerMarkDone: StatusDone,
+		TriggerSessionResumed: StatusInProgressRunning,
 	},
 	StatusTodoQueued:           todoTransitions(),
 	StatusTodoChangesRequested: todoTransitions(),
@@ -71,13 +73,16 @@ var transitionTable = map[Status]map[Trigger]Status{
 	},
 	StatusFailed: {
 		TriggerQueue: StatusTodoQueued, TriggerUnqueue: StatusBacklog,
+		TriggerSessionResumed: StatusInProgressRunning,
 	},
 	StatusInReview: {
 		TriggerApprove: StatusDone, TriggerRequestChanges: StatusTodoChangesRequested,
 		TriggerMarkDone: StatusDone, TriggerUnqueue: StatusBacklog,
+		TriggerSessionResumed: StatusInProgressRunning,
 	},
 	StatusDone: {
 		TriggerQueue: StatusTodoQueued, TriggerUnqueue: StatusBacklog,
+		TriggerSessionResumed: StatusInProgressRunning,
 	},
 }
 
@@ -85,6 +90,7 @@ func todoTransitions() map[Trigger]Status {
 	return map[Trigger]Status{
 		TriggerUnqueue: StatusBacklog, TriggerReserve: StatusInProgressStarting, TriggerBlock: StatusBlockedManual,
 		TriggerMarkInReview: StatusInReview, TriggerMarkDone: StatusDone,
+		TriggerSessionResumed: StatusInProgressRunning,
 	}
 }
 

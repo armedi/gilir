@@ -224,7 +224,7 @@ func statusChange(old, next store.Status, reason, detail string) (label, body st
 		return "Blocked", ""
 	case store.ReasonUnblocked:
 		return "Unblocked; moved to " + status, ""
-	case store.ReasonAutoUnblocked:
+	case store.ReasonAutoUnblocked, store.ReasonSessionResumed:
 		return "OpenCode session resumed; moved to " + status, ""
 	case store.ReasonWaitTimeout:
 		return "Timed out waiting; moved to " + status, detail

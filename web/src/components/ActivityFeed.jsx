@@ -64,6 +64,7 @@ function eventTone(event) {
 // new state alone.
 const STATUS_REASONS = {
   auto_unblocked: 'OpenCode session resumed',
+  session_resumed: 'OpenCode session resumed',
   wait_timeout: 'Timed out waiting',
   session_failed: 'Session failed',
   blocked: 'Blocked',
