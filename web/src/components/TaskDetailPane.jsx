@@ -1,12 +1,7 @@
-import {
-  Show,
-  createEffect,
-  createMemo,
-  createSignal,
-  createUniqueId,
-} from 'solid-js';
+import { Show, createEffect, createMemo, createSignal, createUniqueId, untrack } from 'solid-js';
 import { command } from '../api';
 import { clearDraft, draftKey, loadDraft, saveDraft } from '../drafts';
+import { toggleTaskCheckbox } from '../markdown-tasks';
 import {
   asArray,
   asText,
@@ -19,6 +14,7 @@ import {
 } from '../utils';
 import { PriorityBadge, StatusBadge } from './Badges';
 import ActivityFeed from './ActivityFeed';
+import Markdown from './Markdown';
 import { isBlocked } from '../tone';
 
 // Banners explain the states that need a person, keyed by leaf status.
@@ -72,31 +68,11 @@ function focusSoon(target) {
   });
 }
 
-function readBody(editor) {
-  const isParagraph = (node) => node.nodeName === 'DIV' || node.nodeName === 'P';
-  const children = Array.from(editor.childNodes);
-  if (children.some(isParagraph)) {
-    // Native multiline paste can wrap lines in blocks. Read each block on its own
-    // so an empty block's caret placeholder doesn't add a second line break.
-    return children.map((child, index) => {
-      const paragraph = isParagraph(child);
-      const boundary = index > 0 && (paragraph || isParagraph(children[index - 1]));
-      const text = paragraph ? readBody(child) : child.nodeValue ?? child.innerText ?? '\n';
-      return boundary ? `\n${text}` : text;
-    }).join('');
-  }
-  const text = editor.innerText;
-  const lastChild = editor.lastChild;
-  // The browser adds a final break to keep the caret visible on an empty line.
-  if (lastChild?.nodeName === 'BR' || lastChild?.nodeValue === '\n') {
-    return text.replace(/\n$/, '');
-  }
-  return text;
-}
-
 export default function TaskDetailPane(props) {
   const titleErrorId = createUniqueId();
+  const bodyId = createUniqueId();
   const bodyErrorId = createUniqueId();
+  const bodyEditErrorId = createUniqueId();
   const commentId = createUniqueId();
   const commentErrorId = createUniqueId();
   let commentInput;
@@ -115,9 +91,32 @@ export default function TaskDetailPane(props) {
   const [titleError, setTitleError] = createSignal(null);
 
   const [editingBody, setEditingBody] = createSignal(false);
+  const [bodyMode, setBodyMode] = createSignal('write');
   const [bodyDraft, setBodyDraft] = createSignal('');
+  const [bodyBase, setBodyBase] = createSignal('');
   const [bodyBusy, setBodyBusy] = createSignal(false);
   const [bodyError, setBodyError] = createSignal(null);
+  let bodyInput;
+  let editBodyButton;
+  // The draft is the user's own once a keystroke or checkbox toggle pins it, and
+  // polling must not overwrite it. A plain flag avoids the Solid 2 read-after-
+  // write lag that a signal would introduce inside the polling effect.
+  let bodyPinned = false;
+  let bodySaving = false;
+  // Incremented on every task load so an in-flight save can tell that the pane
+  // moved on (left and returned to the same task ID) and must not apply its
+  // result over a newer draft.
+  let bodyGeneration = 0;
+  // True once the user actually edits the body in this session. An untouched
+  // editor must keep following the accepted server body (and must not rewrite a
+  // CRLF body the textarea normalises to LF).
+  let bodyTouched = false;
+  // Holds the body we just saved so a stale poll snapshot cannot flash the old
+  // text back before the server's response is visible.
+  let pendingBody = null;
+  let pendingUpdatedAt = null;
+
+  const bodyDirty = () => bodyDraft() !== bodyBase();
 
   const [actionBusy, setActionBusy] = createSignal(null);
   const [comment, setComment] = createSignal('');
@@ -186,11 +185,26 @@ export default function TaskDetailPane(props) {
 
     const baseBody = asText(current.body);
     const storedBody = loadDraft(activeBodyKey);
+    if (typeof storedBody === 'string' && storedBody === baseBody) {
+      // A draft that matches the saved body carries no information and would
+      // resurface as "unsaved" after a later server edit, so drop it now.
+      clearDraft(activeBodyKey);
+    }
     const hasBodyDraft = typeof storedBody === 'string' && storedBody !== baseBody;
+    setBodyBase(baseBody);
     setBodyDraft(hasBodyDraft ? storedBody : baseBody);
-    setEditingBody(hasBodyDraft);
+    // A stored draft never auto-opens the editor: it surfaces in View mode with
+    // the "Unsaved changes" bar so returning to a task is not a mode switch.
+    bodyPinned = hasBodyDraft;
+    bodyTouched = false;
+    setEditingBody(false);
+    setBodyMode('write');
     setBodyBusy(false);
     setBodyError(null);
+    pendingBody = null;
+    pendingUpdatedAt = null;
+    bodySaving = false;
+    bodyGeneration += 1;
 
     const storedComment = loadDraft(activeCommentKey);
     setComment(typeof storedComment === 'string' ? storedComment : '');
@@ -202,18 +216,38 @@ export default function TaskDetailPane(props) {
     setLoadedTaskId(String(current.id));
   }
 
+  // Follow live updates into the draft, but never while the user is editing and
+  // never over an unsaved local draft. Reading the editor state through
+  // `untrack` keeps typing from re-running this effect.
   createEffect(
-    () => ({
-      current: task(),
-      isEditingBody: editingBody(),
-    }),
-    ({ current, isEditingBody }) => {
+    () => task(),
+    (current) => {
       if (!current) return;
       if (loadedTaskId() !== String(current.id)) {
         loadTaskState(current);
         return;
       }
-      if (!isEditingBody) setBodyDraft(asText(current.body));
+      const incoming = asText(current.body);
+      if (pendingBody !== null) {
+        if (incoming !== pendingBody && String(current.updated_at) === pendingUpdatedAt) return;
+        pendingBody = null;
+        pendingUpdatedAt = null;
+      }
+      setBodyBase(incoming);
+      untrack(() => {
+        if (bodyPinned) {
+          if (bodyDraft() === incoming) {
+            bodyPinned = false;
+            bodyTouched = false;
+            if (activeBodyKey) clearDraft(activeBodyKey);
+          }
+          return;
+        }
+        // An untouched editor follows the accepted server body so Save cannot
+        // submit stale text over a concurrent update. A touched editor keeps the
+        // user's draft until they save or discard.
+        if (!editingBody() || !bodyTouched) setBodyDraft(incoming);
+      });
     },
   );
 
@@ -280,67 +314,99 @@ export default function TaskDetailPane(props) {
   function startBodyEdit() {
     const current = task();
     if (!current || bodyBusy()) return;
-    setBodyDraft(asText(current.body));
     setBodyError(null);
+    setBodyMode('write');
     setEditingBody(true);
-  }
-
-  function handleBodyClick() {
-    if (window.getSelection && window.getSelection().toString()) return;
-    startBodyEdit();
-  }
-
-  function handleBodyKeyDown(event) {
-    if (event.key === 'Enter' || event.key === ' ') {
-      event.preventDefault();
-      startBodyEdit();
-    }
+    requestAnimationFrame(() => {
+      if (!bodyInput?.isConnected) return;
+      bodyInput.focus();
+      const end = bodyInput.value.length;
+      bodyInput.setSelectionRange(end, end);
+    });
   }
 
   function updateBody(value) {
     setBodyDraft(value);
     setBodyError(null);
+    // The draft is the user's own whenever it diverges from the accepted server
+    // body (not the raw prop, which can lag a save).
+    const changed = value !== bodyBase();
+    bodyPinned = changed;
+    if (changed) bodyTouched = true;
     if (!activeBodyKey) return;
-    if (value !== asText(task()?.body)) {
-      saveDraft(activeBodyKey, value);
-    } else {
-      clearDraft(activeBodyKey);
-    }
+    if (changed) saveDraft(activeBodyKey, value);
+    else clearDraft(activeBodyKey);
   }
 
-  function cancelBodyEdit() {
+  // Checkbox clicks in View mode edit the draft only: they update localStorage
+  // and surface the "Unsaved changes" bar. Saving stays explicit.
+  function toggleBodyTask(index) {
+    if (bodyBusy() || editingBody()) return;
+    const next = toggleTaskCheckbox(bodyDraft(), index);
+    if (next !== bodyDraft()) updateBody(next);
+  }
+
+  function discardBody() {
+    if (bodyBusy()) return;
     if (activeBodyKey) clearDraft(activeBodyKey);
-    setBodyDraft(asText(task()?.body));
+    bodyPinned = false;
+    bodyTouched = false;
+    setBodyDraft(bodyBase());
     setBodyError(null);
     setEditingBody(false);
+    setBodyMode('write');
+    focusSoon(() => editBodyButton);
   }
 
-  async function saveBody(event) {
-    if (bodyBusy() || !editingBody()) return;
+  async function saveBody() {
+    if (bodyBusy() || bodySaving) return;
     const current = task();
     if (!current || loadedTaskId() !== String(current.id)) return;
-    const next = readBody(event.currentTarget);
-    if (next === asText(current.body)) {
-      cancelBodyEdit();
+    // While the textarea is mounted it is the source of truth, but only if the
+    // user actually typed. An untouched editor keeps the accepted server body so
+    // a concurrent update is not overwritten with stale text (and CRLF bodies
+    // the textarea normalises to LF are not "changed" by merely opening them).
+    let next = bodyDraft();
+    if (editingBody() && bodyInput?.isConnected && bodyTouched) next = bodyInput.value;
+    if (next === bodyBase()) {
+      discardBody();
       return;
     }
     const taskId = current.id;
     const taskKey = activeTaskKey;
     const bodyKey = activeBodyKey;
+    const generation = bodyGeneration;
+    const submitted = next;
+    bodySaving = true;
     setBodyBusy(true);
     setBodyError(null);
     try {
-      await command('task.update', { id: taskId, body: next });
-      if (bodyKey) clearDraft(bodyKey);
-      if (activeTaskKey === taskKey) {
+      const updated = await command('task.update', { id: taskId, body: submitted });
+      // Only the load that started this save may apply its result and clear the
+      // draft. Leaving and returning to the same task bumps the generation, so a
+      // draft typed after the return is neither wiped nor visually discarded.
+      if (generation === bodyGeneration) {
+        if (bodyKey && loadDraft(bodyKey) === submitted) clearDraft(bodyKey);
+        const accepted = updated && typeof updated.body === 'string' ? updated.body : submitted;
+        bodyPinned = false;
+        bodyTouched = false;
+        // With the command's response present there is no stale snapshot to
+        // guard against; otherwise hold the saved text until a poll confirms it.
+        pendingBody = updated ? null : accepted;
+        pendingUpdatedAt = updated ? null : String(current.updated_at);
+        setBodyBase(accepted);
+        setBodyDraft(accepted);
         setEditingBody(false);
+        setBodyMode('write');
         props.notify('Body updated');
+        focusSoon(() => editBodyButton);
       }
     } catch (requestError) {
       if (activeTaskKey === taskKey) {
         setBodyError(errorText(requestError));
       }
     } finally {
+      bodySaving = false;
       if (activeTaskKey === taskKey) setBodyBusy(false);
     }
   }
@@ -349,10 +415,10 @@ export default function TaskDetailPane(props) {
     if (bodyBusy() || event.isComposing || event.keyCode === 229) return;
     if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') {
       event.preventDefault();
-      saveBody(event);
+      saveBody();
     } else if (event.key === 'Escape') {
       event.preventDefault();
-      cancelBodyEdit();
+      discardBody();
     }
   }
 
@@ -567,7 +633,11 @@ export default function TaskDetailPane(props) {
         <button class="btn btn-ghost btn-sm" type="button" onClick={props.onBack}>
           ← Queue
         </button>
-        <button class="btn btn-secondary btn-sm" type="button" onClick={props.onOpenMobileInspector}>
+        <button
+          class="btn btn-secondary btn-sm"
+          type="button"
+          onClick={props.onOpenMobileInspector}
+        >
           Inspector
         </button>
       </div>
@@ -750,47 +820,179 @@ export default function TaskDetailPane(props) {
             <div class="center-scroll">
               <div class="stream-column">
                 <section class="task-body-block" aria-label="Task body">
-                  <Show
-                    when={editingBody() && loadedTaskId() === String(current().id)}
-                    fallback={
+                  <Show when={loadedTaskId() === String(current().id)}>
+                    <Show
+                      when={editingBody()}
+                      fallback={
+                        <div class="task-body-view-wrap">
+                          <div class="task-body-head">
+                            <Show when={!bodyDirty()}>
+                              <button
+                                ref={editBodyButton}
+                                class="btn btn-ghost btn-sm"
+                                type="button"
+                                aria-label="Edit task body"
+                                onClick={startBodyEdit}
+                                disabled={bodyBusy()}
+                              >
+                                Edit
+                              </button>
+                            </Show>
+                          </div>
+
+                          <Show when={bodyDirty()}>
+                            <div
+                              class="task-body-unsaved"
+                              role="group"
+                              aria-label="Unsaved body changes"
+                            >
+                              <span class="task-body-unsaved-label" role="status">
+                                Unsaved changes
+                              </span>
+                              <div class="action-group">
+                                <button
+                                  class="btn btn-primary btn-sm"
+                                  type="button"
+                                  onClick={saveBody}
+                                  disabled={bodyBusy()}
+                                >
+                                  {bodyBusy() ? 'Saving…' : 'Save'}
+                                </button>
+                                <button
+                                  class="btn btn-secondary btn-sm"
+                                  type="button"
+                                  onClick={startBodyEdit}
+                                  disabled={bodyBusy()}
+                                >
+                                  Edit
+                                </button>
+                                <button
+                                  class="btn btn-ghost btn-sm"
+                                  type="button"
+                                  onClick={discardBody}
+                                  disabled={bodyBusy()}
+                                >
+                                  Discard
+                                </button>
+                              </div>
+                            </div>
+                          </Show>
+                          <Show
+                            when={bodyDraft().trim()}
+                            fallback={
+                              <button
+                                type="button"
+                                class="task-body-placeholder"
+                                onClick={startBodyEdit}
+                                disabled={bodyBusy()}
+                              >
+                                Add a body…
+                              </button>
+                            }
+                          >
+                            <div class="task-body-view">
+                              <Markdown
+                                source={bodyDraft()}
+                                onToggleTask={bodyBusy() ? undefined : toggleBodyTask}
+                              />
+                            </div>
+                          </Show>
+
+                          <Show when={bodyError()}>
+                            <p id={bodyErrorId} class="field-error" role="alert">
+                              {bodyError()}
+                            </p>
+                          </Show>
+                        </div>
+                      }
+                    >
                       <div
-                        class="task-body-display"
-                        role="button"
-                        tabindex="0"
-                        aria-label="Edit task body"
-                        title="Click to edit body"
-                        onClick={handleBodyClick}
-                        onKeyDown={handleBodyKeyDown}
+                        class="composer-box task-body-editor"
+                        onKeyDown={handleBodyEditorKeyDown}
                       >
-                        <span class={{ 'task-body-empty': !current().body }}>
-                          {current().body || 'Add a body…'}
-                        </span>
+                        <div class="task-body-editor-tabs">
+                          <div
+                            class="segmented segmented-compact"
+                            role="group"
+                            aria-label="Body mode"
+                          >
+                            <button
+                              type="button"
+                              aria-pressed={bodyMode() === 'write' ? 'true' : 'false'}
+                              class={['segmented-item', { active: bodyMode() === 'write' }]}
+                              onClick={() => setBodyMode('write')}
+                            >
+                              Write
+                            </button>
+                            <button
+                              type="button"
+                              aria-pressed={bodyMode() === 'preview' ? 'true' : 'false'}
+                              class={['segmented-item', { active: bodyMode() === 'preview' }]}
+                              onClick={() => setBodyMode('preview')}
+                            >
+                              Preview
+                            </button>
+                          </div>
+                        </div>
+
+                        <label class="sr-only" for={bodyId}>
+                          Task body
+                        </label>
+                        <textarea
+                          ref={bodyInput}
+                          id={bodyId}
+                          class="composer-textarea task-body-textarea"
+                          rows="8"
+                          value={bodyDraft()}
+                          hidden={bodyMode() === 'preview'}
+                          placeholder="Add a body…"
+                          onInput={(event) => updateBody(event.currentTarget.value)}
+                          disabled={bodyBusy()}
+                          aria-invalid={bodyError() ? 'true' : undefined}
+                          aria-describedby={bodyError() ? bodyEditErrorId : undefined}
+                        />
+
+                        <Show when={bodyMode() === 'preview'}>
+                          <div class="markdown-preview-well task-body-preview">
+                            <Show
+                              when={bodyDraft().trim()}
+                              fallback={<p class="muted-small">Nothing to preview yet.</p>}
+                            >
+                              <Markdown source={bodyDraft()} />
+                            </Show>
+                          </div>
+                        </Show>
+
+                        <div class="composer-toolbar">
+                          <span class="composer-hint">
+                            Markdown supported · ⌘↵ to save · Esc to cancel
+                          </span>
+                          <div class="action-group">
+                            <button
+                              class="btn btn-ghost btn-sm"
+                              type="button"
+                              onClick={discardBody}
+                              disabled={bodyBusy()}
+                            >
+                              Cancel
+                            </button>
+                            <button
+                              class="btn btn-primary btn-sm"
+                              type="button"
+                              onClick={saveBody}
+                              disabled={bodyBusy()}
+                            >
+                              {bodyBusy() ? 'Saving…' : 'Save'}
+                            </button>
+                          </div>
+                        </div>
                       </div>
-                    }
-                  >
-                    <div
-                      ref={(editor) => {
-                        const value = bodyDraft();
-                        editor.textContent = value;
-                        if (value.endsWith('\n')) editor.append(document.createElement('br'));
-                        focusEditor(editor);
-                      }}
-                      class={['task-body-display task-body-textbox', { 'is-empty': bodyDraft() === '' }]}
-                      role="textbox"
-                      aria-label="Task body"
-                      aria-multiline="true"
-                      aria-readonly={bodyBusy()}
-                      aria-describedby={bodyError() ? bodyErrorId : undefined}
-                      contenteditable={bodyBusy() ? 'false' : 'plaintext-only'}
-                      data-placeholder="Add a body…"
-                      onInput={(event) => updateBody(readBody(event.currentTarget))}
-                      onKeyDown={handleBodyEditorKeyDown}
-                      onBlur={saveBody}
-                    />
-                    <Show when={bodyError()}>
-                      <p id={bodyErrorId} class="field-error" role="alert">
-                        {bodyError()}
-                      </p>
+
+                      <Show when={bodyError()}>
+                        <p id={bodyEditErrorId} class="field-error" role="alert">
+                          {bodyError()}
+                        </p>
+                      </Show>
                     </Show>
                   </Show>
                 </section>
@@ -833,13 +1035,14 @@ export default function TaskDetailPane(props) {
 
                   <form class="composer-form" onSubmit={submitComment}>
                     <label class="sr-only" for={commentId}>
-                      {blocked() ? 'Block comment' : inReview() ? 'Review comment' : 'Add a comment'}
+                      {blocked()
+                        ? 'Block comment'
+                        : inReview()
+                          ? 'Review comment'
+                          : 'Add a comment'}
                     </label>
                     <div
-                      class={[
-                        'composer-box',
-                        { 'is-review': inReview(), 'is-blocked': blocked() },
-                      ]}
+                      class={['composer-box', { 'is-review': inReview(), 'is-blocked': blocked() }]}
                     >
                       <textarea
                         ref={commentInput}
@@ -864,7 +1067,9 @@ export default function TaskDetailPane(props) {
                             when={(inReview() || blockable()) && !hasComment()}
                             fallback="Markdown supported · ⌘↵ to comment"
                           >
-                            {inReview() ? 'Add a comment to request changes' : 'Explain why it is blocked'}
+                            {inReview()
+                              ? 'Add a comment to request changes'
+                              : 'Explain why it is blocked'}
                           </Show>
                         </span>
                         <div class="action-group">
