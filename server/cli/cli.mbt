@@ -84,6 +84,36 @@ fn has_flag(options : Options, name : String) -> Bool {
 }
 
 ///|
+/// `approve` always approves and `changes`/`request-changes` always request
+/// changes. `review` approves only on an explicit `--approve`: a bare
+/// `--message` requests changes, as the usage line reads, because approving
+/// moves the task to done and must never be the silent default.
+fn review_approves(
+  command : String,
+  options : Options,
+) -> Bool raise @protocol.AppError {
+  match command {
+    "approve" => true
+    "changes" | "request-changes" => false
+    _ => {
+      let approve = has_flag(options, "approve")
+      let changes = has_flag(options, "changes")
+      if approve && changes {
+        raise @protocol.Invalid("review takes --approve or --changes, not both")
+      }
+      let has_message = flag(options, "message") != None ||
+        options.positionals.length() > 2
+      if !approve && !changes && !has_message {
+        raise @protocol.Invalid(
+          "review needs --approve, or --message <markdown> to request changes",
+        )
+      }
+      approve
+    }
+  }
+}
+
+///|
 fn require_positional(
   options : Options,
   index : Int32,
@@ -482,15 +512,7 @@ async fn execute(options : Options) -> Unit raise @protocol.AppError {
     // `request-changes`; accept the alias rather than break agents.
     "review" | "approve" | "changes" | "request-changes" => {
       let id = require_positional(options, 1, "id")
-      // `changes <id> <message>` always requests changes; `review` and
-      // `approve` approve unless the caller asked to request changes.
-      let approve = if command == "changes" || command == "request-changes" {
-        false
-      } else {
-        command == "approve" ||
-        has_flag(options, "approve") ||
-        !has_flag(options, "changes")
-      }
+      let approve = review_approves(command, options)
       let entries : Array[(String, @json.Json)] = [
         ("id", str(id)),
         ("approve", @json.Json::boolean(approve)),
