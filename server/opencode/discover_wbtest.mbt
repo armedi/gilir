@@ -281,6 +281,83 @@ async test "a missing binary is actionable" {
 }
 
 ///|
+test "a malformed candidate URL does not hide a later valid one" {
+  let output = "http://127.0.0.1:12x\nhttp://127.0.0.1:9\n"
+  assert_eq(
+    parse_service_status(output) catch { _ => "error" },
+    "http://127.0.0.1:9",
+  )
+  // A bare scheme is not a URL either.
+  let output = "http://\nhttps://[::1]:4096\n"
+  assert_eq(
+    parse_service_status(output) catch { _ => "error" },
+    "https://[::1]:4096",
+  )
+}
+
+///|
+async test "a relative PATH entry is not executed" {
+  let dir = @fs.tmpdir(prefix="fake-path-rel-")
+  let cleanup = () => {
+    @fs.rmdir(dir, recursive=true) catch { _ => () }
+  }
+  defer cleanup()
+  @fs.write_file(dir + "/opencode", "#!/bin/sh\n")
+  @fs.chmod(dir + "/opencode", 0o755)
+  // The same directory found through a relative entry is skipped.
+  assert_eq(look_path("opencode", dir), Some(dir + "/opencode"))
+  let parent = dir + "/.."
+  assert_eq(look_path("opencode", parent), None)
+  assert_eq(look_path("opencode", ""), None)
+}
+
+///|
+async test "a launch failure keeps its own detail" {
+  let dir = @fs.tmpdir(prefix="fake-cli-bad-")
+  let cleanup = () => {
+    @fs.rmdir(dir, recursive=true) catch { _ => () }
+  }
+  defer cleanup()
+  // A missing interpreter makes the launch itself fail.
+  let path = write_fake_cli_plain(dir, "#!/nonexistent/interpreter\n") catch {
+    _ => fail("write")
+  }
+  let cli : Cli = { path, timeout_ms: 2000 }
+  let message = cli.url() catch { e => error_message(e) }
+  assert_false(message.contains("signal:"))
+  assert_true(message.contains("failed"))
+}
+
+///|
+async test "repeated invocations drain both pipes" {
+  let dir = @fs.tmpdir(prefix="fake-cli-chatty-")
+  let cleanup = () => {
+    @fs.rmdir(dir, recursive=true) catch { _ => () }
+  }
+  defer cleanup()
+  // Each run writes far more than a pipe buffer to both streams.
+  let path = write_fake_cli_plain(
+    dir,
+    "#!/bin/sh\ni=0\nwhile [ $i -lt 2000 ]; do echo advisory-line-$i; echo err-line-$i >&2; i=$((i+1)); done\necho 'http://127.0.0.1:9'\n",
+  ) catch {
+    _ => fail("write")
+  }
+  let cli : Cli = { path, timeout_ms: 5000 }
+  for i = 0; i < 20; i = i + 1 {
+    let url = cli.url() catch { e => fail(error_message(e)) }
+    assert_eq(url, "http://127.0.0.1:9")
+  }
+}
+
+///|
+async fn write_fake_cli_plain(dir : String, body : String) -> String raise Error {
+  let path = dir + "/opencode"
+  @fs.write_file(path, body)
+  @fs.chmod(path, 0o755)
+  path
+}
+
+///|
 async test "look_path finds an executable and skips a plain file" {
   let dir = @fs.tmpdir(prefix="fake-path-")
   let cleanup = () => {

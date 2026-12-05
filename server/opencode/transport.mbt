@@ -4,6 +4,10 @@
 /// carries no body headers when it has no body, refuses redirects, reads at
 /// most 8 MiB, and is bounded by a 30 s budget that covers name resolution,
 /// the connection, TLS, the response headers and the body.
+///
+/// The socket is dialed here rather than by a stock HTTP client so the loopback
+/// guard applies to the address actually connected: a `localhost` entry that
+/// resolves elsewhere is refused instead of followed.
 
 ///|
 pub const REQUEST_TIMEOUT_MS : Int = 30_000
@@ -12,7 +16,7 @@ pub const REQUEST_TIMEOUT_MS : Int = 30_000
 pub const CREATE_WORKTREE_TIMEOUT_MS : Int = 300_000
 
 ///|
-const MAX_RESPONSE_BYTES : Int = 8_388_608
+const MAX_RESPONSE_BYTES : Int32 = 8_388_608
 
 ///|
 pub struct Client {
@@ -49,18 +53,16 @@ pub fn Client::link(self : Client, session_id : String) -> String {
 }
 
 ///|
-fn Client::headers(
-  self : Client,
-  has_body : Bool,
-) -> Map[@http.CaseInsensitiveString, String] {
-  let headers : Map[@http.CaseInsensitiveString, String] = Map([])
-  headers[@http.CaseInsensitiveString("accept")] = "application/json"
+fn Client::request_headers(self : Client, has_body : Bool) -> Array[(String, String)] {
+  let headers : Array[(String, String)] = []
   if has_body {
-    headers[@http.CaseInsensitiveString("content-type")] = "application/json"
+    headers.push(("Content-Type", "application/json"))
   }
   if self.password.length() > 0 {
-    headers[@http.CaseInsensitiveString("authorization")] = "Basic " +
-      base64_encode("opencode:" + self.password)
+    headers.push((
+      "Authorization",
+      "Basic " + base64_encode("opencode:" + self.password),
+    ))
   }
   headers
 }
@@ -88,7 +90,7 @@ async fn Client::call(
   let verb_name = method_name(verb)
   @async.with_timeout(
     limit,
-    async fn() { self.round_trip(verb, verb_name, path, body) },
+    async fn() { self.round_trip(verb_name, path, body) },
     error=RequestTimedOut,
   ) catch {
     RequestTimedOut =>
@@ -101,74 +103,52 @@ async fn Client::call(
 /// The body of one bounded round trip.
 async fn Client::round_trip(
   self : Client,
-  verb : @http.RequestMethod,
   verb_name : String,
   path : String,
   body : @json.Json?,
 ) -> @json.Json raise Error {
-  self.guard_dial(verb_name, path)
-  let connection = @http.Client::Client(self.url()) catch {
-    e => raise unreachable_from(verb_name, path, e)
-  }
-  defer connection.close()
+  let link = self.connect(verb_name, path)
+  defer link.close()
+  let wire = Wire::new(link, MAX_RESPONSE_BYTES)
   let has_body = body != None
-  let headers = self.headers(has_body)
   let payload : Bytes = match body {
     Some(value) => @utf8.encode(value.stringify())
     None => b""
   }
-  // The HTTP client would otherwise frame a body with chunked transfer, but
-  // OpenCode (and main) expect a byte count. `Content-Length` is a byte count,
-  // so it must come from the UTF-8 encoding, not `String::length()`.
+  let headers = self.request_headers(has_body)
   if has_body {
-    headers[@http.CaseInsensitiveString("content-length")] = payload.length().to_string()
+    // The byte count, not a code-unit count, so a non-ASCII title is not cut.
+    headers.push(("Content-Length", payload.length().to_string()))
   }
-  connection.request(verb, path, extra_headers=headers) catch {
-    e => raise unreachable_from(verb_name, path, e)
-  }
-  if has_body {
-    connection.write(payload) catch {
-      e => raise unreachable_from(verb_name, path, e)
-    }
-  }
-  let response = connection.end_request() catch {
-    e => raise unreachable_from(verb_name, path, e)
-  }
-  // Read the body before the status check, as main does, so a 4xx/5xx body can
-  // name its `_tag` and message.
-  let collected : Array[Byte] = []
-  for ;; {
-    let chunk = connection.read_some(max_len=64 * 1024) catch {
-      e => raise unreachable_from(verb_name, path, e)
-    }
-    match chunk {
-      None => break
-      Some(bytes) => {
-        for i = 0; i < bytes.length(); i = i + 1 {
-          collected.push(bytes[i])
-        }
-        if collected.length() > MAX_RESPONSE_BYTES {
-          raise Failure(
-            "opencode: " +
-            verb_name +
-            " " +
-            path +
-            ": response exceeds " +
-            MAX_RESPONSE_BYTES.to_string() +
-            " bytes",
-          )
-        }
+  let response = wire.exchange(
+    verb_name,
+    path,
+    self.origin.host,
+    headers,
+    payload,
+  ) catch {
+    e => {
+      let detail = error_message(e)
+      // Main's cap reads "response exceeds N bytes"; the framing layer only
+      // knows "too large", so name the limit here.
+      let detail = if detail.contains("response too large") {
+        "response exceeds " + MAX_RESPONSE_BYTES.to_string() + " bytes"
+      } else {
+        detail
       }
+      raise Failure(
+        "opencode: " + verb_name + " " + path + ": " + detail,
+      )
     }
   }
-  let data : Bytes = FixedArray::from_array(collected).unsafe_reinterpret_as_bytes()
-  if response.code < 200 || response.code >= 300 {
+  let data = response.body
+  if response.status < 200 || response.status >= 300 {
     let text = @utf8.decode_lossy(data)
     let (tag, detail) = decode_status_body(text)
     raise Status(
       verb=verb_name,
       path~,
-      code=response.code.to_int(),
+      code=response.status.to_int(),
       tag~,
       detail~,
     )
@@ -188,16 +168,98 @@ async fn Client::round_trip(
 }
 
 ///|
-/// Reject a `localhost` name whose resolved address is not loopback, so a
-/// remapped hosts entry cannot reach another host. An IP literal was already
-/// validated by `parse_origin`.
-async fn Client::guard_dial(
+/// Resolve the origin to loopback addresses and connect to the first one. Only
+/// a checked loopback address is ever dialed, so a remapped `localhost` cannot
+/// reach another host.
+async fn Client::connect(self : Client, verb : String, path : String) -> Link raise Error {
+  let candidates = self.loopback_addresses(verb, path)
+  let mut last_error = ""
+  let mut attempted = 0
+  for address in candidates {
+    attempted = attempted + 1
+    let stream : @socket.Tcp? = try {
+      Some(@socket.Tcp::connect(address))
+    } catch {
+      e => {
+        last_error = error_message(e)
+        None
+      }
+    }
+    match stream {
+      None => ()
+      Some(stream) => {
+        if self.origin.scheme == "https" {
+          let secure = @tls.Tls::client_from_pair(
+            stream as &@io.Reader,
+            stream as &@io.Writer,
+            host=self.origin.name,
+            sni=true,
+          ) catch {
+            e => {
+              stream.close()
+              raise Failure("connecting: " + error_message(e))
+            }
+          }
+          return Secure(secure)
+        }
+        return Plain(stream)
+      }
+    }
+  }
+  let detail = if attempted == 0 {
+    "no loopback address for " + self.origin.name
+  } else if last_error.length() > 0 {
+    last_error
+  } else {
+    "connection failed"
+  }
+  raise Unreachable(verb~, path~, detail~)
+}
+
+///|
+/// Admit only loopback candidates. Every address the host resolved to is
+/// checked before any is dialed, so a `localhost` that resolves to one loopback
+/// and one public address is refused outright instead of racing a connection to
+/// the public one.
+pub fn admit_loopback_candidates(
+  candidates : Array[@socket.Addr],
+  verb : String,
+  path : String,
+) -> Array[@socket.Addr] raise Error {
+  let admitted : Array[@socket.Addr] = []
+  for address in candidates {
+    if !is_loopback_addr(address) {
+      raise Unreachable(
+        verb~,
+        path~,
+        detail="opencode: refusing non-loopback address " + address.to_string(),
+      )
+    }
+    admitted.push(address)
+  }
+  admitted
+}
+
+///|
+/// Every address the origin resolves to, after refusing any that is not
+/// loopback. An IP literal resolves to itself.
+async fn Client::loopback_addresses(
   self : Client,
   verb : String,
   path : String,
-) -> Unit raise Error {
-  if self.origin.name != "localhost" {
-    return
+) -> Array[@socket.Addr] raise Error {
+  let candidates : Array[@socket.Addr] = []
+  let literal : @socket.Addr? = try {
+    Some(@socket.Addr::parse(self.origin.host))
+  } catch {
+    _ => None
+  }
+  match literal {
+    Some(address) => {
+      candidates.push(address)
+      return admit_loopback_candidates(candidates, verb, path)
+    }
+    None => ()
   }
   let mut resolved = 0
   let mut failure = ""
@@ -208,7 +270,7 @@ async fn Client::guard_dial(
     let address : @socket.Addr? = try {
       Some(
         @socket.Addr::resolve(
-          "localhost",
+          self.origin.name,
           port=self.origin.port,
           protocol=preference,
         ),
@@ -223,20 +285,19 @@ async fn Client::guard_dial(
       None => ()
       Some(found) => {
         resolved = resolved + 1
-        if !is_loopback_addr(found) {
-          raise Unreachable(
-            verb~,
-            path~,
-            detail="opencode: refusing non-loopback address " +
-            found.to_string(),
-          )
-        }
+        candidates.push(found)
       }
     }
   }
   if resolved == 0 {
-    raise Unreachable(verb~, path~, detail="lookup localhost: " + failure)
+    raise Unreachable(
+      verb~,
+      path~,
+      detail="lookup " + self.origin.name + ": " + failure,
+    )
   }
+  // The guard runs over the whole resolved set, not just the first address.
+  admit_loopback_candidates(candidates, verb, path)
 }
 
 ///|
@@ -265,23 +326,25 @@ pub fn is_loopback_addr(address : @socket.Addr) -> Bool {
 }
 
 ///|
-fn unreachable_from(verb : String, path : String, err : Error) -> Error {
-  Unreachable(verb~, path~, detail=error_message(err))
-}
-
-///|
 /// Decode `_tag` and `message` from a non-2xx body for the status error.
 fn decode_status_body(text : String) -> (String, String) {
   let value = @json.parse(text) catch { _ => return ("", "") }
-  let (tag, message) = match value {
+  match value {
     @json.Json::Object(_) => {
-      let tag = optional_string(value, "_tag") catch { _ => None }
-      let message = optional_string(value, "message") catch { _ => None }
-      (tag.unwrap_or(""), message.unwrap_or(""))
+      // main unmarshals both fields into one struct, so a wrong type on either
+      // field drops *both*; otherwise a malformed message could still be read
+      // as a tagged 404 and turn a broken server into "session gone".
+      let tag = optional_string(value, "_tag") catch { _ => return ("", "") }
+      let message = optional_string(value, "message") catch {
+        _ => return ("", "")
+      }
+      (
+        truncate_bytes(tag.unwrap_or(""), 100),
+        truncate_bytes(message.unwrap_or(""), 300),
+      )
     }
     _ => ("", "")
   }
-  (truncate_bytes(tag, 100), truncate_bytes(message, 300))
 }
 
 ///|

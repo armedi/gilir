@@ -8,7 +8,9 @@ async fn main {
   }
   let _ = @cli.run(rest) catch {
     (error : @protocol.AppError) => {
-      println("gilir: \{error.message()}")
+      // Diagnostics go to stderr, as main does, so a script capturing stdout
+      // for a command's result never sees an error line mixed in.
+      @stdio.stderr.write("gilir: \{error.message()}\n") catch { _ => () }
       @env.exit(1)
     }
   }

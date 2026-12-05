@@ -24,11 +24,20 @@ pub fn Origin::to_string(self : Origin) -> String {
 }
 
 ///|
+/// The code unit at `index`, without failing on the second half of a surrogate
+/// pair. MoonBit strings are UTF-16, so a character-oriented `get_char` returns
+/// `None` there; URL and advisory-line scanning is delimiter-based and must not
+/// abort on non-ASCII text.
+fn char_at(text : String, index : Int32) -> Char {
+  Int32::unsafe_to_char(text.at(index).to_int())
+}
+
+///|
 /// ASCII-only lowercase, as `url.Parse` does to a scheme.
 pub fn ascii_lower(text : String) -> String {
   let out = StringBuilder()
   for i = 0; i < text.length(); i = i + 1 {
-    let ch = text.get_char(i).unwrap()
+    let ch = char_at(text, i)
     if ch >= 'A' && ch <= 'Z' {
       out.write_char(Int32::unsafe_to_char(ch.to_int() + 32))
     } else {
@@ -43,7 +52,7 @@ pub fn ascii_lower(text : String) -> String {
 pub fn parse_origin(raw : String) -> Origin raise Error {
   let invalid = () => raise Failure("opencode: invalid server URL")
   for i = 0; i < raw.length(); i = i + 1 {
-    let code = raw.get_char(i).unwrap().to_int()
+    let code = char_at(raw, i).to_int()
     if code < 0x20 || code == 0x7F {
       invalid()
     }
@@ -52,7 +61,7 @@ pub fn parse_origin(raw : String) -> Origin raise Error {
   // before any `/`, `?` or `#` is a scheme.
   let mut scheme_end = -1
   for i = 0; i < raw.length(); i = i + 1 {
-    let ch = raw.get_char(i).unwrap()
+    let ch = char_at(raw, i)
     if ch == ':' {
       scheme_end = i
       break
@@ -63,12 +72,19 @@ pub fn parse_origin(raw : String) -> Origin raise Error {
   }
   let mut scheme = ""
   let mut rest = raw
+  let mut valid_scheme = false
   if scheme_end > 0 {
     let candidate = raw[:scheme_end].to_owned()
     if scheme_is_valid(candidate) {
+      valid_scheme = true
       scheme = ascii_lower(candidate)
       rest = raw[scheme_end + 1:].to_owned()
     }
+  }
+  // Go's url.Parse rejects a colon in the first path segment of a URL with no
+  // scheme (`127.0.0.1:4096`), which is an invalid URL, not a scheme mismatch.
+  if scheme_end > 0 && !valid_scheme {
+    invalid()
   }
   let mut authority = ""
   let mut has_path = false
@@ -79,7 +95,7 @@ pub fn parse_origin(raw : String) -> Origin raise Error {
     let after = rest[2:].to_owned()
     let mut end = after.length()
     for i = 0; i < after.length(); i = i + 1 {
-      let ch = after.get_char(i).unwrap()
+      let ch = char_at(after, i)
       if ch == '/' || ch == '?' || ch == '#' {
         end = i
         break
@@ -88,11 +104,11 @@ pub fn parse_origin(raw : String) -> Origin raise Error {
     authority = after[:end].to_owned()
     let tail = after[end:].to_owned()
     if tail.length() > 0 {
-      if tail.get_char(0).unwrap() == '/' {
+      if char_at(tail, 0) == '/' {
         has_path = true
         let mut path_end = tail.length()
         for i = 0; i < tail.length(); i = i + 1 {
-          let ch = tail.get_char(i).unwrap()
+          let ch = char_at(tail, i)
           if ch == '?' || ch == '#' {
             path_end = i
             break
@@ -101,20 +117,20 @@ pub fn parse_origin(raw : String) -> Origin raise Error {
         path_text = tail[:path_end].to_owned()
         let more = tail[path_end:].to_owned()
         if more.length() > 0 {
-          let ch = more.get_char(0).unwrap()
+          let ch = char_at(more, 0)
           if ch == '?' {
             has_query = true
           }
-          if ch == '#' {
+          if ch == '#' && more.length() > 1 {
             has_fragment = true
           }
         }
       } else {
-        let ch = tail.get_char(0).unwrap()
+        let ch = char_at(tail, 0)
         if ch == '?' {
           has_query = true
         }
-        if ch == '#' {
+        if ch == '#' && tail.length() > 1 {
           has_fragment = true
         }
       }
@@ -133,7 +149,7 @@ pub fn parse_origin(raw : String) -> Origin raise Error {
   let mut hostport = authority
   let mut at = -1
   for i = 0; i < authority.length(); i = i + 1 {
-    if authority.get_char(i).unwrap() == '@' {
+    if char_at(authority, i) == '@' {
       at = i
     }
   }
@@ -183,7 +199,7 @@ fn authority_was_present(raw : String) -> Bool {
   let mut i = 0
   let mut saw_colon = false
   while i < raw.length() {
-    let ch = raw.get_char(i).unwrap()
+    let ch = char_at(raw, i)
     if ch == ':' {
       saw_colon = true
       i = i + 1
@@ -198,8 +214,8 @@ fn authority_was_present(raw : String) -> Bool {
     return false
   }
   if i + 1 < raw.length() &&
-    raw.get_char(i).unwrap() == '/' &&
-    raw.get_char(i + 1).unwrap() == '/' {
+    char_at(raw, i) == '/' &&
+    char_at(raw, i + 1) == '/' {
     return true
   }
   // An opaque URL has no authority.
@@ -211,12 +227,12 @@ fn scheme_is_valid(text : String) -> Bool {
   if text.length() == 0 {
     return false
   }
-  let first = text.get_char(0).unwrap()
+  let first = char_at(text, 0)
   if !((first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z')) {
     return false
   }
   for i = 1; i < text.length(); i = i + 1 {
-    let ch = text.get_char(i).unwrap()
+    let ch = char_at(text, i)
     let ok = (ch >= 'a' && ch <= 'z') ||
       (ch >= 'A' && ch <= 'Z') ||
       (ch >= '0' && ch <= '9') ||
@@ -262,7 +278,7 @@ fn split_host_port(hostport : String) -> (String, String) {
   } else {
     let mut colon = -1
     for i = 0; i < hostport.length(); i = i + 1 {
-      if hostport.get_char(i).unwrap() == ':' {
+      if char_at(hostport, i) == ':' {
         colon = i
       }
     }
@@ -278,25 +294,30 @@ fn split_host_port(hostport : String) -> (String, String) {
 /// The canonical host form a browser would serialize, or a loopback error.
 fn canonical_host_name(raw_host : String, scheme : String) -> String raise Error {
   let _ = scheme
+  let shown = if raw_host.has_prefix("[") && raw_host.has_suffix("]") {
+    raw_host[1:raw_host.length() - 1].to_owned()
+  } else {
+    raw_host
+  }
   if raw_host.length() == 0 {
     raise Failure("opencode: server host \"\" is not loopback")
   }
   if raw_host.has_prefix("[") {
     if !raw_host.has_suffix("]") {
       raise Failure(
-        "opencode: server host " + quote(raw_host) + " is not loopback",
+        "opencode: server host " + quote(shown) + " is not loopback",
       )
     }
     let inner = raw_host[1:raw_host.length() - 1].to_owned()
     if inner.contains_char('%') {
       raise Failure(
-        "opencode: server host " + quote(raw_host) + " is not loopback",
+        "opencode: server host " + quote(shown) + " is not loopback",
       )
     }
     let canonical = @socket.Addr::parse("[" + inner + "]:0") catch {
       _ =>
         raise Failure(
-          "opencode: server host " + quote(raw_host) + " is not loopback",
+          "opencode: server host " + quote(shown) + " is not loopback",
         )
     }
     let text = canonical.to_string()
@@ -310,11 +331,11 @@ fn canonical_host_name(raw_host : String, scheme : String) -> String raise Error
     }
     if host.has_prefix("[::ffff:") && host.contains_char('.') {
       raise Failure(
-        "opencode: server host " + quote(raw_host) + " is an IPv4-mapped IPv6 address",
+        "opencode: server host " + quote(shown) + " is an IPv4-mapped IPv6 address",
       )
     }
     raise Failure(
-      "opencode: server host " + quote(raw_host) + " is not loopback",
+      "opencode: server host " + quote(shown) + " is not loopback",
     )
   }
   let lower = ascii_lower(raw_host)
@@ -327,12 +348,12 @@ fn canonical_host_name(raw_host : String, scheme : String) -> String raise Error
         lower
       } else {
         raise Failure(
-          "opencode: server host " + quote(raw_host) + " is not loopback",
+          "opencode: server host " + quote(shown) + " is not loopback",
         )
       }
     None =>
       raise Failure(
-        "opencode: server host " + quote(raw_host) + " is not loopback",
+        "opencode: server host " + quote(shown) + " is not loopback",
       )
   }
 }
@@ -352,12 +373,12 @@ fn parse_ipv4(text : String) -> Array[Int]? {
     if piece.length() == 0 || piece.length() > 3 {
       return None
     }
-    if piece.length() > 1 && piece.get_char(0).unwrap() == '0' {
+    if piece.length() > 1 && char_at(piece, 0) == '0' {
       return None
     }
     let mut value = 0
     for i = 0; i < piece.length(); i = i + 1 {
-      let ch = piece.get_char(i).unwrap()
+      let ch = char_at(piece, i)
       if ch < '0' || ch > '9' {
         return None
       }
@@ -375,7 +396,7 @@ fn parse_ipv4(text : String) -> Array[Int]? {
 fn canonical_port(raw : String) -> Int raise Error {
   let mut start = 0
   while start + 1 < raw.length() &&
-    raw.get_char(start).unwrap() == '0' {
+    char_at(raw, start) == '0' {
     start = start + 1
   }
   let digits = raw[start:].to_owned()
@@ -388,7 +409,7 @@ fn canonical_port(raw : String) -> Int raise Error {
   }
   let mut value = 0
   for i = 0; i < digits.length(); i = i + 1 {
-    let ch = digits.get_char(i).unwrap()
+    let ch = char_at(digits, i)
     if ch < '0' || ch > '9' {
       out_of_range()
     }
@@ -436,7 +457,7 @@ pub fn base64_encode(
       out.write_char('=')
     }
     if i + 2 < bytes.length() {
-      out.write_char(alphabet.get_char(c & 0x3F).unwrap())
+      out.write_char(char_at(alphabet, c & 0x3F))
     } else if pad {
       out.write_char('=')
     }
@@ -446,10 +467,11 @@ pub fn base64_encode(
 }
 
 ///|
-/// Percent-encode one query value over its UTF-8 bytes: only RFC 3986
-/// unreserved characters stay bare.
+/// Percent-encode one query value over its UTF-8 bytes the way Go's
+/// `url.QueryEscape` does: only RFC 3986 unreserved characters stay bare and a
+/// space becomes `+`.
 pub fn query_escape(text : String) -> String {
-  encode_bytes(text, "", false)
+  encode_bytes(text, "", true)
 }
 
 ///|
@@ -460,7 +482,7 @@ pub fn escape_segment(text : String) -> String {
 }
 
 ///|
-fn encode_bytes(text : String, extra_bare : String, _spaces_as_plus : Bool) -> String {
+fn encode_bytes(text : String, extra_bare : String, spaces_as_plus : Bool) -> String {
   let out = StringBuilder()
   let digits = "0123456789ABCDEF"
   let bytes = @utf8.encode(text)
@@ -478,10 +500,12 @@ fn encode_bytes(text : String, extra_bare : String, _spaces_as_plus : Bool) -> S
         extra_bare.contains_char(Int32::unsafe_to_char(value)))
     if bare {
       out.write_char(Int32::unsafe_to_char(value))
+    } else if spaces_as_plus && value == 0x20 {
+      out.write_char('+')
     } else {
       out.write_char('%')
       out.write_char(digits.get_char((value >> 4) & 0xF).unwrap())
-      out.write_char(digits.get_char(value & 0xF).unwrap())
+      out.write_char(char_at(digits, value & 0xF))
     }
   }
   out.to_string()
@@ -535,13 +559,27 @@ pub fn is_absolute(path : String) -> Bool {
 /// Go's `%q` quoting for `"` and `\`, used in messages that echo a value.
 pub fn quote(text : String) -> String {
   let out = StringBuilder()
+  let hex = "0123456789abcdef"
   out.write_char('"')
   for i = 0; i < text.length(); i = i + 1 {
-    let ch = text.get_char(i).unwrap()
-    match ch {
-      '"' => out.write_string("\\\"")
-      '\\' => out.write_string("\\\\")
-      _ => out.write_char(ch)
+    let ch = char_at(text, i)
+    let code = ch.to_int()
+    if ch == '"' {
+      out.write_string("\\\"")
+    } else if ch == '\\' {
+      out.write_string("\\\\")
+    } else if ch == '\n' {
+      out.write_string("\\n")
+    } else if ch == '\r' {
+      out.write_string("\\r")
+    } else if ch == '\t' {
+      out.write_string("\\t")
+    } else if code < 0x20 || code == 0x7F {
+      out.write_string("\\x")
+      out.write_char(char_at(hex, (code >> 4) & 0xF))
+      out.write_char(char_at(hex, code & 0xF))
+    } else {
+      out.write_char(ch)
     }
   }
   out.write_char('"')
@@ -556,15 +594,7 @@ pub fn truncate_bytes(text : String, limit : Int32) -> String {
   if bytes.length() <= limit {
     return text
   }
-  // Back off to a character boundary.
-  let mut cut = limit
-  while cut > 0 {
-    let value = bytes[cut].to_int()
-    if (value & 0xC0) != 0x80 {
-      break
-    }
-    cut = cut - 1
-  }
-  let head : BytesView = bytes[:cut]
-  (@utf8.decode_lossy(head)) + "..."
+  // Cut at the exact byte limit, as Go's `s[:n]` does, so the diagnostic is
+  // bounded even when it splits a multi-byte character.
+  (@utf8.decode_lossy(bytes[:limit])) + "..."
 }

@@ -41,7 +41,7 @@ async fn with_watcher_fixture(
   let server = @http.Server::Server(@socket.Addr::parse("127.0.0.1:0"))
   let port = server.addr.port()
   let base = "http://127.0.0.1:" + port.to_string()
-  let password_calls : Ref[Int] = Ref(0)
+  let active_reads : Ref[Int] = Ref(0)
   @async.with_task_group(async fn(group) {
     group.spawn_bg(no_wait=true, async fn() {
       server.run_forever(async fn(request, _request_body, connection) {
@@ -56,6 +56,9 @@ async fn with_watcher_fixture(
           .unwrap_or("")
         let expected = "Basic " + @opencode.base64_encode("opencode:" + password)
         let reply = if auth == expected {
+          // Every authorized request is counted, so a test can prove the
+          // refreshed password was actually used.
+          active_reads.val = active_reads.val + 1
           match routes.get(path) {
             Some(reply) => reply
             None => { status: 404, body: "{\"_tag\":\"RouteNotFound\"}" }
@@ -69,7 +72,7 @@ async fn with_watcher_fixture(
         connection..write(reply.body).end_response() catch { _ => () }
       }) catch { _ => () }
     })
-    body(base, password_calls)
+    body(base, active_reads)
     server.close()
   })
 }
@@ -142,7 +145,7 @@ async test "a 401 refreshes the password and retries the tick at once" {
       ("/api/permission/request", ok("{\"data\":[]}")),
       ("/api/shell", ok("{\"data\":[]}")),
     ]),
-    async fn(fixture_url, _ignored) {
+    async fn(fixture_url, active_reads) {
       base.val = fixture_url
       // First read returns the expired password, the refresh returns the new
       // one, so the immediate retry succeeds.
@@ -163,6 +166,10 @@ async test "a 401 refreshes the password and retries the tick at once" {
       assert_eq(status.error, "")
       // One discovery at the first resolve and one refresh after the 401.
       assert_eq(reads.val, 2)
+      // The retry was authorized: it read `/api/info` and the active tree with
+      // the refreshed password. The first attempt was rejected at `/api/info`,
+      // so these are the retry's own requests.
+      assert_true(active_reads.val >= 2)
     },
   )
 }
@@ -184,7 +191,7 @@ async test "a repeated 401 publishes the auth error and stops discovering" {
   with_watcher_fixture(
     "right",
     Map([("/api/info", ok("{\"pid\":5}"))]),
-    async fn(fixture_url, _ignored) {
+    async fn(fixture_url, _authorized) {
       base.val = fixture_url
       let connector = watch_connector(base, password, reads)
       let status = tick_once(store, connector, fixture_url)
@@ -238,7 +245,7 @@ async test "an attempt that belongs to another server fails the tick" {
       ("/api/permission/request", ok("{\"data\":[]}")),
       ("/api/shell", ok("{\"data\":[]}")),
     ]),
-    async fn(fixture_url, _ignored) {
+    async fn(fixture_url, _authorized) {
       let base = Ref(fixture_url)
       let password = Ref("pw")
       let reads : Ref[Int] = Ref(0)
@@ -305,7 +312,7 @@ async test "a password echoed by the server is redacted from the error" {
         { status: 500, body: "{\"_tag\":\"Boom\",\"message\":\"the token sekret is invalid\"}" },
       ),
     ]),
-    async fn(fixture_url, _ignored) {
+    async fn(fixture_url, _authorized) {
       let connector = @opencode.Connector::new(
         None,
         { url: Some(fixture_url), password: Some("sekret") },

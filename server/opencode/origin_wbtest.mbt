@@ -25,16 +25,17 @@ test "New rejects every non-loopback or malformed base URL" {
     ("http://127.0.0.1/api", "opencode: server URL must not contain a path, query or fragment"),
     ("http://127.0.0.1/?x=1", "opencode: server URL must not contain a path, query or fragment"),
     ("http://127.0.0.1/#f", "opencode: server URL must not contain a path, query or fragment"),
-    ("127.0.0.1:4096", "opencode: server URL scheme must be http or https, got \"\""),
+
     ("http://localhost.example.com", "opencode: server host \"localhost.example.com\" is not loopback"),
     ("http://127.0.0.1:", "opencode: server URL has an empty port"),
     ("http://[::1]:", "opencode: server URL has an empty port"),
     ("http://127.0.0.1:0", "opencode: server URL port \"0\" is out of range"),
     ("http://127.0.0.1:65536", "opencode: server URL port \"65536\" is out of range"),
-    ("http://[::ffff:127.0.0.1]:4096", "opencode: server host \"[::ffff:127.0.0.1]\" is an IPv4-mapped IPv6 address"),
+    ("http://[::ffff:127.0.0.1]:4096", "opencode: server host \"::ffff:127.0.0.1\" is an IPv4-mapped IPv6 address"),
     ("", "opencode: server URL scheme must be http or https, got \"\""),
     ("foo", "opencode: server URL scheme must be http or https, got \"\""),
     ("http://[::1]4096", "opencode: invalid server URL"),
+    ("127.0.0.1:4096", "opencode: invalid server URL"),
     ("http://u:secret@127.0.0.1", "opencode: server URL must not contain credentials"),
     ("http://localhost:12x", "opencode: server URL port \"12x\" is out of range"),
   ]
@@ -106,7 +107,7 @@ test "percent and base64 encodings are exact" {
   assert_eq(base64_encode("abc"), "YWJj")
   assert_eq(base64_encode("é"), "w6k=")
   assert_eq(base64_encode("http://x", url_safe=true, pad=false), "aHR0cDovL3g")
-  assert_eq(query_escape("/tmp/x y"), "%2Ftmp%2Fx%20y")
+  assert_eq(query_escape("/tmp/x y"), "%2Ftmp%2Fx+y")
   assert_eq(query_escape("café"), "caf%C3%A9")
   assert_eq(escape_segment("ses/x"), "ses%2Fx")
   assert_eq(escape_segment("ses 1"), "ses%201")
@@ -133,17 +134,57 @@ test "clean_path matches filepath.Clean for absolute paths" {
 }
 
 ///|
-test "quote escapes quotes and backslashes" {
+test "quote escapes quotes, backslashes and control characters" {
   assert_eq(quote("a\"b"), "\"a\\\"b\"")
   assert_eq(quote("a\\b"), "\"a\\\\b\"")
   assert_eq(quote("plain"), "\"plain\"")
+  assert_eq(quote("a\nb"), "\"a\\nb\"")
+  assert_eq(quote("a\u{01}b"), "\"a\\x01b\"")
+}
+
+///|
+test "a bare trailing hash is accepted, a fragment is not" {
+  let accepted = Client::new("http://localhost:4096/#", "") catch {
+    _ => fail("bare # should be accepted")
+  }
+  assert_eq(accepted.url(), "http://localhost:4096")
+  let rejected = (() => {
+    let _ = Client::new("http://localhost:4096/#f", "")
+    false
+  })() catch {
+    _ => true
+  }
+  assert_true(rejected)
+}
+
+///|
+test "a non-ASCII URL reports an error instead of aborting" {
+  let message = (() => {
+    let _ = Client::new("http://localhost/😀", "")
+    ""
+  })() catch {
+    e => error_message(e)
+  }
+  assert_eq(message, "opencode: server URL must not contain a path, query or fragment")
+  // A non-ASCII host is not loopback, and must not abort either.
+  let host = (() => {
+    let _ = Client::new("http://héllo:4096", "")
+    ""
+  })() catch {
+    e => error_message(e)
+  }
+  assert_true(host.contains("is not loopback"))
 }
 
 ///|
 test "truncate_bytes cuts on a character boundary" {
   assert_eq(truncate_bytes("short", 10), "short")
   // "é" is two bytes, so a one-byte cut keeps nothing but the ellipsis.
-  assert_eq(truncate_bytes("é", 1), "...")
+  // Go cuts at the exact byte limit even when it splits a character, so the
+  // first byte of "é" is rendered lossily.
+  let split = truncate_bytes("é", 1)
+  assert_true(split.has_suffix("..."))
+  assert_false(split == "é...")
   assert_eq(truncate_bytes("abcdef", 3), "abc...")
 }
 

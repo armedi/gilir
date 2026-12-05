@@ -122,32 +122,53 @@ async test "a discovered connection is cached" {
 
 ///|
 async test "a URL override still discovers only the password" {
-  let scripted = ScriptedDiscovery::new()
-  scripted.url.val = "http://127.0.0.1:49999"
-  scripted.password.val = "discovered"
-  let url = "http://127.0.0.1:4096"
-  let connector = Connector::new(Some(scripted.discovery()), { url: Some(url), password: None }) catch {
-    _ => fail("construct")
-  }
-  let client = connector.client() catch { _ => fail("client") }
-  assert_eq(client.url(), url)
-  assert_eq(scripted.url_calls.val, 0)
-  assert_eq(scripted.password_calls.val, 1)
+  with_fixture(
+    "discovered",
+    replies([("GET /api/info", "{\"pid\":7}")]),
+    async fn(_fixture, seen, base) {
+      let scripted = ScriptedDiscovery::new()
+      scripted.password.val = "discovered"
+      let connector = Connector::new(
+        Some(scripted.discovery()),
+        { url: Some(base), password: None },
+      ) catch {
+        _ => fail("construct")
+      }
+      let client = connector.client() catch { _ => fail("client") }
+      assert_eq(client.url(), base)
+      assert_eq(client.server_pid(), 7L)
+      // The discovered password, not an empty one, reached the wire.
+      assert_eq(seen[0].auth, "Basic " + base64_encode("opencode:discovered"))
+      assert_eq(scripted.url_calls.val, 0)
+      assert_eq(scripted.password_calls.val, 1)
+    },
+  )
 }
 
 ///|
 async test "a password override still discovers only the URL" {
-  let scripted = ScriptedDiscovery::new()
-  scripted.url.val = "http://127.0.0.1:49999"
-  scripted.password.val = "ignored"
-  let password = "explicit"
-  let connector = Connector::new(Some(scripted.discovery()), { url: None, password: Some(password) }) catch {
-    _ => fail("construct")
-  }
-  let client = connector.client() catch { _ => fail("client") }
-  assert_eq(client.url(), "http://127.0.0.1:49999")
-  assert_eq(scripted.url_calls.val, 1)
-  assert_eq(scripted.password_calls.val, 0)
+  with_fixture(
+    "explicit",
+    replies([("GET /api/info", "{\"pid\":7}")]),
+    async fn(_fixture, seen, base) {
+      let scripted = ScriptedDiscovery::new()
+      scripted.url.val = base
+      scripted.password.val = "ignored"
+      let connector = Connector::new(
+        Some(scripted.discovery()),
+        { url: None, password: Some("explicit") },
+      ) catch {
+        _ => fail("construct")
+      }
+      let client = connector.client() catch { _ => fail("client") }
+      assert_eq(client.url(), base)
+      assert_eq(client.server_pid(), 7L)
+      // The explicit password reached the wire; the discovered one was unused.
+      assert_eq(seen[0].auth, "Basic " + base64_encode("opencode:explicit"))
+      assert_eq(scripted.url_calls.val, 1)
+      assert_eq(scripted.password_calls.val, 0)
+    },
+  )
 }
 
 ///|
@@ -278,7 +299,8 @@ async test "repeated 401s back off without running the CLI twice per tick" {
       e => is_unauthorized(e)
     }
     assert_true(still_stale)
-    assert_false(connector.failed(Failure("not-401")))
+    // Each tick reports the cached 401 back; that must not re-arm the window.
+    assert_false(connector.failed(unauthorized))
     assert_eq(scripted.password_calls.val, 2)
   }
   assert_true(ticks > 0)

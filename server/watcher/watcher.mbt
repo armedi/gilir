@@ -26,12 +26,14 @@ pub async fn tick(
     status: None,
     priority: None,
   })
-  let mut attempts = store.list_open_attempts()
+  let existing = store.list_open_attempts()
   // Every open attempt must belong to the server this tick is talking to; a
   // different origin means a restart or a rotated endpoint and the attempt's
-  // IDs are meaningless here.
-  for attempt in attempts {
-    if attempt.server_url != server_url {
+  // IDs are meaningless here. Compare canonical origins so an attempt stored
+  // before origin canonicalisation (a different case or port spelling) is not
+  // mistaken for a different server.
+  for attempt in existing {
+    if !same_server_url(attempt.server_url, server_url) {
       raise @protocol.Internal(
         "watcher: attempt " +
         attempt.id +
@@ -46,12 +48,22 @@ pub async fn tick(
   }
   let dependencies = store.all_dependencies()
   let queue = store.queue_settings()
-  // Re-attach tasks whose linked sessions a person continued by hand before the
-  // attempts are observed. This runs while paused too: pausing stops new
-  // dispatch, not observation. The new attempts are read back so the same tick
-  // observes and counts them.
+  // Observe the attempts that were already open before the re-attach pass
+  // writes anything: a read failure must fail the tick closed before a resumed
+  // task is reopened.
+  let existing_observation = @opencode.observe_active(
+    client,
+    active,
+    existing,
+    pid,
+  )
+  // Re-attach tasks whose linked sessions a person continued by hand. This runs
+  // while paused too: pausing stops new dispatch, not observation. The new
+  // attempts are read back so the same tick observes and counts them.
   let trees = active.trees
-  let roots = @domain.reattach_roots(attempts, trees.keys().to_array())
+  let roots = @domain.reattach_roots(existing, trees.keys().to_array())
+  let mut attempts = existing
+  let observations = existing_observation.attempts.copy()
   if roots.length() > 0 {
     // A failure here is not a racing state machine refusal: the selection and
     // the transition read the same rows in one transaction. Surface it rather
@@ -65,15 +77,30 @@ pub async fn tick(
       priority: None,
     })
     attempts = store.list_open_attempts()
+    // Observe only the attempts this pass just opened; the existing ones were
+    // observed above against the same active snapshot.
+    let known : Map[String, Bool] = Map([])
+    for attempt in existing {
+      known[attempt.id] = true
+    }
+    let fresh : Array[DispatchAttempt] = []
+    for attempt in attempts {
+      if !known.get(attempt.id).unwrap_or(false) {
+        fresh.push(attempt)
+      }
+    }
+    let fresh_observation = @opencode.observe_active(client, active, fresh, pid)
+    for item in fresh_observation.attempts {
+      observations.push(item)
+    }
   }
   // The same active read feeds the observation, so the re-attach pass and the
   // slot count can never disagree about which trees are running.
-  let observation : OpenCodeObservation = @opencode.observe_active(
-    client,
-    active,
-    attempts,
-    pid,
-  )
+  let observation : OpenCodeObservation = {
+    health: @domain.Available,
+    attempts: observations,
+    server_pid: Some(pid),
+  }
   let snapshot : StoreSnapshot = {
     tasks,
     attempts,
@@ -97,7 +124,8 @@ pub async fn tick(
             Some(current) => current == attempt.server_pid
             None => false
           }
-          let same_server = same_pid && server_url == attempt.server_url
+          let same_server = same_pid &&
+            same_server_url(server_url, attempt.server_url)
           // Never send a new prompt into a tree that is already running: a
           // session that started before its link was persisted (or that a
           // person resumed) must be followed, not steered. It keeps its slot
@@ -288,6 +316,23 @@ fn tree_active_for(
     Some(item) => item.tree_active
     None => false
   }
+}
+
+///|
+/// Whether two server URLs name the same canonical origin. Historical attempts
+/// may store a pre-canonicalisation spelling, so compare parsed origins when
+/// both parse.
+fn same_server_url(left : String, right : String) -> Bool {
+  if left == right {
+    return true
+  }
+  let a : @opencode.Origin = @opencode.parse_origin(left) catch {
+    _ => return false
+  }
+  let b : @opencode.Origin = @opencode.parse_origin(right) catch {
+    _ => return false
+  }
+  a.to_string() == b.to_string()
 }
 
 ///|

@@ -53,9 +53,9 @@ async fn serve_run(options : Options) -> Unit raise @protocol.AppError {
       raise error
     }
   }
-  println(
-    "gilir: service listening on \{host}:\{port}, local URL \{service_url} (database \{db}, OpenCode \{opencode_endpoint(overrides)}, \{hooks_configs.length()} hooks)",
-  )
+  @stdio.stderr.write(
+    "gilir: service listening on \{host}:\{port}, local URL \{service_url} (database \{db}, OpenCode \{opencode_endpoint(overrides)}, \{hooks_configs.length()} hooks)\n",
+  ) catch { _ => () }
   // SIGINT and SIGTERM are a *requested* stop. The runtime turns them into a
   // cancellation of the async main, so the group is wrapped in
   // `handle_cancellation` and a cancellation maps to exit 0 instead of the

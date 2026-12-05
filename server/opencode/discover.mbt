@@ -56,7 +56,27 @@ async fn Cli::exec(self : Cli, args : Array[String]) -> String raise Error {
 
 ///|
 async fn Cli::invoke(self : Cli, args : Array[String]) -> CliOutcome {
-  let exe = if self.path.contains_char('/') {
+  // PATH lookup and execution share one deadline: a lookup on a slow mounted
+  // directory must not outlive the 10s budget.
+  let run = async fn() -> CliOutcome {
+    let exe = match self.locate() {
+      Some(path) => path
+      None => return Missing
+    }
+    invoke_once(exe, args)
+  }
+  let result = @async.with_timeout_opt(self.timeout_ms, run)
+  match result {
+    Some(outcome) => outcome
+    None => TimedOut
+  }
+}
+
+///|
+/// The executable for this CLI: an explicit path when it contains a slash,
+/// otherwise a `PATH` lookup.
+async fn Cli::locate(self : Cli) -> String? {
+  if self.path.contains_char('/') {
     let present = @fs.exists(self.path) catch { _ => false }
     if present {
       Some(self.path)
@@ -66,52 +86,66 @@ async fn Cli::invoke(self : Cli, args : Array[String]) -> CliOutcome {
   } else {
     look_path(self.path, @env.get_env_var("PATH").unwrap_or(""))
   }
-  let exe = match exe {
-    Some(path) => path
-    None => return Missing
+}
+
+///|
+/// Run the executable once, capturing both streams.
+async fn invoke_once(exe : String, args : Array[String]) -> CliOutcome {
+  let (r_out, w_out) = @process.read_from_process() catch {
+    e => return Failed(stdout="", stderr="", reason=error_message(e))
   }
-  let run = async fn() -> CliOutcome {
-    let (r_out, w_out) = @process.read_from_process() catch {
-      e => return Failed(stdout="", stderr="", reason=error_message(e))
+  defer r_out.close()
+  let (r_err, w_err) = @process.read_from_process() catch {
+    e => {
+      w_out.close()
+      return Failed(stdout="", stderr="", reason=error_message(e))
     }
-    let (r_err, w_err) = @process.read_from_process() catch {
-      e => return Failed(stdout="", stderr="", reason=error_message(e))
-    }
-    let captured : (Int32, Bytes, Bytes) = @async.with_task_group(async fn(group) {
-      let code = group.spawn(async fn() -> Int32 {
-        let spawned : Int32 = try {
+  }
+  defer r_err.close()
+  let mut spawn_error : String? = None
+  let captured : (Int32, Bytes, Bytes) = @async.with_task_group(async fn(group) {
+    let code = group.spawn(async fn() -> Int32 {
+      let spawned : Int32? = try {
+        Some(
           @process.run(
             exe,
             args,
             stdout=w_out,
             stderr=w_err,
             cancel_handler=@process.hard_cancel(),
-          )
-        } catch {
-          _ => -1
+          ),
+        )
+      } catch {
+        e => {
+          spawn_error = Some(error_message(e))
+          None
         }
-        spawned
-      })
-      let out = group.spawn(async fn() { read_capped(r_out) })
-      let err = group.spawn(async fn() { read_capped(r_err) })
-      let status = code.wait()
-      (status, out.wait(), err.wait())
+      }
+      match spawned {
+        Some(value) => value
+        None => -1
+      }
     })
-    let (status, stdout_bytes, stderr_bytes) = captured
-    let stdout = @utf8.decode_lossy(stdout_bytes)
-    let stderr = @utf8.decode_lossy(stderr_bytes)
-    if status == 0 {
-      Succeeded(stdout~)
-    } else if status < 0 {
-      Failed(stdout~, stderr~, reason="signal: " + (0 - status).to_string())
-    } else {
-      Failed(stdout~, stderr~, reason="exit status " + status.to_string())
+    let out = group.spawn(async fn() { read_capped(r_out) })
+    let err = group.spawn(async fn() { read_capped(r_err) })
+    let status = code.wait()
+    (status, out.wait(), err.wait())
+  })
+  let (status, stdout_bytes, stderr_bytes) = captured
+  let stdout = @utf8.decode_lossy(stdout_bytes)
+  let stderr = @utf8.decode_lossy(stderr_bytes)
+  if status == 0 {
+    Succeeded(stdout~)
+  } else if status < 0 {
+    // A negative status is a signal, unless the launch itself failed: then the
+    // underlying error is the useful detail.
+    let reason = match spawn_error {
+      Some(message) => message
+      None => "signal: " + (0 - status).to_string()
     }
-  }
-  let result = @async.with_timeout_opt(self.timeout_ms, run)
-  match result {
-    Some(outcome) => outcome
-    None => TimedOut
+    Failed(stdout~, stderr~, reason~)
+  } else {
+    Failed(stdout~, stderr~, reason="exit status " + status.to_string())
   }
 }
 
@@ -141,10 +175,11 @@ async fn read_capped(reader : &@io.Reader) -> Bytes {
 /// executable file.
 pub async fn look_path(name : String, search : String) -> String? {
   for entry in search.split(":") {
-    let dir = if entry.length() == 0 {
-      "."
-    } else {
-      entry.to_owned()
+    let dir = entry.to_owned()
+    // Go refuses to run a `PATH` hit found through a relative entry (ErrDot);
+    // skipping it keeps a cwd binary from being executed.
+    if dir.length() == 0 || !dir.has_prefix("/") {
+      continue
     }
     let candidate = if dir == "/" {
       "/" + name
@@ -219,7 +254,7 @@ pub fn parse_service_status(output : String) -> String raise Error {
       stopped = true
       continue
     }
-    if is_http_url(trimmed) {
+    if valid_http_url_syntax(trimmed) {
       return trimmed
     }
   }
@@ -230,8 +265,17 @@ pub fn parse_service_status(output : String) -> String raise Error {
 }
 
 ///|
-/// A line that parses as an http/https URL with a non-empty authority.
-fn is_http_url(text : String) -> Bool {
+/// Whether a line is a syntactically valid http/https URL with a non-empty
+/// authority and a numeric port, as `url.Parse` plus main's scheme/host check
+/// require. A malformed candidate is skipped so a later valid line still wins.
+pub fn valid_http_url_syntax(text : String) -> Bool {
+  for i = 0; i < text.length(); i = i + 1 {
+    let code = char_at(text, i).to_int()
+    // url.Parse rejects spaces and control characters.
+    if code <= 0x20 || code == 0x7F {
+      return false
+    }
+  }
   let lower = ascii_lower(text)
   let rest = if lower.has_prefix("http://") {
     text[7:].to_owned()
@@ -242,7 +286,7 @@ fn is_http_url(text : String) -> Bool {
   }
   let mut end = rest.length()
   for i = 0; i < rest.length(); i = i + 1 {
-    let ch = rest.get_char(i).unwrap()
+    let ch = char_at(rest, i)
     if ch == '/' || ch == '?' || ch == '#' {
       end = i
       break
@@ -252,9 +296,27 @@ fn is_http_url(text : String) -> Bool {
   if authority.length() == 0 {
     return false
   }
+  // Strip userinfo, then validate the host and port the way url.Parse does.
+  let mut hostport = authority
+  let mut at = -1
   for i = 0; i < authority.length(); i = i + 1 {
-    let ch = authority.get_char(i).unwrap()
-    if ch == ' ' || ch == '\t' || ch == '\r' {
+    if char_at(authority, i) == '@' {
+      at = i
+    }
+  }
+  if at >= 0 {
+    hostport = authority[at + 1:].to_owned()
+  }
+  if hostport.length() == 0 {
+    return false
+  }
+  let (host, port) = split_host_port(hostport)
+  if port == "invalid" || host.length() == 0 {
+    return false
+  }
+  for i = 0; i < port.length(); i = i + 1 {
+    let code = char_at(port, i).to_int()
+    if code < '0'.to_int() || code > '9'.to_int() {
       return false
     }
   }

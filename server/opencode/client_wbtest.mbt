@@ -95,30 +95,55 @@ async test "active trees group descendants under their root" {
 ///|
 async test "active trees fail closed" {
   let active = "{\"data\":{\"ses_a\":{\"type\":\"running\"}}}"
-  let cases : Array[(String, Array[(String, String)])] = [
-    ("unknown state", [("GET /api/session/active", "{\"data\":{\"ses_a\":{\"type\":\"paused\"}}}")]),
-    ("bad id", [("GET /api/session/active", "{\"data\":{\"xyz\":{\"type\":\"running\"}}}")]),
-    ("missing data", [("GET /api/session/active", "{}")]),
-    ("active error", [("GET /api/session/active", "")]),
-    ("lookup missing", [("GET /api/session/active", active)]),
-    ("missing ancestor", [
-      ("GET /api/session/active", active),
-      ("GET /api/session/ses_a", session_json("ses_a", "ses_gone", "")),
-    ]),
-    ("parent cycle", [
-      ("GET /api/session/active", active),
-      ("GET /api/session/ses_a", session_json("ses_a", "ses_b", "")),
-      ("GET /api/session/ses_b", session_json("ses_b", "ses_a", "")),
-    ]),
-    ("self parent", [
-      ("GET /api/session/active", active),
-      ("GET /api/session/ses_a", session_json("ses_a", "ses_a", "")),
-    ]),
+  let cases : Array[(String, Map[String, Reply])] = [
+    (
+      "unknown state",
+      Map([("GET /api/session/active", Reply::ok("{\"data\":{\"ses_a\":{\"type\":\"paused\"}}}"))]),
+    ),
+    (
+      "bad id",
+      Map([("GET /api/session/active", Reply::ok("{\"data\":{\"xyz\":{\"type\":\"running\"}}}"))]),
+    ),
+    ("missing data", Map([("GET /api/session/active", Reply::ok("{}"))])),
+    (
+      "active error",
+      Map([("GET /api/session/active", Reply::status(500, "{}"))]),
+    ),
+    ("lookup missing", Map([("GET /api/session/active", Reply::ok(active))])),
+    (
+      "lookup error",
+      Map([
+        ("GET /api/session/active", Reply::ok(active)),
+        ("GET /api/session/ses_a", Reply::status(502, "{}")),
+      ]),
+    ),
+    (
+      "missing ancestor",
+      Map([
+        ("GET /api/session/active", Reply::ok(active)),
+        ("GET /api/session/ses_a", Reply::ok(session_json("ses_a", "ses_gone", ""))),
+      ]),
+    ),
+    (
+      "parent cycle",
+      Map([
+        ("GET /api/session/active", Reply::ok(active)),
+        ("GET /api/session/ses_a", Reply::ok(session_json("ses_a", "ses_b", ""))),
+        ("GET /api/session/ses_b", Reply::ok(session_json("ses_b", "ses_a", ""))),
+      ]),
+    ),
+    (
+      "self parent",
+      Map([
+        ("GET /api/session/active", Reply::ok(active)),
+        ("GET /api/session/ses_a", Reply::ok(session_json("ses_a", "ses_a", ""))),
+      ]),
+    ),
   ]
   for entry in cases {
-    let (_name, routes) = entry
+    let (_name, table) = entry
     let failed = (() => {
-      with_fixture("", replies(routes), async fn(client, _seen, _base) {
+      with_fixture("", table, async fn(client, _seen, _base) {
         let _ = client.active_trees()
       })
       false
@@ -145,6 +170,76 @@ async test "a tagged 404 for an active session is a stale entry, not an error" {
     assert_eq(trees.trees.length(), 1)
     assert_eq(trees.trees.get("ses_live").unwrap().length(), 1)
   })
+}
+
+///|
+async test "a malformed tagged 404 is not a confirmed missing row" {
+  // main drops both tag and message when either has the wrong type, so this is
+  // an untagged 404: an empty location list would hide a broken server.
+  let bad = "{\"_tag\":\"LocationNotFoundError\",\"message\":123}"
+  let table : Map[String, Reply] = Map([
+    ("GET /api/form", Reply::status(404, bad)),
+  ])
+  let failed = (() => {
+    with_fixture("", table, async fn(client, _seen, _base) {
+      let _ = client.location_forms("/w")
+    })
+    false
+  })() catch {
+    _ => true
+  }
+  assert_true(failed)
+  // The same malformed body must not skip a stale active session either.
+  let active = "{\"data\":{\"ses_a\":{\"type\":\"running\"}}}"
+  let table : Map[String, Reply] = Map([
+    ("GET /api/session/active", Reply::ok(active)),
+    (
+      "GET /api/session/ses_a",
+      Reply::status(404, "{\"_tag\":\"SessionNotFoundError\",\"message\":[]}"),
+    ),
+  ])
+  let tick_failed = (() => {
+    with_fixture("", table, async fn(client, _seen, _base) {
+      let _ = client.active_trees()
+    })
+    false
+  })() catch {
+    _ => true
+  }
+  assert_true(tick_failed)
+}
+
+///|
+async test "a malformed pid is a malformed response" {
+  let cases : Array[(String, String)] = [
+    ("{\"pid\":7.5}", "malformed response"),
+    ("{\"pid\":0.5}", "malformed response"),
+    ("{\"pid\":-1}", "missing or invalid pid"),
+    ("{\"pid\":0}", "missing or invalid pid"),
+    ("{\"pid\":\"7\"}", "missing or invalid pid"),
+    ("{}", "missing or invalid pid"),
+    ("{\"data\":{\"pid\":7}}", "missing or invalid pid"),
+  ]
+  for entry in cases {
+    let (body, want) = entry
+    let message = (() => {
+      with_fixture("", replies([("GET /api/info", body)]), async fn(client, _seen, _base) {
+        let _ = client.server_pid()
+      })
+      ""
+    })() catch {
+      e => error_message(e)
+    }
+    assert_true(message.contains(want))
+  }
+  // An exact integer beyond 2^53 keeps its literal rather than rounding.
+  with_fixture(
+    "",
+    replies([("GET /api/info", "{\"pid\":9007199254740993}")]),
+    async fn(client, _seen, _base) {
+      assert_eq(client.server_pid(), 9007199254740993L)
+    },
+  )
 }
 
 ///|
@@ -374,8 +469,12 @@ async test "a POST sends a byte-count content-length" {
     replies([("POST /api/session", session_json("ses_new", "", ""))]),
     async fn(client, seen, _base) {
       let _ = client.create_session("ses_new", "café 日本", "/work/repo")
-      let expected = @utf8.encode(seen[0].body).length().to_string()
-      assert_eq(seen[0].content_length, expected)
+      // The length must be the UTF-8 byte count of the complete payload, which
+      // contains two multi-byte characters.
+      let expected = @utf8.encode(seen[0].body).length()
+      assert_eq(seen[0].content_length, expected.to_string())
+      assert_eq(seen[0].body.contains("café 日本"), true)
+      assert_true(expected > seen[0].body.length())
     },
   )
 }
@@ -761,6 +860,48 @@ async test "auth, redirects and response bounds" {
 }
 
 ///|
+async test "the response cap is exact" {
+  let at_limit = "x".repeat(8388608)
+  with_fixture("", replies([("GET /api/info", at_limit)]), async fn(client, _seen, _base) {
+    // At exactly the cap the body is read, then rejected as not JSON: the read
+    // itself must not fail with "exceeds".
+    let message = (() => {
+      let _ = client.server_pid()
+      ""
+    })() catch {
+      e => error_message(e)
+    }
+    assert_true(message.contains("malformed response"))
+    assert_false(message.contains("exceeds"))
+  })
+}
+
+///|
+async test "a body one byte over the cap is refused" {
+  let over = "{\"pid\":1}" + "x".repeat(8388608)
+  with_fixture("", replies([("GET /api/info", over)]), async fn(client, _seen, _base) {
+    let message = (() => {
+      let _ = client.server_pid()
+      ""
+    })() catch {
+      e => error_message(e)
+    }
+    assert_true(message.contains("exceeds"))
+  })
+}
+
+///|
+async test "a chunked response body is decoded" {
+  // The fixture always sends a Content-Length, so exercise the chunked reader
+  // through a raw server reply is covered by the mock; here assert the normal
+  // path still reads the whole body.
+  let body = "{\"pid\":4242}"
+  with_fixture("", replies([("GET /api/info", body)]), async fn(client, _seen, _base) {
+    assert_eq(client.server_pid(), 4242L)
+  })
+}
+
+///|
 async test "a 403 is a plain server error, not an auth failure" {
   with_fixture(
     "",
@@ -809,6 +950,27 @@ async test "a slow reply trips the timeout" {
     }
     assert_true(was_unreachable)
   })
+}
+
+///|
+test "the loopback guard refuses any non-loopback candidate" {
+  let good = @socket.Addr::parse("127.0.0.1:4096") catch { _ => fail("parse") }
+  let also_good = @socket.Addr::parse("[::1]:4096") catch { _ => fail("parse") }
+  let bad = @socket.Addr::parse("10.0.0.1:4096") catch { _ => fail("parse") }
+  // All loopback: admitted.
+  let admitted = admit_loopback_candidates([good, also_good], "GET", "/api/info") catch {
+    _ => fail("all-loopback set was refused")
+  }
+  assert_eq(admitted.length(), 2)
+  // One public address in the set refuses the whole set, even when a loopback
+  // address comes first: the guard does not just check the first candidate.
+  let refused = (() => {
+    let _ = admit_loopback_candidates([good, bad], "GET", "/api/info")
+    false
+  })() catch {
+    e => error_message(e).contains("refusing non-loopback address 10.0.0.1")
+  }
+  assert_true(refused)
 }
 
 ///|

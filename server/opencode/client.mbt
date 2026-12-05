@@ -15,18 +15,78 @@ pub const SETTLE_TIMEOUT_MS : Int64 = 10_000L
 pub const WAIT_TIMEOUT_MS : Int64 = 900_000L
 
 ///|
+/// Strictly parse a JSON integer literal: an optional sign and decimal digits,
+/// with no fraction or exponent, bounded to Int64. main unmarshals the pid into
+/// `*int64`, which fails for `7.5`, `1e2` and overflow.
+fn parse_integer_literal(text : String) -> Int64? {
+  if text.length() == 0 {
+    return None
+  }
+  let mut index = 0
+  let mut negative = false
+  let first = char_at(text, 0)
+  if first == '+' || first == '-' {
+    negative = first == '-'
+    index = 1
+  }
+  if index >= text.length() {
+    return None
+  }
+  let mut value = 0L
+  while index < text.length() {
+    let code = char_at(text, index).to_int()
+    if code < '0'.to_int() || code > '9'.to_int() {
+      return None
+    }
+    let digit = (code - '0'.to_int()).to_int64()
+    if value > (9223372036854775807L - digit) / 10L {
+      return None
+    }
+    value = value * 10L + digit
+    index = index + 1
+  }
+  if negative {
+    Some(0L - value)
+  } else {
+    Some(value)
+  }
+}
+
+///|
 /// The process ID reported by `GET /api/info`. The pid is top-level; a wrapped
-/// `{"data":{"pid":n}}` is rejected.
+/// `{"data":{"pid":n}}` is rejected, and a non-integer number is a malformed
+/// response rather than a rounded pid.
 pub async fn Client::server_pid(self : Client) -> Int64 raise Error {
   let info = self.call(@http.RequestMethod::Get, "/api/info", None)
-  match field(info, "pid") {
-    Some(@json.Json::Number(number, ..)) =>
-      if number <= 0.0 {
-        raise Failure("opencode: GET /api/info: missing or invalid pid")
-      } else {
-        number.to_int64()
+  let pid = match field(info, "pid") {
+    Some(@json.Json::Number(number, repr~)) => {
+      let parsed = match repr {
+        Some(text) => parse_integer_literal(text)
+        None => {
+          // Without a source literal the value must be exactly representable
+          // as an integer; `to_int64` truncates, so compare after conversion.
+          let truncated = number.to_int64()
+          if truncated.to_double() == number {
+            Some(truncated)
+          } else {
+            None
+          }
+        }
       }
-    _ => raise Failure("opencode: GET /api/info: missing or invalid pid")
+      match parsed {
+        Some(value) => Some(value)
+        None => raise Failure("opencode: GET /api/info: malformed response")
+      }
+    }
+    _ => None
+  }
+  match pid {
+    Some(value) => if value > 0L {
+      value
+    } else {
+      raise Failure("opencode: GET /api/info: missing or invalid pid")
+    }
+    None => raise Failure("opencode: GET /api/info: missing or invalid pid")
   }
 }
 
