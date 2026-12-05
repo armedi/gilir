@@ -14,7 +14,8 @@ client/   JS dashboard built with Rabbita (Elm/TEA)
 
 ## Install
 
-macOS and Linux binaries are published on GitHub Releases.
+GitHub Releases provides binaries for Linux (x86-64 and ARM64) and macOS
+(Apple Silicon).
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/armedi/gilir/main/install.sh | sh
@@ -78,20 +79,28 @@ set `GILIR_URL` to override it.
 
 ### Remote access
 
-Gilir binds to loopback by default. On a trusted network, use
-`gilir serve --host 0.0.0.0` or `gilir service start --host 0.0.0.0` to
-accept connections from other machines. Open `http://<server-address>:44547/`
-in a browser or set `GILIR_URL` to that URL for CLI commands. Gilir has no
-authentication, so restrict network access to trusted clients.
+Gilir binds to loopback by default. On a trusted network, bind to the server's
+LAN IP with `gilir serve --host <server-ip>` or `gilir service start --host
+<server-ip>`, then open `http://<server-ip>:44547/` or set `GILIR_URL` to that
+URL for CLI commands. Gilir has no authentication, so restrict network access
+to trusted clients.
+
+Set `GILIR_ALLOWED_HOSTS` to a comma-separated list of additional HTTP
+authorities for LAN names, wildcard binds, and reverse proxies. Use the host
+and port as they appear in the request, such as `gilir.lan:44547`. Loopback
+addresses and the specific listen address are allowed automatically. Export
+the setting in the environment used to start or restart a managed service.
 
 For tailnet access over HTTPS, keep Gilir on loopback and use Tailscale Serve.
 
 ```sh
+export GILIR_ALLOWED_HOSTS=my-machine.my-tailnet.ts.net:44547
 gilir service start
 tailscale serve --bg --https=44547 http://127.0.0.1:44547
 ```
 
-Open the HTTPS URL printed by Tailscale or use it as `GILIR_URL`. If Gilir
+Replace the example authority with the host and port from your Tailscale URL.
+Open that HTTPS URL or use it as `GILIR_URL`. If Gilir
 already runs on a non-loopback address, run
 `gilir service restart --host 127.0.0.1` before enabling Serve.
 

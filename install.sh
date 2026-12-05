@@ -26,6 +26,11 @@ case "$(uname -m)" in
   *) echo "gilir: unsupported architecture: $(uname -m)" >&2; exit 1 ;;
 esac
 
+if [ "$os" = macos ] && [ "$arch" = x64 ] && [ "$version" = latest ]; then
+  echo "gilir: current releases require Apple Silicon on macOS" >&2
+  exit 1
+fi
+
 asset="gilir-${os}-${arch}"
 
 if [ "$version" = "latest" ]; then

@@ -1,4 +1,15 @@
 ///|
+test "listener authorities include loopback and the configured listen address" {
+  let local = allowed_authorities("127.0.0.1", 44547, [])
+  assert_true(local.contains("localhost:44547"))
+  assert_true(local.contains("[::1]:44547"))
+  assert_false(local.contains("unlisted.example:44547"))
+  let lan = allowed_authorities("192.0.2.2", 80, ["Gilir.lan"])
+  assert_true(lan.contains("192.0.2.2"))
+  assert_true(lan.contains("gilir.lan"))
+}
+
+///|
 test "forwarded HTTPS is trusted only from loopback" {
   let headers : Map[@http.CaseInsensitiveString, String] = Map::new()
   headers[@http.CaseInsensitiveString("host")] = "gilir.example.ts.net"

@@ -701,7 +701,7 @@ fn Store::require_reserved_attempt(
 }
 
 ///|
-/// Close a reserved attempt, its sessions, and record outcomes in the caller's
+/// Close a reserved attempt and its sessions and record one outcome in the caller's
 /// write transaction.
 fn Store::finish_attempt_tx(
   self : Store,
@@ -754,15 +754,19 @@ fn Store::finish_attempt_tx(
 
   let task_id = attempt.task_id
   let project_id = self.task_by_id(task_id).project_id
-  for session_id in session_ids {
-    let _ = self.append_event(
-      "system",
-      SessionOutcome(task_id~, session_id~, outcome=state, detail~),
-      Some(task_id),
-      Some(project_id),
-      now,
-    )
-  }
+  let _ = self.append_event(
+    "system",
+    SessionOutcome(
+      task_id~,
+      attempt_id=attempt.id,
+      session_ids~,
+      outcome=state,
+      detail~,
+    ),
+    Some(task_id),
+    Some(project_id),
+    now,
+  )
 }
 
 ///|

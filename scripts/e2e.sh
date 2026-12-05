@@ -6,11 +6,14 @@ port="${GILIR_E2E_PORT:-44557}"
 data="$(mktemp -d)"
 db="$data/e2e.sqlite"
 base="http://127.0.0.1:${port}"
+lan="gilir.lan:$port"
+tailnet="gilir.example.ts.net:$port"
 
 moon build server/cmd/main --target native --release
 bin="_build/native/release/build/gilir/server/cmd/main/main.exe"
 
-GILIR_DB="$db" "$bin" serve --port "$port" >"$data/service.log" 2>&1 &
+GILIR_DB="$db" GILIR_ALLOWED_HOSTS="$lan, $tailnet" \
+  "$bin" serve --port "$port" >"$data/service.log" 2>&1 &
 pid=$!
 trap 'kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; rm -rf "$data"' EXIT
 
@@ -30,14 +33,22 @@ test -f "$db"
 
 curl -fsS "$base/" | grep -q 'assets/app.js'
 rpc='{"id":"x","command":"task.list","args":{}}'
-curl -fsS -H "Host: gilir.lan:$port" -H "Origin: http://gilir.lan:$port" \
+curl -fsS -H "Host: $lan" -H "Origin: http://$lan" \
   -H 'content-type: application/json' -d "$rpc" "$base/api/v1/rpc" | grep -q 'GILIR-1'
-tailnet="gilir.example.ts.net:$port"
 curl -fsS -H "Host: $tailnet" -H "Origin: https://$tailnet" -H 'X-Forwarded-Proto: https' \
   -H 'content-type: application/json' -d "$rpc" "$base/api/v1/rpc" | grep -q 'GILIR-1'
 code="$(curl -sS -o /dev/null -w '%{http_code}' -X OPTIONS \
   -H "Host: $tailnet" -H "Origin: https://$tailnet" -H 'X-Forwarded-Proto: https' "$base/api/v1/rpc")"
 test "$code" = "204" || { echo "e2e: tailnet preflight failed ($code)" >&2; exit 1; }
+unlisted="unlisted.example:$port"
+code="$(curl -sS -o /dev/null -w '%{http_code}' -H "Host: $unlisted" \
+  -H "Origin: http://$unlisted" -H 'content-type: application/json' -d "$rpc" "$base/api/v1/rpc")"
+test "$code" = "403" || { echo "e2e: RPC accepted an unlisted host ($code)" >&2; exit 1; }
+code="$(curl -sS -o /dev/null -w '%{http_code}' -H "Host: $unlisted" "$base/api/v1/events")"
+test "$code" = "403" || { echo "e2e: SSE accepted an unlisted host ($code)" >&2; exit 1; }
+code="$(curl -sS -o /dev/null -w '%{http_code}' -X OPTIONS -H "Host: $unlisted" \
+  -H "Origin: http://$unlisted" "$base/api/v1/rpc")"
+test "$code" = "403" || { echo "e2e: preflight accepted an unlisted host ($code)" >&2; exit 1; }
 for origin in https://evil.example http://localhost.evil.example \
   http://127.0.0.1.attacker.test "http://localhost:$port" "https://127.0.0.1:$port"; do
   code="$(curl -sS -o /dev/null -w '%{http_code}' -H "Origin: $origin" \

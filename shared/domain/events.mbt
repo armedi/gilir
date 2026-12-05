@@ -36,7 +36,8 @@ pub(all) enum DomainEvent {
   )
   SessionOutcome(
     task_id~ : TaskId,
-    session_id~ : String,
+    attempt_id~ : String,
+    session_ids~ : Array[String],
     outcome~ : String,
     detail~ : String,
   )
@@ -164,10 +165,11 @@ pub fn EventEnvelope::to_json(self : EventEnvelope) -> @json.Json {
         "url": @json.Json::string(url),
         "attempt_id": @json.Json::string(attempt_id),
       })
-    SessionOutcome(task_id~, session_id~, outcome~, detail~) =>
+    SessionOutcome(task_id~, attempt_id~, session_ids~, outcome~, detail~) =>
       @json.Json::object({
         "task_id": @json.Json::string(task_id.to_string()),
-        "session_id": @json.Json::string(session_id),
+        "attempt_id": @json.Json::string(attempt_id),
+        "session_ids": @json.Json::array(session_ids.map(@json.Json::string)),
         "outcome": @json.Json::string(outcome),
         "detail": @json.Json::string(detail),
       })

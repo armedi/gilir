@@ -30,9 +30,16 @@ async fn serve_run(options : Options) -> Unit raise @protocol.AppError {
     _ => []
   }
   let service_url = service_url(host, port)
+  let allowed_hosts = []
+  for value in @env.get_env_var("GILIR_ALLOWED_HOSTS").unwrap_or("").split(",") {
+    let authority = value.trim()
+    if authority.length() > 0 {
+      allowed_hosts.push(authority.to_owned())
+    }
+  }
   // Bind before announcing: a port conflict must fail loudly instead of
   // printing "listening" and exiting 0 with no server.
-  let bound = @httpd.bind(app, store, host, port) catch {
+  let bound = @httpd.bind(app, store, host, port, allowed_hosts~) catch {
     (error : @protocol.AppError) => {
       store.close()
       lock.close()

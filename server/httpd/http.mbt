@@ -17,6 +17,26 @@ fn header(
 }
 
 ///|
+fn allowed_authorities(
+  host : String,
+  port : Int32,
+  extra : Array[String],
+) -> Array[String] {
+  let names = ["localhost", "127.0.0.1", "[::1]"]
+  if host != "0.0.0.0" && host != "[::]" {
+    names.push(host)
+  }
+  let authorities = extra.map(fn(authority) { authority.to_lower() })
+  for name in names {
+    authorities.push("\{name.to_lower()}:\{port}")
+    if port == 80 {
+      authorities.push(name.to_lower())
+    }
+  }
+  authorities
+}
+
+///|
 fn valid_origin(req : @http.Request, peer : @socket.Addr) -> Bool {
   match (header(req.headers, "origin"), header(req.headers, "host")) {
     (None, _) => true
@@ -416,10 +436,19 @@ async fn handle_static(conn : @http.ServerConnection, path : String) -> Unit {
 async fn handle(
   app : App,
   store : @store.Store,
+  authorities : Array[String],
   req : @http.Request,
   body : &@io.Reader,
   conn : @http.ServerConnection,
 ) -> Unit {
+  // Check Host independently of Origin, including requests from the CLI and SSE.
+  guard header(req.headers, "host") is Some(host) &&
+    authorities.contains(host.to_lower()) else {
+    send_text(
+      conn, 403, "Forbidden", "text/plain", "host is not allowed\n", false,
+    )
+    return
+  }
   let path = strip_query(req.path)
   match (req.meth, path) {
     (@http.RequestMethod::Post, "/api/v1/rpc") =>
@@ -479,6 +508,7 @@ async fn handle(
 /// so startup can fail before it announces readiness.
 pub struct BoundServer {
   server : @http.Server
+  authorities : Array[String]
 }
 
 ///|
@@ -497,6 +527,7 @@ pub async fn bind(
   store : @store.Store,
   host : String,
   port : Int32,
+  allowed_hosts~ : Array[String] = [],
 ) -> BoundServer raise @protocol.AppError {
   let _ = app
   let _ = store
@@ -504,7 +535,7 @@ pub async fn bind(
   let server = @http.Server::Server(addr, reuse_addr=true) catch {
     _ => raise @protocol.Internal("cannot bind \{host}:\{port}")
   }
-  { server, }
+  { server, authorities: allowed_authorities(host, port, allowed_hosts), }
 }
 
 ///|
@@ -514,7 +545,7 @@ pub async fn BoundServer::serve(
   store : @store.Store,
 ) -> Unit raise @protocol.AppError {
   self.server.run_forever(fn(req, body, conn) {
-    handle(app, store, req, body, conn)
+    handle(app, store, self.authorities, req, body, conn)
   }) catch {
     _ => raise @protocol.Internal("HTTP server stopped")
   }

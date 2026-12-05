@@ -19,18 +19,16 @@ jobs:
           - runner: ubuntu-24.04-arm
             os: linux
             arch: arm64
-          - runner: macos-15-intel
-            os: macos
-            arch: x64
           - runner: macos-15
             os: macos
             arch: arm64
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
+      # Use the published stable toolchain, as in CI.
       - uses: hustcer/setup-moonbit@v1
-        with:
-          version: "0.1.20261126"
+      - name: Update MoonBit package index
+        run: moon update
       - name: Stamp version
         run: scripts/stamp_version.sh "${GITHUB_REF_NAME#v}"
       - name: Build dashboard
