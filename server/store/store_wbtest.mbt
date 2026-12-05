@@ -1,14 +1,9 @@
 ///|
-fn test_store(path : String) -> Store raise @protocol.AppError {
-  Store::open(path)
-}
-
-///|
-test "project, repo and task lifecycle" {
-  let path = "/tmp/opencode/gilir-store-test-" +
-    @env.now().to_string() +
-    ".sqlite"
-  let store = test_store(path)
+async test "project, repo and task lifecycle" {
+  let dir = @fs.tmpdir(prefix="gilir-store-test-")
+  defer @fs.rmdir(dir, recursive=true)
+  let store = Store::open(dir + "/store.sqlite")
+  defer store.close()
   let project = store.create_project("user", "Core")
   assert_eq(project.name, "Core")
   let repo = store.add_repo("user", Some(project.id), "/tmp/opencode/repo")
@@ -45,12 +40,11 @@ test "project, repo and task lifecycle" {
   assert_eq(reviewing.status, InReview)
   let approved = store.review("user", task.id, true, None)
   assert_eq(approved.status, Done)
-  store.close()
 }
 
 ///|
 test "attempt closure records each linked session outcome atomically" {
-  let store = test_store(":memory:")
+  let store = Store::open(":memory:")
   defer store.close()
   let project = store.create_project("user", "Core")
   let repo = store.add_repo("user", Some(project.id), "/tmp/opencode/repo")
@@ -158,11 +152,11 @@ test "attempt closure records each linked session outcome atomically" {
 }
 
 ///|
-test "dependency cycles are rejected" {
-  let path = "/tmp/opencode/gilir-dag-test-" +
-    @env.now().to_string() +
-    ".sqlite"
-  let store = test_store(path)
+async test "dependency cycles are rejected" {
+  let dir = @fs.tmpdir(prefix="gilir-dag-test-")
+  defer @fs.rmdir(dir, recursive=true)
+  let store = Store::open(dir + "/store.sqlite")
+  defer store.close()
   let project = store.create_project("user", "Core")
   let repo = store.add_repo("user", Some(project.id), "/tmp/opencode/repo2")
   let a = store.create_task("user", {
@@ -190,15 +184,14 @@ test "dependency cycles are rejected" {
     _ => false
   }
   assert_true(refused)
-  store.close()
 }
 
 ///|
-test "queue settings and events are durable" {
-  let path = "/tmp/opencode/gilir-queue-test-" +
-    @env.now().to_string() +
-    ".sqlite"
-  let store = test_store(path)
+async test "queue settings and events are durable" {
+  let dir = @fs.tmpdir(prefix="gilir-queue-test-")
+  defer @fs.rmdir(dir, recursive=true)
+  let store = Store::open(dir + "/store.sqlite")
+  defer store.close()
   let settings = store.update_queue_settings("user", Some(true), Some(3))
   assert_true(settings.paused)
   assert_eq(settings.max_concurrency, 3)
@@ -209,15 +202,14 @@ test "queue settings and events are durable" {
   let (cursor, initialized) = store.hook_cursor("hook")
   assert_true(initialized)
   assert_eq(cursor, 1L)
-  store.close()
 }
 
 ///|
-test "reserve only claims the planned task" {
-  let path = "/tmp/opencode/gilir-reserve-test-" +
-    @env.now().to_string() +
-    ".sqlite"
-  let store = test_store(path)
+async test "reserve only claims the planned task" {
+  let dir = @fs.tmpdir(prefix="gilir-reserve-test-")
+  defer @fs.rmdir(dir, recursive=true)
+  let store = Store::open(dir + "/store.sqlite")
+  defer store.close()
   let project = store.create_project("user", "R")
   let repo = store.add_repo(
     "user",
@@ -255,15 +247,14 @@ test "reserve only claims the planned task" {
     Some(attempt) => assert_eq(attempt.task_id, urgent.id)
     None => fail("expected the urgent task to be reservable")
   }
-  store.close()
 }
 
 ///|
-test "deleting a blocker is refused and comments are validated" {
-  let path = "/tmp/opencode/gilir-delete-test-" +
-    @env.now().to_string() +
-    ".sqlite"
-  let store = test_store(path)
+async test "deleting a blocker is refused and comments are validated" {
+  let dir = @fs.tmpdir(prefix="gilir-delete-test-")
+  defer @fs.rmdir(dir, recursive=true)
+  let store = Store::open(dir + "/store.sqlite")
+  defer store.close()
   let project = store.create_project("user", "D")
   let repo = store.add_repo(
     "user",
@@ -346,15 +337,14 @@ test "deleting a blocker is refused and comments are validated" {
     _ => false
   }
   assert_true(wrong_task)
-  store.close()
 }
 
 ///|
-test "review feedback is recorded and queryable" {
-  let path = "/tmp/opencode/gilir-review-test-" +
-    @env.now().to_string() +
-    ".sqlite"
-  let store = test_store(path)
+async test "review feedback is recorded and queryable" {
+  let dir = @fs.tmpdir(prefix="gilir-review-test-")
+  defer @fs.rmdir(dir, recursive=true)
+  let store = Store::open(dir + "/store.sqlite")
+  defer store.close()
   let project = store.create_project("user", "R")
   let repo = store.add_repo(
     "user",
@@ -388,15 +378,14 @@ test "review feedback is recorded and queryable" {
   }
   assert_eq(store.review_feedback(task.id), Some("add a rounding test"))
   assert_false(approved)
-  store.close()
 }
 
 ///|
-test "a task with removed comments can still be deleted" {
-  let path = "/tmp/opencode/gilir-delete-comment-" +
-    @env.now().to_string() +
-    ".sqlite"
-  let store = test_store(path)
+async test "a task with removed comments can still be deleted" {
+  let dir = @fs.tmpdir(prefix="gilir-delete-comment-")
+  defer @fs.rmdir(dir, recursive=true)
+  let store = Store::open(dir + "/store.sqlite")
+  defer store.close()
   let project = store.create_project("user", "DC")
   let repo = store.add_repo("user", Some(project.id), "/tmp/opencode/dc-repo")
   let task = store.create_task("user", {
@@ -411,15 +400,14 @@ test "a task with removed comments can still be deleted" {
   store.remove_comment("user", task.id, comment.id)
   // The comment row must not leave a restrictive foreign key behind.
   store.delete_task("user", task.id)
-  store.close()
 }
 
 ///|
-test "changing a task repository clears its recorded worktree" {
-  let path = "/tmp/opencode/gilir-worktree-test-" +
-    @env.now().to_string() +
-    ".sqlite"
-  let store = test_store(path)
+async test "changing a task repository clears its recorded worktree" {
+  let dir = @fs.tmpdir(prefix="gilir-worktree-test-")
+  defer @fs.rmdir(dir, recursive=true)
+  let store = Store::open(dir + "/store.sqlite")
+  defer store.close()
   let project = store.create_project("user", "W")
   let first = store.add_repo("user", Some(project.id), "/tmp/opencode/w1")
   let second = store.add_repo("user", Some(project.id), "/tmp/opencode/w2")
@@ -464,15 +452,14 @@ test "changing a task repository clears its recorded worktree" {
   assert_eq(moved.repo_id, second.id)
   assert_eq(moved.worktree, None)
   assert_eq(store.task_worktree(task.id), None)
-  store.close()
 }
 
 ///|
-test "legacy event-only comments are materialized once" {
-  let path = "/tmp/opencode/gilir-backfill-test-" +
-    @env.now().to_string() +
-    ".sqlite"
-  let store = test_store(path)
+async test "legacy event-only comments are materialized once" {
+  let dir = @fs.tmpdir(prefix="gilir-backfill-test-")
+  defer @fs.rmdir(dir, recursive=true)
+  let store = Store::open(dir + "/store.sqlite")
+  defer store.close()
   let project = store.create_project("user", "B")
   let repo = store.add_repo(
     "user",
@@ -507,15 +494,14 @@ test "legacy event-only comments are materialized once" {
   // Idempotent: a second pass adds nothing.
   store.backfill_comments()
   assert_eq(store.comments_for_task(task.id).length(), 1)
-  store.close()
 }
 
 ///|
-test "legacy edit and removal replay to their final state" {
-  let path = "/tmp/opencode/gilir-backfill2-" +
-    @env.now().to_string() +
-    ".sqlite"
-  let store = test_store(path)
+async test "legacy edit and removal replay to their final state" {
+  let dir = @fs.tmpdir(prefix="gilir-backfill2-")
+  defer @fs.rmdir(dir, recursive=true)
+  let store = Store::open(dir + "/store.sqlite")
+  defer store.close()
   let project = store.create_project("user", "B2")
   let repo = store.add_repo("user", Some(project.id), "/tmp/opencode/b2-repo")
   let task = store.create_task("user", {
@@ -555,7 +541,6 @@ test "legacy edit and removal replay to their final state" {
   store.backfill_comments()
   // The removed legacy comment stays removed; the edit did not resurrect it.
   assert_eq(store.comments_for_task(task.id).length(), 0)
-  store.close()
 }
 
 ///|
@@ -563,11 +548,11 @@ test "legacy edit and removal replay to their final state" {
 /// must apply the same rules as the pure planner: an unconfirmed prompt holds
 /// its slot once its own session tree runs, none of it depends on sessions
 /// Gilir did not dispatch, and a timed-out attempt never holds one.
-test "slot counting follows the planner's rules" {
-  let path = "/tmp/opencode/gilir-slot-test-" +
-    @env.now().to_string() +
-    ".sqlite"
-  let store = test_store(path)
+async test "slot counting follows the planner's rules" {
+  let dir = @fs.tmpdir(prefix="gilir-slot-test-")
+  defer @fs.rmdir(dir, recursive=true)
+  let store = Store::open(dir + "/store.sqlite")
+  defer store.close()
   let project = store.create_project("user", "S")
   let repo = store.add_repo("user", Some(project.id), "/tmp/opencode/slot-repo")
   let task = store.create_task("user", {
@@ -613,7 +598,6 @@ test "slot counting follows the planner's rules" {
   // A claimed prompt may be in flight even while no tree is visible yet.
   store.mark_prompt_claimed(attempt.id)
   assert_eq(store.open_slot_count(observation), 1)
-  store.close()
 }
 
 ///|
@@ -659,11 +643,7 @@ fn closed_session_task(
     status: Some(InReview),
     message: None,
   })
-  store.finish_attempt(
-    attempt.id,
-    @domain.AttemptOutcome::Success,
-    "ready",
-  )
+  store.finish_attempt(attempt.id, @domain.AttemptOutcome::Success, "ready")
   let _ = worktree
   match target {
     InReview => ()
@@ -696,7 +676,7 @@ fn closed_session_task(
 }
 
 ///|
-test "resume_sessions re-attaches every eligible state" {
+async test "resume_sessions re-attaches every eligible state" {
   let targets : Array[TaskStatus] = [
     InReview,
     Done,
@@ -704,23 +684,21 @@ test "resume_sessions re-attaches every eligible state" {
     Todo(ChangesRequested),
   ]
   for target in targets {
-    let path = "/tmp/opencode/gilir-resume-test-" +
-      @env.now().to_string() +
-      "-" +
-      target.to_string() +
-      ".sqlite"
-    let store = test_store(path)
+    let dir = @fs.tmpdir(prefix="gilir-resume-test-")
+    defer @fs.rmdir(dir, recursive=true)
+    let store = Store::open(dir + "/store.sqlite")
+    defer store.close()
     let project = store.create_project("user", "R")
     let repo = store.add_repo(
       "user",
       Some(project.id),
       "/tmp/opencode/resume-repo-" + target.to_string(),
     )
-    let (task_id, session_id) = closed_session_task(store, project, repo, target) catch {
+    let (task_id, session_id) = closed_session_task(
+      store, project, repo, target,
+    ) catch {
       (error : @protocol.AppError) =>
-        fail(
-          "setup " + target.to_string() + " failed: " + error.message(),
-        )
+        fail("setup " + target.to_string() + " failed: " + error.message())
     }
     let before = store.show(task_id)
     assert_eq(before.sessions.length(), 1)
@@ -773,16 +751,15 @@ test "resume_sessions re-attaches every eligible state" {
       }
     })
     assert_eq(resumed_events.length(), 1)
-    store.close()
   }
 }
 
 ///|
-test "resume_sessions skips manual blocks, open attempts and unknown sessions" {
-  let path = "/tmp/opencode/gilir-resume-skip-" +
-    @env.now().to_string() +
-    ".sqlite"
-  let store = test_store(path)
+async test "resume_sessions skips manual blocks, open attempts and unknown sessions" {
+  let dir = @fs.tmpdir(prefix="gilir-resume-skip-")
+  defer @fs.rmdir(dir, recursive=true)
+  let store = Store::open(dir + "/store.sqlite")
+  defer store.close()
   let project = store.create_project("user", "R")
   let repo = store.add_repo(
     "user",
@@ -828,15 +805,14 @@ test "resume_sessions skips manual blocks, open attempts and unknown sessions" {
   assert_eq(resumed.length(), 0)
   assert_eq(store.list_open_attempts().length(), 1)
   assert_eq(store.show(blocked.id).task.status, Blocked(Manual))
-  store.close()
 }
 
 ///|
-test "resume_sessions validates its endpoint and deduplicates" {
-  let path = "/tmp/opencode/gilir-resume-validate-" +
-    @env.now().to_string() +
-    ".sqlite"
-  let store = test_store(path)
+async test "resume_sessions validates its endpoint and deduplicates" {
+  let dir = @fs.tmpdir(prefix="gilir-resume-validate-")
+  defer @fs.rmdir(dir, recursive=true)
+  let store = Store::open(dir + "/store.sqlite")
+  defer store.close()
   let blank = try {
     let _ = store.resume_sessions("  ", 100L, ["ses_x"], 0L)
     false
@@ -855,18 +831,17 @@ test "resume_sessions validates its endpoint and deduplicates" {
   assert_true(zero_pid)
   let empty = store.resume_sessions("http://127.0.0.1:4096", 100L, [], 0L)
   assert_eq(empty.length(), 0)
-  store.close()
 }
 
 ///|
 /// Two historical sessions of one task both active: the newest link wins, the
 /// other keeps its old attempt, and a failure of the resumed attempt — the
 /// task's latest — still fails the task.
-test "resume_sessions attaches the newest session once" {
-  let path = "/tmp/opencode/gilir-resume-newest-" +
-    @env.now().to_string() +
-    ".sqlite"
-  let store = test_store(path)
+async test "resume_sessions attaches the newest session once" {
+  let dir = @fs.tmpdir(prefix="gilir-resume-newest-")
+  defer @fs.rmdir(dir, recursive=true)
+  let store = Store::open(dir + "/store.sqlite")
+  defer store.close()
   let project = store.create_project("user", "R")
   let repo = store.add_repo(
     "user",
@@ -965,25 +940,29 @@ test "resume_sessions attaches the newest session once" {
   assert_eq(failed.sessions.map(fn(session) { session.state }), [
     "success", "failure",
   ])
-  store.close()
 }
 
 ///|
 /// A resumed attempt counts as an open slot, and a person moving the task to
 /// done while it is open closes it on the next settle rather than attaching a
 /// second one.
-test "resume_sessions counts the slot and never doubles the attempt" {
-  let path = "/tmp/opencode/gilir-resume-slot-" +
-    @env.now().to_string() +
-    ".sqlite"
-  let store = test_store(path)
+async test "resume_sessions counts the slot and never doubles the attempt" {
+  let dir = @fs.tmpdir(prefix="gilir-resume-slot-")
+  defer @fs.rmdir(dir, recursive=true)
+  let store = Store::open(dir + "/store.sqlite")
+  defer store.close()
   let project = store.create_project("user", "R")
   let repo = store.add_repo(
     "user",
     Some(project.id),
     "/tmp/opencode/resume-slot-repo",
   )
-  let (task_id, session_id) = closed_session_task(store, project, repo, InReview)
+  let (task_id, session_id) = closed_session_task(
+    store,
+    project,
+    repo,
+    InReview,
+  )
   let resumed = store.resume_sessions(
     "http://127.0.0.1:4096",
     100L,
@@ -1023,5 +1002,4 @@ test "resume_sessions counts the slot and never doubles the attempt" {
   )
   assert_eq(again.length(), 0)
   assert_eq(store.list_open_attempts().length(), 1)
-  store.close()
 }
