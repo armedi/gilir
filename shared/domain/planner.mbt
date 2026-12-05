@@ -183,21 +183,60 @@ pub fn select_reattach(
 }
 
 ///|
-/// Whether a manually blocked attempt's session has finished its work. The
-/// prompt must have been claimed (a delivered prompt stands in for main's
-/// `delivered`), the tree must be quiet, and the recorded outcome must be a
-/// success whose idle timestamp is not older than the attempt, so an outcome
-/// left over from an earlier turn cannot close a fresh attempt.
+/// Whether a manually blocked attempt's session has finished its work.
+///
+/// A claim alone does not prove delivery: the bootstrap message may still sit
+/// in OpenCode's inbox. The run counts as finished only when nothing of the tree
+/// is active or waiting on a person and the recorded success came after the
+/// attempt's bootstrap was delivered, so an outcome left over from an earlier
+/// turn cannot close a fresh attempt. A resumed session has no bootstrap prompt
+/// and is taken as already delivered, as main does: its observable `outcome` is
+/// the only finish signal Gilir has.
 fn blocked_session_finished(
   attempt : DispatchAttempt,
   item : AttemptObservation,
+  observation : OpenCodeObservation,
 ) -> Bool {
-  if !attempt.prompt_claimed || item.tree_active {
+  if item.tree_active || item.pending_input {
     return false
   }
-  match (item.outcome, item.idle_at) {
-    (Some("succeeded"), Some(idle_at)) => idle_at >= attempt.created_at
-    _ => false
+  if item.outcome != Some("succeeded") {
+    return false
+  }
+  if server_restarted(attempt, observation) {
+    return false
+  }
+  let idle_at = match item.idle_at {
+    Some(value) => value
+    None => return false
+  }
+  match item.prompt_delivered_at {
+    Some(delivered_at) => idle_at >= delivered_at
+    None =>
+      // No bootstrap delivery evidence. Only a resumed session qualifies: its
+      // linked session is not the deterministic bootstrap one, and it was
+      // already prompted by the attempt that created it, so main treats it as
+      // delivered. A bootstrap with a queued message must stay open.
+      match attempt.session_id {
+        Some(session_id) =>
+          session_id != attempt_session_id(attempt.id) &&
+          idle_at >= attempt.created_at
+        None => false
+      }
+  }
+}
+
+///|
+/// Whether the OpenCode server changed under a still-reserved attempt, so an
+/// outcome recorded by the previous server is stale. A missing observed pid
+/// says nothing and never counts as a restart.
+fn server_restarted(
+  attempt : DispatchAttempt,
+  observation : OpenCodeObservation,
+) -> Bool {
+  match observation.server_pid {
+    Some(current) => current != attempt.server_pid
+    None => false
   }
 }
 
@@ -237,7 +276,7 @@ fn decision_for(
           )
         }
       } else if attempt.task_status == Blocked(Manual) &&
-        blocked_session_finished(attempt, item) {
+        blocked_session_finished(attempt, item, observation) {
         // A manual block keeps its attempt while the session may still be
         // working. Once its prompt was delivered and the run has ended, the
         // attempt is over: there is nothing left for the block to hold open,
@@ -246,6 +285,16 @@ fn decision_for(
           attempt_id=attempt.id,
           outcome=Success,
           detail="OpenCode session finished",
+        )
+      } else if attempt.task_status == Blocked(Manual) &&
+        !item.tree_active &&
+        server_restarted(attempt, observation) {
+        // OpenCode restarted under this attempt and nothing of its tree runs:
+        // the run is gone, so a leftover success cannot be read as progress.
+        CloseDeparted(
+          attempt_id=attempt.id,
+          outcome=Failure,
+          detail="OpenCode server restarted and the session is not running",
         )
       } else {
         // Both waiting leaves have a clock that can expire; a running or

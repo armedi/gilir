@@ -972,12 +972,6 @@ pub fn settle_after_move(
       } else {
         idle_session_finished(after)
       }
-    Blocked(_) =>
-      if after == Todo(Unblocked) {
-        Some((Abandoned, DETAIL_ABANDONED_FOR_FRESH_ATTEMPT))
-      } else {
-        None
-      }
     InProgress(Settling) | Waiting(Idle) => idle_session_finished(after)
     _ => None
   }
@@ -996,6 +990,25 @@ fn idle_session_finished(
     ))
   } else {
     None
+  }
+}
+
+///|
+/// The task statuses a departed-attempt close may still observe. A quiet manual
+/// block is only ever closed at its own status: any other move already settled
+/// its attempt. Every other departed task may have moved on to any non-runtime
+/// status before the write lands, so the wider list is kept for that path.
+pub fn close_expected_statuses(observed : TaskStatus) -> Array[TaskStatus] {
+  match observed {
+    Blocked(Manual) => [Blocked(Manual)]
+    _ => [
+      InReview,
+      Done,
+      Backlog,
+      Todo(Queued),
+      Todo(ChangesRequested),
+      Todo(Unblocked),
+    ]
   }
 }
 

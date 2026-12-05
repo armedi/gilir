@@ -709,6 +709,49 @@ pub async fn Client::inbox(
 }
 
 ///|
+/// The creation time (Unix ms) of a delivered user message
+/// (`GET /api/session/<id>/message/<id>`). A message still queued in the inbox
+/// is a `NotFound`, which the caller reads as "not delivered yet".
+pub async fn Client::message_created_at(
+  self : Client,
+  session_id : String,
+  message_id : String,
+) -> Int64 raise @protocol.AppError {
+  if !session_id.has_prefix("ses") {
+    raise @protocol.Invalid("invalid OpenCode session id")
+  }
+  if !message_id.has_prefix("msg_") {
+    raise @protocol.Invalid("invalid OpenCode message id")
+  }
+  let value = self.request(
+    @http.RequestMethod::Get,
+    "/api/session/" +
+    encode_path(session_id) +
+    "/message/" +
+    encode_path(message_id),
+    None,
+  )
+  let message = data_of(value)
+  if json_string(message, "id") != Some(message_id) ||
+    json_string(message, "type") != Some("user") {
+    raise @protocol.Internal(
+      "OpenCode did not report user message \{message_id}",
+    )
+  }
+  let created = match field(message, "time") {
+    Some(time) => json_int(time, "created")
+    None => None
+  }
+  match created {
+    Some(at) => at
+    None =>
+      raise @protocol.Internal(
+        "OpenCode message \{message_id} has no creation time",
+      )
+  }
+}
+
+///|
 /// The OpenCode project that owns `directory` (`GET /api/location`).
 pub async fn Client::project_id(
   self : Client,

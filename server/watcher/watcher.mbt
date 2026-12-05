@@ -193,15 +193,12 @@ pub async fn tick(
         // and here leaves the attempt open instead of stranding the task. A
         // quiet manual block is only ever closed at its own observed status:
         // any other status change must already have settled its attempt.
-        let mut expected : Array[@domain.TaskStatus] = [
-          InReview, Done, Backlog, Todo(Queued), Todo(ChangesRequested),
-          Todo(Unblocked),
-        ]
+        let mut expected : Array[@domain.TaskStatus] = @domain.close_expected_statuses(
+          InReview,
+        )
         match find_attempt(attempts, attempt_id) {
           Some(attempt) =>
-            if attempt.task_status == Blocked(Manual) {
-              expected = [Blocked(Manual)]
-            }
+            expected = @domain.close_expected_statuses(attempt.task_status)
           None => ()
         }
         let closed = store.finish_attempt_leaving_task(
@@ -478,8 +475,19 @@ async fn start_attempt_inner(
       brief(task, worktree, review, service_url, "agent:" + session.id),
     )
   }
-  // 4. Only now is the session actually running the task.
-  let _ = store.fire("system", task_id, PromptAccepted)
+  // 4. Only now is the session actually running the task. A conflict means the
+  //    task left the run between linking and this acknowledgement (a person
+  //    blocked or moved it). The attempt stays open for the observer to settle
+  //    once the run ends: abandoning it here would cut off live work.
+  let _ = try {
+    Some(store.fire("system", task_id, PromptAccepted))
+  } catch {
+    (error : @protocol.AppError) =>
+      match error {
+        Conflict(_) => None
+        _ => raise error
+      }
+  }
 }
 
 ///|

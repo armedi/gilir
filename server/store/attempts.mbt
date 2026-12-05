@@ -658,7 +658,7 @@ pub fn Store::finish_attempt(
 ) -> Unit raise AppError {
   self.with_tx(fn() raise AppError {
     let attempt = self.require_reserved_attempt(attempt_id)
-    self.finish_attempt_tx(attempt, outcome, detail)
+    self.finish_attempt_tx(attempt, outcome, detail, Store::now())
   })
 }
 
@@ -680,7 +680,7 @@ pub fn Store::finish_attempt_leaving_task(
   self.with_tx(fn() raise AppError {
     let attempt = self.require_reserved_attempt(attempt_id)
     if expected.contains(attempt.task_status) {
-      self.finish_attempt_tx(attempt, outcome, detail)
+      self.finish_attempt_tx(attempt, outcome, detail, Store::now())
       closed = true
     }
   })
@@ -708,13 +708,13 @@ fn Store::finish_attempt_tx(
   attempt : DispatchAttempt,
   outcome : AttemptOutcome,
   detail : String,
+  now : Int64,
 ) -> Unit raise AppError {
   let state = match outcome {
     AttemptOutcome::Success => "success"
     AttemptOutcome::Failure => "failure"
     AttemptOutcome::Abandoned => "abandoned"
   }
-  let now = Store::now()
   let stmt = self.prepare(
     "UPDATE dispatch_attempts SET state = ?, outcome = ?, detail = ?, finished_at = ? WHERE id = ? AND state = 'reserved'",
   )

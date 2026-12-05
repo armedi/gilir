@@ -362,12 +362,14 @@ fn Store::settle_attempt_after_move(
   before : TaskStatus,
   after : TaskStatus,
   open : DispatchAttempt?,
+  now : Int64,
 ) -> Unit raise AppError {
   match open {
     None => ()
     Some(attempt) =>
       match @domain.settle_after_move(before, after, attempt.prompt_claimed) {
-        Some((outcome, detail)) => self.finish_attempt_tx(attempt, outcome, detail)
+        Some((outcome, detail)) =>
+          self.finish_attempt_tx(attempt, outcome, detail, now)
         None => ()
       }
   }
@@ -506,7 +508,7 @@ pub fn Store::update_task(
         } else {
           next = self.apply_trigger(actor, next, trigger, now)
         }
-        self.settle_attempt_after_move(before, next.status, open)
+        self.settle_attempt_after_move(before, next.status, open, now)
         result = next
       }
       None => result = next
@@ -536,7 +538,7 @@ pub fn Store::block(
     let open = self.open_attempt_for_task(id)
     let now = Store::now()
     let next = self.apply_trigger(actor, task, Block(message), now)
-    self.settle_attempt_after_move(task.status, next.status, open)
+    self.settle_attempt_after_move(task.status, next.status, open, now)
     result = next
   })
   result
@@ -559,7 +561,7 @@ pub fn Store::unblock(
     let open = self.open_attempt_for_task(id)
     let now = Store::now()
     let next = self.apply_trigger(actor, task, Unblock(message), now)
-    self.settle_attempt_after_move(task.status, next.status, open)
+    self.settle_attempt_after_move(task.status, next.status, open, now)
     match message {
       Some(text) =>
         if text.trim().length() > 0 {

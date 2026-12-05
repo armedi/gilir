@@ -614,6 +614,7 @@ async test "slot counting follows the planner's rules" {
     outcome: None,
     session_id: None,
     session_url: None,
+    prompt_delivered_at: None,
     failure_detail: None,
   }
   let observation : @domain.OpenCodeObservation = {
@@ -1020,6 +1021,7 @@ async test "resume_sessions counts the slot and never doubles the attempt" {
         outcome: None,
         session_id: Some(session_id),
         session_url: None,
+        prompt_delivered_at: None,
         failure_detail: None,
       },
     ],
