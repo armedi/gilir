@@ -35,6 +35,9 @@ pub fn OpenCodeObservation::attempt(
 /// The rules, shared with `Store::open_slot_count` so the scheduler and the
 /// pre-reservation recheck cannot drift:
 ///   * waiting, in-progress.running and in-progress.settling always hold one;
+///   * a vanished session still holds one while a worktree shell runs, and an
+///     undelivered prompt still holds one while the session is active — main
+///     classifies both as occupying before it looks at the task status;
 ///   * in-progress.starting holds one once its prompt may be in flight, or as
 ///     soon as its own session tree runs (the link may not be persisted yet);
 ///   * blocked.manual holds one only while its session tree or worktree shells
@@ -57,6 +60,21 @@ pub fn attempt_holds_slot(
   let own_tree_active = match observed {
     Some(item) => item.own_tree_active
     None => false
+  }
+  // Two observations main returns as `occupying` regardless of the task status:
+  // a session that vanished while its worktree shell runs, and a prompt the
+  // server has not delivered while the session is active.
+  let owns_work = match observed {
+    Some(item) =>
+      match item.link {
+        Vanished => item.busy
+        Undelivered => item.active
+        _ => false
+      }
+    None => false
+  }
+  if owns_work {
+    return true
   }
   match attempt.task_status {
     InProgress(Starting) => attempt.prompt_claimed || own_tree_active
@@ -207,13 +225,24 @@ fn server_restarted(
 
 ///|
 /// An attempt with no accepted prompt: keep it as a bootstrap candidate, unless
-/// it was reserved against an earlier server process. That case is settled now
-/// (abandoned if the task moved away, otherwise a visible failure) so a stale
-/// reservation cannot hold its task forever.
+/// its task left the run (abandon it) or it was reserved against an earlier
+/// server process (fail it visibly) so a stale reservation cannot hold its task
+/// forever.
 fn unprompted_decision(
   attempt : DispatchAttempt,
   observation : OpenCodeObservation,
 ) -> DispatchDecision {
+  if !attempt.task_status.scheduler_owned() &&
+    attempt.task_status != Blocked(Manual) {
+    // The task moved away before its prompt was sent: the attempt is abandoned,
+    // never prompted. The store re-checks the move in the same transaction.
+    return SettleUnprompted(
+      attempt_id=attempt.id,
+      detail="task moved to " +
+      attempt.task_status.to_string() +
+      " before the prompt was sent",
+    )
+  }
   if !server_restarted(attempt, observation) {
     return Idle
   }

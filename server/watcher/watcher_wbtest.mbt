@@ -54,7 +54,10 @@ struct Fake {
   /// first prompt; an empty list proves the watcher never steered a run.
   writes : Array[String]
   mut hold : Bool
+  /// An untagged 404 on the location endpoints (a broken route).
   mut login_missing_404 : Bool
+  /// An untagged 404 on /api/info (an unreadable identity).
+  mut info_404 : Bool
 }
 
 ///|
@@ -72,6 +75,7 @@ fn fake() -> Fake {
     writes: [],
     hold: false,
     login_missing_404: false,
+    info_404: false,
   }
 }
 
@@ -237,7 +241,13 @@ async fn handle(fake : Fake, request : @http.Request, body : String, conn : @htt
   match verb {
     "GET" =>
       match path {
-        "/api/info" => reply(200, @json.Json::object({ "pid": @json.Json::number(fake.pid.to_double()) }))
+        "/api/info" =>
+          if fake.info_404 {
+            // Untagged: an unreadable server identity, not "no pid".
+            reply(404, @json.Json::object({ "error": @json.Json::string("NotFound") }))
+          } else {
+            reply(200, @json.Json::object({ "pid": @json.Json::number(fake.pid.to_double()) }))
+          }
         "/api/session/active" => {
           let data : Map[String, @json.Json] = Map([])
           for id in fake.order {
@@ -639,7 +649,7 @@ fn Env::advance(self : Env, delta : Int64) -> Unit {
 ///|
 /// Run one tick with the environment's clock. A failed tick fails the test,
 /// since these scenarios exercise success paths.
-async fn Env::tick(self : Env) -> @domain.WatcherPlan raise {
+async fn Env::tick(self : Env) -> @domain.WatcherPlan raise @protocol.AppError {
   tick(self.store, self.client, self.url, now=fn() { self.now() })
 }
 
@@ -650,7 +660,7 @@ async fn Env::tick_error(self : Env) -> String {
     let _ = self.tick()
     "no error"
   } catch {
-    error => error.to_string()
+    (error : @protocol.AppError) => error.message()
   }
 }
 
@@ -771,10 +781,12 @@ async test "a stale outcome from before delivery is ignored" {
     let sid = env.session_of(0)
     let delivered = env.fake.sessions[sid].delivered[attempt_message_id(env, 0)]
     // A turn from earlier in the same session ended before our prompt landed.
+    // The session is quiet now, so only the delivery cutoff keeps the outcome
+    // from being used; busy is not hiding the bug.
     let session = env.fake.sessions[sid]
+    session.running = false
     session.outcome = Some("failed")
     session.idle = Some(delivered - 60_000L)
-    session.inbox = []
     let _ = env.tick()
     assert_eq(env.status(0), InProgress(Running))
     // A stale success is ignored the same way: it is not a settle signal.
@@ -782,6 +794,10 @@ async test "a stale outcome from before delivery is ignored" {
     let _ = env.tick()
     assert_eq(env.status(0), InProgress(Running))
     assert_eq(env.task(0).attempt.unwrap().id, attempt_of(env, 0))
+    // A fresh success (idle after delivery) does settle.
+    session.idle = Some(delivered + 60_000L)
+    let _ = env.tick()
+    assert_eq(env.status(0), InProgress(Settling))
     env.finish(server)
   })
 }
@@ -916,9 +932,9 @@ async test "an unreadable /api/info fails the tick" {
     env.fake.sessions[sid].idle = Some(env.fake.tick())
     env.fake.sessions[sid].running = false
     // Break the pid endpoint with an untagged 404: not "no pid", an error.
-    env.fake.login_missing_404 = true
+    env.fake.info_404 = true
     let message = env.tick_error()
-    assert_true(message.length() > 0)
+    assert_true(message.contains("404"))
     assert_eq(env.status(0), InProgress(Running))
     assert_eq(env.store.list_open_attempts().length(), 1)
     assert_eq(env.fake.creates.length(), 1)
@@ -973,8 +989,11 @@ async test "an idle tree waits then times out and releases the slot" {
     env.advance(900_000L)
     let _ = env.tick()
     assert_eq(env.status(0), Blocked(Timeout(Idle)))
-    env.want_occupied(0)
-    // Someone continues the session: the block lifts by itself.
+    // The freed slot is reused in the same tick, so task 1 is dispatched now.
+    assert_true(env.status(1) is InProgress(_))
+    // The timed-out attempt was left running, not closed.
+    assert_true(env.task(0).attempt is Some(_))
+    // Someone continues the session: the block lifts by itself, over the cap.
     env.fake.wake(sid)
     let _ = env.tick()
     assert_eq(env.status(0), InProgress(Running))
@@ -1021,4 +1040,66 @@ fn attempt_of(env : Env, index : Int32) -> String raise {
 /// The message id of task `index`'s bootstrap prompt.
 fn attempt_message_id(env : Env, index : Int32) -> String raise {
   @domain.attempt_message_id(attempt_id_of(env, index))
+}
+
+///|
+/// A linked session id that is not an OpenCode `ses` id fails the tick loudly
+/// instead of surfacing later as a generic client error.
+async test "a linked session id without the ses prefix fails the tick" {
+  with_env(async fn(group) {
+    let (env, server) = setup(group, 2, 1)
+    let _ = env.tick()
+    let attempt = attempt_id_of(env, 0)
+    // Corrupt the link directly: the store's own link_session validates, so a
+    // bad row can only come from an external writer.
+    env.store.exec(
+      "UPDATE sessions SET id = 'bogus' WHERE attempt_id = '" + attempt + "'",
+    )
+    let message = env.tick_error()
+    assert_true(message.contains("linked to unexpected session"))
+    env.finish(server)
+  })
+}
+
+///|
+/// A resumed session counts as prompted by the attempt that created it, so its
+/// quiet success closes even when it reports no idle timestamp.
+async test "a resumed quiet success needs no idle timestamp" {
+  with_env(async fn(group) {
+    let (env, server) = setup(group, 1, 1)
+    // Dispatch and finish the first run, leaving a closed attempt and a
+    // historical session.
+    let _ = env.tick()
+    let sid = env.session_of(0)
+    env.fake.deliver(sid)
+    let _ = env.tick()
+    let _ = env.store.update_task("alice", env.tasks[0], {
+      title: None,
+      body: None,
+      priority: None,
+      repo_id: None,
+      status: Some(InReview),
+      message: None,
+    })
+    env.fake.settle(sid, "succeeded")
+    let _ = env.tick()
+    assert_true(env.task(0).attempt is None)
+    // A person continues the session; it succeeds with no idle time recorded.
+    env.fake.wake(sid)
+    let _ = env.tick()
+    assert_eq(env.status(0), InProgress(Running))
+    env.fake.sessions[sid].running = false
+    env.fake.sessions[sid].outcome = Some("succeeded")
+    env.fake.sessions[sid].idle = None
+    // The run is now quiet; the resumed attempt closes on the success.
+    let _ = env.tick()
+    // The resumed task is back in progress; a quiet success settles it, then
+    // the next tick's settle-elapsed moves it to waiting.idle. What matters is
+    // that the missing idle timestamp did not stop the success being seen.
+    if env.task(0).attempt is None {
+      fail("unexpected close")
+    }
+    assert_eq(env.status(0), InProgress(Settling))
+    env.finish(server)
+  })
 }

@@ -271,7 +271,9 @@ pub(all) struct HttpResponse {
 fn error_tag(value : @json.Json) -> (String, String) {
   let tag = json_string(value, "_tag").unwrap_or("")
   let message = json_string(value, "message").unwrap_or("")
-  (truncate(tag.trim().to_owned(), 100), truncate(message.trim().to_owned(), 300))
+  // The tag is compared exactly, so it is only length-bounded, never trimmed:
+  // a whitespace-padded tag is not the tagged 404 main recognises.
+  (truncate(tag, 100), truncate(message.trim().to_owned(), 300))
 }
 
 ///|
@@ -433,14 +435,22 @@ fn json_int(value : @json.Json, name : String) -> Int64? {
 pub async fn Client::server_pid(
   self : Client,
 ) -> Int64 raise @protocol.AppError {
+  // Main reads the pid at the top level of `/api/info` (unwrapped) and requires
+  // a positive integer. Accepting a wrapped or fractional pid would let an
+  // unreadable identity look like a live server and mask a restart.
   let info = self.request(@http.RequestMethod::Get, "/api/info", None)
-  match json_int(data_of(info), "pid") {
-    Some(value) =>
-      if value <= 0L {
-        raise @protocol.Internal("OpenCode /api/info returned an invalid pid")
+  match field(info, "pid") {
+    Some(@json.Json::Number(value, ..)) =>
+      if value < 1.0 || value > 9007199254740992.0 ||
+        value != value.floor() {
+        raise @protocol.Internal(
+          "OpenCode /api/info returned an invalid pid",
+        )
       } else {
-        value
+        value.to_int64()
       }
+    Some(_) =>
+      raise @protocol.Internal("OpenCode /api/info returned an invalid pid")
     None => raise @protocol.Internal("OpenCode /api/info is missing pid")
   }
 }
@@ -531,10 +541,20 @@ fn session_from(value : @json.Json) -> SessionInfo raise @protocol.AppError {
         None => None
       }
   }
+  let parent_id = match json_string(value, "parentID") {
+    // An empty parentID is a root in OpenCode, not a parent to fetch.
+    Some(parent) =>
+      if parent.trim().length() > 0 {
+        Some(parent)
+      } else {
+        None
+      }
+    None => None
+  }
   {
     id,
     directory,
-    parent_id: json_string(value, "parentID"),
+    parent_id,
     idle_at,
     outcome: json_string(value, "outcome"),
   }
@@ -578,7 +598,15 @@ pub async fn Client::session(
     None,
     "SessionNotFoundError",
   )
-  session_from(data_of(value))
+  let info = session_from(data_of(value))
+  // A reply for another session would let a stale or wrong row attach itself
+  // to this tree, so identity is checked before anything caches it.
+  if info.id != session_id {
+    raise @protocol.Internal(
+      "OpenCode returned session \{info.id}, expected \{session_id}",
+    )
+  }
+  info
 }
 
 ///|
@@ -752,10 +780,17 @@ pub async fn Client::location_permissions(
         for value in values {
           match value {
             @json.Json::String(text) => resources.push(text)
-            _ => ()
+            _ =>
+              raise @protocol.Internal(
+                "OpenCode permission \{id} has a non-string resource",
+              )
           }
         }
-      _ => ()
+      Some(@json.Json::Null) | None => ()
+      Some(_) =>
+        raise @protocol.Internal(
+          "OpenCode permission \{id} resources are not an array",
+        )
     }
     items.push({
       id,
@@ -851,7 +886,15 @@ pub async fn Client::message_created_at(
       describe_http(@http.RequestMethod::Get, path, response),
     )
   }
-  let message = data_of(response.body)
+  // The reply must be a `data`-wrapped user message; an unwrapped or wrongly
+  // typed body is not evidence of delivery.
+  let message = match field(response.body, "data") {
+    Some(@json.Json::Object(_) as value) => value
+    _ =>
+      raise @protocol.Internal(
+        "OpenCode /api/session message response is missing data",
+      )
+  }
   if json_string(message, "id") != Some(message_id) ||
     json_string(message, "type") != Some("user") {
     raise @protocol.Internal(
@@ -863,7 +906,14 @@ pub async fn Client::message_created_at(
     None => None
   }
   match created {
-    Some(at) => Some(at)
+    Some(at) =>
+      if at < 0L || at > 9007199254740992L {
+        raise @protocol.Internal(
+          "OpenCode message \{message_id} has an invalid creation time",
+        )
+      } else {
+        Some(at)
+      }
     None =>
       raise @protocol.Internal(
         "OpenCode message \{message_id} has no creation time",

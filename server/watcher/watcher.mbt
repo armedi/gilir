@@ -170,6 +170,7 @@ pub async fn tick(
   }
   let plan = { ..plan, occupied, }
   let recovery_allowed = !queue.paused && occupied < queue.max_concurrency
+  let mut recovered = false
   if recovery_allowed {
     // Re-read: the decisions above may have closed attempts or moved tasks.
     let remaining = store.list_open_attempts()
@@ -180,6 +181,11 @@ pub async fn tick(
       priority: None,
     })
     for attempt in remaining {
+      // At most one bootstrap per tick, like main's one dispatch per tick: two
+      // quiet reservations must never both prompt past a one-slot cap.
+      if recovered {
+        break
+      }
       if attempt.task_status == @domain.InProgress(@domain.Starting) &&
         attempt.state == @domain.AttemptState::Reserved &&
         attempt.server_pid == pid &&
@@ -199,6 +205,7 @@ pub async fn tick(
           match find_task(current_tasks, attempt.task_id) {
             Some(task) =>
               if task.status == @domain.InProgress(@domain.Starting) {
+                recovered = true
                 start_attempt(
                   store,
                   client,
@@ -218,7 +225,33 @@ pub async fn tick(
   // published count use the state as it is now, not as it was planned.
   let occupied = store.open_slot_count(observation) catch { _ => return plan }
   let plan = { ..plan, occupied, }
-  match plan.reserve_task {
+  // A decision may have freed the only slot this tick (a terminal failure or an
+  // expired wait). Re-plan from the fresh state so the freed slot is used in
+  // the same tick, as main does, instead of sitting empty until the next one.
+  let reserve = match plan.reserve_task {
+    Some(task) => Some(task)
+    None =>
+      if !recovery_allowed && !queue.paused {
+        None
+      } else {
+        let fresh_tasks = store.list_tasks({
+          project_id: None,
+          repo_id: None,
+          status: None,
+          priority: None,
+        })
+        let fresh_attempts = store.list_open_attempts()
+        let fresh : StoreSnapshot = {
+          tasks: fresh_tasks,
+          attempts: fresh_attempts,
+          dependencies: store.all_dependencies(),
+          queue: store.queue_settings(),
+          in_review_blockers: [],
+        }
+        @domain.reconcile(fresh, observation, observed_at).reserve_task
+      }
+  }
+  match reserve {
     Some(_) => {
       // `server_pid` and `active_trees` suspend, so another request can Unblock
       // a quiet attempt and make it hold a slot before this reservation.
