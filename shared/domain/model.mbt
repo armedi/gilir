@@ -383,17 +383,19 @@ pub fn AttemptObservation::delivered_at(self : AttemptObservation) -> Int64? {
 ///|
 /// Whether the observed run happened after our prompt was delivered. A run
 /// whose `idle_at` predates delivery is a stale outcome from an earlier turn in
-/// the same session and must not close a fresh attempt.
+/// the same session and must not close a fresh attempt. A resumed session was
+/// already prompted by the attempt that created it, so it always counts.
 pub fn AttemptObservation::ran_after_prompt(
   self : AttemptObservation,
 ) -> Bool {
-  match self.delivered_at() {
-    None => true
-    Some(delivered) =>
+  match self.link {
+    Resumed => true
+    Delivered(at~) =>
       match self.idle_at {
-        Some(idle) => idle >= delivered
+        Some(idle) => idle >= at
         None => false
       }
+    Unlinked | Vanished | Undelivered | Queued => true
   }
 }
 
