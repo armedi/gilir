@@ -33,23 +33,12 @@ using @html {
   a,
   header,
   section,
-  nav,
   aside,
   strong,
-  small,
-  pre,
-  code,
   text,
-  table,
-  tr,
-  td,
-  th,
-  thead,
-  tbody,
   select,
   option,
   label,
-  br,
   time,
   form,
   footer,
@@ -250,9 +239,9 @@ async fn rpc(
     "actor": @json.Json::string("web"),
     "args": args,
   })
-  let headers : Map[@http.CaseInsensitiveString, String] = Map::new()
+  let headers : Map[@http.CaseInsensitiveString, String] = Map([])
   headers[@http.CaseInsensitiveString("content-type")] = "application/json"
-  let (response, body) = @http.post(
+  let (_, body) = @http.post(
     origin() + "/api/v1/rpc",
     request.stringify(),
     headers~,

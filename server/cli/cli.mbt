@@ -17,8 +17,8 @@ pub struct Options {
 ///|
 fn parse_options(args : Array[String]) -> Options {
   let positionals : Array[String] = []
-  let flags : Map[String, String] = Map::new()
-  let bool_flags : Map[String, Bool] = Map::new()
+  let flags : Map[String, String] = Map([])
+  let bool_flags : Map[String, Bool] = Map([])
   let mut actor = @env.get_env_var("GILIR_ACTOR").unwrap_or("user")
   let mut json = false
   let mut help = false
@@ -37,7 +37,7 @@ fn parse_options(args : Array[String]) -> Options {
       actor = args[i + 1]
       i = i + 2
     } else if arg.has_prefix("--actor=") {
-      actor = arg.substring(start=8)
+      actor = arg[8:].to_owned()
       i = i + 1
     } else if arg == "--json" {
       json = true
@@ -49,10 +49,10 @@ fn parse_options(args : Array[String]) -> Options {
       version = true
       i = i + 1
     } else if arg.has_prefix("--") {
-      let name = arg.substring(start=2)
+      let name = arg[2:].to_owned()
       match name.split_once("=") {
         Some((key, value)) => {
-          flags[key.to_string()] = value.to_string()
+          flags[key.to_owned()] = value.to_owned()
           i = i + 1
         }
         None =>
@@ -175,9 +175,9 @@ async fn rpc_at(
     "actor": @json.Json::string(actor),
     "args": args,
   })
-  let headers : Map[@http.CaseInsensitiveString, String] = Map::new()
+  let headers : Map[@http.CaseInsensitiveString, String] = Map([])
   headers[@http.CaseInsensitiveString("content-type")] = "application/json"
-  let (response, body) = @http.post(
+  let (_, body) = @http.post(
     base + "/api/v1/rpc",
     request.stringify(),
     headers~,
@@ -238,7 +238,7 @@ fn print_result(options : Options, value : @json.Json) -> Unit {
 
 ///|
 fn object(entries : Array[(String, @json.Json)]) -> @json.Json {
-  let fields : Map[String, @json.Json] = Map::new()
+  let fields : Map[String, @json.Json] = Map([])
   for entry in entries {
     fields[entry.0] = entry.1
   }

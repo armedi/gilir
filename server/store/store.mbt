@@ -1,7 +1,6 @@
 ///|
 using @domain {
   type TaskId,
-  type StatusFilter,
   type TaskStatus,
   type Priority,
   type Task,
@@ -16,19 +15,10 @@ using @domain {
   type Trigger,
   type StepContext,
   type AttemptState,
-  type OpenCodeObservation,
   type Dependency,
   type DomainEvent,
-  type EventEnvelope,
   type TaskFilter,
   type TaskDetail,
-  project_json,
-  repo_json,
-  task_json,
-  activity_json,
-  comment_json,
-  session_json,
-  format_time,
 }
 
 ///|
@@ -61,18 +51,14 @@ pub fn Store::open(path : String) -> Store raise AppError {
     _ => raise @protocol.Internal("cannot open database \{path}")
   }
   let store = { conn, path, attempt_counter: 0, }
-  try {
+  {
+    errdefer store.close()
     store.reject_legacy_schema()
     for statement in schema_statements {
       store.exec(statement)
     }
     store.ensure_meta()
     store.backfill_comments()
-  } catch {
-    error => {
-      store.close()
-      raise error
-    }
   }
   store
 }
@@ -160,16 +146,14 @@ fn Store::with_tx(
   f : () -> Unit raise AppError,
 ) -> Unit raise AppError {
   self.exec("BEGIN IMMEDIATE")
-  try {
-    f()
-    self.exec("COMMIT")
-  } catch {
-    error => {
+  {
+    errdefer {
       self.exec("ROLLBACK") catch {
         _ => ()
       }
-      raise error
     }
+    f()
+    self.exec("COMMIT")
   }
 }
 
@@ -682,7 +666,7 @@ pub fn Store::update_queue_settings(
     None => ()
   }
   let mut result = self.queue_settings()
-  self.with_tx(fn() {
+  self.with_tx(fn() raise AppError {
     let current = self.queue_settings()
     let next_paused = match paused {
       Some(value) => value

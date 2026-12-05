@@ -29,7 +29,7 @@ enum Status {
 
 ///|
 #derive(Eq)
-enum Trig {
+pub(all) enum Trig {
   Queue
   Unqueue
   Block
@@ -89,35 +89,6 @@ fn is_review_or_done(status : Status) -> Bool {
   match status {
     InReview => true
     Done => true
-    _ => false
-  }
-}
-
-///|
-#proof_pure
-fn is_manual_block(status : Status) -> Bool {
-  match status {
-    BlockedManual => true
-    _ => false
-  }
-}
-
-///|
-#proof_pure
-fn is_waiting(status : Status) -> Bool {
-  match status {
-    WaitingInput => true
-    WaitingIdle => true
-    _ => false
-  }
-}
-
-///|
-#proof_pure
-fn is_timeout(status : Status) -> Bool {
-  match status {
-    BlockedTimeoutInput => true
-    BlockedTimeoutIdle => true
     _ => false
   }
 }
@@ -220,18 +191,6 @@ fn clock_of(current : Status, next : Status) -> Clock {
     (BlockedTimeoutInput, BlockedTimeoutIdle) => Keep
     (BlockedTimeoutIdle, BlockedTimeoutInput) => Keep
     _ => Restart
-  }
-}
-
-///|
-/// Detail survives only when a wait of the same task times out; every state
-/// that does not explain itself clears it.
-#proof_pure
-fn keeps_detail(current : Status, trigger : Trig) -> Bool {
-  match (current, trigger) {
-    (WaitingIdle, WaitTimeout) => true
-    (WaitingInput, WaitTimeout) => true
-    _ => false
   }
 }
 
@@ -469,12 +428,6 @@ pub fn max_is_nonnegative(
 // reaches the source. This model proves the check is both necessary and
 // sufficient on a finite graph: with the reachability precondition the edge is
 // accepted, and without it an existing path means the new edge closes a cycle.
-
-///|
-#proof_pure
-fn reachable(distance : Int32, limit : Int32) -> Bool {
-  distance <= limit
-}
 
 ///|
 /// The reachability check the DAG uses: `task -> depends_on` is accepted only

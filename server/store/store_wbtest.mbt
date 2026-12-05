@@ -640,7 +640,7 @@ async test "slot counting follows the planner's rules" {
 /// Returns the task id and its historical session id.
 fn closed_session_task(
   store : Store,
-  project : Project,
+  _project : Project,
   repo : Repo,
   target : TaskStatus,
 ) -> (TaskId, String) raise @protocol.AppError {
@@ -946,7 +946,7 @@ async test "resume_sessions attaches the newest session once" {
   assert_eq(resumed[0].session_id, Some("ses_newer"))
   let after = store.show(task.id)
   assert_eq(after.sessions.length(), 2)
-  let links : Map[String, String] = Map::new()
+  let links : Map[String, String] = Map([])
   for session in after.sessions {
     links[session.id] = session.attempt_id
   }
@@ -991,7 +991,7 @@ async test "resume_sessions counts the slot and never doubles the attempt" {
     Some(project.id),
     "/tmp/opencode/resume-slot-repo",
   )
-  let (task_id, session_id) = closed_session_task(
+  let (_task_id, session_id) = closed_session_task(
     store,
     project,
     repo,

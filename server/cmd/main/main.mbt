@@ -2,7 +2,7 @@
 async fn main {
   let args = @env.args()
   let rest : Array[String] = if args.length() > 0 {
-    args[1:].to_array()
+    args[1:].to_owned()
   } else {
     []
   }

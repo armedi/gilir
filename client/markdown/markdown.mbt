@@ -16,7 +16,6 @@ using @cmark {
   type Inline,
   type ListItem,
   type ReferenceKind,
-  type TableRow,
 }
 
 ///|
@@ -39,7 +38,7 @@ pub fn render(source : String, interactive~ : Bool = false) -> String {
       None => 0
     },
     checkbox_count: 0,
-    out: StringBuilder::new(),
+    out: StringBuilder(),
   }
   render_block(ctx, doc.block, tight=false)
   ctx.out.to_string()
@@ -80,9 +79,9 @@ pub fn toggle_task(source : String, index : Int32) -> String {
   match next {
     None => source
     Some(mark) =>
-      source.substring(end=offset) +
+      source[:offset].to_owned() +
       mark.to_string() +
-      source.substring(start=offset + 1)
+      source[offset + 1:].to_owned()
   }
 }
 
@@ -151,7 +150,7 @@ fn collect_offsets(
 }
 
 ///|
-struct Context {
+priv struct Context {
   doc : Doc
   source : String
   interactive : Bool
@@ -181,7 +180,7 @@ fn escape_attr(out : StringBuilder, text : String) -> Unit {
 
 ///|
 fn is_http_url(url : String) -> Bool {
-  let lower = url.trim().to_string()
+  let lower = url.trim().to_owned()
   lower.has_prefix("http://") || lower.has_prefix("https://")
 }
 
@@ -244,14 +243,14 @@ fn render_block(ctx : Context, block : Block, tight~ : Bool) -> Unit {
 ///|
 fn render_code(ctx : Context, block : @cmark.CodeBlock) -> Unit {
   let info = match block.info_string {
-    Some(node) => node.v.trim().to_string()
+    Some(node) => node.v.trim().to_owned()
     None => ""
   }
   let language = match @cmark.CodeBlock::language_of_info_string(info) {
     Some(pair) => pair.0
     None => ""
   }
-  let code = StringBuilder::new()
+  let code = StringBuilder()
   let mut first = true
   for line in block.code.iter() {
     if !first {
@@ -387,14 +386,14 @@ fn render_checkbox(ctx : Context, item : ListItem, state : Char) -> Unit {
 /// A short human-readable label for a task checkbox: the item's own text, with
 /// nested lists removed, trimmed to 120 characters.
 fn checkbox_label(item : ListItem) -> String {
-  let text = StringBuilder::new()
+  let text = StringBuilder()
   render_plain(item.block, text)
-  let trimmed = text.to_string().trim().to_string()
+  let trimmed = text.to_string().trim().to_owned()
   if trimmed.length() <= 120 {
     trimmed
   } else {
     let end = trimmed.offset_of_nth_char(117).unwrap_or(trimmed.length())
-    trimmed.substring(end=end) + "…"
+    trimmed[:end].to_owned() + "…"
   }
 }
 
@@ -468,7 +467,7 @@ fn render_inline(ctx : Context, inline : Inline) -> Unit {
       // Images are never fetched: render their alt text instead. Collect it in
       // a plain buffer first so it is escaped like any other text and cannot
       // smuggle markup into the output.
-      let alt = StringBuilder::new()
+      let alt = StringBuilder()
       plain_inline(node.v.text, alt)
       escape(ctx.out, alt.to_string())
     }

@@ -1,12 +1,5 @@
 ///|
 /// Typed HTTP RPC plus Server-Sent Events and embedded static assets.
-using @domain {type WireEvent}
-
-///|
-pub struct HttpConfig {
-  host : String
-  port : Int32
-}
 
 ///|
 fn header(
@@ -99,7 +92,7 @@ fn valid_origin(req : @http.Request, peer : @socket.Addr) -> Bool {
 fn response_headers(
   extra : Map[String, String],
 ) -> Map[@http.CaseInsensitiveString, String] {
-  let headers : Map[@http.CaseInsensitiveString, String] = Map::new()
+  let headers : Map[@http.CaseInsensitiveString, String] = Map([])
   for entry in extra {
     headers[@http.CaseInsensitiveString(entry.0)] = entry.1
   }
@@ -108,7 +101,7 @@ fn response_headers(
 
 ///|
 fn security_headers(html : Bool) -> Map[String, String] {
-  let headers : Map[String, String] = Map::new()
+  let headers : Map[String, String] = Map([])
   headers["x-content-type-options"] = "nosniff"
   headers["x-frame-options"] = "DENY"
   headers["referrer-policy"] = "no-referrer"
@@ -127,12 +120,12 @@ fn strip_query(path : String) -> String {
       break
     }
   }
-  path.substring(end~)
+  path[:end].to_owned()
 }
 
 ///|
 fn cors_headers(origin : String?) -> Map[String, String] {
-  let headers : Map[String, String] = Map::new()
+  let headers : Map[String, String] = Map([])
   match origin {
     Some(value) => {
       headers["access-control-allow-origin"] = value
@@ -365,7 +358,7 @@ async fn handle_events(
       }
     None => store.latest_event_id() catch { _ => 0L }
   }
-  let headers : Map[String, String] = Map::new()
+  let headers : Map[String, String] = Map([])
   headers["content-type"] = "text/event-stream; charset=utf-8"
   headers["cache-control"] = "no-cache"
   headers["connection"] = "keep-alive"
@@ -516,7 +509,7 @@ async fn handle(
         )
         return
       }
-      let headers : Map[String, String] = Map::new()
+      let headers : Map[String, String] = Map([])
       headers["access-control-allow-methods"] = "GET, POST, OPTIONS"
       headers["access-control-allow-headers"] = "content-type, last-event-id"
       headers["access-control-max-age"] = "600"
@@ -583,7 +576,7 @@ pub async fn BoundServer::serve(
   app : App,
   store : @store.Store,
 ) -> Unit raise @protocol.AppError {
-  self.server.run_forever(fn(req, body, conn) {
+  self.server.run_forever((req, body, conn) => {
     handle(app, store, self.authorities, req, body, conn)
   }) catch {
     _ => raise @protocol.Internal("HTTP server stopped")

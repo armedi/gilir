@@ -6,7 +6,6 @@ import {
   "moonbitlang/async/http",
   "moonbitlang/async/process",
   "moonbitlang/async/fs",
-  "moonbitlang/async/io",
   "moonbitlang/core/json",
   "moonbitlang/core/env",
 }

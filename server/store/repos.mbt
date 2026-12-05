@@ -2,14 +2,14 @@
 /// Repository operations. A repo is globally registered by its canonical
 /// working directory and linked to one or more projects.
 fn basename(path : String) -> String {
-  let trimmed = path.trim_end(chars="/").to_string()
+  let trimmed = path.trim_end(chars="/").to_owned()
   let mut start = 0
   for i = 0; i < trimmed.length(); i = i + 1 {
     if trimmed.get_char(i).unwrap() == '/' {
       start = i + 1
     }
   }
-  trimmed.substring(start~)
+  trimmed[start:].to_owned()
 }
 
 ///|
@@ -23,12 +23,12 @@ pub fn Store::add_repo(
     Some(value) => value
     None => raise @protocol.Invalid("actor must be non-empty")
   }
-  let path = path.trim().to_string()
+  let path = path.trim().to_owned()
   if path.length() == 0 {
     raise @protocol.Invalid("path is required")
   }
   let mut repo : Repo = { id: 0L, path, project_ids: [], }
-  self.with_tx(fn() {
+  self.with_tx(fn() raise AppError {
     let target_project = match project_id {
       Some(id) => {
         let _ = self.project_by_id(id)
@@ -117,7 +117,7 @@ fn Store::mutate_repo_link(
     raise @protocol.Invalid("repo and project IDs must be positive")
   }
   let mut repo : Repo = { id: 0L, path: "", project_ids: [], }
-  self.with_tx(fn() {
+  self.with_tx(fn() raise AppError {
     let _ = self.project_by_id(project_id)
     let _ = self.repo_by_id(repo_id)
     if link {
@@ -183,7 +183,7 @@ pub fn Store::remove_repo(
   if repo_id <= 0L {
     raise @protocol.Invalid("id must be a positive ID")
   }
-  self.with_tx(fn() {
+  self.with_tx(fn() raise AppError {
     let repo = self.repo_by_id(repo_id)
     let unlink = self.prepare("DELETE FROM project_repos WHERE repo_id = ?")
     bind_int(unlink, 1, repo_id)

@@ -1,9 +1,9 @@
 ///|
 test "listener authorities include loopback and the configured listen address" {
-  let local = allowed_authorities("127.0.0.1", 44547, [])
-  assert_true(local.contains("localhost:44547"))
-  assert_true(local.contains("[::1]:44547"))
-  assert_false(local.contains("unlisted.example:44547"))
+  let loopback = allowed_authorities("127.0.0.1", 44547, [])
+  assert_true(loopback.contains("localhost:44547"))
+  assert_true(loopback.contains("[::1]:44547"))
+  assert_false(loopback.contains("unlisted.example:44547"))
   let lan = allowed_authorities("192.0.2.2", 80, ["Gilir.lan"])
   assert_true(lan.contains("192.0.2.2"))
   assert_true(lan.contains("gilir.lan"))
@@ -37,7 +37,7 @@ test "IPv6 authorities match in any spelling" {
 
 ///|
 test "forwarded HTTPS is trusted only from loopback" {
-  let headers : Map[@http.CaseInsensitiveString, String] = Map::new()
+  let headers : Map[@http.CaseInsensitiveString, String] = Map([])
   headers[@http.CaseInsensitiveString("host")] = "gilir.example.ts.net"
   headers[@http.CaseInsensitiveString("origin")] = "https://gilir.example.ts.net"
   headers[@http.CaseInsensitiveString("x-forwarded-proto")] = "https"

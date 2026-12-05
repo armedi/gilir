@@ -91,17 +91,17 @@ pub fn Store::resume_sessions(
   session_ids : Array[String],
   observed_at : Int64,
 ) -> Array[DispatchAttempt] raise AppError {
-  let server_url = server_url.trim().to_string()
+  let server_url = server_url.trim().to_owned()
   if server_url.length() == 0 {
     raise @protocol.Invalid("OpenCode server URL is required")
   }
   if server_pid <= 0L {
     raise @protocol.Invalid("OpenCode server PID must be positive")
   }
-  let seen : Map[String, Bool] = Map::new()
+  let seen : Map[String, Bool] = Map([])
   let ids : Array[String] = []
   for raw in session_ids {
-    let id = raw.trim().to_string()
+    let id = raw.trim().to_owned()
     if id.length() == 0 || seen.contains(id) {
       continue
     }
@@ -117,7 +117,7 @@ pub fn Store::resume_sessions(
     Store::now()
   }
   let resumed : Array[DispatchAttempt] = []
-  self.with_tx(fn() {
+  self.with_tx(fn() raise AppError {
     let rows = self.resume_rows(ids)
     let open_tasks : Array[TaskId] = []
     for attempt in self.list_open_attempts() {
@@ -250,7 +250,7 @@ fn Store::resume_rows(
     } else {
       ids.length()
     }
-    let placeholders = StringBuilder::new()
+    let placeholders = StringBuilder()
     for i = start; i < end; i = i + 1 {
       if i > start {
         placeholders.write_string(", ")
@@ -426,7 +426,7 @@ pub fn Store::reserve(
       let attempt_id = self.allocate_attempt_id(task.id, now)
       let repo = self.repo_by_id(task.repo_id)
       let mut attempt : DispatchAttempt? = None
-      self.with_tx(fn() {
+      self.with_tx(fn() raise AppError {
         let insert = self.prepare(
           "INSERT INTO dispatch_attempts (id, task_id, repo_path, server_url, server_pid, state, detail, created_at) VALUES (?, ?, ?, ?, ?, 'reserved', '', ?)",
         )
@@ -507,12 +507,12 @@ pub fn Store::set_task_worktree(
   attempt_id : String,
   directory : String,
 ) -> String raise AppError {
-  let directory = directory.trim().to_string()
+  let directory = directory.trim().to_owned()
   if directory.length() == 0 {
     raise @protocol.Invalid("worktree directory is required")
   }
   let mut recorded = directory
-  self.with_tx(fn() {
+  self.with_tx(fn() raise AppError {
     let stmt = self.prepare(
       "SELECT a.task_id, t.worktree FROM dispatch_attempts a JOIN tasks t ON t.seq = a.task_id WHERE a.id = ? AND a.state = 'reserved'",
     )
@@ -595,7 +595,7 @@ pub fn Store::link_session(
   url : String,
   state : String,
 ) -> Unit raise AppError {
-  self.with_tx(fn() {
+  self.with_tx(fn() raise AppError {
     let stmt = self.prepare(
       "INSERT OR IGNORE INTO sessions (id, url, state, attempt_id, worktree, created_at) SELECT ?, ?, ?, ?, t.worktree, ? FROM dispatch_attempts a JOIN tasks t ON t.seq = a.task_id WHERE a.id = ?",
     )

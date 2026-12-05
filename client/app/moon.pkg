@@ -7,11 +7,9 @@ import {
   "moonbit-community/rabbita/cmd",
   "moonbit-community/rabbita/sub",
   "moonbitlang/async/http",
-  "moonbitlang/async/io",
   "moonbitlang/core/json",
   "moonbitlang/core/string",
   "moonbitlang/core/debug",
-  "moonbitlang/core/array",
 }
 
 pkgtype(kind: "executable")

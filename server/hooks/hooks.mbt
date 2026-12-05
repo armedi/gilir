@@ -112,7 +112,7 @@ fn is_secret_env(name : String) -> Bool {
 /// The environment for a command hook: the service environment minus secrets,
 /// plus the two variables hooks rely on.
 fn hook_environment(service_url : String, hook : String) -> Map[String, String] {
-  let env : Map[String, String] = Map::new()
+  let env : Map[String, String] = Map([])
   for entry in @env.get_env_vars() {
     if !is_secret_env(entry.0) {
       env[entry.0] = entry.1
@@ -170,7 +170,7 @@ pub async fn deliver(
   let payload = activity_json(activity).stringify()
   match config.url {
     Some(url) => {
-      let headers : Map[@http.CaseInsensitiveString, String] = Map::new()
+      let headers : Map[@http.CaseInsensitiveString, String] = Map([])
       headers[@http.CaseInsensitiveString("content-type")] = "application/json"
       headers[@http.CaseInsensitiveString("x-gilir-event")] = activity.kind
       // A stalled webhook must not block every other hook behind it.
@@ -263,7 +263,7 @@ fn truncate(text : String, limit : Int32) -> String {
   if text.length() <= limit {
     text
   } else {
-    text.substring(end=limit) + "…"
+    text[:limit].to_owned() + "…"
   }
 }
 

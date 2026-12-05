@@ -8,12 +8,12 @@ pub fn Store::create_project(
     Some(value) => value
     None => raise @protocol.Invalid("actor must be non-empty")
   }
-  let name = name.trim().to_string()
+  let name = name.trim().to_owned()
   if name.length() == 0 {
     raise @protocol.Invalid("name is required")
   }
   let mut project : Project = { id: 0L, name, }
-  self.with_tx(fn() {
+  self.with_tx(fn() raise AppError {
     let stmt = self.prepare("INSERT INTO projects (name) VALUES (?)")
     bind_text(stmt, 1, name)
     try {
@@ -50,7 +50,7 @@ pub fn Store::rename_project(
     Some(value) => value
     None => raise @protocol.Invalid("actor must be non-empty")
   }
-  let name = name.trim().to_string()
+  let name = name.trim().to_owned()
   if id <= 0L {
     raise @protocol.Invalid("id must be a positive ID")
   }
@@ -58,7 +58,7 @@ pub fn Store::rename_project(
     raise @protocol.Invalid("name is required")
   }
   let mut project : Project = { id: 0L, name, }
-  self.with_tx(fn() {
+  self.with_tx(fn() raise AppError {
     let existing = self.project_by_id(id)
     let stmt = self.prepare("UPDATE projects SET name = ? WHERE id = ?")
     bind_text(stmt, 1, name)
@@ -100,7 +100,7 @@ pub fn Store::delete_project(
   if id <= 0L {
     raise @protocol.Invalid("id must be a positive ID")
   }
-  self.with_tx(fn() {
+  self.with_tx(fn() raise AppError {
     let _ = self.project_by_id(id)
     let stmt = self.prepare("DELETE FROM projects WHERE id = ?")
     bind_int(stmt, 1, id)

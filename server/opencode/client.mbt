@@ -42,7 +42,7 @@ fn base64_encode(text : String) -> String {
   for i = 0; i < encoded.length(); i = i + 1 {
     bytes.push(encoded[i].to_int())
   }
-  let out = StringBuilder::new()
+  let out = StringBuilder()
   let mut i = 0
   while i < bytes.length() {
     let a = bytes[i]
@@ -74,7 +74,7 @@ fn base64_encode(text : String) -> String {
 /// characters stay bare). Encoding UTF-16 code units would corrupt any path
 /// with a non-ASCII character.
 fn encode_query(text : String) -> String {
-  let out = StringBuilder::new()
+  let out = StringBuilder()
   let digits = "0123456789ABCDEF"
   let bytes = utf8_bytes(text)
   for i = 0; i < bytes.length(); i = i + 1 {
@@ -101,7 +101,7 @@ fn encode_query(text : String) -> String {
 /// Percent-encode one path segment, additionally keeping `/` bare so absolute
 /// directories survive.
 fn encode_path(text : String) -> String {
-  let out = StringBuilder::new()
+  let out = StringBuilder()
   let digits = "0123456789ABCDEF"
   let bytes = utf8_bytes(text)
   for i = 0; i < bytes.length(); i = i + 1 {
@@ -136,7 +136,7 @@ pub(all) struct Discovery {
 /// appear here.
 fn first_http_line(text : String) -> String? {
   for line in text.split("\n") {
-    let trimmed = line.trim().to_string()
+    let trimmed = line.trim().to_owned()
     if trimmed.has_prefix("http://") || trimmed.has_prefix("https://") {
       return Some(trimmed)
     }
@@ -150,7 +150,7 @@ pub async fn discover() -> Discovery raise @protocol.AppError {
   let env_password = @env.get_env_var("OPENCODE_PASSWORD").unwrap_or("")
   match env_url {
     Some(url) if url.trim().length() > 0 =>
-      { url: url.trim().to_string(), password: env_password, }
+      { url: url.trim().to_owned(), password: env_password, }
     _ => {
       let (code, stdout, stderr) = @process.collect_output("opencode", [
         "service", "status",
@@ -186,7 +186,7 @@ pub async fn discover() -> Discovery raise @protocol.AppError {
       ) catch {
         _ => raise @protocol.Internal("opencode service password unavailable")
       }
-      let password = (password_out.text() catch { _ => "" }).trim().to_string()
+      let password = (password_out.text() catch { _ => "" }).trim().to_owned()
       if password_code != 0 || password.length() == 0 {
         raise @protocol.Internal(
           "opencode service get password returned no password (exit \{password_code})",
@@ -227,7 +227,7 @@ pub fn Client::url(self : Client) -> String {
       break
     }
   }
-  self.base.substring(end~)
+  self.base[:end].to_owned()
 }
 
 ///|
@@ -243,7 +243,7 @@ pub fn Client::link(self : Client, session_id : String) -> String {
 
 ///|
 fn Client::headers(self : Client) -> Map[@http.CaseInsensitiveString, String] {
-  let headers : Map[@http.CaseInsensitiveString, String] = Map::new()
+  let headers : Map[@http.CaseInsensitiveString, String] = Map([])
   headers[@http.CaseInsensitiveString("accept")] = "application/json"
   if self.password.length() > 0 {
     headers[@http.CaseInsensitiveString("authorization")] = "Basic " +
@@ -255,7 +255,7 @@ fn Client::headers(self : Client) -> Map[@http.CaseInsensitiveString, String] {
 ///|
 async fn Client::request(
   self : Client,
-  method : @http.RequestMethod,
+  verb : @http.RequestMethod,
   path : String,
   payload : @json.Json?,
 ) -> @json.Json raise @protocol.AppError {
@@ -273,7 +273,7 @@ async fn Client::request(
   // units, so a non-ASCII title would send a short length and truncate the
   // JSON body.
   headers[@http.CaseInsensitiveString("content-length")] = utf8_length(body).to_string()
-  let (response, data) = @http.request(self.url() + path, method, headers, body) catch {
+  let (response, data) = @http.request(self.url() + path, verb, headers, body) catch {
     _ => raise @protocol.Internal("OpenCode is not reachable")
   }
   if response.code == 401 || response.code == 403 {
@@ -289,12 +289,12 @@ async fn Client::request(
   if response.code < 200 || response.code >= 300 {
     let text = data.text() catch { _ => "" }
     let detail = if text.trim().length() > 0 {
-      " — " + truncate(text.trim().to_string(), 200)
+      " — " + truncate(text.trim().to_owned(), 200)
     } else {
       ""
     }
     raise @protocol.Internal(
-      "OpenCode \{method_name(method)} \{path}: HTTP \{response.code}\{detail}",
+      "OpenCode \{method_name(verb)} \{path}: HTTP \{response.code}\{detail}",
     )
   }
   let text = data.text() catch { _ => "{}" }
@@ -304,8 +304,8 @@ async fn Client::request(
 }
 
 ///|
-fn method_name(method : @http.RequestMethod) -> String {
-  match method {
+fn method_name(verb : @http.RequestMethod) -> String {
+  match verb {
     @http.RequestMethod::Get => "GET"
     @http.RequestMethod::Post => "POST"
     @http.RequestMethod::Put => "PUT"
@@ -323,7 +323,7 @@ fn truncate(text : String, limit : Int32) -> String {
   if text.length() <= limit {
     text
   } else {
-    text.substring(end=limit) + "…"
+    text[:limit].to_owned() + "…"
   }
 }
 
@@ -531,8 +531,8 @@ pub async fn Client::active_trees(
   self : Client,
 ) -> ActiveTrees raise @protocol.AppError {
   let active = self.active_sessions()
-  let sessions : Map[String, SessionInfo] = Map::new()
-  let trees : Map[String, Array[String]] = Map::new()
+  let sessions : Map[String, SessionInfo] = Map([])
+  let trees : Map[String, Array[String]] = Map([])
   for id in active.ids {
     let root = self.session_root(id, sessions) catch {
       (error : @protocol.AppError) =>

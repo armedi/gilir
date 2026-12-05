@@ -11,7 +11,7 @@ pub const MAX_REDIRECTS : Int32 = 5
 
 ///|
 fn ascii_lower(text : String) -> String {
-  let out = StringBuilder::new()
+  let out = StringBuilder()
   for i = 0; i < text.length(); i = i + 1 {
     let ch = text.get_char(i).unwrap()
     if ch >= 'A' && ch <= 'Z' {
@@ -26,7 +26,7 @@ fn ascii_lower(text : String) -> String {
 ///|
 fn hex(bytes : FixedArray[Byte]) -> String {
   let digits = "0123456789abcdef"
-  let out = StringBuilder::new()
+  let out = StringBuilder()
   for byte in bytes {
     let value = byte.to_int()
     out.write_char(digits.get_char((value >> 4) & 0xF).unwrap())
@@ -38,7 +38,7 @@ fn hex(bytes : FixedArray[Byte]) -> String {
 ///|
 async fn platform_asset() -> String raise @protocol.AppError {
   match @env.get_env_var("GILIR_ASSET") {
-    Some(value) if value.trim().length() > 0 => value.trim().to_string()
+    Some(value) if value.trim().length() > 0 => value.trim().to_owned()
     _ => {
       let (code, stdout, _) = @process.collect_output("uname", ["-sm"]) catch {
         _ => raise @protocol.Internal("cannot determine the platform")
@@ -47,7 +47,7 @@ async fn platform_asset() -> String raise @protocol.AppError {
         raise @protocol.Internal("cannot determine the platform")
       }
       let text = ascii_lower(
-        (stdout.text() catch { _ => "" }).trim().to_string(),
+        (stdout.text() catch { _ => "" }).trim().to_owned(),
       )
       let os = if text.contains("darwin") {
         "macos"
@@ -149,13 +149,13 @@ async fn fetch_bytes(url : String) -> Bytes raise @protocol.AppError {
 /// Resolve a redirect against the request URL. Relative locations keep the
 /// scheme and authority.
 fn resolve_location(base : String, location : String) -> String {
-  let trimmed = location.trim().to_string()
+  let trimmed = location.trim().to_owned()
   let lower = ascii_lower(trimmed)
   if lower.has_prefix("https://") || lower.has_prefix("http://") {
     return trimmed
   }
   let scheme = match base.split_once("://") {
-    Some((scheme, _)) => scheme.to_string()
+    Some((scheme, _)) => scheme.to_owned()
     None => return trimmed
   }
   if trimmed.has_prefix("//") {
@@ -165,10 +165,10 @@ fn resolve_location(base : String, location : String) -> String {
   let (origin, path) = match base.split_once("://") {
     Some((scheme, rest)) => {
       let authority_end = match rest.split_once("/") {
-        Some((authority, _)) => authority.to_string()
-        None => rest.to_string()
+        Some((authority, _)) => authority.to_owned()
+        None => rest.to_owned()
       }
-      let raw_path = rest.to_string().substring(start=authority_end.length())
+      let raw_path = rest[authority_end.length():].to_owned()
       let mut path_end = raw_path.length()
       for i = 0; i < raw_path.length(); i = i + 1 {
         let ch = raw_path.get_char(i).unwrap()
@@ -177,9 +177,9 @@ fn resolve_location(base : String, location : String) -> String {
           break
         }
       }
-      let path = raw_path.substring(end=path_end)
+      let path = raw_path[:path_end].to_owned()
       let path = if path.length() == 0 { "/" } else { path }
-      (scheme.to_string() + "://" + authority_end, path)
+      (scheme.to_owned() + "://" + authority_end, path)
     }
     None => return trimmed
   }
@@ -197,7 +197,7 @@ fn resolve_location(base : String, location : String) -> String {
       directory_end = i + 1
     }
   }
-  origin + remove_dot_segments(path.substring(end=directory_end) + trimmed)
+  origin + remove_dot_segments(path[:directory_end].to_owned() + trimmed)
 }
 
 ///|
@@ -206,7 +206,7 @@ fn resolve_location(base : String, location : String) -> String {
 fn remove_dot_segments(path : String) -> String {
   let out : Array[String] = []
   for segment in path.split("/") {
-    let text = segment.to_string()
+    let text = segment.to_owned()
     if text == "." {
       continue
     } else if text == ".." {
@@ -223,11 +223,11 @@ fn remove_dot_segments(path : String) -> String {
 ///|
 fn expected_hash(sums : String, asset : String) -> String? {
   for line in sums.split("\n") {
-    let trimmed = line.trim().to_string()
-    if trimmed.ends_with(asset) {
+    let trimmed = line.trim().to_owned()
+    if trimmed.has_suffix(asset) {
       let parts = trimmed.split(" ").to_array()
       if parts.length() > 0 {
-        return Some(parts[0].to_string())
+        return Some(parts[0].to_owned())
       }
     }
   }
@@ -241,7 +241,7 @@ fn expected_hash(sums : String, asset : String) -> String? {
 fn release_base_for(configured : String, version : @domain.SemVer) -> String {
   let suffix = "/latest/download"
   if configured.has_suffix(suffix) {
-    configured.substring(end=configured.length() - suffix.length()) +
+    configured[:configured.length() - suffix.length()].to_owned() +
     "/download/v" +
     version.to_string()
   } else {
@@ -314,9 +314,7 @@ pub async fn self_update(check_only : Bool) -> Unit raise @protocol.AppError {
     true
   } catch {
     _ => {
-      file.close() catch {
-        _ => ()
-      }
+      file.close()
       false
     }
   }
@@ -348,7 +346,7 @@ pub async fn self_update(check_only : Bool) -> Unit raise @protocol.AppError {
   }
   // The asset must be the release VERSION claims, not a stale or mismatched
   // build that happens to start.
-  let reported = (stdout.text() catch { _ => "" }).trim().to_string()
+  let reported = (stdout.text() catch { _ => "" }).trim().to_owned()
   let expected = "gilir " + remote.to_string()
   if reported != expected {
     @fs.remove(temp, allow_missing=true) catch {
@@ -396,7 +394,7 @@ async fn current_executable() -> String raise @protocol.AppError {
         match @env.get_env_var("PATH") {
           Some(value) => {
             for dir in value.split(":") {
-              let candidate = dir.to_string() + "/" + path
+              let candidate = dir.to_owned() + "/" + path
               let found = file_exists(candidate) catch { _ => false }
               if found {
                 return absolute(candidate)
@@ -449,7 +447,7 @@ fn parent_dir(path : String) -> String {
   if slash <= 0 {
     "."
   } else {
-    path.substring(end=slash)
+    path[:slash].to_owned()
   }
 }
 
@@ -457,7 +455,7 @@ fn parent_dir(path : String) -> String {
 fn random_suffix() -> String {
   match @env.rand(8) {
     Some(bytes) => {
-      let out = StringBuilder::new()
+      let out = StringBuilder()
       for byte in bytes {
         out.write_char(
           "0123456789abcdef".get_char(byte.to_int() & 0xF).unwrap(),

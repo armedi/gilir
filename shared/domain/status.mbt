@@ -381,7 +381,7 @@ pub fn Trigger::detail(self : Trigger) -> String? {
   match self {
     Block(message) =>
       if message.trim().length() > 0 {
-        Some(message.trim().to_string())
+        Some(message.trim().to_owned())
       } else {
         None
       }
@@ -389,7 +389,7 @@ pub fn Trigger::detail(self : Trigger) -> String? {
       match message {
         Some(text) =>
           if text.trim().length() > 0 {
-            Some(text.trim().to_string())
+            Some(text.trim().to_owned())
           } else {
             None
           }
@@ -397,7 +397,7 @@ pub fn Trigger::detail(self : Trigger) -> String? {
       }
     RequestChanges(message) =>
       if message.trim().length() > 0 {
-        Some(message.trim().to_string())
+        Some(message.trim().to_owned())
       } else {
         None
       }
@@ -405,7 +405,7 @@ pub fn Trigger::detail(self : Trigger) -> String? {
       match detail {
         Some(text) =>
           if text.trim().length() > 0 {
-            Some(text.trim().to_string())
+            Some(text.trim().to_owned())
           } else {
             None
           }
@@ -415,7 +415,7 @@ pub fn Trigger::detail(self : Trigger) -> String? {
       match detail {
         Some(text) =>
           if text.trim().length() > 0 {
-            Some(text.trim().to_string())
+            Some(text.trim().to_owned())
           } else {
             None
           }
@@ -488,7 +488,7 @@ fn clock_for(before : TaskStatus, after : TaskStatus) -> ClockAction {
 
 ///|
 fn detail_for(
-  current : TaskStatus,
+  _current : TaskStatus,
   current_detail : String,
   trigger : Trigger,
   next : TaskStatus,
@@ -551,7 +551,7 @@ fn detail_for(
 
 ///|
 fn transition(
-  ctx : StepContext,
+  _ctx : StepContext,
   current : TaskStatus,
   current_detail : String,
   trigger : Trigger,
@@ -932,7 +932,7 @@ pub fn step(
 ///|
 /// Human-facing transition targets accepted by `task update --status`.
 pub fn trigger_for_requested_status(
-  current : TaskStatus,
+  _current : TaskStatus,
   requested : TaskStatus,
 ) -> Trigger? {
   match requested {

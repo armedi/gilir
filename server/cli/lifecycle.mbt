@@ -89,7 +89,7 @@ async fn current_executable_path() -> String raise @protocol.AppError {
         match @env.get_env_var("PATH") {
           Some(value) => {
             for dir in value.split(":") {
-              let candidate = dir.to_string() + "/" + path
+              let candidate = dir.to_owned() + "/" + path
               let found = file_exists(candidate) catch { _ => false }
               if found {
                 return candidate
@@ -185,7 +185,7 @@ async fn start_service(
     let detail = stderr.text() catch { _ => "" }
     raise @protocol.Internal("cannot start the service: \{detail}")
   }
-  let pid_text = (stdout.text() catch { _ => "" }).trim().to_string()
+  let pid_text = (stdout.text() catch { _ => "" }).trim().to_owned()
   let pid = @string.parse_int(pid_text) catch {
     _ => raise @protocol.Internal("cannot determine the service pid")
   }

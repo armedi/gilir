@@ -3,17 +3,8 @@
 /// gathers observations, applies decisions and performs reservations.
 using @domain {
   type DispatchAttempt,
-  type WatcherPlan,
-  type DispatchDecision,
   type OpenCodeObservation,
   type StoreSnapshot,
-  type Trigger,
-}
-
-///|
-pub struct WatcherConfig {
-  server_url : String
-  server_pid : Int64
 }
 
 ///|
@@ -362,7 +353,7 @@ async fn start_attempt(
 /// worktree.
 fn worktree_name(task_id : @domain.TaskId) -> String {
   let id = task_id.to_string()
-  let out = StringBuilder::new()
+  let out = StringBuilder()
   for i = 0; i < id.length(); i = i + 1 {
     let ch = id.get_char(i).unwrap()
     if (ch >= 'a' && ch <= 'z') ||
@@ -438,9 +429,7 @@ async fn start_attempt_inner(
     None => {
       let project = client.project_id(attempt.repo_path)
       let name = worktree_name(task_id)
-      let created = reusing_worktree(client, project, name) catch {
-        error => raise error
-      }
+      let created = reusing_worktree(client, project, name)
       store.set_task_worktree(attempt.id, created)
     }
   }
@@ -497,7 +486,7 @@ fn basename(path : String) -> String {
       start = i + 1
     }
   }
-  path.substring(start~)
+  path[start:].to_owned()
 }
 
 ///|

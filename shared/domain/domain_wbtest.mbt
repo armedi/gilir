@@ -335,7 +335,10 @@ test "a pending input expires into a timeout" {
   }
   let plan = reconcile(snapshot, observation, 0L)
   match plan.decisions[0] {
-    WaitFor(attempt_id~, trigger~) => assert_eq(trigger, PendingInput(None))
+    WaitFor(attempt_id~, trigger~) => {
+      assert_eq(attempt_id, "att-1")
+      assert_eq(trigger, PendingInput(None))
+    }
     _ => fail("expected a pending-input decision")
   }
   let expired : OpenCodeObservation = {
@@ -360,7 +363,10 @@ test "a pending input expires into a timeout" {
   }
   let plan = reconcile(snapshot, expired, 0L)
   match plan.decisions[0] {
-    WaitFor(attempt_id~, trigger~) => assert_eq(trigger, WaitTimeout)
+    WaitFor(attempt_id~, trigger~) => {
+      assert_eq(attempt_id, "att-1")
+      assert_eq(trigger, WaitTimeout)
+    }
     _ => fail("expected a wait-timeout decision")
   }
 }
@@ -518,6 +524,7 @@ test "a running task is never timed out by a stale wait clock" {
   for decision in plan.decisions {
     match decision {
       WaitFor(attempt_id~, trigger~) => {
+        assert_eq(attempt_id, "att-1")
         assert_false(trigger == WaitTimeout)
         assert_eq(trigger, TreeActive)
       }
@@ -570,7 +577,7 @@ test "a manual block ignores every scheduler trigger (exhaustive)" {
   ]
   for trigger in scheduler {
     match step(ctx, Blocked(Manual), "kept", trigger) {
-      Changed(next) => fail("scheduler trigger moved a manual block")
+      Changed(_) => fail("scheduler trigger moved a manual block")
       Ignored => ()
       NotPermitted => ()
     }
@@ -659,7 +666,10 @@ test "waiting.idle also expires into a timeout" {
   }
   let plan = reconcile(snapshot, observation, 0L)
   match plan.decisions[0] {
-    WaitFor(attempt_id~, trigger~) => assert_eq(trigger, WaitTimeout)
+    WaitFor(attempt_id~, trigger~) => {
+      assert_eq(attempt_id, "att-1")
+      assert_eq(trigger, WaitTimeout)
+    }
     _ => fail("waiting.idle must time out")
   }
 }

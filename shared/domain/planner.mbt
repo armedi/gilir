@@ -107,7 +107,7 @@ pub fn reattach_roots(
   attempts : Array[DispatchAttempt],
   active_roots : Array[String],
 ) -> Array[String] {
-  let owned : Map[String, Bool] = Map::new()
+  let owned : Map[String, Bool] = Map([])
   for attempt in attempts {
     owned[attempt_session_id(attempt.id)] = true
     match attempt.session_id {
@@ -115,10 +115,10 @@ pub fn reattach_roots(
       None => ()
     }
   }
-  let seen : Map[String, Bool] = Map::new()
+  let seen : Map[String, Bool] = Map([])
   let roots : Array[String] = []
   for raw in active_roots {
-    let id = raw.trim().to_string()
+    let id = raw.trim().to_owned()
     if id.length() == 0 || seen.contains(id) || owned.contains(id) {
       continue
     }
@@ -143,7 +143,7 @@ pub fn select_reattach(
   candidates : Array[ResumeCandidate],
   open_tasks : Array[TaskId],
 ) -> Array[ResumeCandidate] {
-  let open : Map[Int32, Bool] = Map::new()
+  let open : Map[Int32, Bool] = Map([])
   for task_id in open_tasks {
     open[task_id.value] = true
   }
@@ -157,7 +157,7 @@ pub fn select_reattach(
       0
     }
   })
-  let attached : Map[Int32, Bool] = Map::new()
+  let attached : Map[Int32, Bool] = Map([])
   let selected : Array[ResumeCandidate] = []
   for candidate in ordered {
     if open.contains(candidate.task_id.value) ||

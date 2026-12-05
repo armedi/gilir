@@ -100,7 +100,7 @@ pub fn Store::create_task(
     Some(value) => value
     None => raise @protocol.Invalid("actor must be non-empty")
   }
-  let title = params.title.trim().to_string()
+  let title = params.title.trim().to_owned()
   if title.length() == 0 {
     raise @protocol.Invalid("title is required")
   }
@@ -154,7 +154,7 @@ pub fn Store::create_task(
     created_at: now,
     updated_at: now,
   }
-  self.with_tx(fn() {
+  self.with_tx(fn() raise AppError {
     task = self.insert_task(task)
     let _ = self.append_event(
       actor,
@@ -177,7 +177,7 @@ pub fn Store::delete_task(
     Some(value) => value
     None => raise @protocol.Invalid("actor must be non-empty")
   }
-  self.with_tx(fn() {
+  self.with_tx(fn() raise AppError {
     let task = self.task_by_id(id)
     // Deleting a blocker would silently release its dependents, so refuse it
     // and let the caller remove the edges first, deliberately.
@@ -365,12 +365,12 @@ pub fn Store::update_task(
     None => raise @protocol.Invalid("actor must be non-empty")
   }
   let mut result = self.task_by_id(id)
-  self.with_tx(fn() {
+  self.with_tx(fn() raise AppError {
     let task = self.task_by_id(id)
     let mut next = task
     match patch.title {
       Some(value) => {
-        let title = value.trim().to_string()
+        let title = value.trim().to_owned()
         if title.length() == 0 {
           raise @protocol.Invalid("title cannot be empty")
         }
@@ -466,7 +466,7 @@ pub fn Store::update_task(
           let message = match patch.message {
             Some(value) =>
               if value.trim().length() > 0 {
-                value.trim().to_string()
+                value.trim().to_owned()
               } else {
                 raise @protocol.Invalid(
                   "message is required when requesting changes",
@@ -503,12 +503,12 @@ pub fn Store::block(
     Some(value) => value
     None => raise @protocol.Invalid("actor must be non-empty")
   }
-  let message = message.trim().to_string()
+  let message = message.trim().to_owned()
   if message.length() == 0 {
     raise @protocol.Invalid("message is required when blocking a task")
   }
   let mut result = self.task_by_id(id)
-  self.with_tx(fn() {
+  self.with_tx(fn() raise AppError {
     let task = self.task_by_id(id)
     result = self.apply_trigger(actor, task, Block(message), Store::now())
   })
@@ -527,7 +527,7 @@ pub fn Store::unblock(
     None => raise @protocol.Invalid("actor must be non-empty")
   }
   let mut result = self.task_by_id(id)
-  self.with_tx(fn() {
+  self.with_tx(fn() raise AppError {
     let task = self.task_by_id(id)
     let now = Store::now()
     let next = self.apply_trigger(actor, task, Unblock(message), now)
@@ -537,7 +537,7 @@ pub fn Store::unblock(
           let _ = self.insert_comment(
             actor,
             next,
-            text.trim().to_string(),
+            text.trim().to_owned(),
             "unblock",
             now,
           )
@@ -671,7 +671,7 @@ pub fn Store::comment(
     Some(value) => value
     None => raise @protocol.Invalid("actor must be non-empty")
   }
-  let message = message.trim().to_string()
+  let message = message.trim().to_owned()
   if message.length() == 0 {
     raise @protocol.Invalid("message is required")
   }
@@ -683,7 +683,7 @@ pub fn Store::comment(
     created_at: 0L,
     edited_at: None,
   }
-  self.with_tx(fn() {
+  self.with_tx(fn() raise AppError {
     let task = self.task_by_id(id)
     comment = self.insert_comment(actor, task, message, "comment", Store::now())
   })
@@ -702,7 +702,7 @@ pub fn Store::edit_comment(
     Some(value) => value
     None => raise @protocol.Invalid("actor must be non-empty")
   }
-  let message = message.trim().to_string()
+  let message = message.trim().to_owned()
   if message.length() == 0 {
     raise @protocol.Invalid("message is required")
   }
@@ -714,7 +714,7 @@ pub fn Store::edit_comment(
     created_at: 0L,
     edited_at: None,
   }
-  self.with_tx(fn() {
+  self.with_tx(fn() raise AppError {
     let task = self.task_by_id(id)
     let existing = self.require_comment(task, comment_id, actor)
     let now = Store::now()
@@ -754,7 +754,7 @@ pub fn Store::remove_comment(
     Some(value) => value
     None => raise @protocol.Invalid("actor must be non-empty")
   }
-  self.with_tx(fn() {
+  self.with_tx(fn() raise AppError {
     let task = self.task_by_id(id)
     let _ = self.require_comment(task, comment_id, actor)
     let now = Store::now()
@@ -826,7 +826,7 @@ pub fn Store::review(
     None => raise @protocol.Invalid("actor must be non-empty")
   }
   let mut result = self.task_by_id(id)
-  self.with_tx(fn() {
+  self.with_tx(fn() raise AppError {
     let task = self.task_by_id(id)
     let now = Store::now()
     if approve {
@@ -835,7 +835,7 @@ pub fn Store::review(
       let text = match message {
         Some(value) =>
           if value.trim().length() > 0 {
-            value.trim().to_string()
+            value.trim().to_owned()
           } else {
             raise @protocol.Invalid(
               "message is required when requesting changes",
@@ -863,7 +863,7 @@ pub fn Store::set_dependency(
     Some(value) => value
     None => raise @protocol.Invalid("actor must be non-empty")
   }
-  self.with_tx(fn() {
+  self.with_tx(fn() raise AppError {
     let task = self.task_by_id(id)
     let blocker = self.task_by_id(depends_on)
     if task.project_id != blocker.project_id {
@@ -1073,7 +1073,7 @@ pub fn Store::fire(
     None => raise @protocol.Invalid("actor must be non-empty")
   }
   let mut result = self.task_by_id(id)
-  self.with_tx(fn() {
+  self.with_tx(fn() raise AppError {
     let task = self.task_by_id(id)
     result = self.apply_trigger(actor, task, trigger, Store::now())
   })
@@ -1151,7 +1151,7 @@ pub fn Store::backfill_comments(self : Store) -> Unit raise AppError {
   if rows.length() == 0 {
     return
   }
-  self.with_tx(fn() {
+  self.with_tx(fn() raise AppError {
     for row in rows {
       let (timestamp, kind, data) = row
       // The payload of a comment event is `{"comment": {...}}` for creation and
@@ -1224,7 +1224,7 @@ pub fn Store::backfill_comments(self : Store) -> Unit raise AppError {
 
 ///|
 fn exec_prepared(
-  store : Store,
+  _store : Store,
   stmt : @sqlite3.Statement,
   message : String,
 ) -> Unit raise AppError {

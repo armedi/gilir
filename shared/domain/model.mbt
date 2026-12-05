@@ -24,10 +24,10 @@ pub fn TaskId::to_string(self : TaskId) -> String {
 /// Parse a task ID in any case, trimming surrounding whitespace and rejecting
 /// zero, negative and non-numeric suffixes.
 pub fn TaskId::parse(text : String) -> TaskId? {
-  let normalized = text.trim().to_string()
+  let normalized = text.trim().to_owned()
   let upper = ascii_lower(normalized)
   guard upper.has_prefix("gilir-") else { return None }
-  let suffix = upper.substring(start=6)
+  let suffix = upper[6:].to_owned()
   guard suffix.length() > 0 else { return None }
   for i = 0; i < suffix.length(); i = i + 1 {
     let ch = suffix.get_char(i).unwrap()
@@ -396,9 +396,9 @@ pub fn SemVer::to_string(self : SemVer) -> String {
 
 ///|
 pub fn SemVer::parse(text : String) -> SemVer? {
-  let trimmed = text.trim().to_string()
+  let trimmed = text.trim().to_owned()
   let without_v = if trimmed.has_prefix("v") {
-    trimmed.substring(start=1)
+    trimmed[1:].to_owned()
   } else {
     trimmed
   }
@@ -406,8 +406,8 @@ pub fn SemVer::parse(text : String) -> SemVer? {
   let mut prerelease = ""
   match find_char(without_v, '-') {
     Some(index) => {
-      core = without_v.substring(end=index)
-      prerelease = without_v.substring(start=index + 1)
+      core = without_v[:index].to_owned()
+      prerelease = without_v[index + 1:].to_owned()
     }
     None => ()
   }
@@ -476,14 +476,14 @@ pub fn origin_allowed(origin : String?) -> Bool {
   match origin {
     None => true
     Some(value) => {
-      let text = ascii_lower(value.trim().to_string())
+      let text = ascii_lower(value.trim().to_owned())
       if text == "null" || text.length() == 0 {
         return false
       }
       let rest : String = if text.has_prefix("http://") {
-        text.substring(start=7)
+        text[7:].to_owned()
       } else if text.has_prefix("https://") {
-        text.substring(start=8)
+        text[8:].to_owned()
       } else {
         return false
       }
@@ -506,21 +506,21 @@ fn authority_is_loopback(rest : String) -> Bool {
     match rest.split_once("]") {
       None => false
       Some((bracketed, tail)) =>
-        if bracketed.to_string().substring(start=1) != "::1" {
+        if bracketed[1:].to_owned() != "::1" {
           false
         } else if tail.length() == 0 {
           true
         } else if !tail.has_prefix(":") {
           false
         } else {
-          port_is_numeric(tail.to_string().substring(start=1))
+          port_is_numeric(tail[1:].to_owned())
         }
     }
   } else {
     match rest.split_once(":") {
       None => rest == "localhost" || rest == "127.0.0.1"
       Some((name, port)) => {
-        let host = name.to_string()
+        let host = name.to_owned()
         (host == "localhost" || host == "127.0.0.1") && port_is_numeric(port)
       }
     }
@@ -609,11 +609,11 @@ fn civil_from_days(days_since_epoch : Int32) -> (Int32, Int32, Int32) {
 ///|
 /// Validate an audit actor: non-empty after trimming, bounded in length.
 fn ascii_lower(text : String) -> String {
-  let buffer = StringBuilder::new()
+  let buffer = StringBuilder()
   for i = 0; i < text.length(); i = i + 1 {
     let ch = text.get_char(i).unwrap()
     if ch >= 'A' && ch <= 'Z' {
-      buffer.write_char(Char::from_int(ch.to_int() + 32))
+      buffer.write_char((ch.to_int() + 32).unsafe_to_char())
     } else {
       buffer.write_char(ch)
     }
@@ -633,7 +633,7 @@ fn find_char(text : String, needle : Char) -> Int32? {
 
 ///|
 pub fn normalize_actor(actor : String) -> String? {
-  let trimmed = actor.trim().to_string()
+  let trimmed = actor.trim().to_owned()
   if trimmed.length() == 0 || trimmed.length() > 128 {
     None
   } else {

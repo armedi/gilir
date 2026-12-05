@@ -138,7 +138,7 @@ fn priority_mark(priority : Priority) -> Html {
 
 ///|
 fn basename(path : String) -> String {
-  let text = path.trim().to_string()
+  let text = path.trim().to_owned()
   let mut end = text.length()
   while end > 0 {
     let ch = text.get_char(end - 1).unwrap()
@@ -148,7 +148,7 @@ fn basename(path : String) -> String {
       break
     }
   }
-  let trimmed = text.substring(end=end)
+  let trimmed = text[:end].to_owned()
   let mut start = 0
   for i = 0; i < trimmed.length(); i = i + 1 {
     let ch = trimmed.get_char(i).unwrap()
@@ -156,7 +156,7 @@ fn basename(path : String) -> String {
       start = i + 1
     }
   }
-  trimmed.substring(start=start)
+  trimmed[start:].to_owned()
 }
 
 ///|
@@ -373,6 +373,7 @@ fn task_list(
 }
 
 ///|
+#warnings("-alert_xss_vulnerable")
 fn markdown_html(source : String, interactive : Bool) -> Html {
   // The renderer escapes text, drops images and shows raw HTML as text, so the
   // fragment is safe by construction. Rabbita writes an `inner_html` attribute
@@ -648,7 +649,7 @@ fn activity_summary(activity : Activity) -> Html {
       let old = json_text(activity.data, "old")
       let new = json_text(activity.data, "new")
       let reason = status_reason_label(json_text(activity.data, "reason"))
-      let detail = json_text(activity.data, "detail").trim().to_string()
+      let detail = json_text(activity.data, "detail").trim().to_owned()
       span([
         if reason.length() > 0 {
           span(reason + ": ")
@@ -1230,10 +1231,6 @@ fn main_view(model : Model, emit : @cmd.Emit[Msg]) -> Html {
         task.status == filter || task.status.is_within(filter)
       })
   }
-  let todo : TaskStatus = @domain.Todo(@domain.Queued)
-  let working : TaskStatus = @domain.InProgress(@domain.Starting)
-  let review : TaskStatus = @domain.InReview
-  let done : TaskStatus = @domain.Done
   let state = if model.paused { "paused" } else { "running" }
   let state_label = if model.paused { "Paused" } else { "Running" }
   let slots : Array[Html] = []

@@ -4,10 +4,10 @@
 pub fn data_dir() -> String raise @protocol.AppError {
   match @env.get_env_var("XDG_DATA_HOME") {
     Some(value) if value.trim().length() > 0 =>
-      value.trim().to_string() + "/gilir"
+      value.trim().to_owned() + "/gilir"
     _ => {
       let home = match @env.get_env_var("HOME") {
-        Some(value) if value.trim().length() > 0 => value.trim().to_string()
+        Some(value) if value.trim().length() > 0 => value.trim().to_owned()
         _ => raise @protocol.Internal("HOME is not set")
       }
       home + "/.local/share/gilir"

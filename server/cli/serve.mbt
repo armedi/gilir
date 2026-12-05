@@ -10,11 +10,9 @@ async fn serve_run(options : Options) -> Unit raise @protocol.AppError {
   }
   ensure_parent_dir(db)
   let lock = acquire_lock(db + ".lock")
-  let store = @store.Store::open(db) catch {
-    error => {
-      lock.close()
-      raise error
-    }
+  let store = {
+    errdefer lock.close()
+    @store.Store::open(db)
   }
   let app = @httpd.App::new(store)
   let discovery = @opencode.discover() catch { _ => { url: "", password: "", } }
@@ -59,7 +57,7 @@ async fn serve_run(options : Options) -> Unit raise @protocol.AppError {
   ]
   @signal.set_global_cancellation_signals(signals)
   let result : Int32? = @async.handle_cancellation(async fn() -> Int32 {
-    @async.with_task_group(async fn(group) {
+    @async.with_task_group(fn(group) {
       group.spawn_bg(async fn() { bound.serve(app, store) })
       group.spawn_bg(async fn() {
         // The watcher owns the published `occupied` count: it is the number the
@@ -83,7 +81,7 @@ async fn serve_run(options : Options) -> Unit raise @protocol.AppError {
     }
   }
   // Cleanup must run outside the cancelled context.
-  @async.protect_from_cancel(async fn() -> Unit {
+  @async.protect_from_cancel(fn() -> Unit {
     store.close()
     lock.close()
   }) catch {
@@ -134,7 +132,7 @@ async fn ensure_parent_dir(path : String) -> Unit raise @protocol.AppError {
     }
   }
   if slash > 0 {
-    let dir = path.substring(end=slash)
+    let dir = path[:slash].to_owned()
     @fs.mkdir(dir, permission=0o755, recursive=true, allow_exist=true) catch {
       _ => raise @protocol.Internal("cannot create database directory \{dir}")
     }

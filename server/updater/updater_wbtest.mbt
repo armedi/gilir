@@ -26,8 +26,8 @@ test "an explicit release replaces latest/download" {
   // A pinned or local base is used as-is.
   let pinned = "https://example.test/releases/download/v0.6.0"
   assert_eq(release_base_for(pinned, version), pinned)
-  let local = "http://127.0.0.1:1/release"
-  assert_eq(release_base_for(local, version), local)
+  let loopback = "http://127.0.0.1:1/release"
+  assert_eq(release_base_for(loopback, version), loopback)
 }
 
 ///|
