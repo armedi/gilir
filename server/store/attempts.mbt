@@ -550,19 +550,24 @@ pub fn Store::set_task_worktree(
               recorded = current
             }
           None => {
+            let now = Store::now()
             let update = self.prepare(
-              "UPDATE tasks SET worktree = ? WHERE seq = ?",
+              "UPDATE tasks SET worktree = ?, updated_at = ? WHERE seq = ?",
             )
             bind_text(update, 1, directory)
-            bind_int(update, 2, task_seq)
+            bind_int(update, 2, now)
+            bind_int(update, 3, task_seq)
             step_write(update, "worktree update")
             let task_id = @domain.TaskId::new(task_seq.to_int()).unwrap()
+            // Main records the task's project on this activity row so hooks and
+            // the feed can associate it.
+            let project_id = self.task_by_id(task_id).project_id
             let _ = self.append_event(
               "system",
               TaskWorktreeRecorded(task_id~, worktree=directory),
               Some(task_id),
-              None,
-              Store::now(),
+              Some(project_id),
+              now,
             )
           }
         }

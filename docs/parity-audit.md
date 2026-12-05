@@ -105,7 +105,7 @@ showed errors.
 | # | Sev | Finding |
 |---|---|---|
 | U15 | H | Comments never show their text. Activity shows a bare “Comment” row because the client reads `data.message` (`client/app/view.mbt:716`) while the server sends `data.comment.message`. |
-| U16 | H | Block messages aren't recorded as comments (main: `task.commented` + Remove button; port: only `task.status_changed`). Event counts differ (3 vs 2). |
+| U16 | H ✔ | Block messages aren't recorded as comments (main: `task.commented` + Remove button; port: only `task.status_changed`). Event counts differ (3 vs 2). |
 | U17 | M | Blocked banner shows generic text (“This task is not dispatched until it is unblocked…”) instead of the block reason. There's also a stray “Blocked:” label. |
 | U18 | M | “Created task” has no summary (main: “Todo, High priority”) because the port's `task.created` payload is `{task:{…}}`. Event rows show the actor instead of the time. |
 | U19 | M | Title is a static `h2` (main: an `inline-title-trigger` button). No Delete button. Close uses the `×` glyph. |
@@ -157,15 +157,15 @@ showed errors.
 | S4 | H | No explanatory comment on WAIT_TIMEOUT (session, URL, how to resume). | `queue.go:1062-1107` | absent |
 | S5 | M | `in-review → backlog` treated as request-changes (requires message). | `tasks.go:510-517` | `tasks.mbt:464-483` |
 | S6 | M | Stray `message` on `task.update` silently ignored (main rejects). | `tasks.go:361-367` | `tasks.mbt:444-490` |
-| S7 | M | Duplicate depend/undepend still logs events; no `updated_at` bump on real change. | `tasks.go:838-895` | `tasks.mbt:873-927` |
-| S8 | M | No-op `service.update` still bumps `updated_at` + emits `queue.updated`. | `queue.go:48-51` | `store.mbt:679-710` |
+| S7 | M ✔ | Duplicate depend/undepend still logs events; no `updated_at` bump on real change. | `tasks.go:838-895` | `tasks.mbt:873-927` |
+| S8 | M ✔ | No-op `service.update` still bumps `updated_at` + emits `queue.updated`. | `queue.go:48-51` | `store.mbt:679-710` |
 | S9 | M | Dispatch tie-break “fewer blockers in review” dropped. | `queue.go:172-188` | `planner.mbt:261-267` |
 | S10 | M | List orders differ (tasks by creation, projects/repos by id on main). | `tasks.go:1215`, `projects.go:153`, `repos.go:281` | `tasks.mbt:999-1006`, `projects.mbt:130`, `repos.mbt:229-234` |
 | S11 | M | Repo change allowed after a worktree was recorded (main refuses). | `tasks.go:391-396` | `tasks.mbt:389-410` |
-| S12 | M | Approval message dropped (main records a comment). | `tasks.go:1150-1161` | `tasks.mbt:832-834` |
+| S12 | M ✔ | Approval message dropped (main records a comment). | `tasks.go:1150-1161` | `tasks.mbt:832-834` |
 | S13 | M | Duplicate `repo add` returns existing instead of Conflict; auto-project names not disambiguated (`parent/base`, `-2`). | `repos.go:46-65,366-401` | `repos.mbt:39-54,395-433` |
 | S14 | M | `link_session` lacks validation/idempotency; duplicate emits event. | `queue.go:709-786` | `attempts.mbt:591-650` |
-| S15 | M | `task.created`/`task.updated` payloads differ (main: fields / `{old,new}` deltas; port: full task incl. body); activity `project_id` lost. | `tasks.go:184-196,435-462` | `events.mbt:119-120`, `store.mbt:530-579` |
+| S15 | M ✔ (project_id) | `task.created`/`task.updated` payloads differ (main: fields / `{old,new}` deltas; port: full task incl. body); activity `project_id` lost. The activity rows and hook feed keep `project_id`; payload deltas stay port-shaped. | `tasks.go:184-196,435-462` | `events.mbt:119-120`, `store.mbt:530-579` |
 | S16 | M | `block` allowed from `blocked.timeout_*`. | `statemachine.go:191-283` | `status.mbt:832-898` |
 | S17 | M | `--status todo` / `in-progress` on a task already in that superstate is no longer a no-op. | `tasks.go:506-509` | `tasks.mbt:447-462` |
 | S18 | M | Hook cursor / activity paging not validated or clamped (default 100, max 1000). | `activity.go:19-110` | `store.mbt:530-626` |
@@ -306,9 +306,9 @@ per-area reports also add detail to the IDs above. ✔ = re-checked by hand.
 ### Repos, projects and hooks
 | # | Sev | Finding |
 |---|---|---|
-| N44 | H | Auto-created project on `repo add` emits no `project.created` event. |
-| N45 | M | No-op operations still emit events: duplicate `repo link`, rename to the same name, unlink of an absent pair when >1 links. Unlinking an absent pair with one link fails with “must stay linked”. |
-| N46 | M | Payload shapes differ: `project.renamed` `{id,name}` vs `{old,new}`; dependency `{task_id,depends_on}` vs `{depends_on_id}`; `task.deleted` `{task_id}` vs `{}`. |
+| N44 | H ✔ | Auto-created project on `repo add` emits no `project.created` event. |
+| N45 | M ✔ | No-op operations still emit events: duplicate `repo link`, rename to the same name, unlink of an absent pair when >1 links. Unlinking an absent pair with one link fails with “must stay linked”. |
+| N46 | M ◐ | Payload shapes differ: `project.renamed` now carries `{id, old, new}` (keeping `id`); dependency `{task_id,depends_on}` and `task.deleted` `{task_id}` stay port-shaped because they carry the same information. |
 | N47 | M | Hooks: stdin is a temp file, not a pipe. No out-of-order event guard. The cursor is saved once at the end instead of after each event. Invalid config is detected only after the DB and lock are created. |
 
 ### Self-update, version, install

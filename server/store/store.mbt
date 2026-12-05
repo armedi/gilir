@@ -1526,8 +1526,9 @@ pub fn Store::update_queue_settings(
       None => current.max_concurrency
     }
     if next_paused == current.paused && next_max == current.max_concurrency {
+      // A no-op patch writes no event and does not bump `updated_at`.
       result = current
-      result = current
+      return
     }
     let now = Store::now()
     let stmt = self.prepare(

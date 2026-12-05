@@ -472,7 +472,12 @@ pub fn Store::block(
   let mut result = self.task_by_id(id)
   self.with_tx(fn() raise AppError {
     let task = self.task_by_id(id)
-    result = self.apply_trigger(actor, task, Block(message), Store::now())
+    let now = Store::now()
+    // Main records the block message as a comment before the status change, so
+    // the reason is visible in the activity feed and can be edited or removed
+    // like any other comment.
+    let _ = self.insert_comment(actor, task, message, "comment", now)
+    result = self.apply_trigger(actor, task, Block(message), now)
   })
   result
 }
@@ -492,21 +497,24 @@ pub fn Store::unblock(
   self.with_tx(fn() raise AppError {
     let task = self.task_by_id(id)
     let now = Store::now()
-    let next = self.apply_trigger(actor, task, Unblock(message), now)
-    match message {
-      Some(text) =>
-        if text.trim().length() > 0 {
-          let _ = self.insert_comment(
-            actor,
-            next,
-            text.trim().to_owned(),
-            "unblock",
-            now,
-          )
+    // Main writes the unblock note before the transition, tagged
+    // `purpose: "unblock"` so the dispatch prompt can find it.
+    let text = match message {
+      Some(value) =>
+        if value.trim().length() > 0 {
+          Some(value.trim().to_owned())
+        } else {
+          None
         }
+      None => None
+    }
+    match text {
+      Some(value) => {
+        let _ = self.insert_comment(actor, task, value, "unblock", now)
+      }
       None => ()
     }
-    result = next
+    result = self.apply_trigger(actor, task, Unblock(message), now)
   })
   result
 }
@@ -540,7 +548,10 @@ fn Store::insert_comment(
   }
   let _ = self.append_event(
     actor,
-    TaskCommented(comment~),
+    TaskCommented(
+      comment~,
+      purpose=if purpose == "unblock" { Some(purpose) } else { None },
+    ),
     Some(task.id),
     Some(task.project_id),
     now,
@@ -775,18 +786,28 @@ pub fn Store::review(
   self.with_tx(fn() raise AppError {
     let task = self.task_by_id(id)
     let now = Store::now()
+    let text = match message {
+      Some(value) =>
+        if value.trim().length() > 0 {
+          Some(value.trim().to_owned())
+        } else {
+          None
+        }
+      None => None
+    }
     if approve {
+      // An approval note is optional but, when given, is recorded as a comment
+      // exactly like a request-changes message.
+      match text {
+        Some(value) => {
+          let _ = self.insert_comment(actor, task, value, "comment", now)
+        }
+        None => ()
+      }
       result = self.apply_trigger(actor, task, Approve, now)
     } else {
-      let text = match message {
-        Some(value) =>
-          if value.trim().length() > 0 {
-            value.trim().to_owned()
-          } else {
-            raise @protocol.Invalid(
-              "message is required when requesting changes",
-            )
-          }
+      let text = match text {
+        Some(value) => value
         None =>
           raise @protocol.Invalid("message is required when requesting changes")
       }
@@ -809,15 +830,26 @@ pub fn Store::set_dependency(
     Some(value) => value
     None => raise @protocol.Invalid("actor must be non-empty")
   }
+  // A self-edge is invalid whichever direction the caller asked for, and it is
+  // checked before the task lookup: `undepend X X` must not report success and
+  // log a bogus removal, even when X is unknown.
+  if id == depends_on {
+    raise @protocol.Invalid("a task cannot depend on itself")
+  }
   self.with_tx(fn() raise AppError {
     let task = self.task_by_id(id)
     let blocker = self.task_by_id(depends_on)
     if task.project_id != blocker.project_id {
       raise @protocol.Invalid("dependencies must stay inside one project")
     }
+    let edges = self.load_dependencies_for_project(task.project_id)
+    let exists = @domain.dependency_exists(edges, id, depends_on)
     let now = Store::now()
     if present {
-      let edges = self.load_dependencies_for_project(task.project_id)
+      if exists {
+        // Main treats a duplicate add as a no-op: no event, no updated_at.
+        return
+      }
       match @domain.add_dependency(edges, id, depends_on) {
         Err(error) =>
           match error {
@@ -837,6 +869,7 @@ pub fn Store::set_dependency(
       bind_int(stmt, 3, task.project_id)
       bind_int(stmt, 4, now)
       step_write(stmt, "dependency insert")
+      self.touch_task(id, now)
       let _ = self.append_event(
         actor,
         DependencyAdded(task_id=id, depends_on~),
@@ -845,12 +878,17 @@ pub fn Store::set_dependency(
         now,
       )
     } else {
+      if !exists {
+        // Main treats an absent removal as a no-op: no event, no updated_at.
+        return
+      }
       let stmt = self.prepare(
         "DELETE FROM task_dependencies WHERE task_id = ? AND depends_on_id = ?",
       )
       bind_int(stmt, 1, id.value.to_int64())
       bind_int(stmt, 2, depends_on.value.to_int64())
       step_write(stmt, "dependency delete")
+      self.touch_task(id, now)
       let _ = self.append_event(
         actor,
         DependencyRemoved(task_id=id, depends_on~),
@@ -860,6 +898,20 @@ pub fn Store::set_dependency(
       )
     }
   })
+}
+
+///|
+/// Bump a task's `updated_at` after a change that is not a field edit or a
+/// status change, as main does for a dependency add or remove.
+fn Store::touch_task(
+  self : Store,
+  id : TaskId,
+  now : Int64,
+) -> Unit raise AppError {
+  let stmt = self.prepare("UPDATE tasks SET updated_at = ? WHERE seq = ?")
+  bind_int(stmt, 1, now)
+  bind_int(stmt, 2, id.value.to_int64())
+  step_write(stmt, "task touch")
 }
 
 ///|

@@ -29,14 +29,27 @@ pub fn Store::add_repo(
   }
   let mut repo : Repo = { id: 0L, path, project_ids: [], }
   self.with_tx(fn() raise AppError {
+    // Resolve the existing repository before auto-creating a project: main
+    // refuses a duplicate path outright, and in any case a write that changes
+    // nothing must not create a project or record an event. (Turning the
+    // duplicate into a conflict is S13 / GILIR-10.)
+    let existing = self.repo_by_path(path)
     let target_project = match project_id {
       Some(id) => {
         let _ = self.project_by_id(id)
         id
       }
-      None => self.project_for_repo_path(path)
+      None =>
+        match existing {
+          // The path is already registered, so there is nothing to attach a
+          // fresh project to; leave the repo exactly as it was.
+          Some(found) => {
+            repo = self.repo_by_id(found.id)
+            return
+          }
+          None => self.project_for_repo_path(actor, path)
+        }
     }
-    let existing = self.repo_by_path(path)
     let (repo_id, created) = match existing {
       Some(found) => (found.id, false)
       None => {
@@ -50,25 +63,30 @@ pub fn Store::add_repo(
         (self.last_insert_id(), true)
       }
     }
-    let link = self.prepare(
-      "INSERT OR IGNORE INTO project_repos (project_id, repo_id) VALUES (?, ?)",
-    )
-    bind_int(link, 1, target_project)
-    bind_int(link, 2, repo_id)
-    step_write(link, "repository link")
-    repo = self.repo_by_id(repo_id)
-    let event : DomainEvent = if created {
-      RepoAdded(repo~)
-    } else {
-      RepoLinked(repo_id~, project_id=target_project)
+    let linked = !created && self.repo_linked(target_project, repo_id)
+    if !linked {
+      let link = self.prepare(
+        "INSERT OR IGNORE INTO project_repos (project_id, repo_id) VALUES (?, ?)",
+      )
+      bind_int(link, 1, target_project)
+      bind_int(link, 2, repo_id)
+      step_write(link, "repository link")
     }
-    let _ = self.append_event(
-      actor,
-      event,
-      None,
-      Some(target_project),
-      Store::now(),
-    )
+    repo = self.repo_by_id(repo_id)
+    if created || !linked {
+      let event : DomainEvent = if created {
+        RepoAdded(repo~)
+      } else {
+        RepoLinked(repo_id~, project_id=target_project)
+      }
+      let _ = self.append_event(
+        actor,
+        event,
+        None,
+        Some(target_project),
+        Store::now(),
+      )
+    }
   })
   repo
 }
@@ -112,14 +130,25 @@ fn Store::mutate_repo_link(
   self.with_tx(fn() raise AppError {
     let _ = self.project_by_id(project_id)
     let _ = self.repo_by_id(repo_id)
+    let present = self.repo_linked(project_id, repo_id)
     if link {
+      if present {
+        // Main treats a duplicate link as a no-op without an audit event.
+        repo = self.repo_by_id(repo_id)
+        return
+      }
       let stmt = self.prepare(
-        "INSERT OR IGNORE INTO project_repos (project_id, repo_id) VALUES (?, ?)",
+        "INSERT INTO project_repos (project_id, repo_id) VALUES (?, ?)",
       )
       bind_int(stmt, 1, project_id)
       bind_int(stmt, 2, repo_id)
       step_write(stmt, "repository link")
     } else {
+      if !present {
+        // An absent pair is a no-op, even for a repository with a single link.
+        repo = self.repo_by_id(repo_id)
+        return
+      }
       let count = self.repo_project_count(repo_id)
       if count <= 1 {
         raise @protocol.Conflict(
@@ -199,9 +228,11 @@ pub fn Store::remove_repo(
       actor,
       RepoRemoved(repo_id~),
       None,
+      // Main records a project only when the repository had exactly one link;
+      // with several, the removal belongs to none of them.
       match repo.project_ids {
-        [first, ..] => Some(first)
-        [] => None
+        [only] => Some(only)
+        _ => None
       },
       Store::now(),
     )
@@ -381,9 +412,11 @@ pub fn Store::repo_linked(
 
 ///|
 /// Pick the project a repo is added to when `--project` is omitted. If a
-/// project with the repo basename exists it is reused; otherwise it is created.
+/// project with the repo basename exists it is reused; otherwise it is created
+/// and audited with `project.created`, as main does.
 fn Store::project_for_repo_path(
   self : Store,
+  actor : String,
   path : String,
 ) -> Int64 raise AppError {
   let name = basename(path)
@@ -411,7 +444,15 @@ fn Store::project_for_repo_path(
       let insert = self.prepare("INSERT INTO projects (name) VALUES (?)")
       bind_text(insert, 1, name)
       step_write(insert, "project create")
-      self.last_insert_id()
+      let id = self.last_insert_id()
+      let _ = self.append_event(
+        actor,
+        ProjectCreated(project={ id, name, }),
+        None,
+        Some(id),
+        Store::now(),
+      )
+      id
     }
   }
 }

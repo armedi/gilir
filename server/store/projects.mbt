@@ -56,25 +56,26 @@ pub fn Store::rename_project(
   let mut project : Project = { id: 0L, name, }
   self.with_tx(fn() raise AppError {
     let existing = self.project_by_id(id)
-    let stmt = self.prepare("UPDATE projects SET name = ? WHERE id = ?")
-    bind_text(stmt, 1, name)
-    bind_int(stmt, 2, id)
-    step_write(
-      stmt,
-      "project write",
-      duplicate="project \{name} already exists",
-    )
-    project = { id, name, }
-    let _ = self.append_event(
-      actor,
-      ProjectRenamed(id~, name~),
-      None,
-      Some(id),
-      Store::now(),
-    )
-    if existing.id == 0L {
-      raise @protocol.NotFound("project \{id}")
+    // Main treats renaming to the current name as a no-op without an audit
+    // event.
+    if existing.name != name {
+      let stmt = self.prepare("UPDATE projects SET name = ? WHERE id = ?")
+      bind_text(stmt, 1, name)
+      bind_int(stmt, 2, id)
+      step_write(
+        stmt,
+        "project write",
+        duplicate="project \{name} already exists",
+      )
+      let _ = self.append_event(
+        actor,
+        ProjectRenamed(id~, old_name=existing.name, name~),
+        None,
+        Some(id),
+        Store::now(),
+      )
     }
+    project = { id, name, }
   })
   project
 }
