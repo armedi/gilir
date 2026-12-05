@@ -49,7 +49,7 @@ test "semver rejects invalid versions" {
       // Port-only extra rejects: main rejects a leading v and any whitespace.
        " 1.2.3", "1.2.3 ", "1.2.3\n", "1.0.0+001", "1.0.0+00", "1.2.3-é",
     ] {
-    assert_eq(SemVer::parse(input), None)
+    assert_eq(SemVer::parse(input), None, msg="expected reject: \{input}")
   }
 }
 
@@ -141,6 +141,10 @@ test "semver ignores build metadata when ordering" {
   assert_eq(a.compare(c), 0)
   assert_true(semver_equal("1.2.3+exp.sha.5114f85", "1.2.3"))
   assert_false(semver_equal("1.2.3", "1.2.4"))
+  // Either side failing to parse means "no".
+  assert_false(semver_equal("v1.2.3", "1.2.3"))
+  assert_false(semver_equal("1.2.3", "v1.2.3"))
+  assert_false(semver_equal("dev", "dev"))
 }
 
 ///|

@@ -33,10 +33,23 @@ test "an explicit release replaces latest/download" {
 ///|
 test "a release version tolerates the VERSION artifact newline" {
   // release.yml writes the tag with a trailing newline; the tag itself is bare.
-  assert_eq(release_version("0.6.0\n"), @domain.SemVer::parse("0.6.0"))
+  let plain = match release_version("0.6.0\n") {
+    Some(version) => version
+    None => fail("release_version(\"0.6.0\\n\") did not parse")
+  }
+  assert_eq(plain.to_string(), "0.6.0")
+  let dirty = match
+    release_version("0.3.3-0.20261128120000-803e23255e1a+dirty\n") {
+    Some(version) => version
+    None => fail("release_version(dirty) did not parse")
+  }
+  assert_eq(dirty.to_string(), "0.3.3-0.20261128120000-803e23255e1a+dirty")
+  // The tag URL the artifact is fetched from carries the same rendering.
   assert_eq(
-    release_version("0.3.3-0.20261128120000-803e23255e1a+dirty\n"),
-    @domain.SemVer::parse("0.3.3-0.20261128120000-803e23255e1a+dirty"),
+    release_base_for(
+      "https://github.com/armedi/gilir/releases/latest/download", dirty,
+    ),
+    "https://github.com/armedi/gilir/releases/download/v0.3.3-0.20261128120000-803e23255e1a+dirty",
   )
   assert_eq(release_version("v1.2.3"), None)
   assert_eq(release_version("01.2.3"), None)

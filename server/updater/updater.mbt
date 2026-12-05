@@ -250,9 +250,10 @@ fn release_base_for(configured : String, version : @domain.SemVer) -> String {
 }
 
 ///|
-/// Parse a release version read from an artifact or the build stamp. The VERSION
-/// asset is a text file, so a trailing newline is not part of the version;
-/// `SemVer::parse` itself accepts no surrounding whitespace.
+/// Parse a release version read from the VERSION artifact. The asset is a text
+/// file written with a trailing newline, which is not part of the version;
+/// `SemVer::parse` itself accepts no surrounding whitespace. The local build
+/// stamp is a compiled constant and parses as-is.
 fn release_version(body : String) -> @domain.SemVer? {
   @domain.SemVer::parse(body.trim().to_owned())
 }
@@ -270,7 +271,7 @@ pub async fn self_update(check_only : Bool) -> Unit raise @protocol.AppError {
     Some(value) => value
     None => raise @protocol.Internal("release VERSION is not valid semver")
   }
-  let current = match release_version(cli_version()) {
+  let current = match @domain.SemVer::parse(cli_version()) {
     Some(value) => value
     None =>
       @domain.SemVer::{

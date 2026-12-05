@@ -40,12 +40,21 @@ if [[ $# -ne 1 ]] || ! valid_version "$1"; then
 fi
 version=$1
 
-# Rewrite through a temp file: `sed -i -E` means "backup suffix -E" on BSD sed,
-# which leaves a stray version.mbt-E behind on macOS release runners.
+# Rewrite the stamp in place, safely. A fixed `<target>.tmp` sibling could
+# alias an existing symlink and clobber an unrelated file, so stage in a fresh
+# `mktemp` file, keep the target's mode, and refuse a non-regular target.
 target=server/version/version.mbt
-temp="${target}.tmp"
+if [[ -L "$target" ]] || [[ ! -f "$target" ]]; then
+  echo "$0: $target is not a regular file" >&2
+  exit 1
+fi
+mode="$(stat -c '%a' "$target" 2>/dev/null || stat -f '%Lp' "$target")"
+temp="$(mktemp "${target}.XXXXXX")"
+trap 'rm -f "$temp"' EXIT
 sed -E "s/^pub const VERSION : String = \".*\"\$/pub const VERSION : String = \"${version}\"/" \
   "$target" >"$temp"
+chmod "$mode" "$temp"
 mv "$temp" "$target"
+trap - EXIT
 
 grep -n '^pub const VERSION' "$target"

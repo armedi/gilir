@@ -106,7 +106,16 @@ compareIdentifier, compareDigitStrings, Newer, Equal, IsPseudo, IsDirty, isLower
 | H | semver.go:290-306 `IsPseudo` | absent | Pseudo-version detection (14-digit timestamp + ≥12 lowercase-hex revision as the last prerelease identifier) missing entirely. | V14 |
 | H | semver.go:308-318 `IsDirty` | absent | `dirty` build-metadata detection (case-insensitive, dot-separated) missing entirely. | V14 |
 | M | semver.go:275-288 `Newer`,`Equal` | `model.mbt:462-464` | Main returns false when either side fails to parse (safe); port only has `is_newer`. No `Equal` (precedence equality ignoring build metadata), so the "rebuild differing only in metadata is the same release" rule cannot be expressed. | V14 |
-| M | semver.go:145-177 `String`,`itoa` | `model.mbt:388-395` | Port prints `major.minor.patch[-prerelease]`; build metadata is lost (no storage) and leading zeros already normalised away on parse, so `String(Parse("01.2.3"))` = `1.2.3` in both, but `+meta` round-trip is impossible. | V14 |
+| M | semver.go:145-177 `String`,`itoa` | `model.mbt:388-395` | Port prints `major.minor.patch[-prerelease]`; build metadata is lost (no storage) and the port normalised leading zeros away on parse (`01.2.3` → `1.2.3`; main rejects it), but `+meta` round-trip is impossible. | V14 |
+
+> **GILIR-22 resolved the rows above.** `SemVer` now lives in
+> `shared/domain/semver.mbt` and matches `internal/semver`: strict parsing
+> (no leading `v`, no whitespace, no leading zeros, no empty or illegal
+> identifiers), build metadata, `UInt64` core with overflow refusal,
+> specification ordering, and `is_pseudo`/`is_dirty`/`semver_newer`/
+> `semver_equal`. `scripts/stamp_version.sh` mirrors the same grammar. The
+> self-update eligibility gate (V3) and explicit-target validation (V4) remain
+> open; they consume `is_pseudo`/`is_dirty`/`parse`.
 
 ## `install.sh` (main: 377 L / 24 functions; port: 75 L)
 
