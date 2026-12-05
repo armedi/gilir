@@ -131,7 +131,14 @@ fn Store::mutate_repo_link(
       )
       bind_int(stmt, 1, project_id)
       bind_int(stmt, 2, repo_id)
-      step_write(stmt, "repository unlink")
+      // A task in this project still targets the repository, so the delete is
+      // refused by the foreign key. Main reports that as a conflict with the
+      // project, not as an invalid value.
+      step_restricted_delete(
+        stmt,
+        "repository unlink",
+        "repository \{repo_id} still has tasks in project \{project_id}",
+      )
     }
     repo = self.repo_by_id(repo_id)
     let event : DomainEvent = if link {
@@ -165,6 +172,19 @@ pub fn Store::remove_repo(
   }
   self.with_tx(fn() raise AppError {
     let repo = self.repo_by_id(repo_id)
+    // Check dependents before unlinking, as main does: a task references the
+    // repository through the project_repos composite key, so the unlink would
+    // otherwise fail with a foreign-key error and report the wrong reason.
+    let dependents = self.prepare(
+      "SELECT count(*) FROM tasks WHERE repo_id = ?",
+    )
+    bind_int(dependents, 1, repo_id)
+    let count = step_int(dependents, "repository task count")
+    if count > 0L {
+      raise @protocol.Conflict(
+        "repository \{repo_id} still has dependent tasks",
+      )
+    }
     let unlink = self.prepare("DELETE FROM project_repos WHERE repo_id = ?")
     bind_int(unlink, 1, repo_id)
     step_write(unlink, "repository unlink")
@@ -173,7 +193,7 @@ pub fn Store::remove_repo(
     step_restricted_delete(
       stmt,
       "repository delete",
-      "repository \{repo.path} still has tasks",
+      "repository \{repo_id} still has dependent tasks",
     )
     let _ = self.append_event(
       actor,

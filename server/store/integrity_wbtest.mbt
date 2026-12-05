@@ -260,6 +260,139 @@ let legacy_port_schema : Array[String] = [
 ]
 
 ///|
+/// The first port release: `legacy_port_schema` before the `comments` table.
+let first_release_schema : Array[String] = {
+  let statements : Array[String] = []
+  for statement in legacy_port_schema {
+    if !statement.contains("comments") {
+      statements.push(statement)
+    }
+  }
+  statements
+}
+
+///|
+async test "a foreign table that only looks like sqlite_ is still refused" {
+  let dir = @fs.tmpdir(prefix="gilir-like-")
+  defer @fs.rmdir(dir, recursive=true)
+  let path = dir + "/lookalike.sqlite"
+  // `name NOT LIKE 'sqlite_%'` treats `_` as a wildcard and would call this
+  // empty, stamping our schema onto an unrelated file.
+  raw_database(path, [
+    "CREATE TABLE sqliteNotes (x INTEGER)", "INSERT INTO sqliteNotes VALUES (1)",
+  ])
+  let before = @fs.read_file(path).binary()
+  let message = message_of(error_of(() => Store::open(path).close()))
+  assert_true(message.contains("carries no gilir schema version"))
+  assert_eq(@fs.read_file(path).binary(), before)
+}
+
+///|
+async test "a stamped database with the old definitions is not current" {
+  let dir = @fs.tmpdir(prefix="gilir-olddef-")
+  defer @fs.rmdir(dir, recursive=true)
+  let path = dir + "/olddef.sqlite"
+  // Version 1 but no CHECKs: the marker alone must not pass it as current, or
+  // it would never be rebuilt.
+  raw_database(
+    path,
+    legacy_port_schema +
+    [
+      "INSERT INTO store_meta (key, value) VALUES ('database_id', 'old')",
+      "PRAGMA user_version = 1",
+    ],
+  )
+  let message = message_of(error_of(() => Store::open(path).close()))
+  assert_true(message.contains("claims schema version 1 but is not a gilir database"))
+}
+
+///|
+async test "a database whose feeds disagree is not adopted" {
+  let dir = @fs.tmpdir(prefix="gilir-drift-")
+  defer @fs.rmdir(dir, recursive=true)
+  let path = dir + "/drift.sqlite"
+  // activity 1,2,3 but only events 1,2: a hook that acknowledged event 2 would
+  // skip activity 3 after adoption, so this cannot be one of our databases.
+  raw_database(
+    path,
+    first_release_schema +
+    [
+      "INSERT INTO store_meta (key, value) VALUES ('database_id', 'drift')",
+      "INSERT INTO activity (id, type, actor, timestamp, data) VALUES (1, 'a', 'user', 1, '{}')",
+      "INSERT INTO activity (id, type, actor, timestamp, data) VALUES (2, 'b', 'user', 2, '{}')",
+      "INSERT INTO activity (id, type, actor, timestamp, data) VALUES (3, 'c', 'user', 3, '{}')",
+      "INSERT INTO events (id, timestamp, actor, type, data) VALUES (1, 1, 'user', 'a', '{}')",
+      "INSERT INTO events (id, timestamp, actor, type, data) VALUES (2, 2, 'user', 'b', '{}')",
+    ],
+  )
+  let before = @fs.read_file(path).binary()
+  let message = message_of(error_of(() => Store::open(path).close()))
+  assert_true(message.contains("carries no gilir schema version"))
+  assert_eq(@fs.read_file(path).binary(), before)
+}
+
+///|
+async test "a database without the comments table is adopted and recovered once" {
+  let dir = @fs.tmpdir(prefix="gilir-first-release-")
+  defer @fs.rmdir(dir, recursive=true)
+  let path = dir + "/first.sqlite"
+  let payload = @json.Json::object({
+    "comment": @json.Json::object({
+      "id": @json.Json::number(600.0),
+      "task_id": @json.Json::string("GILIR-1"),
+      "actor": @json.Json::string("agent:old"),
+      "message": @json.Json::string("legacy note"),
+      "created_at": @json.Json::number(1000.0),
+    }),
+  })
+  let envelope = @json.Json::object({
+    "id": @json.Json::number(1.0),
+    "timestamp": @json.Json::number(1000.0),
+    "actor": @json.Json::string("agent:old"),
+    "type": @json.Json::string("task.commented"),
+    "data": payload,
+  })
+  let activity_insert = "INSERT INTO activity (id, type, actor, task_id, project_id, timestamp, data) VALUES (1, 'task.commented', 'agent:old', 1, 1, 1000, '" +
+    payload.stringify() +
+    "')"
+  let event_insert = "INSERT INTO events (id, timestamp, actor, type, data) VALUES (1, 1000, 'agent:old', 'task.commented', '" +
+    envelope.stringify() +
+    "')"
+  raw_database(
+    path,
+    first_release_schema +
+    [
+      "INSERT INTO store_meta (key, value) VALUES ('database_id', 'first')",
+      "INSERT INTO projects (name) VALUES ('Core')",
+      "INSERT INTO repos (path) VALUES ('/tmp/opencode/first')",
+      "INSERT INTO project_repos (project_id, repo_id) VALUES (1, 1)",
+      "INSERT INTO tasks (project_id, repo_id, title, status_since, created_at, updated_at) VALUES (1, 1, 'legacy', 1000, 1000, 1000)",
+      activity_insert,
+      event_insert,
+      "INSERT INTO hook_cursors (hook, last_id, updated_at) VALUES ('deploy', 1, 1000)",
+    ],
+  )
+  let store = Store::open(path)
+  let task = @domain.TaskId::new(1).unwrap()
+  let comments = store.comments_for_task(task)
+  assert_eq(comments.length(), 1)
+  assert_eq(comments[0].id, 600L)
+  assert_eq(comments[0].actor, "agent:old")
+  assert_eq(comments[0].message, "legacy note")
+  assert_eq(comments[0].created_at, 1000L)
+  // The adopted database's cursor keeps pointing at the same event.
+  assert_eq(store.hook_cursor("deploy"), (1L, true))
+  store.close()
+  // Reopening recovers nothing again and appends no activity.
+  let baseline = @fs.read_file(path).binary()
+  let reopened = Store::open(path)
+  defer reopened.close()
+  assert_eq(reopened.comments_for_task(task).length(), 1)
+  assert_eq(reopened.latest_activity_id(), 1L)
+  assert_eq(@fs.read_file(path).binary(), baseline)
+}
+
+///|
 async test "an unversioned port database is adopted onto the current constraints" {
   let dir = @fs.tmpdir(prefix="gilir-adopt-")
   defer @fs.rmdir(dir, recursive=true)
@@ -315,14 +448,17 @@ test "constraint errors are classified" {
     (Some(ConstraintUnique), "x", Duplicate),
     (Some(ConstraintPrimaryKey), "x", Duplicate),
     (Some(ConstraintRowId), "x", Duplicate),
-    (Some(ConstraintForeignKey), "x", Violation),
+    // A foreign key on a write is not a value error: it depends on what the
+    // caller was doing (a delete is a conflict, an insert a dangling
+    // reference). The call site decides.
+    (Some(ConstraintForeignKey), "x", Other),
     (Some(ConstraintCheck), "x", Violation),
     (Some(ConstraintNotNull), "x", Violation),
     (Some(ConstraintDatatype), "x", Violation),
     (Some(ConstraintTrigger), "x", Other),
     // Primary result codes only: SQLite's message prefix decides.
     (None, "UNIQUE constraint failed: repos.path", Duplicate),
-    (None, "FOREIGN KEY constraint failed", Violation),
+    (None, "FOREIGN KEY constraint failed", Other),
     (None, "CHECK constraint failed: x > 0", Violation),
     (None, "NOT NULL constraint failed: tasks.title", Violation),
     (None, "cannot store TEXT value in INTEGER column t.x", Violation),
@@ -387,7 +523,10 @@ test "constraint violations surface as the right AppError" {
       "INSERT INTO tasks (project_id, repo_id, title, status_since, created_at, updated_at) VALUES (99, 99, 't', 1, 1, 1)",
     )
   })
-  assert_true(dangling is Some(@protocol.Invalid(_)))
+  // A foreign-key failure means existing state blocks the write, as on main,
+  // where every constraint error is a conflict. The task commands themselves
+  // pre-validate ownership and report the actionable `Invalid` first.
+  assert_true(dangling is Some(@protocol.Conflict(_)))
   let task = new_task(store, repo, "valid")
   assert_eq(task.status, Todo(Queued))
 }
@@ -441,6 +580,26 @@ test "the schema rejects invalid values and accepts valid ones" {
     store.link_session("ok", " ", "http://oc/s", "active")
   })
   assert_true(blank_link is Some(@protocol.Invalid(_)))
+  // SQLite's `trim` strips only plain spaces, so a tab-only id or URL would
+  // pass the CHECK. The store trims like main before it binds.
+  let tab_link = error_of(() => {
+    store.link_session("ok", "\t", "http://oc/s", "active")
+  })
+  assert_true(tab_link is Some(@protocol.Invalid(_)))
+  let blank_url = error_of(() => {
+    store.link_session("ok", "ses_tab", "\u{00A0}", "active")
+  })
+  assert_true(blank_url is Some(@protocol.Invalid(_)))
+  // A trimmed value is stored trimmed.
+  store.link_session(" ok ", " ses_trim ", " http://oc/s ", "active")
+  let sessions = store.sessions_for_task(task.id)
+  assert_eq(sessions[sessions.length() - 1].id, "ses_trim")
+  // An unknown attempt is a not-found, not a silent no-op that validated
+  // nothing.
+  let missing = error_of(() => {
+    store.link_session("missing", "ses_x", "http://oc/s", "active")
+  })
+  assert_true(missing is Some(@protocol.NotFound(_)))
 }
 
 ///|
@@ -475,6 +634,29 @@ test "corrupt timestamps are rejected on read" {
   assert_true(
     error_of(() => {
       let _ = store.queue_settings()
+    })
+    is Some(@protocol.Internal(_)),
+  )
+  // A timestamp the display formatter cannot represent is corruption too.
+  store.exec("UPDATE queue_settings SET updated_at = 9223372036854775807")
+  assert_true(
+    error_of(() => {
+      let _ = store.queue_settings()
+    })
+    is Some(@protocol.Internal(_)),
+  )
+  store.exec("UPDATE tasks SET created_at = 1000, status_since = 1000")
+  store.exec(
+    "UPDATE queue_settings SET updated_at = \{max_timestamp}",
+  )
+  assert_eq(store.queue_settings().updated_at, max_timestamp)
+  // An attempt read keeps the diagnostic instead of replacing it.
+  let queued = new_task(store, repo, "attempt clock")
+  let _ = store.reserve("http://127.0.0.1:1", 1L, queued.id)
+  store.exec("UPDATE tasks SET status_since = 0 WHERE seq = \{queued.id.value}")
+  assert_true(
+    error_of(() => {
+      let _ = store.list_open_attempts()
     })
     is Some(@protocol.Internal(_)),
   )
@@ -573,7 +755,7 @@ test "hook cursors are validated and only move forward" {
   let store = Store::open(":memory:")
   defer store.close()
   assert_eq(store.latest_activity_id(), 0L)
-  for hook in ["", "   "] {
+  for hook in ["", "   ", "\u{00A0}", "\t\n"] {
     assert_true(
       error_of(() => {
         let _ = store.hook_cursor(hook)
@@ -585,6 +767,9 @@ test "hook cursors are validated and only move forward" {
       is Some(@protocol.Invalid("hook name is required")),
     )
   }
+  // A name and its Unicode-space-padded form are the same cursor.
+  store.save_hook_cursor("\u{00A0}deploy\u{00A0}", 0L)
+  assert_eq(store.hook_cursor("deploy"), (0L, true))
   assert_true(
     error_of(() => store.save_hook_cursor("h", -1L))
     is Some(@protocol.Invalid("hook cursor must not be negative")),
@@ -613,12 +798,18 @@ async test "committed activity wakes waiters; other writes do not" {
   let store = Store::open(":memory:")
   defer store.close()
   assert_eq(store.activity_revision(), 0L)
+  // The timeout is long; the waiter must return because of the broadcast, not
+  // because the wait expired.
+  let started = Store::now()
   let woke = @async.with_task_group(async fn(group) {
-    let waiter = group.spawn(async fn() { store.wait_for_activity(0L, 5000) })
-    @async.sleep(1)
+    let waiter = group.spawn(async fn() {
+      store.wait_for_activity(0L, 60_000)
+    })
+    @async.sleep(10)
     let _ = store.create_project("user", "Wake")
     waiter.wait()
   })
+  assert_true(Store::now() - started < 30_000L)
   assert_true(woke > 0L)
   assert_eq(woke, store.activity_revision())
   // A stale revision returns at once; a current one times out unchanged.
@@ -631,4 +822,146 @@ async test "committed activity wakes waiters; other writes do not" {
   })
   let _ = store.activity_after(0L, 0)
   assert_eq(store.activity_revision(), woke)
+  // A rollback *after* the activity row was appended must not bump the
+  // revision either: the feed never committed, so a waiter would wake up to
+  // nothing.
+  let cursor = store.latest_activity_id()
+  let rolled_back = error_of(() => {
+    store.with_tx(fn() raise @protocol.AppError {
+      let _ = store.append_event(
+        "user",
+        @domain.ProjectCreated(project={ id: 99L, name: "ghost" }),
+        None,
+        Some(99L),
+        1L,
+      )
+      raise @protocol.Conflict("forced rollback")
+    })
+  })
+  assert_true(rolled_back is Some(@protocol.Conflict("forced rollback")))
+  assert_eq(store.latest_activity_id(), cursor)
+  assert_eq(store.activity_revision(), woke)
+  assert_eq(store.wait_for_activity(woke, 10), woke)
+}
+
+///|
+test "repository unlink and removal report conflicts, not invalid values" {
+  let (store, first) = seeded_store(":memory:")
+  defer store.close()
+  let project = store.list_projects()[0]
+  // The task must exist while the repository is linked to one project only.
+  let task = new_task(store, first, "dependent")
+  // A second project, so `first` may be unlinked from one of them.
+  let other = store.create_project("user", "Other")
+  let _ = store.link_repo("user", first.id, other.id)
+  // A task in the project targets the repository: main reports a conflict.
+  let blocked_unlink = error_of(() => {
+    let _ = store.unlink_repo("user", first.id, project.id)
+  })
+  assert_true(blocked_unlink is Some(@protocol.Conflict(_)))
+  let blocked_remove = error_of(() => store.remove_repo("user", first.id))
+  assert_true(blocked_remove is Some(@protocol.Conflict(_)))
+  // Once the dependent task is gone both work.
+  store.delete_task("user", task.id)
+  let remaining = store.unlink_repo("user", first.id, project.id)
+  assert_eq(remaining.project_ids, [other.id])
+  store.remove_repo("user", first.id)
+  assert_eq(store.list_repos(None).length(), 0)
+}
+
+///|
+test "an activity append is refused outside a transaction" {
+  let (store, repo) = seeded_store(":memory:")
+  defer store.close()
+  let before = store.latest_activity_id()
+  let refused = error_of(() => {
+    let _ = store.append_event(
+      "user",
+      @domain.ProjectCreated(project={ id: 1L, name: "X" }),
+      None,
+      Some(1L),
+      1L,
+    )
+  })
+  assert_true(
+    refused is Some(@protocol.Internal("sqlite: activity append outside a transaction")),
+  )
+  // Autocommit appended nothing, so the feed did not gap.
+  assert_eq(store.latest_activity_id(), before)
+  let _ = repo
+}
+
+///|
+test "a malformed activity payload is refused, null becomes an object" {
+  let (store, _repo) = seeded_store(":memory:")
+  defer store.close()
+  store.exec(
+    "INSERT INTO activity (id, type, actor, timestamp, data) VALUES (900, 'test.row', 'user', 1, 'not json')",
+  )
+  let corrupt = error_of(() => {
+    let _ = store.activity_after(899L, 10)
+  })
+  assert_true(
+    corrupt is Some(@protocol.Internal(message)) &&
+    message.contains("corrupt activity data"),
+  )
+  store.exec(
+    "INSERT INTO activity (id, type, actor, timestamp, data) VALUES (901, 'test.row', 'user', 1, 'null')",
+  )
+  let rows = store.activity_after(900L, 10)
+  assert_eq(rows.length(), 1)
+  assert_eq(rows[0].data, @json.Json::object({}))
+}
+
+///|
+async test "adoption clamps a future hook cursor to the feed" {
+  let dir = @fs.tmpdir(prefix="gilir-cursor-clamp-")
+  defer @fs.rmdir(dir, recursive=true)
+  let path = dir + "/clamp.sqlite"
+  raw_database(
+    path,
+    first_release_schema +
+    [
+      "INSERT INTO store_meta (key, value) VALUES ('database_id', 'clamp')",
+      "INSERT INTO activity (id, type, actor, timestamp, data) VALUES (1, 'a', 'user', 1, '{}')",
+      "INSERT INTO events (id, timestamp, actor, type, data) VALUES (1, 1, 'user', 'a', '{}')",
+      // The old store accepted any non-negative cursor, including one ahead of
+      // the feed; that would suppress every new event until it caught up.
+      "INSERT INTO hook_cursors (hook, last_id, updated_at) VALUES ('ahead', 99, 1000)",
+    ],
+  )
+  let store = Store::open(path)
+  defer store.close()
+  assert_eq(store.hook_cursor("ahead"), (1L, true))
+  let project = store.create_project("user", "After")
+  let events = store.activity_after(1L, 10)
+  assert_eq(events.length(), 1)
+  assert_eq(events[0].project_id, Some(project.id))
+}
+
+///|
+async test "a failed adoption rolls back and leaves the file alone" {
+  let dir = @fs.tmpdir(prefix="gilir-bad-adopt-")
+  defer @fs.rmdir(dir, recursive=true)
+  let path = dir + "/dangling.sqlite"
+  raw_database(
+    path,
+    first_release_schema +
+    [
+      "INSERT INTO store_meta (key, value) VALUES ('database_id', 'dangling')",
+      // A task whose project/repo were never linked: foreign_key_check fails.
+      "INSERT INTO tasks (project_id, repo_id, title, status_since, created_at, updated_at) VALUES (9, 9, 'orphan', 1000, 1000, 1000)",
+    ],
+  )
+  let before = @fs.read_file(path).binary()
+  let refused = error_of(() => Store::open(path).close())
+  assert_true(refused is Some(@protocol.Conflict(_)))
+  assert_eq(@fs.read_file(path).binary(), before)
+  let conn = @sqlite3.Connection::open(path)
+  defer (conn.close() catch { _ => () })
+  let stmt = conn.prepare("PRAGMA user_version")
+  defer (stmt.finalize() catch { _ => () })
+  let _ = stmt.step()
+  let version : Int64 = stmt.column(index=0)
+  assert_eq(version, 0L)
 }

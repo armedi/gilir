@@ -23,17 +23,34 @@ pub const SCHEMA_VERSION : Int32 = 1
 /// Connection settings applied on every open, after the read-only schema
 /// checks. SQLite's default `synchronous=FULL` is kept on purpose: a commit
 /// that returned must survive a power loss, as on main.
+///
+/// `journal_mode=WAL` is deliberately *not* here: switching it rewrites the
+/// file header, so it is applied only once the file is known to be ours (see
+/// `Store::open`). A refused or failed open therefore leaves the journal mode
+/// alone.
 pub let connection_pragmas : Array[String] = [
-  "PRAGMA journal_mode=WAL", "PRAGMA foreign_keys=ON", "PRAGMA busy_timeout=5000",
+  "PRAGMA busy_timeout=5000", "PRAGMA foreign_keys=ON",
 ]
 
 ///|
-/// Every table a port database carries. An unversioned database is adopted
-/// only when all of them exist and it recorded a `database_id`.
+pub let journal_pragma : String = "PRAGMA journal_mode=WAL"
+
+///|
+/// Every table a current port database carries. An unversioned database is
+/// adopted only when all of them exist and it recorded a `database_id`.
 pub let schema_tables : Array[String] = [
   "projects", "repos", "project_repos", "tasks", "task_dependencies", "dispatch_attempts",
   "sessions", "activity", "events", "comments", "hook_cursors", "queue_settings",
   "store_meta",
+]
+
+///|
+/// The tables the first port release already had. `comments` came later, so an
+/// unversioned database is adopted when it carries these; adoption creates the
+/// missing ones and materializes their rows once.
+pub let legacy_schema_tables : Array[String] = [
+  "projects", "repos", "project_repos", "tasks", "task_dependencies", "dispatch_attempts",
+  "sessions", "activity", "events", "hook_cursors", "queue_settings", "store_meta",
 ]
 
 ///|
@@ -93,11 +110,34 @@ let schema_objects : Array[String] = [
   "CREATE INDEX IF NOT EXISTS idx_attempts_task ON dispatch_attempts (task_id, state)",
   "CREATE UNIQUE INDEX IF NOT EXISTS idx_attempts_one_reserved_per_task ON dispatch_attempts (task_id) WHERE state = 'reserved'",
   "CREATE INDEX IF NOT EXISTS idx_sessions_attempt ON sessions (attempt_id)", "CREATE INDEX IF NOT EXISTS idx_activity_task ON activity (task_id, id)",
-  "CREATE INDEX IF NOT EXISTS idx_comments_task ON comments (task_id, id)", "CREATE TRIGGER IF NOT EXISTS events_append_only_update BEFORE UPDATE ON events BEGIN SELECT RAISE(ABORT, 'events are append-only'); END",
+  "CREATE INDEX IF NOT EXISTS idx_events_id ON events (id)", "CREATE INDEX IF NOT EXISTS idx_comments_task ON comments (task_id, id)",
+  "CREATE TRIGGER IF NOT EXISTS events_append_only_update BEFORE UPDATE ON events BEGIN SELECT RAISE(ABORT, 'events are append-only'); END",
   "CREATE TRIGGER IF NOT EXISTS events_append_only_delete BEFORE DELETE ON events BEGIN SELECT RAISE(ABORT, 'events are append-only'); END",
   "CREATE TRIGGER IF NOT EXISTS activity_append_only_update BEFORE UPDATE ON activity BEGIN SELECT RAISE(ABORT, 'activity is append-only'); END",
   "CREATE TRIGGER IF NOT EXISTS activity_append_only_delete BEFORE DELETE ON activity BEGIN SELECT RAISE(ABORT, 'activity is append-only'); END",
 ]
+
+///|
+/// The definition of `table`, read back from the file it lives in.
+pub fn table_definition(table : String) -> String? {
+  for entry in table_definitions {
+    let (name, body) = entry
+    if name == table {
+      return Some(body)
+    }
+  }
+  None
+}
+
+///|
+/// The DDL for one table. A fresh database issues all of them; adoption issues
+/// it per table after rebuilding that table.
+pub fn create_table_sql(table : String) -> String raise AppError {
+  match table_definition(table) {
+    Some(body) => "CREATE TABLE IF NOT EXISTS \{table} \{body}"
+    None => raise @protocol.Internal("unknown table \{table}")
+  }
+}
 
 ///|
 /// The full DDL for a fresh database: tables, indexes and triggers. It never

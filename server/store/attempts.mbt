@@ -282,10 +282,10 @@ let attempt_id_retries : Int32 = 3
 ///|
 /// Insert a reserved attempt under a fresh random id and return the id.
 ///
-/// Ids are 32 random hex digits, so they are safe in URLs and session ids and
-/// cannot collide across restarts or databases. The unique key is still the
-/// guard: an id collision retries with a new id; any other failure (such as a
-/// second open attempt for the task) is reported at once.
+/// Ids are 32 random hex digits, safe in URLs and session ids and effectively
+/// unique across restarts and databases. The unique key is still the guard: an
+/// id collision retries with a new id; any other failure (such as a second open
+/// attempt for the task) is reported at once.
 fn Store::insert_attempt(
   self : Store,
   task_id : TaskId,
@@ -349,9 +349,9 @@ pub fn Store::open_attempt_for_task(
       None
     }
   } catch {
-    _ => {
+    error => {
       Store::finalize(stmt)
-      raise @protocol.Internal("sqlite: attempt read failed")
+      raise @protocol.Internal(read_failure(error, "sqlite: attempt read failed"))
     }
   }
   Store::finalize(stmt)
@@ -592,8 +592,14 @@ pub fn Store::link_session(
   url : String,
   state : String,
 ) -> Unit raise AppError {
-  // `ON CONFLICT(id)` keeps relinking idempotent without `OR IGNORE`, which
-  // would also swallow the CHECKs on a blank id or URL.
+  let attempt_id = require_nonblank(attempt_id, "attempt ID")
+  let session_id = require_nonblank(session_id, "session ID")
+  let url = require_nonblank(url, "session URL")
+  let state = require_nonblank(state, "session state")
+  // `ON CONFLICT(id)` keeps a repeated insert from failing with a unique
+  // violation without `OR IGNORE`, which would also swallow the CHECKs on a
+  // blank id or URL. Whether a repeated link should also suppress the audit
+  // event is the queue area's call.
   self.with_tx(fn() raise AppError {
     let stmt = self.prepare(
       "INSERT INTO sessions (id, url, state, attempt_id, worktree, created_at) SELECT ?, ?, ?, ?, t.worktree, ? FROM dispatch_attempts a JOIN tasks t ON t.seq = a.task_id WHERE a.id = ? ON CONFLICT(id) DO NOTHING",
@@ -637,7 +643,7 @@ pub fn Store::link_session(
           Store::now(),
         )
       }
-      None => ()
+      None => raise @protocol.NotFound("dispatch attempt \{attempt_id}")
     }
   })
 }
@@ -774,9 +780,9 @@ pub fn Store::open_attempt_by_id(
       None
     }
   } catch {
-    _ => {
+    error => {
       Store::finalize(stmt)
-      raise @protocol.Internal("sqlite: attempt read failed")
+      raise @protocol.Internal(read_failure(error, "sqlite: attempt read failed"))
     }
   }
   Store::finalize(stmt)

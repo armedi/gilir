@@ -56,14 +56,19 @@ using @protocol {type AppError}
 /// transactions without activity never bump it.
 ///
 /// Opening. `Store::open` only accepts an empty file, a database stamped with
-/// `SCHEMA_VERSION`, or an earlier unversioned port database that carries
-/// every `schema_tables` table and a `database_id`. Anything else is refused
-/// before any write. An adopted database is rebuilt in place onto the current
-/// constraints. Port databases older than the `comments` table do not carry
-/// every table and are refused; nothing backfills them.
+/// `SCHEMA_VERSION` that carries every port table and a `database_id`, or an
+/// earlier unversioned port database with the first release's tables. Anything
+/// else is refused before any write; the journal mode is switched to WAL only
+/// after the file is accepted, so a refusal leaves it byte-identical. (SQLite
+/// itself may replay a hot journal left by a crashed writer on first read,
+/// exactly as main does; that is recovery, not a write of ours.) An adopted
+/// database is rebuilt in place onto the current constraints and its event-only
+/// comments are materialized once. Reopening an adopted database does no work
+/// at all.
 pub struct Store {
   conn : @sqlite3.Connection
   path : String
+  mut in_tx : Bool
   mut tx_activity : Bool
   mut activity_revision : Int64
   activity_changed : @cond_var.Cond
@@ -85,6 +90,7 @@ pub fn Store::open(path : String) -> Store raise AppError {
   let store = {
     conn,
     path,
+    in_tx: false,
     tx_activity: false,
     activity_revision: 0L,
     activity_changed: @cond_var.Cond(),
@@ -102,12 +108,27 @@ pub fn Store::open(path : String) -> Store raise AppError {
       )
     }
     match state {
-      Fresh => store.create_schema()
-      Adopt => store.adopt_schema()
-      Current => ()
+      Fresh => {
+        store.create_schema()
+        // Switching the journal mode rewrites the header, so it happens only
+        // after the file is known to be ours and the creation committed.
+        store.enable_wal()
+      }
+      Adopt => {
+        store.adopt_schema()
+        store.enable_wal()
+      }
+      Current => store.enable_wal()
     }
   }
   store
+}
+
+///|
+/// Switch the file to WAL. Only called for a database that passed the schema
+/// checks; keeps a refused file byte-identical.
+fn Store::enable_wal(self : Store) -> Unit raise AppError {
+  self.exec(journal_pragma)
 }
 
 ///|
@@ -137,13 +158,16 @@ fn Store::inspect_schema(self : Store) -> SchemaState raise AppError {
       "database schema version \{version} is not supported; delete the database file and restart to recreate it",
     )
   }
+  // `name GLOB 'sqlite_*'`, not `NOT LIKE 'sqlite_%'`: `_` is a LIKE wildcard,
+  // so `NOT LIKE` would call a file whose only table is `sqliteNotes` empty and
+  // stamp our schema onto it.
   let objects = self.query_int(
-    "SELECT count(*) FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'", "schema inspection",
+    "SELECT count(*) FROM sqlite_master WHERE name NOT GLOB 'sqlite_*'", "schema inspection",
   )
   if objects == 0L {
     return Fresh
   }
-  if self.is_port_database() {
+  if self.is_adoptable_port_database() {
     Adopt
   } else {
     raise @protocol.Conflict(
@@ -193,10 +217,76 @@ fn unreadable_database(path : String, error : Error) -> AppError {
 }
 
 ///|
-/// Whether the file carries the tables a port database must have. A stamped
-/// version only says which schema the file *claims*; this is what proves it.
+/// Whether the file is a *current* port database: every port table exists with
+/// exactly this release's definition, and a `database_id` is recorded. Table
+/// names alone are not enough: a file stamped with the right version but the
+/// old definitions (no CHECKs) would otherwise pass as current and never be
+/// rebuilt.
 fn Store::is_port_database(self : Store) -> Bool raise AppError {
   for table in schema_tables {
+    let body = match table_definition(table) {
+      Some(body) => body
+      None => return false
+    }
+    let stmt = self.prepare(
+      "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?",
+    )
+    bind_text(stmt, 1, table)
+    let stored : String? = try {
+      if stmt.step() {
+        Some(column_text(stmt, 0))
+      } else {
+        None
+      }
+    } catch {
+      _ => {
+        Store::finalize(stmt)
+        return false
+      }
+    }
+    Store::finalize(stmt)
+    match stored {
+      Some(sql) if sql.contains(body) => ()
+      _ => return false
+    }
+  }
+  self.has_database_id()
+}
+
+///|
+/// An unversioned file is adopted when it carries either the current tables or
+/// the first release's tables (which lack `comments`), records an identity, and
+/// its two feeds hold exactly the same ids. Anything else is a foreign file.
+fn Store::is_adoptable_port_database(self : Store) -> Bool raise AppError {
+  if !self.has_tables(schema_tables) && !self.has_tables(legacy_schema_tables) {
+    return false
+  }
+  if !self.has_database_id() {
+    return false
+  }
+  // Every port mutation wrote both feeds with the same id, so their id sets
+  // must be identical. A database whose feeds disagree cannot be one of ours,
+  // and adopting it would silently change what a stored hook cursor means
+  // (an event id that no longer maps to the same activity row).
+  let mismatched = self.query_int(
+    "SELECT (SELECT count(*) FROM (SELECT id FROM activity EXCEPT SELECT id FROM events)) + (SELECT count(*) FROM (SELECT id FROM events EXCEPT SELECT id FROM activity))",
+    "schema inspection",
+  )
+  mismatched == 0L
+}
+
+///|
+fn Store::has_database_id(self : Store) -> Bool raise AppError {
+  let ids = self.query_int(
+    "SELECT count(*) FROM store_meta WHERE key = 'database_id' AND length(trim(value)) > 0",
+    "schema inspection",
+  )
+  ids > 0L
+}
+
+///|
+fn Store::has_tables(self : Store, tables : Array[String]) -> Bool raise AppError {
+  for table in tables {
     let stmt = self.prepare(
       "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = ?",
     )
@@ -206,18 +296,35 @@ fn Store::is_port_database(self : Store) -> Bool raise AppError {
       return false
     }
   }
-  let ids = self.query_int(
-    "SELECT count(*) FROM store_meta WHERE key = 'database_id' AND length(trim(value)) > 0",
-    "schema inspection",
-  )
-  if ids == 0L {
-    return false
+  true
+}
+
+///|
+/// Trim leading and trailing Unicode white space, like Go's `strings.TrimSpace`
+/// which main uses before validating an identifier. SQLite's `trim` in the
+/// CHECKs strips plain spaces only, so values are normalized here before they
+/// reach SQL.
+pub fn trim_unicode_space(text : String) -> String {
+  let mut start = 0
+  let mut end = text.length()
+  while start < end && text.get_char(start).unwrap().is_whitespace() {
+    start = start + 1
   }
-  let aligned = self.query_int(
-    "SELECT (SELECT coalesce(max(id), 0) FROM events) <= (SELECT coalesce(max(id), 0) FROM activity)",
-    "schema inspection",
-  )
-  aligned == 1L
+  while end > start && text.get_char(end - 1).unwrap().is_whitespace() {
+    end = end - 1
+  }
+  text[start:end].to_owned()
+}
+
+///|
+/// Classify a string whose CHECK is `length(trim(x)) > 0` before SQL does, and
+/// store the trimmed form.
+fn require_nonblank(value : String, label : String) -> String raise AppError {
+  let trimmed = trim_unicode_space(value)
+  if trimmed.length() == 0 {
+    raise @protocol.Invalid("\{label} is required")
+  }
+  trimmed
 }
 
 ///|
@@ -243,6 +350,17 @@ fn Store::reject_legacy_schema(self : Store) -> Unit raise AppError {
 fn Store::create_schema(self : Store) -> Unit raise AppError {
   let database_id = random_hex(16)
   self.with_tx(fn() raise AppError {
+    // The file was inspected before this transaction; if another writer got
+    // there first, refuse instead of stamping over its schema.
+    if self.schema_version() != 0L ||
+      self.query_int(
+        "SELECT count(*) FROM sqlite_master WHERE name NOT GLOB 'sqlite_*'",
+        "schema inspection",
+      ) != 0L {
+      raise @protocol.Conflict(
+        "database \{self.path} changed while it was being initialized; retry",
+      )
+    }
     for statement in schema_ddl {
       self.exec(statement)
     }
@@ -267,12 +385,31 @@ fn Store::create_schema(self : Store) -> Unit raise AppError {
 ///
 /// `CREATE TABLE IF NOT EXISTS` cannot add CHECKs to an existing table, so each
 /// table is copied into a fresh definition (SQLite's documented table rebuild).
-/// Foreign keys are off for the copy and verified with `foreign_key_check`
-/// before commit; any failure rolls the whole adoption back.
+/// A table the release did not have (such as `comments`) is created empty and
+/// then backfilled once from the event log. Foreign keys are off for the copy
+/// and verified with `foreign_key_check` before commit; any failure rolls the
+/// whole adoption back, and the journal mode is switched only after adoption
+/// succeeds, so a failed adoption leaves the file's stored bytes alone.
 fn Store::adopt_schema(self : Store) -> Unit raise AppError {
   self.exec("PRAGMA foreign_keys=OFF")
-  defer (self.exec("PRAGMA foreign_keys=ON") catch { _ => () })
+  let mut foreign_keys_off = true
+  defer {
+    if foreign_keys_off {
+      self.exec("PRAGMA foreign_keys=ON") catch {
+        _ => ()
+      }
+    }
+  }
   self.with_tx(fn() raise AppError {
+    // The file was inspected before this transaction; re-check under the
+    // write lock so it cannot have been adopted or stamped by another writer
+    // in between.
+    if self.schema_version() != 0L ||
+      !self.is_adoptable_port_database() {
+      raise @protocol.Conflict(
+        "database \{self.path} changed while it was being opened; retry",
+      )
+    }
     let sequences : Array[(String, Int64)] = []
     let read = self.prepare("SELECT name, seq FROM sqlite_sequence")
     let failed = try {
@@ -289,14 +426,19 @@ fn Store::adopt_schema(self : Store) -> Unit raise AppError {
     }
     for entry in table_definitions {
       let (name, body) = entry
-      let columns = self.table_columns(name).join(", ")
-      let staging = "gilir_rebuild_" + name
-      self.exec("CREATE TABLE \{staging} \{body}")
-      self.exec(
-        "INSERT INTO \{staging} (\{columns}) SELECT \{columns} FROM \{name}",
-      )
-      self.exec("DROP TABLE \{name}")
-      self.exec("ALTER TABLE \{staging} RENAME TO \{name}")
+      if self.has_tables([name]) {
+        let columns = self.table_columns(name).join(", ")
+        let staging = "gilir_rebuild_" + name
+        self.exec("CREATE TABLE \{staging} \{body}")
+        self.exec(
+          "INSERT INTO \{staging} (\{columns}) SELECT \{columns} FROM \{name}",
+        )
+        self.exec("DROP TABLE \{name}")
+        self.exec("ALTER TABLE \{staging} RENAME TO \{name}")
+      } else {
+        // A table this release did not have yet; create it empty.
+        self.exec(create_table_sql(name))
+      }
     }
     for entry in sequences {
       let (name, seq) = entry
@@ -343,6 +485,73 @@ fn Store::adopt_schema(self : Store) -> Unit raise AppError {
     )
     bind_int(seed, 1, now)
     step_write(seed, "queue settings seed")
+    // A stored cursor past the feed means "everything so far delivered"; clamp
+    // it to the latest activity id so new events still arrive instead of being
+    // suppressed until the feed catches up.
+    let clamp = self.prepare(
+      "UPDATE hook_cursors SET last_id = (SELECT coalesce(max(id), 0) FROM activity) WHERE last_id > (SELECT coalesce(max(id), 0) FROM activity)",
+    )
+    step_write(clamp, "hook cursor clamp")
+    // Comments that only exist in the event log get their row once, here.
+    // Reopening never repeats it: the version stamp makes the next open
+    // `Current`. Only `task.commented` needs materializing: an edited or
+    // removed comment's row cannot exist otherwise, so its event is a replay
+    // of a row the adoption already copied.
+    let events = self.prepare(
+      "SELECT id, timestamp, actor, data FROM events WHERE type = 'task.commented' ORDER BY id",
+    )
+    let rows : Array[(Int64, Int64, String, String)] = []
+    let read_events = try {
+      while events.step() {
+        rows.push(
+          (
+            column_int64(events, 0),
+            column_timestamp(events, 1),
+            column_text(events, 3),
+            column_text(events, 2),
+          ),
+        )
+      }
+      false
+    } catch {
+      _ => true
+    }
+    Store::finalize(events)
+    if read_events {
+      raise @protocol.Internal("sqlite: comment recovery read failed")
+    }
+    for row in rows {
+      let (_event_id, timestamp, data_text, event_actor) = row
+      let comment = legacy_comment_payload(data_text)
+      let comment = match comment {
+        Some(value) => value
+        None => continue
+      }
+      let comment_id = match legacy_field(comment, "id") {
+        Some(@json.Json::Number(number, ..)) => number.to_int64()
+        _ => continue
+      }
+      let task_seq = match legacy_task_seq(comment) {
+        Some(seq) => seq
+        None => continue
+      }
+      // One statement per row: a stepped statement is exhausted and cannot be
+      // re-bound.
+      let insert = self.prepare(
+        "INSERT OR IGNORE INTO comments (id, task_id, actor, message, purpose, created_at) SELECT ?, ?, ?, ?, 'comment', ? WHERE EXISTS (SELECT 1 FROM tasks WHERE seq = ?)",
+      )
+      bind_int(insert, 1, comment_id)
+      bind_int(insert, 2, task_seq)
+      bind_text(
+        insert, 3, legacy_text(comment, "actor").unwrap_or(event_actor),
+      )
+      bind_text(insert, 4, legacy_text(comment, "message").unwrap_or(""))
+      bind_int(
+        insert, 5, legacy_number(comment, "created_at").unwrap_or(timestamp),
+      )
+      bind_int(insert, 6, task_seq)
+      step_write(insert, "comment recovery")
+    }
     self.exec("PRAGMA user_version = \{SCHEMA_VERSION}")
   }) catch {
     @protocol.Invalid(message) | @protocol.Conflict(message) =>
@@ -350,6 +559,63 @@ fn Store::adopt_schema(self : Store) -> Unit raise AppError {
         "database \{self.path} cannot be adopted (\{message}); delete the database file and restart to recreate it",
       )
     error => raise error
+  }
+  // Turning enforcement back on must be observed, not assumed.
+  self.exec("PRAGMA foreign_keys=ON")
+  foreign_keys_off = false
+  if self.query_int("PRAGMA foreign_keys", "foreign key check") != 1L {
+    raise @protocol.Internal(
+      "foreign key enforcement could not be re-enabled for \{self.path}",
+    )
+  }
+}
+
+///|
+/// Extract the comment object from a stored `events` envelope. The envelope is
+/// `{id, timestamp, actor, type, data}`, and a comment event's payload is
+/// `{"comment": {...}}`.
+fn legacy_comment_payload(envelope_text : String) -> @json.Json? {
+  let envelope = @json.parse(envelope_text) catch { _ => return None }
+  let payload = match legacy_field(envelope, "data") {
+    Some(value) => value
+    None => return None
+  }
+  legacy_field(payload, "comment")
+}
+
+///|
+fn legacy_field(value : @json.Json, name : String) -> @json.Json? {
+  match value {
+    @json.Json::Object(fields) => fields.get(name)
+    _ => None
+  }
+}
+
+///|
+fn legacy_text(value : @json.Json, name : String) -> String? {
+  match legacy_field(value, name) {
+    Some(@json.Json::String(text)) => Some(text)
+    _ => None
+  }
+}
+
+///|
+fn legacy_number(value : @json.Json, name : String) -> Int64? {
+  match legacy_field(value, name) {
+    Some(@json.Json::Number(number, ..)) => Some(number.to_int64())
+    _ => None
+  }
+}
+
+///|
+fn legacy_task_seq(comment : @json.Json) -> Int64? {
+  match legacy_text(comment, "task_id") {
+    Some(text) =>
+      match @domain.TaskId::parse(text) {
+        Some(id) => Some(id.value.to_int64())
+        None => None
+      }
+    None => None
   }
 }
 
@@ -390,7 +656,8 @@ pub fn Store::now() -> Int64 {
 
 ///|
 /// `n_bytes` of platform entropy as lowercase hex. Identifiers built from it
-/// cannot collide across processes, restarts or databases.
+/// are effectively unique across processes, restarts and databases; the callers
+/// still treat the unique key as the guard.
 fn random_hex(n_bytes : Int32) -> String raise AppError {
   let bytes = match @env.rand(n_bytes) {
     Some(bytes) if bytes.length() == n_bytes => bytes
@@ -473,8 +740,10 @@ fn Store::last_insert_id(self : Store) -> Int64 raise AppError {
 
 ///|
 /// How a failed write is reported. SQLite's constraint result codes decide it:
-/// a duplicate key is a conflict with existing state; a foreign-key, CHECK,
-/// NOT NULL or type violation means the request carried an invalid value.
+/// a duplicate key is a conflict with existing state; a CHECK or NOT NULL
+/// violation means the request carried an invalid value. Everything else
+/// (a foreign key on a delete, an append-only trigger) depends on what the
+/// caller was doing, so it is left to the call site.
 priv enum ConstraintKind {
   Duplicate
   Violation
@@ -491,27 +760,24 @@ fn constraint_kind(error : Error) -> (ConstraintKind, String)? {
 }
 
 ///|
+/// SQLite's synchronous step API reports the primary code only, so the extended
+/// code is often absent; SQLite's fixed message prefixes are the fallback. A
+/// trigger's arbitrary `RAISE` text cannot be told apart from an engine
+/// message, which is why "Other" exists instead of guessing.
 fn classify_constraint(
   extended : @sqlite3.ExtendedCode?,
   msg : String,
 ) -> ConstraintKind {
   match extended {
     Some(ConstraintUnique | ConstraintPrimaryKey | ConstraintRowId) => Duplicate
-    Some(
-      ConstraintForeignKey
-      | ConstraintCheck
-      | ConstraintNotNull
-      | ConstraintDatatype,
-    ) => Violation
+    Some(ConstraintCheck | ConstraintNotNull | ConstraintDatatype) => Violation
+    Some(ConstraintForeignKey) => Other
     Some(_) => Other
-    // The synchronous step API reports primary result codes only, so SQLite's
-    // fixed message prefixes classify the violation.
     None =>
       if msg.has_prefix("UNIQUE constraint failed") ||
         msg.has_prefix("PRIMARY KEY constraint failed") {
         Duplicate
-      } else if msg.has_prefix("FOREIGN KEY constraint failed") ||
-        msg.has_prefix("CHECK constraint failed") ||
+      } else if msg.has_prefix("CHECK constraint failed") ||
         msg.has_prefix("NOT NULL constraint failed") ||
         msg.has_prefix("cannot store") {
         Violation
@@ -529,8 +795,7 @@ pub fn is_constraint_error(error : Error) -> Bool {
 ///|
 /// Map a failed write to an `AppError`. Duplicates become `Conflict` (with
 /// `duplicate` as the message when given), value violations `Invalid`, other
-/// constraint failures (such as an append-only trigger) `Conflict`, and any
-/// non-constraint failure `Internal`.
+/// constraint failures `Conflict`, and any non-constraint failure `Internal`.
 fn map_constraint_error(
   error : Error,
   what : String,
@@ -599,17 +864,25 @@ fn Store::with_tx(
   self : Store,
   f : () -> Unit raise AppError,
 ) -> Unit raise AppError {
+  if self.in_tx {
+    // A nested BEGIN would silently commit the outer transaction. Every store
+    // call that writes already assumes it runs inside one.
+    raise @protocol.Internal("sqlite: nested transaction")
+  }
   self.exec("BEGIN IMMEDIATE")
+  self.in_tx = true
   self.tx_activity = false
   {
     errdefer {
       self.tx_activity = false
+      self.in_tx = false
       self.exec("ROLLBACK") catch {
         _ => ()
       }
     }
     f()
     self.exec("COMMIT")
+    self.in_tx = false
   }
   if self.tx_activity {
     self.tx_activity = false
@@ -785,7 +1058,7 @@ fn corrupt_timestamp(
   index : Int32,
   value : @sqlite3.Value,
 ) -> AppError {
-  let column = stmt.column_name(index~) catch { _ => "column \{index}" }
+  let column = column_name(stmt, index)
   let shown = match value {
     @sqlite3.Value::Integer(number) => number.to_string()
     @sqlite3.Value::Real(number) => number.to_string()
@@ -799,8 +1072,9 @@ fn corrupt_timestamp(
 }
 
 ///|
-/// A required epoch-millisecond timestamp. Anything but a positive integer is
-/// corruption and is rejected rather than returned.
+/// A required epoch-millisecond timestamp. Anything but a positive integer
+/// within the representable range is corruption and is rejected rather than
+/// returned.
 pub fn column_timestamp(
   stmt : @sqlite3.Statement,
   index : Int32,
@@ -809,14 +1083,14 @@ pub fn column_timestamp(
     _ => raise @protocol.Internal("sqlite: column read failed")
   }
   match value {
-    @sqlite3.Value::Integer(number) if number > 0L => number
+    @sqlite3.Value::Integer(number) if valid_timestamp(number) => number
     _ => raise corrupt_timestamp(stmt, index, value)
   }
 }
 
 ///|
-/// An optional timestamp: `NULL` is absent; any other non-positive or
-/// non-integer value is corruption.
+/// An optional timestamp: `NULL` is absent; any other invalid timestamp is
+/// corruption.
 pub fn column_opt_timestamp(
   stmt : @sqlite3.Statement,
   index : Int32,
@@ -826,9 +1100,23 @@ pub fn column_opt_timestamp(
   }
   match value {
     @sqlite3.Value::Null => None
-    @sqlite3.Value::Integer(number) if number > 0L => Some(number)
+    @sqlite3.Value::Integer(number) if valid_timestamp(number) => Some(number)
     _ => raise corrupt_timestamp(stmt, index, value)
   }
+}
+
+///|
+/// The newest timestamp the display formatter can render: year 9999 in epoch
+/// milliseconds. A larger value would overflow the civil-date arithmetic, so it
+/// is corruption too, not a date far in the future.
+pub let max_timestamp : Int64 = 253_402_300_799_999
+
+///|
+/// Zero is not a representable *recorded* time in this store: it is the value
+/// older releases seeded `queue_settings.updated_at` with to mean "unset", and
+/// every writer here passes either `Store::now()` or a caller's positive clock.
+fn valid_timestamp(value : Int64) -> Bool {
+  value > 0L && value <= max_timestamp
 }
 
 ///|
@@ -884,6 +1172,11 @@ pub fn Store::append_event(
   let actor = match @domain.normalize_actor(actor) {
     Some(value) => value
     None => raise @protocol.Invalid("actor must be non-empty")
+  }
+  if !self.in_tx {
+    // Writing one feed without the other would open a gap, and an autocommit
+    // activity row cannot be rolled back with its event.
+    raise @protocol.Internal("sqlite: activity append outside a transaction")
   }
   let timestamp = if timestamp > 0L { timestamp } else { Store::now() }
   let kind = event.kind()
@@ -1026,6 +1319,23 @@ fn activity_from_row(stmt : @sqlite3.Statement) -> Activity raise AppError {
     Some(seq) => @domain.TaskId::new(seq.to_int())
     None => None
   }
+  // Main rejects a row whose payload is not JSON or not an object, and treats
+  // JSON null as an empty object. Returning a silent `null` would hide
+  // corruption from hooks and the dashboard.
+  let data = @json.parse(data_text) catch {
+    _ =>
+      raise @protocol.Internal(
+        "database contains corrupt activity data in \{column_name(stmt, 6)}",
+      )
+  }
+  let data = match data {
+    @json.Json::Object(_) => data
+    @json.Json::Null => @json.Json::object({})
+    _ =>
+      raise @protocol.Internal(
+        "database contains corrupt activity data in \{column_name(stmt, 6)}",
+      )
+  }
   {
     id: column_int64(stmt, 0),
     kind: column_text(stmt, 1),
@@ -1033,10 +1343,13 @@ fn activity_from_row(stmt : @sqlite3.Statement) -> Activity raise AppError {
     task_id,
     project_id: column_opt_int64(stmt, 4),
     timestamp: column_timestamp(stmt, 5),
-    data: @json.parse(data_text) catch {
-      _ => @json.null
-    },
+    data,
   }
+}
+
+///|
+fn column_name(stmt : @sqlite3.Statement, index : Int32) -> String {
+  stmt.column_name(index~) catch { _ => "column \{index}" }
 }
 
 ///|
@@ -1088,7 +1401,9 @@ fn Store::read_activity(
 
 ///|
 fn normalize_hook(hook : String) -> String raise AppError {
-  let hook = hook.trim().to_owned()
+  // Unicode white space, not just SQLite's `trim` set, so a name that differs
+  // from another only by a non-breaking space cannot share (or fork) a cursor.
+  let hook = trim_unicode_space(hook)
   if hook.length() == 0 {
     raise @protocol.Invalid("hook name is required")
   }

@@ -75,6 +75,9 @@ pub async fn load_configs(
                 "hook \{name}: exactly one of command or url is required",
               )
             }
+            // The cursor key is the trimmed name, so `" deploy "` and
+            // `"deploy"` must be the same hook for the duplicate check too.
+            let name = @store.trim_unicode_space(name)
             if name.length() == 0 || name.length() > 64 {
               raise @protocol.Invalid("hook name must be 1-64 characters")
             }
