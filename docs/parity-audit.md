@@ -4,6 +4,17 @@ Scope: every behavior of the Go server + SolidJS dashboard on `main` that the
 MoonBit port lacks or changes. Intentional cuts are excluded: Windows, the npm
 launcher, Go-era database migration, and the reduced release platform set.
 
+**Design decisions (override findings below).** Parity means main's features
+and behavior, not its mechanisms. These stay as the port has them and are not
+gaps: the typed RPC API at `POST /api/v1/rpc` with SSE live updates (findings
+about `/api/v1/command`, its envelope and `web.changes` reduce to restoring
+missing *capabilities* and validation); the port's fresh, idiomatic SQLite
+schema, with Go-era databases still rejected; epoch-ms timestamps;
+MoonBit-idiomatic names where only the name differs (e.g. release assets
+`gilir-macos-arm64`, port env vars); and additive port-only commands such as
+`gilir review` / `gilir changes`. The fix tasks (GILIR-3 to GILIR-38) carry
+these decisions.
+
 `MAIN/` = `main` branch paths (read them with `git show main:<path>`; the
 per-area reports in `docs/parity-audit/` write the same thing as `$S/main/` or
 `MAIN/`). Other paths are in the `moonbit` branch. Line numbers were taken at
