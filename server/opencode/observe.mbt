@@ -15,23 +15,23 @@ using @domain {
 pub async fn observe(
   client : Client,
   attempts : Array[DispatchAttempt],
-) -> OpenCodeObservation raise @protocol.AppError {
-  // Every active tree is still read: it is what proves a bootstrap's tree is
-  // already working and what keeps a manual block's slot honest. Only the
-  // count of roots Gilir did not start is gone — those never take a slot.
+) -> OpenCodeObservation raise Error {
+  let pid = client.server_pid()
   let active = client.active_trees()
-  observe_active(client, active, attempts)
+  observe_active(client, active, attempts, pid)
 }
 
 ///|
 /// Observe attempts against trees the caller already read. The watcher reads
 /// them once per tick so a resumed session it just re-attached is observed in
-/// the same tick without a second round trip.
+/// the same tick without a second round trip, and it passes the pid it already
+/// resolved so the tick does not ask `/api/info` again.
 pub async fn observe_active(
   client : Client,
   active : ActiveTrees,
   attempts : Array[DispatchAttempt],
-) -> OpenCodeObservation raise @protocol.AppError {
+  server_pid : Int64,
+) -> OpenCodeObservation raise Error {
   let observations : Array[AttemptObservation] = []
   let now = @async.now()
   for attempt in attempts {
@@ -76,20 +76,21 @@ pub async fn observe_active(
       (!attempt.prompt_claimed && deterministic_running)
     let tree_active = tree_running || shells.length() > 0
     // A quiet, failed or deleted root is absent from the active map, so fetch
-    // it directly instead of assuming "not active" means "no information".
-    let session_info = if sessions.length() > 0 {
+    // it directly instead of assuming "not active" means "no information". A
+    // tagged session-not-found means the row is gone; any other error fails the
+    // tick closed.
+    let session_info : SessionInfo? = if sessions.length() > 0 {
       match active.sessions.get(sessions) {
         Some(info) => Some(info)
-        None => {
-          let fetched : SessionInfo? = Some(client.session(sessions)) catch {
-            (error : @protocol.AppError) =>
-              match error {
-                NotFound(_) => None
-                _ => raise error
+        None =>
+          Some(client.session(sessions)) catch {
+            e =>
+              if is_session_not_found(e) {
+                None
+              } else {
+                raise e
               }
           }
-          fetched
-        }
       }
     } else {
       None
@@ -135,14 +136,9 @@ pub async fn observe_active(
       outcome,
     })
   }
-  let pid = client.server_pid() catch { _ => 0L }
   {
     health: @domain.Available,
     attempts: observations,
-    server_pid: if pid > 0L {
-      Some(pid)
-    } else {
-      None
-    },
+    server_pid: Some(server_pid),
   }
 }

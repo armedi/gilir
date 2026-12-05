@@ -4,7 +4,7 @@
 Records every write to a JSON file so the e2e script can assert the exact
 number of worktrees, sessions and prompts.
 """
-import json, os, sys
+import json, os, sys, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 STATE_PATH = sys.argv[2]
@@ -46,7 +46,7 @@ class Handler(BaseHTTPRequestHandler):
             for s in state["sessions"]:
                 if s["id"] == sid:
                     return self._send(200, {"data": s})
-            return self._send(404, {"error": "SessionNotFound"})
+            return self._send(404, {"_tag": "SessionNotFoundError", "message": "no such session"})
         if path == "/api/location":
             return self._send(200, {"directory": state["directory"], "project": {"id": "prj_mock"}})
         if path == "/api/worktree":
@@ -57,7 +57,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, {"data": state["permissions"]})
         if path.startswith("/api/shell"):
             return self._send(200, {"data": state["shells"]})
-        return self._send(404, {"error": "NotFound"})
+        return self._send(404, {"_tag": "RouteNotFound", "message": "no such route"})
 
     def do_POST(self):
         path = self.path.split("?")[0]
@@ -68,13 +68,15 @@ class Handler(BaseHTTPRequestHandler):
             save()
             return self._send(200, worktree)
         if path == "/api/session":
+            now = int(time.time() * 1000)
             session = {
                 "id": body.get("id"),
-                # V2 nests the working directory under `location`.
+                # V2 nests the working directory under `location` and requires a
+                # creation/update time; a session without them is unreadable.
                 "location": {"directory": (body.get("location") or {}).get("directory", "")},
                 "parentID": None,
                 "running": True,
-                "time": {"idle": None},
+                "time": {"created": now, "updated": now, "idle": None},
                 "outcome": None,
             }
             state["sessions"].append(session)
@@ -102,7 +104,7 @@ class Handler(BaseHTTPRequestHandler):
                     state["sessions"].remove(session)
                 save()
                 return self._send(200, {"data": session})
-            return self._send(404, {"error": "SessionNotFound"})
+            return self._send(404, {"_tag": "SessionNotFoundError", "message": "no such session"})
         if path == "/mock/form":
             state["forms"].append({
                 "id": body.get("id", "frm_mock"),
@@ -111,7 +113,7 @@ class Handler(BaseHTTPRequestHandler):
             })
             save()
             return self._send(200, {"data": state["forms"]})
-        return self._send(404, {"error": "NotFound"})
+        return self._send(404, {"_tag": "RouteNotFound", "message": "no such route"})
 
 
 if __name__ == "__main__":

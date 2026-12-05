@@ -13,6 +13,7 @@ import {
   "moonbitlang/async/http",
   "moonbitlang/async/fs",
   "moonbitlang/async/process",
+  "moonbitlang/async/stdio",
   "moonbitlang/core/async/signal",
   "moonbitlang/core/json",
   "moonbitlang/core/env",

@@ -9,14 +9,23 @@ async fn serve_run(options : Options) -> Unit raise @protocol.AppError {
     None => default_db()
   }
   ensure_parent_dir(db)
+  // Resolve the OpenCode connection before the store and lock, as main does: a
+  // bad explicit URL fails startup without creating a database file, and a
+  // stopped service is reported immediately while the watcher keeps retrying in
+  // the background.
+  let overrides = opencode_overrides(@env.get_env_var)
+  let startup = connect_opencode(overrides, @opencode.Discovery::cli())
+  let connector = startup.connector
+  match startup.warning {
+    Some(line) => @stdio.stderr.write(line + "\n") catch { _ => () }
+    None => ()
+  }
   let lock = acquire_lock(db + ".lock")
   let store = {
     errdefer lock.close()
     @store.Store::open(db)
   }
   let app = @httpd.App::new(store)
-  let discovery = @opencode.discover() catch { _ => { url: "", password: "", } }
-  let client = @opencode.Client::new(discovery)
   let hooks_configs = match @env.get_env_var("GILIR_HOOKS") {
     Some(path) if path.trim().length() > 0 => {
       let configs = @hooks.load_configs(path)
@@ -45,7 +54,7 @@ async fn serve_run(options : Options) -> Unit raise @protocol.AppError {
     }
   }
   println(
-    "gilir: service listening on \{host}:\{port}, local URL \{service_url} (database \{db}, OpenCode \{client.url()}, \{hooks_configs.length()} hooks)",
+    "gilir: service listening on \{host}:\{port}, local URL \{service_url} (database \{db}, OpenCode \{opencode_endpoint(overrides)}, \{hooks_configs.length()} hooks)",
   )
   // SIGINT and SIGTERM are a *requested* stop. The runtime turns them into a
   // cancellation of the async main, so the group is wrapped in
@@ -63,7 +72,7 @@ async fn serve_run(options : Options) -> Unit raise @protocol.AppError {
         // The watcher owns the published `occupied` count: it is the number the
         // scheduler actually compares with `max_concurrency`, and only its own
         // tick can tell whether the count is known.
-        @watcher.run(store, client, service_url, 500, fn(status) {
+        @watcher.run(store, connector, service_url, 500, fn(status) {
           app.set_runtime(status.occupied, status.error)
         })
       })

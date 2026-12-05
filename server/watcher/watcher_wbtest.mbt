@@ -1,0 +1,320 @@
+/// The watcher shell: fail-closed behavior, the server-URL identity check, the
+/// 401 retry, and password redaction in the published error.
+
+///|
+/// A store with one project, repository and task in `status`, for tick tests.
+fn watcher_store(dir : String, status : @domain.TaskStatus) -> @store.Store raise Error {
+  let store = @store.Store::open(dir + "/store.sqlite")
+  let project = store.create_project("user", "Watcher")
+  let repo = store.add_repo("user", Some(project.id), "/tmp/opencode/watcher")
+  let _ = store.create_task("user", {
+    project_id: None,
+    repo_id: repo.id,
+    title: "queued",
+    body: "",
+    status: Some(status),
+    priority: None,
+  })
+  store
+}
+
+///|
+/// A canned reply for the watcher fixture.
+struct WatchReply {
+  status : Int32
+  body : String
+}
+
+///|
+fn ok(body : String) -> WatchReply {
+  { status: 200, body }
+}
+
+///|
+/// Run `body` with a minimal OpenCode fixture. `password` is the only accepted
+/// Basic auth password when non-empty.
+async fn with_watcher_fixture(
+  password : String,
+  routes : Map[String, WatchReply],
+  body : async (String, Ref[Int]) -> Unit,
+) -> Unit {
+  let server = @http.Server::Server(@socket.Addr::parse("127.0.0.1:0"))
+  let port = server.addr.port()
+  let base = "http://127.0.0.1:" + port.to_string()
+  let password_calls : Ref[Int] = Ref(0)
+  @async.with_task_group(async fn(group) {
+    group.spawn_bg(no_wait=true, async fn() {
+      server.run_forever(async fn(request, _request_body, connection) {
+        let mut path = request.path
+        match path.find("?") {
+          Some(index) => path = path[:index].to_owned()
+          None => ()
+        }
+        // Any request carrying the known-good password is authorized.
+        let auth = request.headers
+          .get(@http.CaseInsensitiveString("authorization"))
+          .unwrap_or("")
+        let expected = "Basic " + @opencode.base64_encode("opencode:" + password)
+        let reply = if auth == expected {
+          match routes.get(path) {
+            Some(reply) => reply
+            None => { status: 404, body: "{\"_tag\":\"RouteNotFound\"}" }
+          }
+        } else {
+          { status: 401, body: "{\"_tag\":\"UnauthorizedError\",\"message\":\"bad\"}" }
+        }
+        let headers : Map[@http.CaseInsensitiveString, String] = Map([])
+        headers[@http.CaseInsensitiveString("content-type")] = "application/json"
+        connection.send_response(reply.status, "X", extra_headers=headers)
+        connection..write(reply.body).end_response() catch { _ => () }
+      }) catch { _ => () }
+    })
+    body(base, password_calls)
+    server.close()
+  })
+}
+
+///|
+/// A connector over explicit discovery closures, counting password reads.
+fn watch_connector(
+  base : Ref[String],
+  password : Ref[String],
+  password_reads : Ref[Int],
+) -> @opencode.Connector raise Error {
+  let discovery : @opencode.Discovery = {
+    url: () => base.val,
+    password: () => {
+      password_reads.val = password_reads.val + 1
+      password.val
+    },
+  }
+  @opencode.Connector::new(Some(discovery), { url: None, password: None })
+}
+
+///|
+async test "a tick against an unreadable OpenCode fails closed" {
+  let dir = @fs.tmpdir(prefix="gilir-watcher-closed-")
+  let cleanup = () => {
+    @fs.rmdir(dir, recursive=true) catch { _ => () }
+  }
+  defer cleanup()
+  let store = watcher_store(dir, @domain.Todo(@domain.Queued)) catch {
+    _ => fail("store")
+  }
+  defer store.close()
+  // Port 1 is not listening; a fixed endpoint means no re-discovery.
+  let connector = @opencode.Connector::new(
+    None,
+    { url: Some("http://127.0.0.1:1"), password: Some("pw") },
+  ) catch {
+    _ => fail("connector")
+  }
+  let status = tick_once(store, connector, "http://127.0.0.1:1")
+  assert_eq(status.occupied, None)
+  assert_eq(
+    status.error,
+    "OpenCode is not reachable: the service may not be running",
+  )
+  // No task was reserved: the tick failed before any write.
+  assert_eq(store.list_open_attempts().length(), 0)
+}
+
+///|
+async test "a 401 refreshes the password and retries the tick at once" {
+  let dir = @fs.tmpdir(prefix="gilir-watcher-401-")
+  let cleanup = () => {
+    @fs.rmdir(dir, recursive=true) catch { _ => () }
+  }
+  defer cleanup()
+  let store = watcher_store(dir, @domain.Todo(@domain.Queued)) catch {
+    _ => fail("store")
+  }
+  defer store.close()
+  let base = Ref("http://127.0.0.1:1")
+  let password = Ref("old")
+  let reads : Ref[Int] = Ref(0)
+  with_watcher_fixture(
+    "new",
+    Map([
+      ("/api/info", ok("{\"pid\":5}")),
+      ("/api/session/active", ok("{\"data\":{}}")),
+      ("/api/form", ok("{\"data\":[]}")),
+      ("/api/permission/request", ok("{\"data\":[]}")),
+      ("/api/shell", ok("{\"data\":[]}")),
+    ]),
+    async fn(fixture_url, _ignored) {
+      base.val = fixture_url
+      // First read returns the expired password, the refresh returns the new
+      // one, so the immediate retry succeeds.
+      let discovery : @opencode.Discovery = {
+        url: () => base.val,
+        password: () => {
+          reads.val = reads.val + 1
+          if reads.val > 1 {
+            password.val = "new"
+          }
+          password.val
+        },
+      }
+      let connector = @opencode.Connector::new(Some(discovery), { url: None, password: None }) catch {
+        _ => fail("connector")
+      }
+      let status = tick_once(store, connector, fixture_url)
+      assert_eq(status.error, "")
+      // One discovery at the first resolve and one refresh after the 401.
+      assert_eq(reads.val, 2)
+    },
+  )
+}
+
+///|
+async test "a repeated 401 publishes the auth error and stops discovering" {
+  let dir = @fs.tmpdir(prefix="gilir-watcher-401b-")
+  let cleanup = () => {
+    @fs.rmdir(dir, recursive=true) catch { _ => () }
+  }
+  defer cleanup()
+  let store = watcher_store(dir, @domain.Todo(@domain.Queued)) catch {
+    _ => fail("store")
+  }
+  defer store.close()
+  let base = Ref("http://127.0.0.1:1")
+  let password = Ref("wrong")
+  let reads : Ref[Int] = Ref(0)
+  with_watcher_fixture(
+    "right",
+    Map([("/api/info", ok("{\"pid\":5}"))]),
+    async fn(fixture_url, _ignored) {
+      base.val = fixture_url
+      let connector = watch_connector(base, password, reads)
+      let status = tick_once(store, connector, fixture_url)
+      assert_eq(
+        status.error,
+        "cannot authenticate to OpenCode: check OPENCODE_PASSWORD or the managed service password",
+      )
+      assert_eq(status.occupied, None)
+      // First resolve plus the one immediate refresh, and no third read in the
+      // same tick.
+      assert_eq(reads.val, 2)
+      // A second tick backs off rather than reading the CLI again.
+      let again = tick_once(store, connector, fixture_url)
+      assert_eq(again.error, status.error)
+      assert_eq(reads.val, 2)
+    },
+  )
+}
+
+///|
+async test "an attempt that belongs to another server fails the tick" {
+  let dir = @fs.tmpdir(prefix="gilir-watcher-url-")
+  let cleanup = () => {
+    @fs.rmdir(dir, recursive=true) catch { _ => () }
+  }
+  defer cleanup()
+  let store = watcher_store(dir, @domain.Todo(@domain.Queued)) catch {
+    _ => fail("store")
+  }
+  defer store.close()
+  // Reserve the task against a different origin.
+  let task_id = store.list_tasks({
+    project_id: None,
+    repo_id: None,
+    status: None,
+    priority: None,
+  })[0].id
+  let attempt = store.reserve("http://127.0.0.1:9", 1L, task_id) catch {
+    _ => None
+  }
+  let attempt = match attempt {
+    Some(found) => found
+    None => fail("reservation")
+  }
+  with_watcher_fixture(
+    "pw",
+    Map([
+      ("/api/info", ok("{\"pid\":5}")),
+      ("/api/session/active", ok("{\"data\":{}}")),
+      ("/api/form", ok("{\"data\":[]}")),
+      ("/api/permission/request", ok("{\"data\":[]}")),
+      ("/api/shell", ok("{\"data\":[]}")),
+    ]),
+    async fn(fixture_url, _ignored) {
+      let base = Ref(fixture_url)
+      let password = Ref("pw")
+      let reads : Ref[Int] = Ref(0)
+      let connector = watch_connector(base, password, reads)
+      let status = tick_once(store, connector, fixture_url)
+      assert_eq(status.occupied, None)
+      let expected = "watcher: attempt " +
+        attempt.id +
+        " for task " +
+        task_id.to_string() +
+        " belongs to OpenCode server http://127.0.0.1:9, not " +
+        fixture_url
+      assert_eq(status.error, expected)
+      // The attempt is still open; the tick refused to steer it.
+      assert_eq(store.list_open_attempts().length(), 1)
+    },
+  )
+}
+
+///|
+async test "a stopped service publishes the actionable text" {
+  let dir = @fs.tmpdir(prefix="gilir-watcher-stopped-")
+  let cleanup = () => {
+    @fs.rmdir(dir, recursive=true) catch { _ => () }
+  }
+  defer cleanup()
+  let store = watcher_store(dir, @domain.Todo(@domain.Queued)) catch {
+    _ => fail("store")
+  }
+  defer store.close()
+  let discovery : @opencode.Discovery = {
+    url: () => raise @opencode.ServiceStopped,
+    password: () => "pw",
+  }
+  let connector = @opencode.Connector::new(Some(discovery), { url: None, password: None }) catch {
+    _ => fail("connector")
+  }
+  let status = tick_once(store, connector, "http://127.0.0.1:1")
+  assert_eq(status.occupied, None)
+  assert_eq(
+    status.error,
+    "OpenCode is not running: start it with \"opencode service start\"",
+  )
+  assert_eq(store.list_open_attempts().length(), 0)
+}
+
+///|
+async test "a password echoed by the server is redacted from the error" {
+  let dir = @fs.tmpdir(prefix="gilir-watcher-redact-")
+  let cleanup = () => {
+    @fs.rmdir(dir, recursive=true) catch { _ => () }
+  }
+  defer cleanup()
+  let store = watcher_store(dir, @domain.Todo(@domain.Queued)) catch {
+    _ => fail("store")
+  }
+  defer store.close()
+  // The server quotes the password back in its error message.
+  with_watcher_fixture(
+    "sekret",
+    Map([
+      (
+        "/api/info",
+        { status: 500, body: "{\"_tag\":\"Boom\",\"message\":\"the token sekret is invalid\"}" },
+      ),
+    ]),
+    async fn(fixture_url, _ignored) {
+      let connector = @opencode.Connector::new(
+        None,
+        { url: Some(fixture_url), password: Some("sekret") },
+      ) catch {
+        _ => fail("connector")
+      }
+      let status = tick_once(store, connector, fixture_url)
+      assert_true(status.error.contains("[redacted]"))
+      assert_false(status.error.contains("sekret"))
+    },
+  )
+}

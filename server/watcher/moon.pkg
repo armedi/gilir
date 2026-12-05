@@ -7,3 +7,11 @@ import {
 }
 
 supported_targets = "native"
+
+import {
+  "gilir/shared/domain",
+  "moonbitlang/async",
+  "moonbitlang/async/http",
+  "moonbitlang/async/socket",
+  "moonbitlang/async/fs",
+} for "wbtest"
