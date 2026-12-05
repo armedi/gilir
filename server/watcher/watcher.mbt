@@ -190,13 +190,25 @@ pub async fn tick(
         // The task already left the run and its tree has stopped: close the
         // attempt without firing a trigger that the task's state would reject.
         // The write re-checks the status, so an Unblock between the observation
-        // and here leaves the attempt open instead of stranding the task.
+        // and here leaves the attempt open instead of stranding the task. A
+        // quiet manual block is only ever closed at its own observed status:
+        // any other status change must already have settled its attempt.
+        let mut expected : Array[@domain.TaskStatus] = [
+          InReview, Done, Backlog, Todo(Queued), Todo(ChangesRequested),
+          Todo(Unblocked),
+        ]
+        match find_attempt(attempts, attempt_id) {
+          Some(attempt) =>
+            if attempt.task_status == Blocked(Manual) {
+              expected = [Blocked(Manual)]
+            }
+          None => ()
+        }
         let closed = store.finish_attempt_leaving_task(
           attempt_id,
           outcome,
           detail,
-          [InReview, Done, Backlog, Todo(Queued), Todo(ChangesRequested),
-            Todo(Unblocked)],
+          expected,
         ) catch {
           (error : @protocol.AppError) =>
             match error {
@@ -315,6 +327,19 @@ fn find_attempt_task(
   for attempt in attempts {
     if attempt.id == attempt_id {
       return Some(attempt.task_id)
+    }
+  }
+  None
+}
+
+///|
+fn find_attempt(
+  attempts : Array[DispatchAttempt],
+  attempt_id : String,
+) -> DispatchAttempt? {
+  for attempt in attempts {
+    if attempt.id == attempt_id {
+      return Some(attempt)
     }
   }
   None

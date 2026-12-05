@@ -1037,3 +1037,309 @@ async test "resume_sessions counts the slot and never doubles the attempt" {
   assert_eq(again.length(), 0)
   assert_eq(store.list_open_attempts().length(), 1)
 }
+
+///|
+/// Seed one task and reserve it, returning the task and its open attempt.
+fn settle_task(
+  store : Store,
+  repo : Repo,
+  title : String,
+) -> (Task, @domain.DispatchAttempt) raise @protocol.AppError {
+  let task = store.create_task("user", {
+    project_id: None,
+    repo_id: repo.id,
+    title,
+    body: "",
+    status: Some(Todo(Queued)),
+    priority: None,
+  })
+  let attempt = match store.reserve("http://127.0.0.1:1", 1L, task.id) {
+    Some(attempt) => attempt
+    None => raise @protocol.Internal("expected a reservation for " + title)
+  }
+  (task, attempt)
+}
+
+///|
+/// Move a reserved, claimed attempt into an idle runtime state so a person's
+/// move can settle it.
+fn drive_idle(
+  store : Store,
+  task : Task,
+  attempt : @domain.DispatchAttempt,
+  timeout : Bool,
+) -> Unit raise @protocol.AppError {
+  store.mark_prompt_claimed(attempt.id)
+  let _ = store.fire("system", task.id, PromptAccepted)
+  let _ = store.fire("system", task.id, TreeQuiet)
+  let _ = store.fire("system", task.id, SettleElapsed)
+  if timeout {
+    let _ = store.fire("system", task.id, WaitTimeout)
+  }
+}
+
+///|
+async test "blocking an unprompted start abandons its attempt and requeues" {
+  let dir = @fs.tmpdir(prefix="gilir-block-settle-")
+  defer @fs.rmdir(dir, recursive=true)
+  let store = Store::open(dir + "/store.sqlite")
+  defer store.close()
+  let project = store.create_project("user", "B")
+  let repo = store.add_repo("user", Some(project.id), "/tmp/opencode/settle-repo")
+  let (task, attempt) = settle_task(store, repo, "starting")
+
+  let blocked = store.block("user", task.id, "hold")
+  assert_eq(blocked.status, Blocked(Manual))
+  assert_eq(blocked.status_detail, "hold")
+  let closed = store.open_attempt_by_id(attempt.id).unwrap()
+  assert_eq(closed.state, @domain.AttemptState::Abandoned)
+  assert_eq(closed.outcome, Some("abandoned"))
+  assert_eq(
+    closed.detail,
+    "task moved to blocked.manual before the prompt was accepted",
+  )
+  assert_true(closed.finished_at is Some(_))
+  assert_eq(store.list_open_attempts().length(), 0)
+  let quiet : @domain.OpenCodeObservation = {
+    health: @domain.Available,
+    attempts: [],
+    server_pid: None,
+  }
+  assert_eq(store.open_slot_count(quiet), 0)
+  // The block writes exactly one outcome audit, not a silent close.
+  let outcomes = store
+    .show(task.id)
+    .activity
+    .filter(fn(entry) { entry.kind == "session.outcome" })
+  assert_eq(outcomes.length(), 1)
+
+  // Unblocking re-queues instead of resuming a dead session.
+  let unblocked = store.unblock("user", task.id, None)
+  assert_eq(unblocked.status, Todo(Unblocked))
+  let again = store
+    .reserve("http://127.0.0.1:1", 1L, task.id)
+    .unwrap()
+  assert_true(again.id != attempt.id)
+  assert_eq(store.task_by_id(task.id).status, InProgress(Starting))
+}
+
+///|
+async test "blocking a running session keeps the attempt and resumes it" {
+  let dir = @fs.tmpdir(prefix="gilir-block-running-")
+  defer @fs.rmdir(dir, recursive=true)
+  let store = Store::open(dir + "/store.sqlite")
+  defer store.close()
+  let project = store.create_project("user", "B")
+  let repo = store.add_repo(
+    "user",
+    Some(project.id),
+    "/tmp/opencode/settle-running-repo",
+  )
+  let (task, attempt) = settle_task(store, repo, "running")
+  store.mark_prompt_claimed(attempt.id)
+  let _ = store.fire("system", task.id, PromptAccepted)
+
+  let blocked = store.block("user", task.id, "hold")
+  assert_eq(blocked.status, Blocked(Manual))
+  // The prompt may be on the wire: only the watcher may end this attempt.
+  assert_eq(store.open_attempt_for_task(task.id).unwrap().id, attempt.id)
+  let unblocked = store.unblock("user", task.id, None)
+  assert_eq(unblocked.status, InProgress(Running))
+  assert_eq(store.open_attempt_for_task(task.id).unwrap().id, attempt.id)
+}
+
+///|
+async test "moving a starting task out of the run abandons its attempt" {
+  let dir = @fs.tmpdir(prefix="gilir-move-starting-")
+  defer @fs.rmdir(dir, recursive=true)
+  let store = Store::open(dir + "/store.sqlite")
+  defer store.close()
+  let project = store.create_project("user", "M")
+  let repo = store.add_repo(
+    "user",
+    Some(project.id),
+    "/tmp/opencode/settle-move-repo",
+  )
+  let targets : Array[TaskStatus] = [Backlog, Todo(Queued)]
+  for target in targets {
+    let (task, attempt) = settle_task(
+      store, repo, "starting to " + target.to_string(),
+    )
+    let _ = store.update_task("user", task.id, {
+      title: None,
+      body: None,
+      priority: None,
+      repo_id: None,
+      status: Some(target),
+      message: None,
+    })
+    let closed = store.open_attempt_by_id(attempt.id).unwrap()
+    assert_eq(closed.state, @domain.AttemptState::Abandoned)
+    assert_eq(
+      closed.detail,
+      "task moved to \{target.to_string()} before the prompt was accepted",
+    )
+    assert_eq(store.list_open_attempts().length(), 0)
+    if target == Todo(Queued) {
+      // Freed: the dispatcher can reserve the task again.
+      assert_true(store.reserve("http://127.0.0.1:1", 1L, task.id) is Some(_))
+    }
+  }
+}
+
+///|
+async test "moving an idle task to review succeeds its attempt" {
+  let dir = @fs.tmpdir(prefix="gilir-move-idle-")
+  defer @fs.rmdir(dir, recursive=true)
+  let store = Store::open(dir + "/store.sqlite")
+  defer store.close()
+  let project = store.create_project("user", "M")
+  let repo = store.add_repo(
+    "user",
+    Some(project.id),
+    "/tmp/opencode/settle-idle-repo",
+  )
+  let (task, attempt) = settle_task(store, repo, "idle")
+  drive_idle(store, task, attempt, false)
+  assert_eq(store.task_by_id(task.id).status, Waiting(Idle))
+
+  let reviewing = store.update_task("user", task.id, {
+    title: None,
+    body: None,
+    priority: None,
+    repo_id: None,
+    status: Some(InReview),
+    message: None,
+  })
+  assert_eq(reviewing.status, InReview)
+  let closed = store.open_attempt_by_id(attempt.id).unwrap()
+  assert_eq(closed.state, @domain.AttemptState::Success)
+  assert_eq(
+    closed.detail,
+    "task moved to in-review while the OpenCode session was idle",
+  )
+  assert_eq(store.list_open_attempts().length(), 0)
+
+  // Requesting changes re-queues it, and the dispatcher can reserve again.
+  let rerun = store.review("user", task.id, false, Some("more"))
+  assert_eq(rerun.status, Todo(ChangesRequested))
+  assert_true(store.reserve("http://127.0.0.1:1", 1L, task.id) is Some(_))
+}
+
+///|
+async test "moving a running task to review leaves its attempt open" {
+  let dir = @fs.tmpdir(prefix="gilir-move-running-")
+  defer @fs.rmdir(dir, recursive=true)
+  let store = Store::open(dir + "/store.sqlite")
+  defer store.close()
+  let project = store.create_project("user", "M")
+  let repo = store.add_repo(
+    "user",
+    Some(project.id),
+    "/tmp/opencode/settle-running-move-repo",
+  )
+  let (task, attempt) = settle_task(store, repo, "running move")
+  store.mark_prompt_claimed(attempt.id)
+  let _ = store.fire("system", task.id, PromptAccepted)
+  let _ = store.update_task("user", task.id, {
+    title: None,
+    body: None,
+    priority: None,
+    repo_id: None,
+    status: Some(InReview),
+    message: None,
+  })
+  // Live work stays with the watcher; closing it here would cut it off.
+  assert_eq(store.open_attempt_for_task(task.id).unwrap().id, attempt.id)
+}
+
+///|
+async test "unblocking a timed-out idle attempt abandons it for a fresh run" {
+  let dir = @fs.tmpdir(prefix="gilir-timeout-settle-")
+  defer @fs.rmdir(dir, recursive=true)
+  let store = Store::open(dir + "/store.sqlite")
+  defer store.close()
+  let project = store.create_project("user", "T")
+  let repo = store.add_repo(
+    "user",
+    Some(project.id),
+    "/tmp/opencode/settle-timeout-repo",
+  )
+  let (task, attempt) = settle_task(store, repo, "timeout idle")
+  drive_idle(store, task, attempt, true)
+  assert_eq(store.task_by_id(task.id).status, Blocked(Timeout(Idle)))
+
+  let unblocked = store.unblock("user", task.id, Some("try again"))
+  assert_eq(unblocked.status, Todo(Unblocked))
+  let closed = store.open_attempt_by_id(attempt.id).unwrap()
+  assert_eq(closed.state, @domain.AttemptState::Abandoned)
+  assert_eq(closed.detail, @domain.DETAIL_ABANDONED_FOR_FRESH_ATTEMPT)
+  assert_eq(store.list_open_attempts().length(), 0)
+  assert_true(store.reserve("http://127.0.0.1:1", 1L, task.id) is Some(_))
+
+  // The same timed-out state moved to done succeeds its attempt instead.
+  let (done, done_attempt) = settle_task(store, repo, "timeout done")
+  drive_idle(store, done, done_attempt, true)
+  let _ = store.update_task("user", done.id, {
+    title: None,
+    body: None,
+    priority: None,
+    repo_id: None,
+    status: Some(Done),
+    message: None,
+  })
+  let closed = store.open_attempt_by_id(done_attempt.id).unwrap()
+  assert_eq(closed.state, @domain.AttemptState::Success)
+}
+
+///|
+async test "a quiet manual block closes only at its observed status" {
+  let dir = @fs.tmpdir(prefix="gilir-manual-close-")
+  defer @fs.rmdir(dir, recursive=true)
+  let store = Store::open(dir + "/store.sqlite")
+  defer store.close()
+  let project = store.create_project("user", "Q")
+  let repo = store.add_repo(
+    "user",
+    Some(project.id),
+    "/tmp/opencode/settle-manual-repo",
+  )
+  let (task, attempt) = settle_task(store, repo, "manual close")
+  store.mark_prompt_claimed(attempt.id)
+  let _ = store.fire("system", task.id, PromptAccepted)
+  let blocked = store.block("user", task.id, "stop after this run")
+  assert_eq(blocked.status, Blocked(Manual))
+
+  // The watcher closes it as a success once the run has ended.
+  assert_true(
+    store.finish_attempt_leaving_task(
+      attempt.id,
+      @domain.AttemptOutcome::Success,
+      "OpenCode session finished",
+      [Blocked(Manual)],
+    ),
+  )
+  let after = store.show(task.id)
+  assert_eq(after.task.status, Blocked(Manual))
+  assert_eq(after.task.status_detail, "stop after this run")
+  assert_true(after.attempt is None)
+  // With no attempt left, unblocking re-queues instead of resuming.
+  assert_eq(store.unblock("user", task.id, None).status, Todo(Unblocked))
+
+  // Race: an unblock before the close leaves the attempt open.
+  let (live, live_attempt) = settle_task(store, repo, "manual race")
+  store.mark_prompt_claimed(live_attempt.id)
+  let _ = store.fire("system", live.id, PromptAccepted)
+  let _ = store.block("user", live.id, "hold")
+  let resumed = store.unblock("user", live.id, None)
+  assert_eq(resumed.status, InProgress(Running))
+  assert_false(
+    store.finish_attempt_leaving_task(
+      live_attempt.id,
+      @domain.AttemptOutcome::Success,
+      "OpenCode session finished",
+      [Blocked(Manual)],
+    ),
+  )
+  assert_eq(store.open_attempt_for_task(live.id).unwrap().id, live_attempt.id)
+}

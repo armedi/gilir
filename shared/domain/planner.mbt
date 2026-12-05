@@ -183,6 +183,25 @@ pub fn select_reattach(
 }
 
 ///|
+/// Whether a manually blocked attempt's session has finished its work. The
+/// prompt must have been claimed (a delivered prompt stands in for main's
+/// `delivered`), the tree must be quiet, and the recorded outcome must be a
+/// success whose idle timestamp is not older than the attempt, so an outcome
+/// left over from an earlier turn cannot close a fresh attempt.
+fn blocked_session_finished(
+  attempt : DispatchAttempt,
+  item : AttemptObservation,
+) -> Bool {
+  if !attempt.prompt_claimed || item.tree_active {
+    return false
+  }
+  match (item.outcome, item.idle_at) {
+    (Some("succeeded"), Some(idle_at)) => idle_at >= attempt.created_at
+    _ => false
+  }
+}
+
+///|
 fn decision_for(
   attempt : DispatchAttempt,
   observation : OpenCodeObservation,
@@ -217,6 +236,17 @@ fn decision_for(
             detail="OpenCode session finished",
           )
         }
+      } else if attempt.task_status == Blocked(Manual) &&
+        blocked_session_finished(attempt, item) {
+        // A manual block keeps its attempt while the session may still be
+        // working. Once its prompt was delivered and the run has ended, the
+        // attempt is over: there is nothing left for the block to hold open,
+        // and the next Unblock must start a fresh attempt instead.
+        CloseDeparted(
+          attempt_id=attempt.id,
+          outcome=Success,
+          detail="OpenCode session finished",
+        )
       } else {
         // Both waiting leaves have a clock that can expire; a running or
         // settling task must never be timed out from here.

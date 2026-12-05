@@ -1084,3 +1084,147 @@ test "reattach selection skips owned, blocked and runtime tasks" {
   let ids = selected.map(fn(item) { item.session_id })
   assert_eq(ids, ["ses_newer", "ses_second"])
 }
+
+///|
+/// A person's move decides the open attempt's outcome in the same transaction:
+/// an unprompted start is abandoned, a quiet idle run is finished as a success,
+/// a lifted idle block is abandoned for a fresh attempt, and live work is left
+/// alone for the watcher.
+test "settle_after_move closes exactly the attempts a move ends" {
+  // An unclaimed starting attempt has nothing on the wire, so leaving the run
+  // abandons it before anything can prompt it.
+  for after in [Blocked(Manual), Todo(Queued), Backlog] {
+    match settle_after_move(InProgress(Starting), after, false) {
+      Some((outcome, detail)) => {
+        assert_eq(outcome, Abandoned)
+        assert_eq(
+          detail,
+          "task moved to \{after.to_string()} before the prompt was accepted",
+        )
+      }
+      None => fail("starting to \{after.to_string()} must abandon the attempt")
+    }
+  }
+  // A claimed prompt may already be accepted, so it is left to the watcher.
+  assert_true(
+    settle_after_move(InProgress(Starting), Blocked(Manual), true) is None,
+  )
+  // A task that stays in-progress keeps its attempt.
+  assert_true(
+    settle_after_move(InProgress(Starting), InProgress(Running), false) is None,
+  )
+  // Idle work moved to review or done is over: the attempt succeeds.
+  let idle : Array[TaskStatus] = [
+    InProgress(Settling),
+    Waiting(Idle),
+    Blocked(Timeout(Idle)),
+  ]
+  for before in idle {
+    for after in [InReview, Done] {
+      match settle_after_move(before, after, true) {
+        Some((outcome, detail)) => {
+          assert_eq(outcome, Success)
+          assert_eq(
+            detail,
+            "task moved to \{after.to_string()} while the OpenCode session was idle",
+          )
+        }
+        None => fail("\{before.to_string()} to \{after.to_string()} must succeed the attempt")
+      }
+    }
+    // Any other destination keeps the attempt for the watcher.
+    assert_true(settle_after_move(before, Blocked(Manual), true) is None)
+  }
+  // A running session is live work, never settled by a move.
+  assert_true(settle_after_move(InProgress(Running), InReview, true) is None)
+  // Lifting an idle block abandons it so a fresh dispatch can replace it.
+  for before in [Blocked(Manual), Blocked(Timeout(Idle))] {
+    match settle_after_move(before, Todo(Unblocked), true) {
+      Some((outcome, detail)) => {
+        assert_eq(outcome, Abandoned)
+        assert_eq(detail, DETAIL_ABANDONED_FOR_FRESH_ATTEMPT)
+      }
+      None => fail("unblock to todo.unblocked must abandon the attempt")
+    }
+  }
+  // A manual block unblocked while its session still runs resumes instead.
+  assert_true(settle_after_move(Blocked(Manual), InProgress(Running), true) is None)
+  // No move, no settle.
+  assert_true(settle_after_move(Waiting(Idle), Waiting(Idle), true) is None)
+}
+
+///|
+/// A manually blocked attempt closes as a success once its delivered session
+/// has ended, and only then: live work, a missing or failed outcome, and an
+/// outcome older than the attempt all leave it open.
+test "a quiet delivered manual block closes its attempt" {
+  let task = slot_task(1, Blocked(Manual))
+  let attempt : DispatchAttempt = {
+    ..slot_attempt(task, true),
+    created_at: 1_000L,
+    session_id: Some("ses_1"),
+  }
+  let finished : AttemptObservation = {
+    ..slot_observation(attempt.id, false, false),
+    outcome: Some("succeeded"),
+    idle_at: Some(2_000L),
+  }
+  let snapshot : StoreSnapshot = {
+    tasks: [task],
+    attempts: [attempt],
+    dependencies: [],
+    queue: { paused: false, max_concurrency: 1, updated_at: 0L, },
+    in_review_blockers: [],
+  }
+  let observation : OpenCodeObservation = {
+    health: Available,
+    attempts: [finished],
+    server_pid: None,
+  }
+  match reconcile(snapshot, observation, 0L).decisions[0] {
+    CloseDeparted(attempt_id~, outcome~, detail~) => {
+      assert_eq(attempt_id, attempt.id)
+      assert_eq(outcome, Success)
+      assert_eq(detail, "OpenCode session finished")
+    }
+    _ => fail("a finished manual block must close its attempt")
+  }
+
+  let still_open = fn(item : AttemptObservation, claimed : Bool) raise {
+    let observation : OpenCodeObservation = {
+      health: Available,
+      attempts: [item],
+      server_pid: None,
+    }
+    let attempt : DispatchAttempt = { ..attempt, prompt_claimed: claimed, }
+    let snapshot : StoreSnapshot = { ..snapshot, attempts: [attempt], }
+    let plan = reconcile(snapshot, observation, 0L)
+    let closed = match plan.decisions {
+      [CloseDeparted(..), ..] => true
+      _ => false
+    }
+    assert_false(closed)
+  }
+  // A tree that still works keeps the attempt open.
+  still_open({ ..finished, tree_active: true, }, true)
+  // No recorded outcome, or a stale one, is not a finished run.
+  still_open({ ..finished, outcome: None, }, true)
+  still_open({ ..finished, idle_at: Some(999L), }, true)
+  // An unclaimed prompt cannot have delivered work.
+  still_open(finished, false)
+  // A failed run is handled by the runtime branch, not the idle close.
+  match reconcile(
+    snapshot,
+    {
+      health: Available,
+      attempts: [
+        { ..finished, outcome: Some("failed"), failed: true, },
+      ],
+      server_pid: None,
+    },
+    0L,
+  ).decisions[0] {
+    FailAttempt(..) => ()
+    _ => fail("a failed manual block must fail the attempt")
+  }
+}

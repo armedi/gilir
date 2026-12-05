@@ -354,6 +354,26 @@ fn Store::apply_trigger(
 }
 
 ///|
+/// Apply the attempt side effects of a human status change inside the caller's
+/// transaction. The decision itself is pure (`@domain.settle_after_move`); this
+/// only closes the open attempt when that move ends it.
+fn Store::settle_attempt_after_move(
+  self : Store,
+  before : TaskStatus,
+  after : TaskStatus,
+  open : DispatchAttempt?,
+) -> Unit raise AppError {
+  match open {
+    None => ()
+    Some(attempt) =>
+      match @domain.settle_after_move(before, after, attempt.prompt_claimed) {
+        Some((outcome, detail)) => self.finish_attempt_tx(attempt, outcome, detail)
+        None => ()
+      }
+  }
+}
+
+///|
 pub fn Store::update_task(
   self : Store,
   actor : String,
@@ -448,6 +468,8 @@ pub fn Store::update_task(
           result = next
           return
         }
+        let before = next.status
+        let open = self.open_attempt_for_task(id)
         match requested {
           Todo(ChangesRequested) | Todo(Unblocked) =>
             raise @protocol.Invalid("use task review to request changes")
@@ -484,6 +506,7 @@ pub fn Store::update_task(
         } else {
           next = self.apply_trigger(actor, next, trigger, now)
         }
+        self.settle_attempt_after_move(before, next.status, open)
         result = next
       }
       None => result = next
@@ -510,7 +533,11 @@ pub fn Store::block(
   let mut result = self.task_by_id(id)
   self.with_tx(fn() raise AppError {
     let task = self.task_by_id(id)
-    result = self.apply_trigger(actor, task, Block(message), Store::now())
+    let open = self.open_attempt_for_task(id)
+    let now = Store::now()
+    let next = self.apply_trigger(actor, task, Block(message), now)
+    self.settle_attempt_after_move(task.status, next.status, open)
+    result = next
   })
   result
 }
@@ -529,8 +556,10 @@ pub fn Store::unblock(
   let mut result = self.task_by_id(id)
   self.with_tx(fn() raise AppError {
     let task = self.task_by_id(id)
+    let open = self.open_attempt_for_task(id)
     let now = Store::now()
     let next = self.apply_trigger(actor, task, Unblock(message), now)
+    self.settle_attempt_after_move(task.status, next.status, open)
     match message {
       Some(text) =>
         if text.trim().length() > 0 {
