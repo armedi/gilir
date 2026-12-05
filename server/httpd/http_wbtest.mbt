@@ -10,6 +10,32 @@ test "listener authorities include loopback and the configured listen address" {
 }
 
 ///|
+test "IPv6 authorities match in any spelling" {
+  inspect(normalize_authority("[0:0:0:0:0:0:0:1]:44547"), content="[::1]:44547")
+  inspect(
+    normalize_authority("[2001:DB8:0:0:0:0:0:1]"),
+    content="[2001:db8::1]",
+  )
+  inspect(
+    normalize_authority("[::ffff:127.0.0.1]:80"),
+    content="[::ffff:7f00:1]:80",
+  )
+  inspect(normalize_authority("Gilir.LAN:80"), content="gilir.lan:80")
+  inspect(normalize_authority("[not-an-ip]:80"), content="[not-an-ip]:80")
+  // A listener configured with an expanded address accepts the URL authority a
+  // browser sends for it, and the port check still applies.
+  let expanded = allowed_authorities("[2001:db8:0:0:0:0:0:1]", 44547, [
+    "[0:0:0:0:0:0:0:2]:8080",
+  ])
+  assert_true(expanded.contains(normalize_authority("[2001:db8::1]:44547")))
+  assert_false(expanded.contains(normalize_authority("[2001:db8::1]:44548")))
+  assert_true(expanded.contains(normalize_authority("[::2]:8080")))
+  // An expanded wildcard bind is not itself an allowed authority.
+  let wildcard = allowed_authorities("[0:0:0:0:0:0:0:0]", 44547, [])
+  assert_false(wildcard.contains("[::]:44547"))
+}
+
+///|
 test "forwarded HTTPS is trusted only from loopback" {
   let headers : Map[@http.CaseInsensitiveString, String] = Map::new()
   headers[@http.CaseInsensitiveString("host")] = "gilir.example.ts.net"

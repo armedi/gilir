@@ -17,14 +17,15 @@ jobs:
         run: moon version --all
       - name: Update MoonBit package index
         run: moon update
+      # server/embedded needs the dashboard bundle before any native check.
+      - name: Build and embed dashboard
+        run: ./scripts/build_assets.sh
       - name: Check
         run: moon check
       - name: Test
         run: moon test
       - name: Prove
         run: moon -C shared prove
-      - name: Build and embed dashboard
-        run: ./scripts/build_assets.sh
       - name: Build native service
         run: moon build server/cmd/main --target native --release
       - name: End-to-end

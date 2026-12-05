@@ -14,12 +14,16 @@ Gilir is a MoonBit workspace. The three members are:
 ## Commands
 
 ```sh
+./scripts/build_assets.sh
 moon check
 moon test
 moon -C shared prove
-./scripts/build_assets.sh
 moon build server/cmd/main --target native
 ```
+
+`server/embedded` embeds the release JS bundle as a build input, so run
+`./scripts/build_assets.sh` once before any native command in a fresh checkout.
+Later rebuilds pick up a rebuilt bundle automatically.
 
 `moon prove` must be run from a workspace member, not the workspace root.
 Install `z3` (or `cvc5` / `alt-ergo`) before proving.

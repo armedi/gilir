@@ -17,20 +17,59 @@ fn header(
 }
 
 ///|
+/// Spell an HTTP authority the way a browser sends it in `Host`: lowercase,
+/// with a bracketed IPv6 literal in WHATWG compressed form. An IPv4-mapped
+/// address is written as two hex groups, so `[::ffff:127.0.0.1]` becomes
+/// `[::ffff:7f00:1]`. A trailing `:port` is kept unchanged.
+fn normalize_authority(authority : String) -> String {
+  let lower = authority.to_lower()
+  guard lower.has_prefix("[") && lower.find("]") is Some(close) else {
+    return lower
+  }
+  let rest = lower[close + 1:].to_owned()
+  let host = lower[:close + 1].to_owned()
+  let parsed = @socket.Addr::parse("\{host}:0") catch { _ => return lower }
+  // `Addr::to_string` compresses the address and appends the `:0` port.
+  let text = parsed.to_string()
+  guard text.rev_find("]") is Some(end) else { return lower }
+  let literal = text[1:end].to_owned()
+  "[\{hex_mapped_ipv4(literal)}]\{rest}"
+}
+
+///|
+/// Rewrite a dotted IPv4 tail, as in `::ffff:127.0.0.1`, into two hex groups.
+fn hex_mapped_ipv4(literal : String) -> String {
+  guard literal.contains(".") && literal.rev_find(":") is Some(colon) else {
+    return literal
+  }
+  let prefix = literal[:colon + 1].to_owned()
+  let dotted = literal[colon + 1:].to_owned()
+  let octets : Array[Int32] = []
+  for part in dotted.split(".") {
+    let octet = @string.parse_int(part) catch { _ => return literal }
+    guard octet >= 0 && octet <= 255 else { return literal }
+    octets.push(octet)
+  }
+  guard octets is [a, b, c, d] else { return literal }
+  "\{prefix}\{(a * 256 + b).to_string(radix=16)}:\{(c * 256 + d).to_string(radix=16)}"
+}
+
+///|
 fn allowed_authorities(
   host : String,
   port : Int32,
   extra : Array[String],
 ) -> Array[String] {
   let names = ["localhost", "127.0.0.1", "[::1]"]
+  let host = normalize_authority(host)
   if host != "0.0.0.0" && host != "[::]" {
     names.push(host)
   }
-  let authorities = extra.map(fn(authority) { authority.to_lower() })
+  let authorities = extra.map(normalize_authority)
   for name in names {
-    authorities.push("\{name.to_lower()}:\{port}")
+    authorities.push("\{name}:\{port}")
     if port == 80 {
-      authorities.push(name.to_lower())
+      authorities.push(name)
     }
   }
   authorities
@@ -443,7 +482,7 @@ async fn handle(
 ) -> Unit {
   // Check Host independently of Origin, including requests from the CLI and SSE.
   guard header(req.headers, "host") is Some(host) &&
-    authorities.contains(host.to_lower()) else {
+    authorities.contains(normalize_authority(host)) else {
     send_text(
       conn, 403, "Forbidden", "text/plain", "host is not allowed\n", false,
     )

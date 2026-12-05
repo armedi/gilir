@@ -24,15 +24,16 @@ curl -fsSL https://raw.githubusercontent.com/armedi/gilir/main/install.sh | sh
 Or build from source:
 
 ```sh
+./scripts/build_assets.sh
 moon check
 moon test
 moon -C shared prove
-./scripts/build_assets.sh
 moon build server/cmd/main --target native --release
 ```
 
 The native binary embeds the compiled dashboard, so a single `gilir` executable
-serves both the API and the web UI.
+serves both the API and the web UI. Build the dashboard with
+`./scripts/build_assets.sh` before the first native check, test, or build.
 
 ### Upgrading from the Go version
 
@@ -88,21 +89,21 @@ to trusted clients.
 Set `GILIR_ALLOWED_HOSTS` to a comma-separated list of additional HTTP
 authorities for LAN names, wildcard binds, and reverse proxies. Use the host
 and port as they appear in the request, such as `gilir.lan:44547`. Loopback
-addresses and the specific listen address are allowed automatically. Export
-the setting in the environment used to start or restart a managed service.
+addresses and the specific listen address are allowed automatically. The
+service reads the setting only when it starts, so export it before
+`gilir service start`, and run `gilir service restart` to apply a change to a
+running service.
 
 For tailnet access over HTTPS, keep Gilir on loopback and use Tailscale Serve.
 
 ```sh
 export GILIR_ALLOWED_HOSTS=my-machine.my-tailnet.ts.net:44547
-gilir service start
+gilir service restart --host 127.0.0.1
 tailscale serve --bg --https=44547 http://127.0.0.1:44547
 ```
 
 Replace the example authority with the host and port from your Tailscale URL.
-Open that HTTPS URL or use it as `GILIR_URL`. If Gilir
-already runs on a non-loopback address, run
-`gilir service restart --host 127.0.0.1` before enabling Serve.
+Open that HTTPS URL or use it as `GILIR_URL`.
 
 ## Workflow
 
@@ -196,6 +197,7 @@ binary.
 ## Development
 
 ```sh
+./scripts/build_assets.sh  # dashboard bundle, needed once before native builds
 moon check                 # all modules
 moon test                  # shared wasm, client js, server native
 moon -C shared prove       # formal obligations
