@@ -1440,3 +1440,37 @@ test "a manual block closes on a delivered success" {
   }
   assert_eq(decisions_of(snapshot, only_observation(attempt, waiting)).length(), 0)
 }
+
+///|
+/// A vanished session whose worktree shell still runs holds a slot even when
+/// the task has left the run: main classifies it as occupying before it looks
+/// at the task status, so another task cannot take the slot the shell occupies.
+test "a vanished session with a live shell holds its slot" {
+  let task = slot_task(1, InReview)
+  let attempt = slot_attempt(task, true)
+  let item : AttemptObservation = {
+    ..AttemptObservation::new(attempt.id),
+    link: Vanished,
+    busy: true,
+  }
+  assert_true(attempt_holds_slot(attempt, Some(item)))
+  // Without the shell the slot is released.
+  let quiet : AttemptObservation = { ..item, busy: false, }
+  assert_false(attempt_holds_slot(attempt, Some(quiet)))
+}
+
+///|
+/// An undelivered prompt whose session is still active holds a slot even when
+/// its task is not in a runtime state; a quiet undelivered attempt does not.
+test "an active undelivered session holds its slot" {
+  let task = slot_task(1, InReview)
+  let attempt = slot_attempt(task, true)
+  let active : AttemptObservation = {
+    ..AttemptObservation::new(attempt.id),
+    link: Undelivered,
+    active: true,
+  }
+  assert_true(attempt_holds_slot(attempt, Some(active)))
+  let quiet : AttemptObservation = { ..active, active: false, }
+  assert_false(attempt_holds_slot(attempt, Some(quiet)))
+}
