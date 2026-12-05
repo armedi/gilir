@@ -104,7 +104,11 @@ async fn observe_attempt(
     )
   }
   let members = active.trees.get(sid).unwrap_or([])
-  let own_tree_active = members.length() > 0 || deterministic_running
+  // The deterministic session can be running even when the link was persisted
+  // to it, and can run *before* a link is persisted. Either way the attempt's
+  // own tree is active; the second case only matters for an unclaimed prompt.
+  let own_tree_active = members.length() > 0 ||
+    (!attempt.prompt_claimed && deterministic_running)
   observation = { ..observation, own_tree_active, }
 
   let missing = client.inbox(sid) catch {
