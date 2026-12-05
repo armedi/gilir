@@ -109,6 +109,38 @@ async test "a file that is not a database is refused with a clear message" {
 }
 
 ///|
+async test "a stamped version alone does not make a database ours" {
+  let dir = @fs.tmpdir(prefix="gilir-fake-stamp-")
+  defer @fs.rmdir(dir, recursive=true)
+  let stamped = dir + "/stamped.sqlite"
+  raw_database(stamped, [
+    "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)",
+    "INSERT INTO notes (body) VALUES ('keep me')",
+    "PRAGMA user_version = 1",
+  ])
+  let before = @fs.read_file(stamped).binary()
+  let refused = error_of(() => Store::open(stamped).close())
+  match refused {
+    Some(@protocol.Conflict(message)) =>
+      assert_true(
+        message.contains(
+          "claims schema version 1 but is not a gilir database; delete the database file",
+        ),
+      )
+    other => fail("expected a conflict, got \{message_of(other)}")
+  }
+  assert_eq(@fs.read_file(stamped).binary(), before)
+
+  // Every table but no database_id is equally not ours.
+  let partial = dir + "/partial-stamped.sqlite"
+  raw_database(partial, legacy_port_schema + ["PRAGMA user_version = 1"])
+  let before = @fs.read_file(partial).binary()
+  let message = message_of(error_of(() => Store::open(partial).close()))
+  assert_true(message.contains("claims schema version 1 but is not a gilir database"))
+  assert_eq(@fs.read_file(partial).binary(), before)
+}
+
+///|
 async test "other and newer schema versions are refused untouched" {
   let dir = @fs.tmpdir(prefix="gilir-version-")
   defer @fs.rmdir(dir, recursive=true)

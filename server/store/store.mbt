@@ -118,7 +118,14 @@ fn Store::inspect_schema(self : Store) -> SchemaState raise AppError {
   let version = self.schema_version()
   self.reject_legacy_schema()
   if version == SCHEMA_VERSION.to_int64() {
-    return Current
+    // The marker is not proof of ownership: a foreign file can carry the same
+    // number. Both accepted states must still look like a port database.
+    if self.is_port_database() {
+      return Current
+    }
+    raise @protocol.Conflict(
+      "database file \{self.path} claims schema version \{SCHEMA_VERSION} but is not a gilir database; delete the database file and restart to recreate it",
+    )
   }
   if version > SCHEMA_VERSION.to_int64() {
     raise @protocol.Conflict(
@@ -136,7 +143,7 @@ fn Store::inspect_schema(self : Store) -> SchemaState raise AppError {
   if objects == 0L {
     return Fresh
   }
-  if self.is_unversioned_port_database() {
+  if self.is_port_database() {
     Adopt
   } else {
     raise @protocol.Conflict(
@@ -186,10 +193,9 @@ fn unreadable_database(path : String, error : Error) -> AppError {
 }
 
 ///|
-/// An unversioned file is adopted only when it is demonstrably a port
-/// database: every port table exists, it recorded a `database_id`, and its
-/// `events` ids never ran ahead of `activity` (new rows reuse activity ids).
-fn Store::is_unversioned_port_database(self : Store) -> Bool raise AppError {
+/// Whether the file carries the tables a port database must have. A stamped
+/// version only says which schema the file *claims*; this is what proves it.
+fn Store::is_port_database(self : Store) -> Bool raise AppError {
   for table in schema_tables {
     let stmt = self.prepare(
       "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = ?",
