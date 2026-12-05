@@ -45,3 +45,4 @@ jobs:
           ./scripts/e2e-selfupdate.sh
           ./scripts/e2e-opencode.sh
           ./scripts/e2e-recovery.sh
+          ./scripts/e2e-resume.sh

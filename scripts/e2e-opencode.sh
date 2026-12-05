@@ -71,6 +71,28 @@ PY
 
 # A changes-requested task must carry the review comment into its next brief.
 "$bin" update GILIR-1 --status in-review >/dev/null
+# The agent's turn ends when its session goes quiet. A task that left the run
+# keeps its attempt open until then, so simulate the mock session settling
+# before asking for changes.
+python3 - "$work/state.json" "$oc_port" <<'PYQ'
+import json, sys, time, urllib.request
+state = json.load(open(sys.argv[1]))
+sid = state["sessions"][0]["id"]
+body = json.dumps({"running": False, "outcome": "succeeded", "idle": int(time.time() * 1000)}).encode()
+req = urllib.request.Request("http://127.0.0.1:%s/mock/session/%s" % (sys.argv[2], sid), data=body, method="POST", headers={"content-type": "application/json"})
+urllib.request.urlopen(req).read()
+PYQ
+# The departed attempt closes once its tree is quiet; `attempt` is only present
+# while one is open.
+for _ in $(seq 1 100); do
+  if ! "$bin" show GILIR-1 | grep -q '"attempt":'; then break; fi
+  sleep 0.1
+done
+if "$bin" show GILIR-1 | grep -q '"attempt":'; then
+  echo "opencode: the in-review attempt did not close after its session settled" >&2
+  cat "$work/serve.log" >&2
+  exit 1
+fi
 "$bin" changes GILIR-1 --message "please add the rounding test" >/dev/null
 status=""
 for _ in $(seq 1 100); do

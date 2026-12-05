@@ -57,7 +57,13 @@ flowchart TB
    database's open attempts (`attempt_holds_slot`, shared with
    `Store::open_slot_count`); OpenCode sessions Gilir did not dispatch never
    count.
-3. The shell applies the decisions and, for a reservation, creates the worktree,
+3. Before observing attempts, the shell re-attaches tasks whose linked sessions
+   a person continued: `Store::resume_sessions` opens a fresh claimed attempt
+   and re-points the existing session row in one transaction, then
+   `@domain.SessionResumed` moves the task to `in-progress.running`. This runs
+   while paused too, and may exceed `max_concurrency`, which only holds back new
+   reservations.
+4. The shell applies the decisions and, for a reservation, creates the worktree,
    the session and the first prompt, then fires `PromptAccepted`. The same tick
    reports the slot count and its health to `service.status`.
 
@@ -66,9 +72,11 @@ flowchart TB
 - A manual block is human-owned; scheduler triggers never move it.
 - Passive observation never moves a task to in-review or done.
 - Dependencies clear only when a blocker reaches in-review or done.
-- Only Gilir's own open attempts take concurrency slots; an OpenCode session it
-  did not dispatch, including a finished attempt's session resumed by hand,
-  never blocks dispatch.
+- Only Gilir's own open attempts take concurrency slots. Re-attaching a session
+  a person resumed opens an attempt first, so it counts; an OpenCode session with
+  no Gilir task never does.
+- A task that left the run keeps its attempt open while its session tree runs,
+  so a wrap-up turn cannot re-attach and bounce the task.
 - `service.status` reports `occupied: null` while the watcher cannot read
   OpenCode, never a stale count.
 - Hook cursors are monotonic over one ordered event feed.

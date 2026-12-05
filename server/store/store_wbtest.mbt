@@ -506,3 +506,410 @@ test "slot counting follows the planner's rules" {
   assert_eq(store.open_slot_count(observation), 1)
   store.close()
 }
+
+///|
+/// Build a task whose last attempt is closed but whose session row is still
+/// linked, then move the task to `target` through the store's own transitions.
+/// Returns the task id and its historical session id.
+fn closed_session_task(
+  store : Store,
+  project : Project,
+  repo : Repo,
+  target : TaskStatus,
+) -> (TaskId, String) raise @protocol.AppError {
+  let task = store.create_task("user", {
+    project_id: None,
+    repo_id: repo.id,
+    title: "resume " + target.to_string(),
+    body: "",
+    status: Some(Todo(Queued)),
+    priority: None,
+  })
+  let attempt = match store.reserve("http://127.0.0.1:1", 1L, task.id) {
+    Some(attempt) => attempt
+    None => raise @protocol.Internal("expected a reservation")
+  }
+  let worktree = store.set_task_worktree(
+    attempt.id,
+    "/tmp/opencode/resume-worktree",
+  )
+  let session_id = "ses_history_" + attempt.id
+  store.link_session(
+    attempt.id,
+    session_id,
+    "http://oc/session/" + session_id,
+    "active",
+  )
+  store.mark_prompt_claimed(attempt.id)
+  let _ = store.fire("system", task.id, PromptAccepted)
+  let _ = store.update_task("user", task.id, {
+    title: None,
+    body: None,
+    priority: None,
+    repo_id: None,
+    status: Some(InReview),
+    message: None,
+  })
+  store.finish_attempt(
+    attempt.id,
+    @domain.AttemptOutcome::Success,
+    "ready",
+  )
+  let _ = worktree
+  match target {
+    InReview => ()
+    Done => {
+      let _ = store.update_task("user", task.id, {
+        title: None,
+        body: None,
+        priority: None,
+        repo_id: None,
+        status: Some(Done),
+        message: None,
+      })
+    }
+    Backlog => {
+      let _ = store.update_task("user", task.id, {
+        title: None,
+        body: None,
+        priority: None,
+        repo_id: None,
+        status: Some(Backlog),
+        message: Some("archive it"),
+      })
+    }
+    Todo(ChangesRequested) => {
+      let _ = store.review("user", task.id, false, Some("more"))
+    }
+    _ => raise @protocol.Internal("unsupported target \{target.to_string()}")
+  }
+  (task.id, session_id)
+}
+
+///|
+test "resume_sessions re-attaches every eligible state" {
+  let targets : Array[TaskStatus] = [
+    InReview,
+    Done,
+    Backlog,
+    Todo(ChangesRequested),
+  ]
+  for target in targets {
+    let path = "/tmp/opencode/gilir-resume-test-" +
+      @env.now().to_string() +
+      "-" +
+      target.to_string() +
+      ".sqlite"
+    let store = test_store(path)
+    let project = store.create_project("user", "R")
+    let repo = store.add_repo(
+      "user",
+      Some(project.id),
+      "/tmp/opencode/resume-repo-" + target.to_string(),
+    )
+    let (task_id, session_id) = closed_session_task(store, project, repo, target) catch {
+      (error : @protocol.AppError) =>
+        fail(
+          "setup " + target.to_string() + " failed: " + error.message(),
+        )
+    }
+    let before = store.show(task_id)
+    assert_eq(before.sessions.length(), 1)
+
+    let resumed = store.resume_sessions(
+      "http://127.0.0.1:4096",
+      100L,
+      [session_id],
+      1_700_000_000_000L,
+    ) catch {
+      (error : @protocol.AppError) => fail("resume failed: " + error.message())
+    }
+    assert_eq(resumed.length(), 1)
+    let attempt = resumed[0]
+    assert_eq(attempt.task_id, task_id)
+    assert_eq(attempt.session_id, Some(session_id))
+    assert_true(attempt.prompt_claimed)
+    assert_eq(attempt.state, @domain.AttemptState::Reserved)
+    assert_eq(attempt.task_status, InProgress(Running))
+    assert_eq(attempt.task_status_detail, "")
+
+    let after = store.show(task_id)
+    assert_eq(after.task.status, InProgress(Running))
+    assert_eq(after.task.status_detail, "")
+    assert_eq(after.task.status_since, 1_700_000_000_000L)
+    match after.attempt {
+      Some(open) => assert_eq(open.id, attempt.id)
+      None => fail("resumed task has no open attempt")
+    }
+    // The same session row is re-pointed, so show never lists a duplicate.
+    assert_eq(after.sessions.length(), 1)
+    assert_eq(after.sessions[0].id, session_id)
+    assert_eq(after.sessions[0].attempt_id, attempt.id)
+    // The prior attempt is immutable.
+    let all = store.list_open_attempts()
+    assert_eq(all.length(), 1)
+    let history = store.sessions_for_task(task_id)
+    assert_eq(history.length(), 1)
+
+    let last = after.activity[after.activity.length() - 1]
+    assert_eq(last.kind, "task.status_changed")
+    let resumed_events = after.activity.filter(fn(item) {
+      match item.data {
+        @json.Json::Object(fields) =>
+          match fields.get("reason") {
+            Some(@json.Json::String(reason)) => reason == "session_resumed"
+            _ => false
+          }
+        _ => false
+      }
+    })
+    assert_eq(resumed_events.length(), 1)
+    store.close()
+  }
+}
+
+///|
+test "resume_sessions skips manual blocks, open attempts and unknown sessions" {
+  let path = "/tmp/opencode/gilir-resume-skip-" +
+    @env.now().to_string() +
+    ".sqlite"
+  let store = test_store(path)
+  let project = store.create_project("user", "R")
+  let repo = store.add_repo(
+    "user",
+    Some(project.id),
+    "/tmp/opencode/resume-skip-repo",
+  )
+  let blocked = store.create_task("user", {
+    project_id: None,
+    repo_id: repo.id,
+    title: "blocked",
+    body: "",
+    status: Some(Todo(Queued)),
+    priority: None,
+  })
+  let blocked = store.block("user", blocked.id, "hold")
+  assert_eq(blocked.status, Blocked(Manual))
+
+  // A task with an open attempt is not re-attached.
+  let open = store.create_task("user", {
+    project_id: None,
+    repo_id: repo.id,
+    title: "open",
+    body: "",
+    status: Some(Todo(Queued)),
+    priority: None,
+  })
+  let open_attempt = match store.reserve("http://127.0.0.1:1", 1L, open.id) {
+    Some(attempt) => attempt
+    None => fail("expected a reservation")
+  }
+  store.link_session(
+    open_attempt.id,
+    "ses_open",
+    "http://oc/session/ses_open",
+    "active",
+  )
+  let resumed = store.resume_sessions(
+    "http://127.0.0.1:4096",
+    100L,
+    ["ses_open", "ses_unknown"],
+    0L,
+  )
+  assert_eq(resumed.length(), 0)
+  assert_eq(store.list_open_attempts().length(), 1)
+  assert_eq(store.show(blocked.id).task.status, Blocked(Manual))
+  store.close()
+}
+
+///|
+test "resume_sessions validates its endpoint and deduplicates" {
+  let path = "/tmp/opencode/gilir-resume-validate-" +
+    @env.now().to_string() +
+    ".sqlite"
+  let store = test_store(path)
+  let blank = try {
+    let _ = store.resume_sessions("  ", 100L, ["ses_x"], 0L)
+    false
+  } catch {
+    @protocol.Invalid(_) => true
+    _ => false
+  }
+  assert_true(blank)
+  let zero_pid = try {
+    let _ = store.resume_sessions("http://127.0.0.1:4096", 0L, ["ses_x"], 0L)
+    false
+  } catch {
+    @protocol.Invalid(_) => true
+    _ => false
+  }
+  assert_true(zero_pid)
+  let empty = store.resume_sessions("http://127.0.0.1:4096", 100L, [], 0L)
+  assert_eq(empty.length(), 0)
+  store.close()
+}
+
+///|
+/// Two historical sessions of one task both active: the newest link wins, the
+/// other keeps its old attempt, and a failure of the resumed attempt — the
+/// task's latest — still fails the task.
+test "resume_sessions attaches the newest session once" {
+  let path = "/tmp/opencode/gilir-resume-newest-" +
+    @env.now().to_string() +
+    ".sqlite"
+  let store = test_store(path)
+  let project = store.create_project("user", "R")
+  let repo = store.add_repo(
+    "user",
+    Some(project.id),
+    "/tmp/opencode/resume-newest-repo",
+  )
+  let task = store.create_task("user", {
+    project_id: None,
+    repo_id: repo.id,
+    title: "two sessions",
+    body: "",
+    status: Some(Todo(Queued)),
+    priority: None,
+  })
+  let first = match store.reserve("http://127.0.0.1:1", 1L, task.id) {
+    Some(attempt) => attempt
+    None => fail("expected a reservation")
+  }
+  store.link_session(first.id, "ses_older", "http://oc/s/older", "active")
+  store.mark_prompt_claimed(first.id)
+  let _ = store.fire("system", task.id, PromptAccepted)
+  let _ = store.update_task("user", task.id, {
+    title: None,
+    body: None,
+    priority: None,
+    repo_id: None,
+    status: Some(InReview),
+    message: None,
+  })
+  store.finish_attempt(first.id, @domain.AttemptOutcome::Success, "ready")
+  let second = match store.review("user", task.id, false, Some("again")) {
+    _ => ()
+  }
+  let _ = second
+  let second_attempt = match store.reserve("http://127.0.0.1:1", 1L, task.id) {
+    Some(attempt) => attempt
+    None => fail("expected a second reservation")
+  }
+  store.link_session(
+    second_attempt.id,
+    "ses_newer",
+    "http://oc/s/newer",
+    "active",
+  )
+  store.mark_prompt_claimed(second_attempt.id)
+  let _ = store.fire("system", task.id, PromptAccepted)
+  let _ = store.update_task("user", task.id, {
+    title: None,
+    body: None,
+    priority: None,
+    repo_id: None,
+    status: Some(InReview),
+    message: None,
+  })
+  store.finish_attempt(
+    second_attempt.id,
+    @domain.AttemptOutcome::Success,
+    "ready again",
+  )
+
+  let resumed = store.resume_sessions(
+    "http://127.0.0.1:4096",
+    100L,
+    ["ses_older", "ses_newer"],
+    0L,
+  )
+  assert_eq(resumed.length(), 1)
+  assert_eq(resumed[0].session_id, Some("ses_newer"))
+  let after = store.show(task.id)
+  assert_eq(after.sessions.length(), 2)
+  let links : Map[String, String] = Map::new()
+  for session in after.sessions {
+    links[session.id] = session.attempt_id
+  }
+  assert_eq(links["ses_older"], first.id)
+  assert_eq(links["ses_newer"], resumed[0].id)
+
+  // A failure of the resumed attempt fails the task even though the session it
+  // resumed is older than the task's other history.
+  // The watcher closes the attempt and then fails the task, as it does for any
+  // failed run.
+  store.finish_attempt(
+    resumed[0].id,
+    @domain.AttemptOutcome::Failure,
+    "resumed session failed",
+  )
+  let _ = store.fire(
+    "system",
+    task.id,
+    SessionFailed(Some("resumed session failed")),
+  )
+  let failed = store.show(task.id)
+  assert_eq(failed.task.status, Failed)
+  assert_eq(failed.task.status_detail, "resumed session failed")
+  assert_true(failed.attempt is None)
+  store.close()
+}
+
+///|
+/// A resumed attempt counts as an open slot, and a person moving the task to
+/// done while it is open closes it on the next settle rather than attaching a
+/// second one.
+test "resume_sessions counts the slot and never doubles the attempt" {
+  let path = "/tmp/opencode/gilir-resume-slot-" +
+    @env.now().to_string() +
+    ".sqlite"
+  let store = test_store(path)
+  let project = store.create_project("user", "R")
+  let repo = store.add_repo(
+    "user",
+    Some(project.id),
+    "/tmp/opencode/resume-slot-repo",
+  )
+  let (task_id, session_id) = closed_session_task(store, project, repo, InReview)
+  let resumed = store.resume_sessions(
+    "http://127.0.0.1:4096",
+    100L,
+    [session_id],
+    0L,
+  )
+  assert_eq(resumed.length(), 1)
+  let observation : @domain.OpenCodeObservation = {
+    health: @domain.Available,
+    attempts: [
+      {
+        attempt_id: resumed[0].id,
+        tree_active: true,
+        own_tree_active: true,
+        pending_input: false,
+        quiet: false,
+        failed: false,
+        settle_elapsed: false,
+        wait_elapsed: false,
+        idle_at: None,
+        outcome: None,
+        session_id: Some(session_id),
+        session_url: None,
+        failure_detail: None,
+      },
+    ],
+    server_pid: None,
+  }
+  assert_eq(store.open_slot_count(observation), 1)
+
+  // The session is now owned by an open attempt, so a second resume is a no-op.
+  let again = store.resume_sessions(
+    "http://127.0.0.1:4096",
+    100L,
+    [session_id],
+    0L,
+  )
+  assert_eq(again.length(), 0)
+  assert_eq(store.list_open_attempts().length(), 1)
+  store.close()
+}

@@ -46,6 +46,8 @@ enum Trig {
   PendingInput
   WaitTimeout
   SessionFailed
+  /// A person continued a linked session; the watcher opened an attempt first.
+  SessionResumed
 }
 
 ///|
@@ -69,6 +71,7 @@ fn is_scheduler(trigger : Trig) -> Bool {
     PendingInput => true
     WaitTimeout => true
     SessionFailed => true
+    SessionResumed => true
     Queue => false
     Unqueue => false
     Block => false
@@ -186,6 +189,13 @@ fn target(current : Status, trigger : Trig) -> Status? {
     (BlockedTimeoutIdle, MarkInReview) => Some(InReview)
     (BlockedTimeoutIdle, MarkDone) => Some(Done)
     (BlockedTimeoutIdle, SessionFailed) => Some(Failed)
+    (Backlog, SessionResumed) => Some(Running)
+    (TodoQueued, SessionResumed) => Some(Running)
+    (TodoChanges, SessionResumed) => Some(Running)
+    (TodoUnblocked, SessionResumed) => Some(Running)
+    (Failed, SessionResumed) => Some(Running)
+    (InReview, SessionResumed) => Some(Running)
+    (Done, SessionResumed) => Some(Running)
     (Failed, Queue) => Some(TodoQueued)
     (Failed, Unqueue) => Some(Backlog)
     (InReview, Approve) => Some(Done)
@@ -369,6 +379,63 @@ pub fn unblock_depends_on_attempt(
 pub fn timeout_blocks() -> Unit where {
   proof_ensure: reaches(WaitingIdle, WaitTimeout, BlockedTimeoutIdle) &&
   reaches(WaitingInput, WaitTimeout, BlockedTimeoutInput),
+} {
+
+}
+
+///|
+/// Invariant 7: a resumed session only ever enters `running`, from exactly the
+/// states the store's re-attach selection accepts.
+#proof_pure
+fn resume_enters_running(current : Status) -> Bool {
+  match target(current, SessionResumed) {
+    Some(next) => same(next, Running)
+    None => false
+  }
+}
+
+///|
+pub fn resume_only_enters_running(
+  current : Status,
+) -> Unit where {
+  proof_require: resume_enters_running(current),
+  proof_ensure: reaches(current, SessionResumed, Running),
+} {
+
+}
+
+///|
+/// Invariant 8: a resumed session never lifts a block. Both the manual block
+/// (a human decision) and the timed-out blocks stay put, so OpenCode activity
+/// can never make a blocked task run by itself.
+#proof_pure
+fn blocked_by_resume(status : Status) -> Bool {
+  match target(status, SessionResumed) {
+    None => false
+    Some(_) => true
+  }
+}
+
+///|
+pub fn resume_never_lifts_blocks() -> Unit where {
+  proof_ensure: !blocked_by_resume(BlockedManual) &&
+  !blocked_by_resume(BlockedTimeoutInput) &&
+  !blocked_by_resume(BlockedTimeoutIdle),
+} {
+
+}
+
+///|
+/// Invariant 9: a session resumed above capacity only adds load; it never
+/// admits a new reservation. With every slot taken, the planner still holds
+/// back, which is what keeps `max_concurrency` honest after a re-attach.
+pub fn over_capacity_reserves_nothing(
+  occupied : Int32,
+  max : Int32,
+) -> Unit where {
+  proof_require: 0 <= max,
+  proof_require: max <= occupied,
+  proof_ensure: planned_when_paused(false, occupied, max) == 0,
 } {
 
 }

@@ -27,6 +27,7 @@ test "manual block ignores scheduler triggers" {
     PendingInput(None),
     WaitTimeout,
     SessionFailed(None),
+    SessionResumed,
   ]
   for trigger in scheduler {
     let result = step(ctx, Blocked(Manual), "waiting for review", trigger)
@@ -46,6 +47,7 @@ test "passive observer never reaches review or done" {
     PendingInput(Some("approve?")),
     WaitTimeout,
     SessionFailed(None),
+    SessionResumed,
   ]
   for status in all_leaf_statuses() {
     for trigger in scheduler {
@@ -736,6 +738,11 @@ test "the proof model's successors match the runtime's successors" {
     (InReview, Done, Approve),
     (Todo(Queued), Backlog, Unqueue),
     (Done, Todo(Queued), Queue),
+    (Backlog, InProgress(Running), SessionResumed),
+    (Todo(Queued), InProgress(Running), SessionResumed),
+    (Failed, InProgress(Running), SessionResumed),
+    (InReview, InProgress(Running), SessionResumed),
+    (Done, InProgress(Running), SessionResumed),
   ]
   for (from, expected, trigger) in pairs {
     // Unblock is the one context-sensitive pair.
@@ -776,6 +783,7 @@ test "the proof model agrees with the runtime on every transition" {
     PendingInput(None),
     WaitTimeout,
     SessionFailed(None),
+    SessionResumed,
   ]
   for status in all_leaf_statuses() {
     for trigger in triggers {
@@ -975,4 +983,94 @@ test "only open attempts with live work hold slots" {
       Some(slot_observation(closed_attempt.id, true, true)),
     ),
   )
+}
+
+///|
+/// Every state the store's re-attach selection accepts must reach running with
+/// the resume reason and a restarted clock; the runtime states must refuse.
+test "session resumed re-attaches only the eligible states" {
+  let ctx : StepContext = { has_open_attempt: true, }
+  let eligible = [Backlog, Todo(Queued), Todo(ChangesRequested),
+    Todo(Unblocked), Failed, InReview, Done]
+  for status in eligible {
+    match step(ctx, status, "old detail", SessionResumed) {
+      Changed(transition) => {
+        assert_eq(transition.status, InProgress(Running))
+        assert_eq(transition.reason, "session_resumed")
+        assert_eq(transition.detail, "")
+        assert_eq(transition.clock, Restart)
+      }
+      _ => fail("eligible state \{status.to_string()} did not resume")
+    }
+  }
+  let runtime = [InProgress(Starting), InProgress(Running), InProgress(Settling),
+    Waiting(Input), Waiting(Idle), Blocked(Manual), Blocked(Timeout(Input)),
+    Blocked(Timeout(Idle))]
+  for status in runtime {
+    let result = step(ctx, status, "", SessionResumed)
+    assert_false(result is Changed(_))
+  }
+}
+
+///|
+/// A running task with no attempt to run in is an inconsistency: the store
+/// always opens an attempt before firing the trigger.
+test "session resumed requires an open attempt" {
+  for status in all_leaf_statuses() {
+    let result = step({ has_open_attempt: false, }, status, "", SessionResumed)
+    assert_false(result is Changed(_))
+  }
+}
+
+///|
+/// A connected task's live history decides re-attach. Only roots not owned by
+/// an open attempt qualify, de-duplicated and sorted.
+test "reattach roots exclude the sessions an open attempt already owns" {
+  let task = slot_task(1, InProgress(Running))
+  let attempt : DispatchAttempt = {
+    ..slot_attempt(task, true),
+    session_id: Some("ses_manual_history"),
+  }
+  let roots = reattach_roots(
+    [attempt],
+    ["ses_other", "ses_manual_history", "ses_other", " ",
+     attempt_session_id(attempt.id)],
+  )
+  assert_eq(roots, ["ses_other"])
+}
+
+///|
+/// A closed attempt's session is eligible, but an open attempt's task never is:
+/// its wrap-up turn must not bounce the task it just moved to review. Manual
+/// blocks and runtime states are skipped by the state machine, and the newest
+/// active session of a task wins so exactly one attempt opens.
+test "reattach selection skips owned, blocked and runtime tasks" {
+  let first = slot_task(1, InReview)
+  let second = slot_task(2, InReview)
+  let blocked = slot_task(3, Blocked(Manual))
+  let open = slot_task(4, InReview)
+  let running = slot_task(5, InProgress(Running))
+  let candidate = fn(
+    session_id : String,
+    seq : Int64,
+    task : Task,
+  ) -> ResumeCandidate {
+    {
+      session_id,
+      session_seq: seq,
+      task_id: task.id,
+      task_status: task.status,
+    }
+  }
+  let candidates = [
+    candidate("ses_older", 1L, first),
+    candidate("ses_newer", 5L, first),
+    candidate("ses_second", 2L, second),
+    candidate("ses_blocked", 3L, blocked),
+    candidate("ses_open", 4L, open),
+    candidate("ses_running", 6L, running),
+  ]
+  let selected = select_reattach(candidates, [open.id])
+  let ids = selected.map(fn(item) { item.session_id })
+  assert_eq(ids, ["ses_newer", "ses_second"])
 }

@@ -20,6 +20,18 @@ pub async fn observe(
   // already working and what keeps a manual block's slot honest. Only the
   // count of roots Gilir did not start is gone — those never take a slot.
   let active = client.active_trees()
+  observe_active(client, active, attempts)
+}
+
+///|
+/// Observe attempts against trees the caller already read. The watcher reads
+/// them once per tick so a resumed session it just re-attached is observed in
+/// the same tick without a second round trip.
+pub async fn observe_active(
+  client : Client,
+  active : ActiveTrees,
+  attempts : Array[DispatchAttempt],
+) -> OpenCodeObservation raise @protocol.AppError {
   let observations : Array[AttemptObservation] = []
   let now = @async.now()
   for attempt in attempts {

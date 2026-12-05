@@ -22,21 +22,66 @@ pub async fn tick(
   client : @opencode.Client,
   service_url : String,
 ) -> @domain.WatcherPlan raise @protocol.AppError {
-  let tasks = store.list_tasks({
+  let mut tasks = store.list_tasks({
     project_id: None,
     repo_id: None,
     status: None,
     priority: None,
   })
-  let attempts = store.list_open_attempts()
+  let mut attempts = store.list_open_attempts()
   let dependencies = store.all_dependencies()
   let queue = store.queue_settings()
-  let observation : OpenCodeObservation = @opencode.observe(client, attempts) catch {
-    error =>
-      {
-        health: @domain.Unavailable(message=error.message()),
-        attempts: [],
-        server_pid: None,
+  // Read the active session trees once: they decide which sessions a person
+  // resumed and what every attempt's tree is doing. An unreadable server says
+  // nothing about either, so the observation below fails closed.
+  let active : @opencode.ActiveTrees? = Some(client.active_trees()) catch {
+    _ => None
+  }
+  // Re-attach tasks whose linked sessions a person continued by hand before the
+  // attempts are observed. This runs while paused too: pausing stops new
+  // dispatch, not observation. The new attempts are read back so the same tick
+  // observes and counts them.
+  match active {
+    Some(trees) => {
+      let pid = client.server_pid() catch { _ => 0L }
+      if pid > 0L {
+        let roots = @domain.reattach_roots(
+          attempts,
+          trees.trees.keys().to_array(),
+        )
+        if roots.length() > 0 {
+          // A failure here is not a racing state machine refusal: the selection
+          // and the transition read the same rows in one transaction. Surface it
+          // rather than silently retrying a broken write every tick.
+          let resumed = store.resume_sessions(
+            client.url(),
+            pid,
+            roots,
+            @store.Store::now(),
+          )
+          let _ = resumed
+          tasks = store.list_tasks({
+            project_id: None,
+            repo_id: None,
+            status: None,
+            priority: None,
+          })
+          attempts = store.list_open_attempts()
+        }
+      }
+    }
+    None => ()
+  }
+  let observation : OpenCodeObservation = match active {
+    Some(trees) => @opencode.observe_active(client, trees, attempts)
+    None =>
+      @opencode.observe(client, attempts) catch {
+        error =>
+          {
+            health: @domain.Unavailable(message=error.message()),
+            attempts: [],
+            server_pid: None,
+          }
       }
   }
   let snapshot : StoreSnapshot = {
@@ -99,19 +144,26 @@ pub async fn tick(
           Some(task_id) => {
             // A trigger the task's state rejects means the task already left
             // the run (a person moved it to review, blocked it, ...). That is a
-            // normal end of the attempt, not a tick failure: close the attempt
-            // and keep processing the other attempts.
+            // normal end of the attempt, not a tick failure: close it once its
+            // tree stops, and keep processing the other attempts.
             let outcome : Unit? = (() => {
               let next = store.fire("system", task_id, trigger)
               if !next.status.scheduler_owned() &&
-                next.status != Blocked(Manual) {
+                next.status != Blocked(Manual) &&
+                !tree_active_for(observation, attempt_id) {
                 close_attempt(store, attempt_id)
               }
               Some(())
             })() catch {
               (error : @protocol.AppError) => {
                 match error {
-                  Conflict(_) => close_if_departed(store, attempt_id, task_id)
+                  Conflict(_) =>
+                    close_if_departed(
+                      store,
+                      attempt_id,
+                      task_id,
+                      observation,
+                    )
                   _ =>
                     // Unreadable or unwritable state: fail closed for this
                     // tick without touching any other attempt.
@@ -132,10 +184,38 @@ pub async fn tick(
               @domain.AttemptOutcome::Failure,
               detail,
             )
-            let _ = store.fire("system", task_id, SessionFailed(Some(detail)))
+            // The task may have moved between the observation and this write;
+            // a refused trigger then is a normal end, not a tick failure.
+            let _ = store.fire("system", task_id, SessionFailed(Some(detail))) catch {
+              (error : @protocol.AppError) =>
+                match error {
+                  Conflict(_) => store.show(task_id).task
+                  _ => raise error
+                }
+            }
           }
           None => ()
         }
+      @domain.CloseDeparted(attempt_id~, outcome~, detail~) => {
+        // The task already left the run and its tree has stopped: close the
+        // attempt without firing a trigger that the task's state would reject.
+        // The write re-checks the status, so an Unblock between the observation
+        // and here leaves the attempt open instead of stranding the task.
+        let closed = store.finish_attempt_leaving_task(
+          attempt_id,
+          outcome,
+          detail,
+          [InReview, Done, Backlog, Todo(Queued), Todo(ChangesRequested),
+            Todo(Unblocked)],
+        ) catch {
+          (error : @protocol.AppError) =>
+            match error {
+              Conflict(_) | NotFound(_) => false
+              _ => raise error
+            }
+        }
+        let _ = closed
+      }
       @domain.Dispatch(..) => ()
       @domain.Idle => ()
     }
@@ -183,20 +263,39 @@ fn close_attempt(store : @store.Store, attempt_id : String) -> Unit {
 
 ///|
 /// Close the attempt only when the task really left scheduler ownership; a
-/// Conflict for any other reason must not end the attempt.
+/// Conflict for any other reason must not end the attempt. A task that left the
+/// run while its session tree still runs keeps its attempt: closing it would let
+/// the next tick re-attach the session and bounce the task back to running.
 fn close_if_departed(
   store : @store.Store,
   attempt_id : String,
   task_id : @domain.TaskId,
+  observation : @domain.OpenCodeObservation,
 ) -> Unit {
   let _ = (() => {
     let detail = store.show(task_id)
-    if !detail.task.status.scheduler_owned() {
+    if !detail.task.status.scheduler_owned() &&
+      detail.task.status != Blocked(Manual) &&
+      !tree_active_for(observation, attempt_id) {
       close_attempt(store, attempt_id)
     }
     Some(())
   })() catch {
     _ => None
+  }
+}
+
+///|
+/// Whether the tick observed the attempt's own session tree still doing work.
+/// An unobserved attempt counts as quiet: the tick already failed closed for
+/// anything it could not read.
+fn tree_active_for(
+  observation : @domain.OpenCodeObservation,
+  attempt_id : String,
+) -> Bool {
+  match observation.attempt(attempt_id) {
+    Some(item) => item.tree_active
+    None => false
   }
 }
 

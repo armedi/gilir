@@ -317,6 +317,13 @@ pub(all) enum DispatchDecision {
   Dispatch(attempt_id~ : String)
   WaitFor(attempt_id~ : String, trigger~ : Trigger)
   FailAttempt(attempt_id~ : String, detail~ : String)
+  /// Close an attempt whose task left scheduler ownership and whose session
+  /// tree has stopped. It fires no trigger: the task already moved.
+  CloseDeparted(
+    attempt_id~ : String,
+    outcome~ : AttemptOutcome,
+    detail~ : String,
+  )
   Idle
 }
 

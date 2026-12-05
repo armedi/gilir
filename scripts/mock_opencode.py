@@ -85,6 +85,32 @@ class Handler(BaseHTTPRequestHandler):
             state["prompts"].append({"sessionID": sid, "id": body.get("id"), "text": body.get("text")})
             save()
             return self._send(200, {"data": {"id": body.get("id"), "sessionID": sid, "type": "user"}})
+        # Test controls. A real OpenCode server changes session state as its
+        # agent works; the mock needs an explicit switch for the same events.
+        if path.startswith("/mock/session/"):
+            sid = path[len("/mock/session/"):]
+            for session in state["sessions"]:
+                if session["id"] != sid:
+                    continue
+                if "running" in body:
+                    session["running"] = bool(body["running"])
+                if "outcome" in body:
+                    session["outcome"] = body["outcome"]
+                if "idle" in body:
+                    session["time"]["idle"] = body["idle"]
+                if body.get("forget"):
+                    state["sessions"].remove(session)
+                save()
+                return self._send(200, {"data": session})
+            return self._send(404, {"error": "SessionNotFound"})
+        if path == "/mock/form":
+            state["forms"].append({
+                "id": body.get("id", "frm_mock"),
+                "sessionID": body.get("sessionID"),
+                "title": body.get("title", ""),
+            })
+            save()
+            return self._send(200, {"data": state["forms"]})
         return self._send(404, {"error": "NotFound"})
 
 

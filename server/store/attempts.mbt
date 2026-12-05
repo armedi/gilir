@@ -53,6 +53,269 @@ pub fn Store::list_open_attempts(
 }
 
 ///|
+/// One linked session the watcher saw active again, read with the attempt that
+/// links it and that attempt's task. Every field comes from the store so the
+/// pure selection rules see exactly what the transaction will act on.
+pub(all) struct ResumeRow {
+  session_id : String
+  session_seq : Int64
+  session_url : String
+  task : Task
+}
+
+///|
+/// A resume is looked up in batches well under SQLite's bound-parameter limit,
+/// so a large active set cannot fail the whole tick.
+let resume_session_batch : Int32 = 400
+
+///|
+/// Re-attach tasks whose linked OpenCode sessions a person continued by hand.
+///
+/// A person continuing any historical session of a task means the work runs
+/// again: the task moves to `in-progress.running` and the session is re-pointed
+/// at a fresh reserved attempt, so it occupies a dispatch slot and follows the
+/// normal scheduler lifecycle. Everything happens in one transaction.
+///
+/// The selection rule lives in `@domain.select_reattach`: a task with an open
+/// attempt is skipped (an agent's wrap-up turn must not bounce a task it just
+/// moved to review), a manual block and the runtime states are skipped, and
+/// when several sessions of one task are active the newest link wins.
+///
+/// Keeping the session row preserves its ID and order and leaves the prior
+/// attempt immutable; the new attempt is the task's latest, so finishing it
+/// still fails the task correctly.
+pub fn Store::resume_sessions(
+  self : Store,
+  server_url : String,
+  server_pid : Int64,
+  session_ids : Array[String],
+  observed_at : Int64,
+) -> Array[DispatchAttempt] raise AppError {
+  let server_url = server_url.trim().to_string()
+  if server_url.length() == 0 {
+    raise @protocol.Invalid("OpenCode server URL is required")
+  }
+  if server_pid <= 0L {
+    raise @protocol.Invalid("OpenCode server PID must be positive")
+  }
+  let seen : Map[String, Bool] = Map::new()
+  let ids : Array[String] = []
+  for raw in session_ids {
+    let id = raw.trim().to_string()
+    if id.length() == 0 || seen.contains(id) {
+      continue
+    }
+    seen[id] = true
+    ids.push(id)
+  }
+  if ids.length() == 0 {
+    return []
+  }
+  let now = if observed_at > 0L {
+    observed_at
+  } else {
+    Store::now()
+  }
+  let resumed : Array[DispatchAttempt] = []
+  self.with_tx(fn() {
+    let rows = self.resume_rows(ids)
+    let open_tasks : Array[TaskId] = []
+    for attempt in self.list_open_attempts() {
+      open_tasks.push(attempt.task_id)
+    }
+    let candidates : Array[@domain.ResumeCandidate] = []
+    for row in rows {
+      candidates.push({
+        session_id: row.session_id,
+        session_seq: row.session_seq,
+        task_id: row.task.id,
+        task_status: row.task.status,
+      })
+    }
+    let selected = @domain.select_reattach(candidates, open_tasks)
+    for candidate in selected {
+      let mut row : ResumeRow? = None
+      for item in rows {
+        if item.session_id == candidate.session_id {
+          row = Some(item)
+          break
+        }
+      }
+      match row {
+        None => ()
+        Some(item) => {
+          let repo = self.repo_by_id(item.task.repo_id)
+          let attempt_id = self.allocate_attempt_id(item.task.id, now)
+          let insert = self.prepare(
+            "INSERT INTO dispatch_attempts (id, task_id, repo_path, server_url, server_pid, state, detail, created_at, prompt_claimed_at) VALUES (?, ?, ?, ?, ?, 'reserved', '', ?, ?)",
+          )
+          bind_text(insert, 1, attempt_id)
+          bind_int(insert, 2, item.task.id.value.to_int64())
+          bind_text(insert, 3, repo.path)
+          bind_text(insert, 4, server_url)
+          bind_int(insert, 5, server_pid)
+          bind_int(insert, 6, now)
+          bind_int(insert, 7, now)
+          let inserted = try {
+            let _ = insert.step()
+            None
+          } catch {
+            _ => Some("sqlite: resume attempt insert failed")
+          }
+          Store::finalize(insert)
+          match inserted {
+            Some(message) => raise @protocol.Internal(message)
+            None => ()
+          }
+          let relink = self.prepare(
+            "UPDATE sessions SET attempt_id = ?, state = 'active' WHERE id = ?",
+          )
+          bind_text(relink, 1, attempt_id)
+          bind_text(relink, 2, item.session_id)
+          let relinked = try {
+            let _ = relink.step()
+            None
+          } catch {
+            _ => Some("sqlite: session re-link failed")
+          }
+          Store::finalize(relink)
+          match relinked {
+            Some(message) => raise @protocol.Internal(message)
+            None => ()
+          }
+          // The same session now belongs to the new attempt; a linked event
+          // records that without pretending the session was created again.
+          let _ = self.append_event(
+            "system",
+            SessionLinked(
+              task_id=item.task.id,
+              session_id=item.session_id,
+              url=item.session_url,
+              attempt_id~,
+            ),
+            Some(item.task.id),
+            Some(item.task.project_id),
+            now,
+          )
+          let moved = self.apply_trigger(
+            "system",
+            item.task,
+            SessionResumed,
+            now,
+          )
+          if moved.status != InProgress(Running) {
+            raise @protocol.Conflict(
+              "task \{item.task.id.to_string()} did not move to in-progress.running on session resume",
+            )
+          }
+          resumed.push({
+            id: attempt_id,
+            task_id: item.task.id,
+            repo_path: repo.path,
+            worktree: item.task.worktree,
+            server_url,
+            server_pid,
+            state: AttemptState::Reserved,
+            outcome: None,
+            detail: "",
+            session_id: Some(item.session_id),
+            created_at: now,
+            finished_at: None,
+            // The session was already prompted by the attempt that created it;
+            // this attempt must never send a bootstrap prompt of its own.
+            prompt_claimed: true,
+            task_status: moved.status,
+            task_status_detail: moved.status_detail,
+            task_status_since: moved.status_since,
+          })
+        }
+      }
+    }
+  })
+  resumed
+}
+
+///|
+/// Read the session rows named by `ids` with their attempt and task, in bounded
+/// batches. A session the table does not know is ignored.
+fn Store::resume_rows(
+  self : Store,
+  ids : Array[String],
+) -> Array[ResumeRow] raise AppError {
+  let rows : Array[ResumeRow] = []
+  let mut start = 0
+  while start < ids.length() {
+    let end = if start + resume_session_batch < ids.length() {
+      start + resume_session_batch
+    } else {
+      ids.length()
+    }
+    let placeholders = StringBuilder::new()
+    for i = start; i < end; i = i + 1 {
+      if i > start {
+        placeholders.write_string(", ")
+      }
+      placeholders.write_char('?')
+    }
+    let sql = "SELECT s.id, s.seq, s.url, s.attempt_id, a.task_id, a.repo_path, t.seq, t.project_id, t.repo_id, t.title, t.body, t.status, t.status_detail, t.status_since, t.priority, t.worktree, t.created_at, t.updated_at FROM sessions s JOIN dispatch_attempts a ON a.id = s.attempt_id JOIN tasks t ON t.seq = a.task_id WHERE s.id IN (" + placeholders.to_string() + ")"
+    let stmt = self.prepare(sql)
+    for i = start; i < end; i = i + 1 {
+      bind_text(stmt, i - start + 1, ids[i])
+    }
+    let failure = try {
+      while stmt.step() {
+        let session_id = column_text(stmt, 0)
+        let session_seq = column_int64(stmt, 1)
+        let session_url = column_text(stmt, 2)
+        let task : Task = {
+          id: @domain.TaskId::new(column_int64(stmt, 6).to_int()).unwrap(),
+          project_id: column_int64(stmt, 7),
+          repo_id: column_int64(stmt, 8),
+          title: column_text(stmt, 9),
+          body: column_text(stmt, 10),
+          status: column_status(stmt, 11),
+          status_detail: column_text(stmt, 12),
+          status_since: column_int64(stmt, 13),
+          priority: column_priority(stmt, 14),
+          worktree: column_opt_text(stmt, 15),
+          created_at: column_int64(stmt, 16),
+          updated_at: column_int64(stmt, 17),
+        }
+        rows.push({ session_id, session_seq, session_url, task, })
+      }
+      None
+    } catch {
+      _ => Some("sqlite: resume session read failed")
+    }
+    Store::finalize(stmt)
+    match failure {
+      Some(message) => raise @protocol.Internal(message)
+      None => ()
+    }
+    start = end
+  }
+  rows
+}
+
+///|
+/// A fresh attempt id. The store's own counter keeps ids unique within the
+/// process; the task id keeps them readable. The unique primary key is the real
+/// guard, and `resume_sessions` runs inside one transaction.
+fn Store::allocate_attempt_id(
+  self : Store,
+  task_id : TaskId,
+  now : Int64,
+) -> String {
+  self.attempt_counter = self.attempt_counter + 1
+  "att-" +
+  now.to_string() +
+  "-" +
+  self.attempt_counter.to_string() +
+  "-" +
+  task_id.value.to_string()
+}
+
+///|
 pub fn Store::open_attempt_for_task(
   self : Store,
   id : TaskId,
@@ -160,13 +423,7 @@ pub fn Store::reserve(
     None => None
     Some(task) => {
       let now = Store::now()
-      self.attempt_counter = self.attempt_counter + 1
-      let attempt_id = "att-" +
-        now.to_string() +
-        "-" +
-        self.attempt_counter.to_string() +
-        "-" +
-        task.id.value.to_string()
+      let attempt_id = self.allocate_attempt_id(task.id, now)
       let repo = self.repo_by_id(task.repo_id)
       let mut attempt : DispatchAttempt? = None
       self.with_tx(fn() {
@@ -421,6 +678,89 @@ pub fn Store::finish_attempt(
     }
     Store::finalize(stmt)
   })
+}
+
+///|
+/// Close an attempt only while its task is still in one of `expected` states,
+/// the state the scheduler decided on when it observed the session settle. It
+/// reports false, changing nothing, when the task has since moved on: a person
+/// can Unblock a quiet task back into a running state between the observation
+/// and this write, and closing the attempt then would strand a running task with
+/// no attempt to reconcile.
+pub fn Store::finish_attempt_leaving_task(
+  self : Store,
+  attempt_id : String,
+  outcome : AttemptOutcome,
+  detail : String,
+  expected : Array[TaskStatus],
+) -> Bool raise AppError {
+  let state = match outcome {
+    AttemptOutcome::Success => "success"
+    AttemptOutcome::Failure => "failure"
+    AttemptOutcome::Abandoned => "abandoned"
+  }
+  let mut closed = false
+  self.with_tx(fn() {
+    let attempt = match self.open_attempt_by_id(attempt_id) {
+      Some(attempt) => attempt
+      None => raise @protocol.Conflict("attempt \{attempt_id} is already finished")
+    }
+    let task = self.task_by_id(attempt.task_id)
+    let mut matched = false
+    for status in expected {
+      if task.status == status {
+        matched = true
+        break
+      }
+    }
+    if !matched {
+      return
+    }
+    let stmt = self.prepare(
+      "UPDATE dispatch_attempts SET state = ?, outcome = ?, detail = ?, finished_at = ? WHERE id = ? AND state = 'reserved'",
+    )
+    bind_text(stmt, 1, state)
+    bind_text(stmt, 2, state)
+    bind_text(stmt, 3, detail)
+    bind_int(stmt, 4, Store::now())
+    bind_text(stmt, 5, attempt_id)
+    let _ = stmt.step() catch {
+      _ => {
+        Store::finalize(stmt)
+        raise @protocol.Internal("sqlite: attempt finish failed")
+      }
+    }
+    Store::finalize(stmt)
+    closed = true
+  })
+  closed
+}
+
+///|
+/// Look up one attempt by id, open or closed. Used where the attempt's task and
+/// state must be read in the same transaction as a write.
+pub fn Store::open_attempt_by_id(
+  self : Store,
+  attempt_id : String,
+) -> DispatchAttempt? raise AppError {
+  let stmt = self.prepare(
+    "SELECT a.id, a.task_id, a.repo_path, t.worktree, a.server_url, a.server_pid, a.state, a.outcome, a.detail, a.created_at, a.finished_at, a.prompt_claimed_at, (SELECT s.id FROM sessions s WHERE s.attempt_id = a.id ORDER BY s.seq LIMIT 1), t.status, t.status_detail, t.status_since FROM dispatch_attempts a JOIN tasks t ON t.seq = a.task_id WHERE a.id = ?",
+  )
+  bind_text(stmt, 1, attempt_id)
+  let result : DispatchAttempt? = try {
+    if stmt.step() {
+      Some(attempt_from_row(stmt))
+    } else {
+      None
+    }
+  } catch {
+    _ => {
+      Store::finalize(stmt)
+      raise @protocol.Internal("sqlite: attempt read failed")
+    }
+  }
+  Store::finalize(stmt)
+  result
 }
 
 ///|

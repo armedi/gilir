@@ -331,6 +331,10 @@ pub(all) enum Trigger {
   PendingInput(String?)
   WaitTimeout
   SessionFailed(String?)
+  /// A person continued one of the task's linked OpenCode sessions by hand.
+  /// The watcher opens a fresh attempt first, so this trigger always fires
+  /// with an open attempt. It never lifts a manual block.
+  SessionResumed
 }
 
 ///|
@@ -343,7 +347,8 @@ pub fn Trigger::is_scheduler(self : Trigger) -> Bool {
     | SettleElapsed
     | PendingInput(_)
     | WaitTimeout
-    | SessionFailed(_) => true
+    | SessionFailed(_)
+    | SessionResumed => true
     _ => false
   }
 }
@@ -367,6 +372,7 @@ pub fn Trigger::reason(self : Trigger) -> String {
     PendingInput(_) => "pending_input"
     WaitTimeout => "wait_timeout"
     SessionFailed(_) => "session_failed"
+    SessionResumed => "session_resumed"
   }
 }
 
@@ -561,6 +567,25 @@ fn transition(
 }
 
 ///|
+/// A resumed session is only meaningful with an attempt to run in: the store
+/// opens a fresh attempt before firing the trigger, so a `running` task without
+/// one is an inconsistency, not a transition. This is stricter than the Go
+/// implementation, which relied on the caller alone.
+fn resumed(ctx : StepContext, current : TaskStatus, current_detail : String) -> Step {
+  if ctx.has_open_attempt {
+    transition(
+      ctx,
+      current,
+      current_detail,
+      SessionResumed,
+      InProgress(Running),
+    )
+  } else {
+    NotPermitted
+  }
+}
+
+///|
 /// Pure task state machine. It returns `Ignored` for idempotent repeats the
 /// machine deliberately swallows, and `NotPermitted` for a trigger that has no
 /// meaning in the current state.
@@ -577,6 +602,7 @@ pub fn step(
         MarkInReview =>
           transition(ctx, current, current_detail, trigger, InReview)
         MarkDone => transition(ctx, current, current_detail, trigger, Done)
+        SessionResumed => resumed(ctx, current, current_detail)
         _ => NotPermitted
       }
     Todo(_) =>
@@ -601,6 +627,7 @@ pub fn step(
         MarkInReview =>
           transition(ctx, current, current_detail, trigger, InReview)
         MarkDone => transition(ctx, current, current_detail, trigger, Done)
+        SessionResumed => resumed(ctx, current, current_detail)
         _ => NotPermitted
       }
     InProgress(Starting) =>
@@ -873,6 +900,7 @@ pub fn step(
       match trigger {
         Queue => transition(ctx, current, current_detail, trigger, Todo(Queued))
         Unqueue => transition(ctx, current, current_detail, trigger, Backlog)
+        SessionResumed => resumed(ctx, current, current_detail)
         _ => NotPermitted
       }
     InReview =>
@@ -888,12 +916,14 @@ pub fn step(
           )
         MarkDone => transition(ctx, current, current_detail, trigger, Done)
         Unqueue => transition(ctx, current, current_detail, trigger, Backlog)
+        SessionResumed => resumed(ctx, current, current_detail)
         _ => NotPermitted
       }
     Done =>
       match trigger {
         Queue => transition(ctx, current, current_detail, trigger, Todo(Queued))
         Unqueue => transition(ctx, current, current_detail, trigger, Backlog)
+        SessionResumed => resumed(ctx, current, current_detail)
         _ => NotPermitted
       }
   }

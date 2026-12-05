@@ -88,6 +88,101 @@ fn occupied_slots(
 }
 
 ///|
+/// A resume candidate is one linked session the watcher saw active again,
+/// read with the task it belongs to and that task's link order.
+pub(all) struct ResumeCandidate {
+  session_id : String
+  session_seq : Int64
+  task_id : TaskId
+  task_status : TaskStatus
+}
+
+///|
+/// Active session roots that are not already owned by an open attempt. An open
+/// attempt owns the session it linked, and the deterministic
+/// `ses_gilir_<attempt>` session its bootstrap creates, so neither is mistaken
+/// for a person's resume. The result is trimmed, de-duplicated and sorted so a
+/// tick is deterministic.
+pub fn reattach_roots(
+  attempts : Array[DispatchAttempt],
+  active_roots : Array[String],
+) -> Array[String] {
+  let owned : Map[String, Bool] = Map::new()
+  for attempt in attempts {
+    owned[attempt_session_id(attempt.id)] = true
+    match attempt.session_id {
+      Some(session_id) => owned[session_id] = true
+      None => ()
+    }
+  }
+  let seen : Map[String, Bool] = Map::new()
+  let roots : Array[String] = []
+  for raw in active_roots {
+    let id = raw.trim().to_string()
+    if id.length() == 0 || seen.contains(id) || owned.contains(id) {
+      continue
+    }
+    seen[id] = true
+    roots.push(id)
+  }
+  roots.sort()
+  roots
+}
+
+///|
+/// Pick the sessions to re-attach. A person continuing any historical session of
+/// a task means the work runs again: the task moves to `in-progress.running`.
+///
+/// * A task with an open attempt is skipped: its wrap-up turn must not bounce
+///   the task it just moved to review.
+/// * A manual block and the runtime states are skipped; `step` refuses the
+///   trigger there, and a manual block is a human decision.
+/// * When several sessions of one task are active, the newest link wins, so at
+///   most one attempt is opened per task and the choice is deterministic.
+pub fn select_reattach(
+  candidates : Array[ResumeCandidate],
+  open_tasks : Array[TaskId],
+) -> Array[ResumeCandidate] {
+  let open : Map[Int32, Bool] = Map::new()
+  for task_id in open_tasks {
+    open[task_id.value] = true
+  }
+  let ordered = candidates.copy()
+  ordered.sort_by(fn(left, right) {
+    if right.session_seq > left.session_seq {
+      1
+    } else if right.session_seq < left.session_seq {
+      -1
+    } else {
+      0
+    }
+  })
+  let attached : Map[Int32, Bool] = Map::new()
+  let selected : Array[ResumeCandidate] = []
+  for candidate in ordered {
+    if open.contains(candidate.task_id.value) ||
+      attached.contains(candidate.task_id.value) {
+      continue
+    }
+    let outcome = step(
+      { has_open_attempt: true },
+      candidate.task_status,
+      "",
+      SessionResumed,
+    )
+    match outcome {
+      Changed(transition) =>
+        if transition.status == InProgress(Running) {
+          attached[candidate.task_id.value] = true
+          selected.push(candidate)
+        }
+      _ => ()
+    }
+  }
+  selected
+}
+
+///|
 fn decision_for(
   attempt : DispatchAttempt,
   observation : OpenCodeObservation,
@@ -96,35 +191,67 @@ fn decision_for(
     None =>
       FailAttempt(attempt_id=attempt.id, detail="OpenCode session vanished")
     Some(item) => {
-      // Both waiting leaves have a clock that can expire; a running or
-      // settling task must never be timed out from here.
-      let expired = item.wait_elapsed &&
-        attempt.task_status.is_within(Waiting(Input))
-      if item.failed {
-        FailAttempt(
-          attempt_id=attempt.id,
-          detail=match item.failure_detail {
-            Some(text) => text
-            None => "OpenCode session failed"
-          },
-        )
-      } else if item.pending_input {
-        if expired {
-          WaitFor(attempt_id=attempt.id, trigger=WaitTimeout)
+      // A task that left scheduler ownership (review, done, backlog, todo)
+      // keeps its attempt open until its session tree stops. Closing it while
+      // the tree runs would make the next tick re-attach the session and bounce
+      // the task back to running. A manual block is human-owned and never
+      // closes here; the slot accounting already stops counting its work.
+      let departed = !attempt.task_status.scheduler_owned() &&
+        attempt.task_status != Blocked(Manual)
+      if departed {
+        if item.tree_active || item.pending_input {
+          Idle
+        } else if item.failed {
+          CloseDeparted(
+            attempt_id=attempt.id,
+            outcome=Failure,
+            detail=match item.failure_detail {
+              Some(text) => text
+              None => "OpenCode session failed"
+            },
+          )
         } else {
-          WaitFor(attempt_id=attempt.id, trigger=PendingInput(None))
+          CloseDeparted(
+            attempt_id=attempt.id,
+            outcome=Success,
+            detail="OpenCode session finished",
+          )
         }
-      } else if item.tree_active {
-        WaitFor(attempt_id=attempt.id, trigger=TreeActive)
-      } else if item.settle_elapsed &&
-        attempt.task_status == InProgress(Settling) {
-        WaitFor(attempt_id=attempt.id, trigger=SettleElapsed)
-      } else if expired {
-        WaitFor(attempt_id=attempt.id, trigger=WaitTimeout)
-      } else if item.quiet {
-        WaitFor(attempt_id=attempt.id, trigger=TreeQuiet)
       } else {
-        Idle
+        // Both waiting leaves have a clock that can expire; a running or
+        // settling task must never be timed out from here.
+        let expired = item.wait_elapsed &&
+          attempt.task_status.is_within(Waiting(Input))
+        if item.failed && !item.tree_active {
+          // A failed or interrupted run is terminal only once no session of the
+          // tree is active. An active tree means someone continued the session
+          // after that outcome, so the old outcome is stale and the pending or
+          // busy case owns the turn.
+          FailAttempt(
+            attempt_id=attempt.id,
+            detail=match item.failure_detail {
+              Some(text) => text
+              None => "OpenCode session failed"
+            },
+          )
+        } else if item.pending_input {
+          if expired {
+            WaitFor(attempt_id=attempt.id, trigger=WaitTimeout)
+          } else {
+            WaitFor(attempt_id=attempt.id, trigger=PendingInput(None))
+          }
+        } else if item.tree_active {
+          WaitFor(attempt_id=attempt.id, trigger=TreeActive)
+        } else if item.settle_elapsed &&
+          attempt.task_status == InProgress(Settling) {
+          WaitFor(attempt_id=attempt.id, trigger=SettleElapsed)
+        } else if expired {
+          WaitFor(attempt_id=attempt.id, trigger=WaitTimeout)
+        } else if item.quiet {
+          WaitFor(attempt_id=attempt.id, trigger=TreeQuiet)
+        } else {
+          Idle
+        }
       }
     }
   }

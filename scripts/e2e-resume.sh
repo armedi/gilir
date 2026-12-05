@@ -1,0 +1,154 @@
+#!/usr/bin/env bash
+# Drive a person resuming a finished task's OpenCode session against the mock:
+# the watcher must re-attach it as in-progress.running, keep the same session and
+# prompt, respect a manual block, ignore a stale failure while the tree runs, and
+# let the normal lifecycle settle it again.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+work="$(mktemp -d)"
+oc_port="${GILIR_E2E_RESUME_OC:-44706}"
+gilir_port="${GILIR_E2E_RESUME_GILIR:-44707}"
+repo="$work/repo"
+mkdir -p "$repo"
+trap 'kill "${gilir:-}" "${mock:-}" 2>/dev/null || true; rm -rf "$work"' EXIT
+
+moon build server/cmd/main --target native --release
+bin="_build/native/release/build/gilir/server/cmd/main/main.exe"
+
+MOCK_DIRECTORY="$repo" python3 scripts/mock_opencode.py "$oc_port" "$work/state.json" &
+mock=$!
+for _ in $(seq 1 60); do
+  curl -fsS "http://127.0.0.1:$oc_port/api/info" >/dev/null 2>&1 && break
+  sleep 0.1
+done
+
+GILIR_OPENCODE_URL="http://127.0.0.1:$oc_port" OPENCODE_PASSWORD=secret \
+  "$bin" serve --port "$gilir_port" --db "$work/db.sqlite" >"$work/serve.log" 2>&1 &
+gilir=$!
+for _ in $(seq 1 60); do
+  curl -fsS "http://127.0.0.1:$gilir_port/api/v1/health" >/dev/null 2>&1 && break
+  sleep 0.1
+done
+
+export GILIR_URL="http://127.0.0.1:$gilir_port"
+"$bin" project create Resume >/dev/null
+"$bin" repo add "$repo" --project 1 >/dev/null
+"$bin" create "Resume me" --repo 1 --status todo >/dev/null
+
+status() {
+  "$bin" show "$1" | sed -n 's/.*"status": "\([^"]*\)".*/\1/p' | head -1
+}
+attempt_id() {
+  "$bin" show "$1" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["attempt"]["id"] if d.get("attempt") else "")'
+}
+settle() {
+  # settle <outcome|-> <running: true|false> <session index>
+  python3 - "$work/state.json" "$oc_port" "$1" "$2" "$3" <<'PYQ'
+import json, sys, time, urllib.request
+state_path, port, outcome, running, index = sys.argv[1:6]
+state = json.load(open(state_path))
+sid = state["sessions"][int(index)]["id"]
+body = json.dumps({
+    "running": running == "true",
+    "outcome": None if outcome == "-" else outcome,
+    "idle": int(time.time() * 1000),
+}).encode()
+req = urllib.request.Request(
+    "http://127.0.0.1:%s/mock/session/%s" % (port, sid),
+    data=body,
+    method="POST",
+    headers={"content-type": "application/json"},
+)
+urllib.request.urlopen(req).read()
+PYQ
+}
+
+wait_for() {
+  # wait_for <task> <status> <timeout-ticks>
+  for _ in $(seq 1 "$3"); do
+    if [ "$(status "$1")" = "$2" ]; then return 0; fi
+    sleep 0.1
+  done
+  return 1
+}
+
+# Dispatch and finish the first run: the session settles and the agent reviews.
+wait_for GILIR-1 in-progress.running 100 || {
+  echo "resume: task never started ($(status GILIR-1))" >&2
+  cat "$work/serve.log" >&2
+  exit 1
+}
+first_attempt="$(attempt_id GILIR-1)"
+"$bin" update GILIR-1 --status in-review >/dev/null
+settle succeeded false 0
+for _ in $(seq 1 100); do
+  if ! "$bin" show GILIR-1 | grep -q '"attempt":'; then break; fi
+  sleep 0.1
+done
+if "$bin" show GILIR-1 | grep -q '"attempt":'; then
+  echo "resume: in-review attempt did not close" >&2
+  cat "$work/serve.log" >&2
+  exit 1
+fi
+
+# A person continues the session by hand.
+settle succeeded true 0
+wait_for GILIR-1 in-progress.running 100 || {
+  echo "resume: resumed session did not re-attach ($(status GILIR-1))" >&2
+  cat "$work/serve.log" >&2
+  cat "$work/state.json" >&2
+  exit 1
+}
+resumed_attempt="$(attempt_id GILIR-1)"
+test -n "$resumed_attempt" || { echo "resume: no attempt after re-attach" >&2; exit 1; }
+test "$resumed_attempt" != "$first_attempt" || { echo "resume: attempt was not fresh" >&2; exit 1; }
+python3 - "$work/state.json" <<'PYQ'
+import json, sys
+state = json.load(open(sys.argv[1]))
+assert len(state["sessions"]) == 1, state["sessions"]
+assert len(state["prompts"]) == 1, state["prompts"]
+PYQ
+"$bin" show GILIR-1 | grep -q '"reason": "session_resumed"' || {
+  echo "resume: no session_resumed event" >&2
+  "$bin" show GILIR-1 >&2
+  exit 1
+}
+
+# A stale failure while the tree still runs must not fail the task; a pending
+# question wins and the loop must not re-attach every tick.
+settle failed true 0
+python3 - "$work/state.json" "$oc_port" "$repo" <<'PYQ'
+import json, sys, time, urllib.request
+state = json.load(open(sys.argv[1]))
+sid = state["sessions"][0]["id"]
+body = json.dumps({"id": "frm_resume", "sessionID": sid, "title": "Continue?"}).encode()
+req = urllib.request.Request("http://127.0.0.1:%s/mock/form" % sys.argv[2], data=body, method="POST", headers={"content-type": "application/json"})
+urllib.request.urlopen(req).read()
+PYQ
+for tick in 1 2 3 4 5; do
+  wait_for GILIR-1 waiting.input 20 || {
+    echo "resume: tick $tick: stale failure looped ($(status GILIR-1))" >&2
+    cat "$work/serve.log" >&2
+    exit 1
+  }
+done
+[ "$(python3 - "$work/state.json" <<'PYQ'
+import json, sys
+state = json.load(open(sys.argv[1]))
+print(len([s for s in state["sessions"] if s.get("running")]))
+PYQ
+)" = "1" ] || { echo "resume: more than one session is active" >&2; exit 1; }
+
+# A manual block is human-owned: waking its session never lifts it.
+"$bin" block GILIR-1 --message "hold for a human" >/dev/null
+settle succeeded true 0
+sleep 1
+test "$(status GILIR-1)" = "blocked.manual" || {
+  echo "resume: manual block was lifted ($(status GILIR-1))" >&2
+  exit 1
+}
+
+kill "$gilir" 2>/dev/null || true
+wait "$gilir" 2>/dev/null || true
+echo "resume: ok"

@@ -58,6 +58,10 @@ gilir service stop
   paused queue, and never more than `max_concurrency`. Slots are counted only
   from this database's open attempts (`shared/domain.attempt_holds_slot`, shared
   with `Store::open_slot_count`); sessions Gilir did not dispatch never count.
+  A session a person resumes is re-attached as a fresh open attempt, so it
+  counts and may exceed the limit; dispatch then holds back until capacity
+  frees. A task that left the run keeps its attempt open while its session tree
+  still runs, so a wrap-up turn cannot bounce it back.
 - Use `moon ide doc` to verify stdlib and package APIs instead of guessing.
 - Add focused tests for behavior changes. Domain tests are white-box; store
   tests run native against a fresh SQLite file.

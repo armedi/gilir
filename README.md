@@ -111,10 +111,15 @@ compared with the slots held by Gilir's own open attempts in this database:
   OpenCode still lists the paused session.
 
 OpenCode sessions outside this database's open attempts — an interactive chat
-you started, or the session of a finished attempt that you resumed by hand —
-never take a slot, so they can never stall the queue. `gilir service status`
-reports `occupied`, the number of slots in use, or `null` while the watcher
-cannot read OpenCode, together with a `watcher_error`.
+you started, for example — never take a slot, so they can never stall the
+queue. Continuing any linked session of a task is different: the watcher
+re-attaches it as a fresh open attempt and moves the task back to
+`in-progress.running`, so it counts toward the limit like any other run and may
+push `occupied` past `max_concurrency` without being dropped. A task that left
+the run keeps its attempt open while its session tree is still working, so a
+wrap-up turn never bounces it back; a manual block is never lifted this way.
+`gilir service status` reports `occupied`, the number of slots in use, or
+`null` while the watcher cannot read OpenCode, together with a `watcher_error`.
 
 ## OpenCode
 
@@ -164,6 +169,7 @@ scripts/e2e-service.sh    # managed singleton, bind conflicts, SIGTERM
 scripts/e2e-selfupdate.sh # redirects, checksum, HTTPS, replacement
 scripts/e2e-opencode.sh   # V2 bootstrap, review feedback, non-ASCII titles
 scripts/e2e-recovery.sh   # resume a bootstrap interrupted by a restart
+scripts/e2e-resume.sh     # re-attach a session a person continued by hand
 ```
 
 `moon.work` lists the three workspace members. `shared/domain` holds the pure
