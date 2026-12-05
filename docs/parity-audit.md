@@ -11,8 +11,9 @@ about `/api/v1/command`, its envelope and `web.changes` reduce to restoring
 missing *capabilities* and validation); the port's fresh, idiomatic SQLite
 schema, with Go-era databases still rejected; epoch-ms timestamps;
 MoonBit-idiomatic names where only the name differs (e.g. release assets
-`gilir-macos-arm64`, port env vars); and additive port-only commands such as
-`gilir review` / `gilir changes`. The fix tasks (GILIR-3 to GILIR-38) carry
+`gilir-macos-arm64`, port env vars). Reviews use main's commands only
+(`gilir approve`, `gilir request-changes`); the port-only `gilir review` and
+`gilir changes` are removed. The fix tasks (GILIR-3 to GILIR-38) carry
 these decisions.
 
 `MAIN/` = `main` branch paths (read them with `git show main:<path>`; the
