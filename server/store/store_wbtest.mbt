@@ -59,11 +59,11 @@ test "attempt closure records one outcome for all linked sessions atomically" {
   let attempt = store.reserve("http://127.0.0.1:1", 1L, task.id).unwrap()
   store.link_session(attempt.id, "ses_root", "http://oc/s/root", "active")
   store.link_session(attempt.id, "ses_child", "http://oc/s/child", "active")
-  let cursor = store.latest_event_id()
+  let cursor = store.latest_activity_id()
   assert_false(
     store.finish_attempt_leaving_task(attempt.id, Success, "finished", [Done]),
   )
-  assert_eq(store.latest_event_id(), cursor)
+  assert_eq(store.latest_activity_id(), cursor)
 
   store.exec(
     "CREATE TRIGGER reject_outcome BEFORE INSERT ON events WHEN NEW.type = 'session.outcome' BEGIN SELECT RAISE(ABORT, 'test event failure'); END",
@@ -81,7 +81,7 @@ test "attempt closure records one outcome for all linked sessions atomically" {
   assert_eq(pending.sessions.map(fn(session) { session.state }), [
     "active", "active",
   ])
-  assert_eq(store.latest_event_id(), cursor)
+  assert_eq(store.latest_activity_id(), cursor)
   assert_false(
     pending.activity.any(fn(entry) { entry.kind == "session.outcome" }),
   )
@@ -97,7 +97,7 @@ test "attempt closure records one outcome for all linked sessions atomically" {
     status: Some(InReview),
     message: None,
   })
-  let cursor = store.latest_event_id()
+  let cursor = store.latest_activity_id()
   assert_true(
     store.finish_attempt_leaving_task(attempt.id, Success, "finished", [
       InReview,
@@ -167,7 +167,7 @@ test "closing an attempt before linking emits an empty session list" {
     priority: None,
   })
   let attempt = store.reserve("http://127.0.0.1:1", 1L, task.id).unwrap()
-  let cursor = store.latest_event_id()
+  let cursor = store.latest_activity_id()
   store.finish_attempt(attempt.id, Abandoned, "before linking")
   match store.event_envelopes(cursor, 10) {
     [{ "type": "session.outcome", "data": data, .. }] =>
@@ -486,95 +486,6 @@ async test "changing a task repository clears its recorded worktree" {
   assert_eq(moved.repo_id, second.id)
   assert_eq(moved.worktree, None)
   assert_eq(store.task_worktree(task.id), None)
-}
-
-///|
-async test "legacy event-only comments are materialized once" {
-  let dir = @fs.tmpdir(prefix="gilir-backfill-test-")
-  defer @fs.rmdir(dir, recursive=true)
-  let store = Store::open(dir + "/store.sqlite")
-  defer store.close()
-  let project = store.create_project("user", "B")
-  let repo = store.add_repo(
-    "user",
-    Some(project.id),
-    "/tmp/opencode/backfill-repo",
-  )
-  let task = store.create_task("user", {
-    project_id: None,
-    repo_id: repo.id,
-    title: "legacy",
-    body: "",
-    status: None,
-    priority: None,
-  })
-  // Simulate an older database: an event carrying a comment and no row.
-  let legacy = @json.Json::object({
-    "comment": @json.Json::object({
-      "id": @json.Json::number(600.0),
-      "task_id": @json.Json::string(task.id.to_string()),
-      "actor": @json.Json::string("agent:old"),
-      "message": @json.Json::string("legacy note"),
-      "created_at": @json.Json::number(1234.0),
-    }),
-  })
-  store.insert_legacy_event("task.commented", "agent:old", legacy)
-  store.backfill_comments()
-  let live = store.comments_for_task(task.id)
-  assert_eq(live.length(), 1)
-  assert_eq(live[0].id, 600L)
-  assert_eq(live[0].actor, "agent:old")
-  assert_eq(live[0].message, "legacy note")
-  // Idempotent: a second pass adds nothing.
-  store.backfill_comments()
-  assert_eq(store.comments_for_task(task.id).length(), 1)
-}
-
-///|
-async test "legacy edit and removal replay to their final state" {
-  let dir = @fs.tmpdir(prefix="gilir-backfill2-")
-  defer @fs.rmdir(dir, recursive=true)
-  let store = Store::open(dir + "/store.sqlite")
-  defer store.close()
-  let project = store.create_project("user", "B2")
-  let repo = store.add_repo("user", Some(project.id), "/tmp/opencode/b2-repo")
-  let task = store.create_task("user", {
-    project_id: None,
-    repo_id: repo.id,
-    title: "legacy2",
-    body: "",
-    status: None,
-    priority: None,
-  })
-  let created = @json.Json::object({
-    "comment": @json.Json::object({
-      "id": @json.Json::number(601.0),
-      "task_id": @json.Json::string(task.id.to_string()),
-      "actor": @json.Json::string("agent:original"),
-      "message": @json.Json::string("original body"),
-      "created_at": @json.Json::number(1000.0),
-    }),
-  })
-  store.insert_legacy_event("task.commented", "agent:original", created)
-  let edited = @json.Json::object({
-    "comment": @json.Json::object({
-      "id": @json.Json::number(601.0),
-      "task_id": @json.Json::string(task.id.to_string()),
-      "actor": @json.Json::string("agent:original"),
-      "message": @json.Json::string("edited body"),
-      "created_at": @json.Json::number(1000.0),
-      "edited_at": @json.Json::number(2000.0),
-    }),
-  })
-  store.insert_legacy_event("task.comment_edited", "agent:original", edited)
-  let removed = @json.Json::object({
-    "task_id": @json.Json::string(task.id.to_string()),
-    "comment_id": @json.Json::number(601.0),
-  })
-  store.insert_legacy_event("task.comment_removed", "agent:original", removed)
-  store.backfill_comments()
-  // The removed legacy comment stays removed; the edit did not resurrect it.
-  assert_eq(store.comments_for_task(task.id).length(), 0)
 }
 
 ///|

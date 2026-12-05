@@ -14,7 +14,7 @@ async test "hook cursors follow the shared event feed" {
     status: None,
     priority: None,
   })
-  let latest = store.latest_event_id()
+  let latest = store.latest_activity_id()
   assert_true(latest > 0L)
   let events = store.activity_after(0L, 100)
   assert_true(events.length() > 0)

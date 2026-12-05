@@ -148,7 +148,7 @@ fn event_selected(config : HookConfig, kind : String) -> Bool {
 }
 
 ///|
-/// Initialize a missing cursor to the latest event so a freshly added hook
+/// Initialize a missing cursor to the latest activity id so a freshly added hook
 /// does not replay history.
 pub fn initialize_cursor(
   store : @store.Store,
@@ -156,7 +156,7 @@ pub fn initialize_cursor(
 ) -> Unit raise @protocol.AppError {
   let (_, initialized) = store.hook_cursor(config.name)
   if !initialized {
-    store.save_hook_cursor(config.name, store.latest_event_id())
+    store.save_hook_cursor(config.name, store.latest_activity_id())
   }
 }
 
