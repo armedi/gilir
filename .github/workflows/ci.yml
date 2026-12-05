@@ -9,9 +9,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      # MoonBit publishes this stable toolchain and core under the latest channel.
       - uses: hustcer/setup-moonbit@v1
-        with:
-          version: "0.1.20261126"
       - name: Install SMT solver
         run: sudo apt-get update && sudo apt-get install -y z3
       - name: Toolchain
