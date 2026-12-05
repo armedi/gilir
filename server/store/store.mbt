@@ -113,8 +113,10 @@ pub fn Store::open(path : String) -> Store raise AppError {
 ///|
 /// Decide, without writing, whether the file may be opened.
 fn Store::inspect_schema(self : Store) -> SchemaState raise AppError {
+  // A file that is not SQLite at all fails on this first read, before any
+  // schema probe would report a generic prepare error.
+  let version = self.schema_version()
   self.reject_legacy_schema()
-  let version = self.query_int("PRAGMA user_version", "schema version read")
   if version == SCHEMA_VERSION.to_int64() {
     return Current
   }
@@ -140,6 +142,46 @@ fn Store::inspect_schema(self : Store) -> SchemaState raise AppError {
     raise @protocol.Conflict(
       "database file \{self.path} is not empty and carries no gilir schema version; delete the database file and restart to recreate it",
     )
+  }
+}
+
+///|
+/// Read the schema marker. A file SQLite cannot read as a database at all is
+/// refused with an actionable message instead of a bare prepare failure.
+fn Store::schema_version(self : Store) -> Int64 raise AppError {
+  let stmt = self.conn.prepare("PRAGMA user_version") catch {
+    error => raise unreadable_database(self.path, error)
+  }
+  let version = try {
+    let _ = stmt.step()
+    let column : Int64 = stmt.column(index=0)
+    Some(column)
+  } catch {
+    error => {
+      Store::finalize(stmt)
+      raise unreadable_database(self.path, error)
+    }
+  }
+  Store::finalize(stmt)
+  match version {
+    Some(value) => value
+    None => raise @protocol.Internal("sqlite: schema version read failed")
+  }
+}
+
+///|
+fn unreadable_database(path : String, error : Error) -> AppError {
+  let not_a_database = match error {
+    @sqlite3.SqliteError(code=@sqlite3.ErrorCode::NotADb, ..) => true
+    @sqlite3.SqliteError(msg~, ..) => msg.contains("not a database")
+    _ => false
+  }
+  if not_a_database {
+    @protocol.Conflict(
+      "database file \{path} is not a SQLite database; move or remove it before starting Gilir",
+    )
+  } else {
+    @protocol.Internal("sqlite: cannot read database \{path}")
   }
 }
 

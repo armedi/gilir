@@ -89,6 +89,26 @@ async test "a non-empty foreign database is refused and left untouched" {
 }
 
 ///|
+async test "a file that is not a database is refused with a clear message" {
+  let dir = @fs.tmpdir(prefix="gilir-notdb-")
+  defer @fs.rmdir(dir, recursive=true)
+  let path = dir + "/notes.txt"
+  @fs.write_file(path, "these are notes, not a database")
+  let before = @fs.read_file(path).binary()
+  let refused = error_of(() => Store::open(path).close())
+  match refused {
+    Some(@protocol.Conflict(message)) =>
+      assert_true(
+        message.contains(
+          "is not a SQLite database; move or remove it before starting Gilir",
+        ),
+      )
+    other => fail("expected a conflict, got \{message_of(other)}")
+  }
+  assert_eq(@fs.read_file(path).binary(), before)
+}
+
+///|
 async test "other and newer schema versions are refused untouched" {
   let dir = @fs.tmpdir(prefix="gilir-version-")
   defer @fs.rmdir(dir, recursive=true)
