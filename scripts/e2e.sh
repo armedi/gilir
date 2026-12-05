@@ -3,15 +3,16 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 port="${GILIR_E2E_PORT:-44557}"
-db="$(mktemp -d)/e2e.sqlite"
+data="$(mktemp -d)"
+db="$data/e2e.sqlite"
 base="http://127.0.0.1:${port}"
 
 moon build server/cmd/main --target native --release
 bin="_build/native/release/build/gilir/server/cmd/main/main.exe"
 
-"$bin" serve --port "$port" --db "$db" >/tmp/gilir-e2e.log 2>&1 &
+GILIR_DB="$db" "$bin" serve --port "$port" >"$data/service.log" 2>&1 &
 pid=$!
-trap 'kill "$pid" 2>/dev/null || true' EXIT
+trap 'kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; rm -rf "$data"' EXIT
 
 for _ in $(seq 1 50); do
   if curl -fsS "$base/api/v1/health" >/dev/null 2>&1; then break; fi
@@ -19,6 +20,7 @@ for _ in $(seq 1 50); do
 done
 
 export GILIR_URL="$base"
+test -f "$db"
 "$bin" project create E2E >/dev/null
 "$bin" repo add "$PWD" --project 1 >/dev/null
 "$bin" create "E2E task" --repo 1 --body "integration" >/dev/null
@@ -27,10 +29,20 @@ export GILIR_URL="$base"
 "$bin" show GILIR-1 | grep -q '"status": "in-review"'
 
 curl -fsS "$base/" | grep -q 'assets/app.js'
-for origin in https://evil.example http://localhost.evil.example http://127.0.0.1.attacker.test; do
+rpc='{"id":"x","command":"task.list","args":{}}'
+curl -fsS -H "Host: gilir.lan:$port" -H "Origin: http://gilir.lan:$port" \
+  -H 'content-type: application/json' -d "$rpc" "$base/api/v1/rpc" | grep -q 'GILIR-1'
+tailnet="gilir.example.ts.net:$port"
+curl -fsS -H "Host: $tailnet" -H "Origin: https://$tailnet" -H 'X-Forwarded-Proto: https' \
+  -H 'content-type: application/json' -d "$rpc" "$base/api/v1/rpc" | grep -q 'GILIR-1'
+code="$(curl -sS -o /dev/null -w '%{http_code}' -X OPTIONS \
+  -H "Host: $tailnet" -H "Origin: https://$tailnet" -H 'X-Forwarded-Proto: https' "$base/api/v1/rpc")"
+test "$code" = "204" || { echo "e2e: tailnet preflight failed ($code)" >&2; exit 1; }
+for origin in https://evil.example http://localhost.evil.example \
+  http://127.0.0.1.attacker.test "http://localhost:$port" "https://127.0.0.1:$port"; do
   code="$(curl -sS -o /dev/null -w '%{http_code}' -H "Origin: $origin" \
     -H 'content-type: application/json' \
-    -d '{"id":"x","command":"task.list","args":{}}' "$base/api/v1/rpc")"
+    -d "$rpc" "$base/api/v1/rpc")"
   test "$code" = "403" || { echo "e2e: origin $origin was not rejected ($code)" >&2; exit 1; }
 done
 code="$(curl -sS -o /dev/null -w '%{http_code}' -X OPTIONS -H 'Origin: https://evil.example' "$base/api/v1/rpc")"
@@ -41,7 +53,9 @@ test "$code" = "400" || { echo "e2e: malformed Last-Event-ID was not rejected" >
 # replays from the event log.
 live="$(timeout 2 curl -sS -N "$base/api/v1/events" 2>/dev/null || true)"
 if printf '%s' "$live" | grep -q 'id: 1'; then echo "e2e: fresh SSE replayed history" >&2; exit 1; fi
-replay="$(timeout 2 curl -sS -N -H 'Last-Event-ID: 0' "$base/api/v1/events" 2>/dev/null || true)"
+replay="$(timeout 2 curl -sS -N -H 'Last-Event-ID: 0' \
+  -H "Host: $tailnet" -H "Origin: https://$tailnet" -H 'X-Forwarded-Proto: https' \
+  "$base/api/v1/events" 2>/dev/null || true)"
 printf '%s' "$replay" | grep -q 'id: 1'
 
 kill "$pid"

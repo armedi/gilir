@@ -17,6 +17,26 @@ fn header(
 }
 
 ///|
+fn valid_origin(req : @http.Request, peer : @socket.Addr) -> Bool {
+  match (header(req.headers, "origin"), header(req.headers, "host")) {
+    (None, _) => true
+    (Some(origin), Some(host)) if host.length() > 0 => {
+      // Tailscale Serve terminates TLS and forwards HTTP from loopback.
+      let https = header(req.headers, "x-forwarded-proto") == Some("https") &&
+        (if peer.is_ipv6() {
+          let addr = peer.to_string()
+          addr.has_prefix("[::1]:") || addr.has_prefix("[::ffff:127.")
+        } else {
+          peer.ip() >> 24 == 127U
+        })
+      let scheme = if https { "https://" } else { "http://" }
+      origin == scheme + host
+    }
+    _ => false
+  }
+}
+
+///|
 fn response_headers(
   extra : Map[String, String],
 ) -> Map[@http.CaseInsensitiveString, String] {
@@ -136,7 +156,7 @@ async fn handle_rpc(
   conn : @http.ServerConnection,
 ) -> Unit {
   let origin = header(req.headers, "origin")
-  if !@domain.origin_allowed(origin) {
+  if !valid_origin(req, conn.client_addr()) {
     send_json(
       conn,
       403,
@@ -265,7 +285,7 @@ async fn handle_events(
   conn : @http.ServerConnection,
 ) -> Unit {
   let origin = header(req.headers, "origin")
-  if !@domain.origin_allowed(origin) {
+  if !valid_origin(req, conn.client_addr()) {
     send_text(
       conn, 403, "Forbidden", "text/plain", "origin is not allowed\n", false,
     )
@@ -411,14 +431,18 @@ async fn handle(
         conn,
         200,
         "OK",
-        header(req.headers, "origin"),
+        if valid_origin(req, conn.client_addr()) {
+          header(req.headers, "origin")
+        } else {
+          None
+        },
         @json.Json::object({
           "ok": @json.Json::boolean(true),
           "instance": @json.Json::string(app.instance),
         }),
       )
     (@http.RequestMethod::Options, _) => {
-      if !@domain.origin_allowed(header(req.headers, "origin")) {
+      if !valid_origin(req, conn.client_addr()) {
         send_text(
           conn, 403, "Forbidden", "text/plain", "origin is not allowed\n", false,
         )
@@ -458,6 +482,16 @@ pub struct BoundServer {
 }
 
 ///|
+pub fn listen_address(
+  host : String,
+  port : Int32,
+) -> @socket.Addr raise @protocol.AppError {
+  @socket.Addr::parse("\{host}:\{port}") catch {
+    _ => raise @protocol.Invalid("invalid listen address \{host}:\{port}")
+  }
+}
+
+///|
 pub async fn bind(
   app : App,
   store : @store.Store,
@@ -466,10 +500,8 @@ pub async fn bind(
 ) -> BoundServer raise @protocol.AppError {
   let _ = app
   let _ = store
-  let addr = @socket.Addr::parse(host + ":" + port.to_string()) catch {
-    _ => raise @protocol.Invalid("invalid listen address \{host}:\{port}")
-  }
-  let server = @http.Server::Server(addr, reuse_addr=false) catch {
+  let addr = listen_address(host, port)
+  let server = @http.Server::Server(addr, reuse_addr=true) catch {
     _ => raise @protocol.Internal("cannot bind \{host}:\{port}")
   }
   { server, }

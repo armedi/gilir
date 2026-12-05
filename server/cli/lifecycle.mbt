@@ -165,19 +165,7 @@ async fn start_service(
   port : Int32,
   db : String,
 ) -> Unit raise @protocol.AppError {
-  let dir = ensure_data_dir()
-  let (path, log, lock_path) = service_paths()
-  let lock = acquire_lock(lock_path)
-  match read_service_record() {
-    Some(record) =>
-      if is_service(record) {
-        lock.close()
-        raise @protocol.Conflict(
-          "service is already running (pid \{record.pid})",
-        )
-      }
-    None => ()
-  }
+  let (path, log, _) = service_paths()
   let exe = current_executable_path()
   let command = "nohup " +
     shell_quote(exe) +
@@ -195,7 +183,6 @@ async fn start_service(
   }
   if code != 0 {
     let detail = stderr.text() catch { _ => "" }
-    lock.close()
     raise @protocol.Internal("cannot start the service: \{detail}")
   }
   let pid_text = (stdout.text() catch { _ => "" }).trim().to_string()
@@ -207,7 +194,7 @@ async fn start_service(
     host,
     port,
     db,
-    url: "http://" + host + ":" + port.to_string(),
+    url: service_url(host, port),
     started_at: @store.Store::now(),
   }
   @fs.write_file(path, record_json(record).stringify()) catch {
@@ -216,7 +203,6 @@ async fn start_service(
   // Give the server a moment to bind, then verify it is alive.
   @async.sleep(300)
   if !is_service(record) {
-    lock.close()
     raise @protocol.Internal("service exited during startup; see \{log}")
   }
   // Wait until the RPC surface answers, so `service start` followed by
@@ -237,41 +223,29 @@ async fn start_service(
     tries = tries + 1
   }
   if !ready {
-    lock.close()
     raise @protocol.Internal("service did not become ready; see \{log}")
   }
-  lock.close()
 }
 
 ///|
-async fn stop_service() -> Unit raise @protocol.AppError {
-  let (path, _, lock_path) = service_paths()
-  let lock = acquire_lock(lock_path)
-  match read_service_record() {
-    None => ()
-    Some(record) => {
-      if is_service(record) {
-        let _ = @sys.signal_process(record.pid, @sys.SIGTERM)
-        let mut waited = 0
-        while waited < 50 && alive(record.pid) {
-          @async.sleep(100)
-          waited = waited + 1
-        }
-        if is_service(record) {
-          let _ = @sys.signal_process(record.pid, @sys.SIGKILL)
-        }
-      }
-      @fs.remove(path, allow_missing=true) catch {
-        _ => ()
-      }
+async fn stop_service(
+  running : ServiceRecord?,
+) -> Unit raise @protocol.AppError {
+  let (path, _, _) = service_paths()
+  if running is Some(record) {
+    let _ = @sys.signal_process(record.pid, @sys.SIGTERM)
+    let mut waited = 0
+    while waited < 50 && alive(record.pid) {
+      @async.sleep(100)
+      waited = waited + 1
+    }
+    if is_service(record) {
+      let _ = @sys.signal_process(record.pid, @sys.SIGKILL)
     }
   }
-  lock.close()
-}
-
-///|
-fn default_db() -> String raise @protocol.AppError {
-  data_dir() + "/gilir.sqlite"
+  @fs.remove(path, allow_missing=true) catch {
+    _ => ()
+  }
 }
 
 ///|
@@ -283,43 +257,58 @@ fn configured_port() -> Int32 {
 }
 
 ///|
-fn configured_db() -> String raise @protocol.AppError {
-  @env.get_env_var("GILIR_SERVICE_DB").unwrap_or(default_db())
-}
-
-///|
-async fn lifecycle_run(action : String) -> Unit raise @protocol.AppError {
-  match action {
-    "start" => start_service("127.0.0.1", configured_port(), configured_db())
-    "stop" => stop_service()
-    "restart" => {
-      stop_service()
-      start_service("127.0.0.1", configured_port(), configured_db())
-    }
-    "status" =>
-      match read_service_record() {
-        Some(record) =>
-          if is_service(record) {
-            println(
-              @json.Json::object({
-                "running": @json.Json::boolean(true),
-                "pid": @json.Json::number(record.pid.to_double()),
-                "url": @json.Json::string(record.url),
-                "db": @json.Json::string(record.db),
-              }).stringify(indent=2),
-            )
-          } else {
-            println(
-              @json.Json::object({ "running": @json.Json::boolean(false) }).stringify(),
-            )
-          }
-        None =>
-          println(
-            @json.Json::object({ "running": @json.Json::boolean(false) }).stringify(),
-          )
-      }
-    _ => raise @protocol.Invalid("unknown lifecycle action \{action}")
+async fn lifecycle_run(
+  options : Options,
+  action : String,
+) -> Unit raise @protocol.AppError {
+  let _ = ensure_data_dir()
+  let (_, _, lock_path) = service_paths()
+  let lock = acquire_lock(lock_path)
+  defer lock.close()
+  let running = match read_service_record() {
+    Some(record) => if is_service(record) { Some(record) } else { None }
+    None => None
   }
+  if action == "stop" {
+    if has_flag(options, "host") ||
+      has_flag(options, "port") ||
+      has_flag(options, "db") {
+      raise @protocol.Invalid(
+        "--host, --port, and --db apply to service start and restart",
+      )
+    }
+    stop_service(running)
+    return
+  }
+  if action == "start" && running is Some(record) {
+    raise @protocol.Conflict("service is already running (pid \{record.pid})")
+  }
+  let host = server_flag(options, "host").unwrap_or(
+    running.map(fn(record) { record.host }).unwrap_or("127.0.0.1"),
+  )
+  let port = server_port(options).unwrap_or(
+    running.map(fn(record) { record.port }).unwrap_or(configured_port()),
+  )
+  let db = match
+    (server_flag(options, "db"), running, @env.get_env_var("GILIR_SERVICE_DB")) {
+    (Some(path), _, _) => path
+    (None, Some(record), _) => record.db
+    (None, None, Some(path)) if path.length() > 0 => path
+    _ => default_db()
+  }
+  let db = if db.has_prefix("/") {
+    db
+  } else {
+    match @env.current_dir() {
+      Some(dir) => dir + "/" + db
+      None => raise @protocol.Internal("cannot resolve database path \{db}")
+    }
+  }
+  let _ = @httpd.listen_address(host, port)
+  if action == "restart" {
+    stop_service(running)
+  }
+  start_service(host, port, db)
 }
 
 ///|

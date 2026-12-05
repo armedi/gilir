@@ -617,10 +617,8 @@ async fn lifecycle(
   options : Options,
   sub : String,
 ) -> Unit raise @protocol.AppError {
-  let _ = options
-  let action = if sub == "restart" { "restart" } else { sub }
-  lifecycle_run(action)
-  println("service \{action}: ok")
+  lifecycle_run(options, sub)
+  println("service \{sub}: ok")
 }
 
 ///|
@@ -663,7 +661,8 @@ pub fn help_text() -> String {
     #|
     #|Server:
     #|  gilir serve [--host <host>] [--port <port>] [--db <path>]
-    #|  gilir service start|stop|restart|status|pause|resume|concurrency <n>
+    #|  gilir service start|restart [--host <host>] [--port <port>] [--db <path>]
+    #|  gilir service stop|status|pause|resume|concurrency <n>
     #|  gilir self-update [--check]
     #|  gilir skill
     #|

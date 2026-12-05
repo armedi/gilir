@@ -33,6 +33,15 @@ moon build client/app --target js --release
 The native binary embeds the compiled dashboard, so a single `gilir` executable
 serves both the API and the web UI.
 
+### Upgrading from the Go version
+
+Stop the old service, then move or remove its SQLite database before starting
+the MoonBit version. The default path is
+`${XDG_DATA_HOME:-$HOME/.local/share}/gilir/gilir.sqlite`. If you set `GILIR_DB`
+or passed `--db`, use that path instead. Move any remaining `-wal` and `-shm`
+files with the database if you keep a backup. Gilir refuses the Go schema and
+creates a fresh database at the configured path after you move or remove it.
+
 ## Run
 
 Foreground development server:
@@ -58,10 +67,33 @@ gilir service stop
 
 The managed lifecycle reads `<dataDir>/gilir/service.json`, `service.log`, and
 `service.lock`, where `<dataDir>` is `$XDG_DATA_HOME` or `~/.local/share`.
-Set `GILIR_SERVICE_PORT` / `GILIR_SERVICE_DB` to isolate a development service.
+`gilir service start` and `gilir service restart` take the same `--host`,
+`--port`, and `--db` flags as `gilir serve`. Restart keeps the running
+service's settings unless overridden by flags. For a new managed instance,
+`GILIR_SERVICE_PORT` and `GILIR_SERVICE_DB` set defaults. `GILIR_DB` sets the
+database path for either mode unless `--db` or `GILIR_SERVICE_DB` takes precedence.
 
 The dashboard is at `http://127.0.0.1:44547/`. The CLI defaults to the same URL;
 set `GILIR_URL` to override it.
+
+### Remote access
+
+Gilir binds to loopback by default. On a trusted network, use
+`gilir serve --host 0.0.0.0` or `gilir service start --host 0.0.0.0` to
+accept connections from other machines. Open `http://<server-address>:44547/`
+in a browser or set `GILIR_URL` to that URL for CLI commands. Gilir has no
+authentication, so restrict network access to trusted clients.
+
+For tailnet access over HTTPS, keep Gilir on loopback and use Tailscale Serve.
+
+```sh
+gilir service start
+tailscale serve --bg --https=44547 http://127.0.0.1:44547
+```
+
+Open the HTTPS URL printed by Tailscale or use it as `GILIR_URL`. If Gilir
+already runs on a non-loopback address, run
+`gilir service restart --host 127.0.0.1` before enabling Serve.
 
 ## Workflow
 

@@ -61,12 +61,37 @@ pub fn Store::open(path : String) -> Store raise AppError {
     _ => raise @protocol.Internal("cannot open database \{path}")
   }
   let store = { conn, path, attempt_counter: 0, }
-  for statement in schema_statements {
-    store.exec(statement)
+  try {
+    store.reject_legacy_schema()
+    for statement in schema_statements {
+      store.exec(statement)
+    }
+    store.ensure_meta()
+    store.backfill_comments()
+  } catch {
+    error => {
+      store.close()
+      raise error
+    }
   }
-  store.ensure_meta()
-  store.backfill_comments()
   store
+}
+
+///|
+fn Store::reject_legacy_schema(self : Store) -> Unit raise AppError {
+  // The Go schema derives a text id from seq. table_xinfo includes generated columns.
+  let stmt = self.prepare(
+    "SELECT 1 FROM pragma_table_xinfo('tasks') WHERE name = 'id' AND type = 'TEXT'",
+  )
+  defer Store::finalize(stmt)
+  let legacy = stmt.step() catch {
+    _ => raise @protocol.Internal("cannot read database schema at \{self.path}")
+  }
+  if legacy {
+    raise @protocol.Conflict(
+      "database \{self.path} uses the Go-era schema; stop the old service and move or remove the database before starting Gilir",
+    )
+  }
 }
 
 ///|

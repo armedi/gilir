@@ -16,6 +16,24 @@ pub fn data_dir() -> String raise @protocol.AppError {
 }
 
 ///|
+fn default_db() -> String raise @protocol.AppError {
+  match @env.get_env_var("GILIR_DB") {
+    Some(path) if path.length() > 0 => path
+    _ => data_dir() + "/gilir.sqlite"
+  }
+}
+
+///|
+fn service_url(host : String, port : Int32) -> String {
+  let address = match host {
+    "0.0.0.0" => "127.0.0.1"
+    "[::]" => "[::1]"
+    _ => host
+  }
+  "http://\{address}:\{port}"
+}
+
+///|
 pub async fn ensure_data_dir() -> String raise @protocol.AppError {
   let dir = data_dir()
   @fs.mkdir(dir, permission=0o755, recursive=true, allow_exist=true) catch {

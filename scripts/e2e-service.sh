@@ -31,6 +31,48 @@ fi
 "$bin" service stop >/dev/null
 "$bin" service status | grep -q '"running": false'
 
+# Explicit bind and database flags override the managed defaults. A restart
+# with only a port override keeps the listener host and database.
+remote_db="$XDG_DATA_HOME/remote.sqlite"
+"$bin" service start --host 0.0.0.0 --port "$GILIR_E2E_FOREGROUND" --db "$remote_db" >/dev/null
+grep -q '"host":"0.0.0.0"' "$XDG_DATA_HOME/gilir/service.json"
+if "$bin" service restart --host example.invalid >/dev/null 2>&1; then
+  echo "service: an invalid restart bind address was accepted" >&2
+  exit 1
+fi
+GILIR_URL="http://127.0.0.1:$GILIR_E2E_FOREGROUND" "$bin" project create Remote >/dev/null
+"$bin" service restart --port "$GILIR_SERVICE_PORT" >/dev/null
+grep -q '"host":"0.0.0.0"' "$XDG_DATA_HOME/gilir/service.json"
+GILIR_URL="http://127.0.0.1:$GILIR_SERVICE_PORT" "$bin" project list | grep -q Remote
+"$bin" service restart --host 127.0.0.1 >/dev/null
+grep -q '"host":"127.0.0.1"' "$XDG_DATA_HOME/gilir/service.json"
+GILIR_URL="http://127.0.0.1:$GILIR_SERVICE_PORT" "$bin" project list | grep -q Remote
+"$bin" service stop >/dev/null
+
+# The Go schema must be refused before initialization changes the database.
+legacy_db="$XDG_DATA_HOME/legacy.sqlite"
+python3 - "$legacy_db" <<'PY'
+import sqlite3
+import sys
+
+with sqlite3.connect(sys.argv[1]) as db:
+    db.execute("CREATE TABLE tasks (seq INTEGER PRIMARY KEY, id TEXT GENERATED ALWAYS AS ('GILIR-' || seq) STORED)")
+    db.execute("INSERT INTO tasks (seq) VALUES (1)")
+PY
+if GILIR_DB="$legacy_db" "$bin" serve --port "$GILIR_E2E_FOREGROUND" >"$XDG_DATA_HOME/legacy.log" 2>&1; then
+  echo "serve: a Go-era database was accepted" >&2
+  exit 1
+fi
+grep -q 'uses the Go-era schema.*move or remove the database' "$XDG_DATA_HOME/legacy.log"
+python3 - "$legacy_db" <<'PY'
+import sqlite3
+import sys
+
+with sqlite3.connect(sys.argv[1]) as db:
+    assert db.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall() == [("tasks",)]
+    assert db.execute("SELECT id FROM tasks").fetchall() == [("GILIR-1",)]
+PY
+
 # Managed controls must not be redirected at an unrelated foreground server.
 "$bin" serve --port "$GILIR_E2E_FOREGROUND" --db "$XDG_DATA_HOME/other.sqlite" \
   >/dev/null 2>&1 &

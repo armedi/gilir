@@ -2,26 +2,20 @@
 /// Foreground server bootstrap: SQLite store, HTTP RPC/SSE, passive watcher
 /// and hooks, all cancelled together on SIGINT/SIGTERM.
 async fn serve_run(options : Options) -> Unit raise @protocol.AppError {
-  let host = flag(options, "host").unwrap_or("127.0.0.1")
-  let port = match flag(options, "port") {
-    Some(value) => {
-      let parsed = @string.parse_int(value) catch {
-        _ => raise @protocol.Invalid("--port must be a number")
-      }
-      parsed
-    }
-    None => 44547
-  }
-  let db = match flag(options, "db") {
+  let host = server_flag(options, "host").unwrap_or("127.0.0.1")
+  let port = server_port(options).unwrap_or(44547)
+  let db = match server_flag(options, "db") {
     Some(value) => value
-    None => {
-      let dir = ensure_data_dir()
-      dir + "/gilir.sqlite"
-    }
+    None => default_db()
   }
   ensure_parent_dir(db)
   let lock = acquire_lock(db + ".lock")
-  let store = @store.Store::open(db)
+  let store = @store.Store::open(db) catch {
+    error => {
+      lock.close()
+      raise error
+    }
+  }
   let app = @httpd.App::new(store)
   let discovery = @opencode.discover() catch { _ => { url: "", password: "", } }
   let client = @opencode.Client::new(discovery)
@@ -35,7 +29,7 @@ async fn serve_run(options : Options) -> Unit raise @protocol.AppError {
     }
     _ => []
   }
-  let service_url = "http://" + host + ":" + port.to_string()
+  let service_url = service_url(host, port)
   // Bind before announcing: a port conflict must fail loudly instead of
   // printing "listening" and exiting 0 with no server.
   let bound = @httpd.bind(app, store, host, port) catch {
@@ -93,6 +87,35 @@ async fn serve_run(options : Options) -> Unit raise @protocol.AppError {
     None => @env.exit(0)
     Some(code) => @env.exit(code)
   }
+}
+
+///|
+fn server_flag(
+  options : Options,
+  name : String,
+) -> String? raise @protocol.AppError {
+  match flag(options, name) {
+    Some(value) if value.trim().length() > 0 => Some(value)
+    _ =>
+      if has_flag(options, name) {
+        raise @protocol.Invalid("--\{name} requires a value")
+      } else {
+        None
+      }
+  }
+}
+
+///|
+fn server_port(options : Options) -> Int32? raise @protocol.AppError {
+  guard server_flag(options, "port") is Some(value) else { return None }
+  let message = "--port must be an integer between 1 and 65535"
+  let port = @string.parse_int(value) catch {
+    _ => raise @protocol.Invalid(message)
+  }
+  if port < 1 || port > 65535 {
+    raise @protocol.Invalid(message)
+  }
+  Some(port)
 }
 
 ///|
