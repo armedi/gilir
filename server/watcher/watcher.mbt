@@ -72,17 +72,16 @@ pub async fn tick(
     }
     None => ()
   }
+  // A failed active-tree read must fail the tick closed. Re-reading here would
+  // let a later success dispatch without the re-attach pass that depends on the
+  // same read, admitting a slot the resumed session will then also take.
   let observation : OpenCodeObservation = match active {
     Some(trees) => @opencode.observe_active(client, trees, attempts)
-    None =>
-      @opencode.observe(client, attempts) catch {
-        error =>
-          {
-            health: @domain.Unavailable(message=error.message()),
-            attempts: [],
-            server_pid: None,
-          }
-      }
+    None => {
+      health: @domain.Unavailable(message="cannot read OpenCode sessions"),
+      attempts: [],
+      server_pid: None,
+    }
   }
   let snapshot : StoreSnapshot = {
     tasks,
@@ -235,13 +234,21 @@ pub async fn tick(
           return plan
         }
       }
+      // `server_pid` suspends, so another request can Unblock a quiet attempt
+      // and make it hold a slot before this reservation. Recount with no
+      // suspension between the check and the reserve, and never reserve on a
+      // paused queue.
+      let occupied = store.open_slot_count(observation) catch {
+        _ => return plan
+      }
       let settings = store.queue_settings() catch { _ => return plan }
-      if occupied < settings.max_concurrency {
-        match store.reserve(client.url(), pid, task_id) {
-          Some(attempt) =>
-            start_attempt(store, client, service_url, attempt, task_id)
-          None => ()
-        }
+      if occupied >= settings.max_concurrency || settings.paused {
+        return { ..plan, occupied, }
+      }
+      match store.reserve(client.url(), pid, task_id) {
+        Some(attempt) =>
+          start_attempt(store, client, service_url, attempt, task_id)
+        None => ()
       }
     }
     None => ()

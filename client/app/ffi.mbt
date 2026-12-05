@@ -113,6 +113,70 @@ extern "js" fn js_focus_body_editor() -> Unit =
   #|}
 
 ///|
+extern "js" fn js_now_ms() -> Int64 =
+  #|() => BigInt(Date.now())
+
+///|
+/// A relative label ("just now", "3 hours ago") computed in JS, where the
+/// timestamp arithmetic is plain numbers. MoonBit's Int64 is a BigInt on this
+/// target, and mixing it with number literals throws.
+extern "js" fn js_relative_time(ms : Int64) -> String =
+  #|(ms) => {
+  #|  const delta = Date.now() - Number(ms)
+  #|  if (!Number.isFinite(delta) || delta < 45000) return 'just now'
+  #|  const units = [['year', 31536000000], ['month', 2592000000], ['week', 604800000], ['day', 86400000], ['hour', 3600000], ['minute', 60000]]
+  #|  for (const [unit, size] of units) {
+  #|    if (delta >= size) {
+  #|      const amount = Math.floor(delta / size)
+  #|      return `${amount} ${unit}${amount === 1 ? '' : 's'} ago`
+  #|    }
+  #|  }
+  #|  return 'just now'
+  #|}
+
+///|
+pub fn now_ms() -> Int64 {
+  js_now_ms()
+}
+
+///|
+pub fn relative_time(ms : Int64) -> String {
+  js_relative_time(ms)
+}
+
+///|
+/// "Dec 5, 10:15 AM"-style date, matching the original `formatDateTime`.
+extern "js" fn js_format_datetime(ms : Int64) -> String =
+  #|(ms) => {
+  #|  const value = Number(ms)
+  #|  if (!Number.isFinite(value)) return '-'
+  #|  try {
+  #|    return new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }).format(value)
+  #|  } catch (_) { return '-' }
+  #|}
+
+///|
+pub fn format_datetime(ms : Int64) -> String {
+  js_format_datetime(ms)
+}
+
+///|
+/// Full date and time, matching the original `formatFullDateTime` tooltip.
+extern "js" fn js_format_full_datetime(ms : Int64) -> String =
+  #|(ms) => {
+  #|  const value = Number(ms)
+  #|  if (!Number.isFinite(value)) return 'Unknown time'
+  #|  try {
+  #|    return new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'medium' }).format(value)
+  #|  } catch (_) { return 'Unknown time' }
+  #|}
+
+///|
+pub fn format_full_datetime(ms : Int64) -> String {
+  js_format_full_datetime(ms)
+}
+
+///|
 pub fn origin() -> String {
   js_origin()
 }

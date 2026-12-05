@@ -50,6 +50,10 @@ using @html {
   option,
   label,
   br,
+  time,
+  form,
+  footer,
+  main_,
 }
 
 ///|
@@ -142,6 +146,9 @@ pub struct Model {
   comment : String
   blocker_text : String
   body_editor : BodyEditor
+  /// Dispatch slots currently in use, from `service.status`. `None` while the
+  /// watcher cannot read OpenCode, matching the original header which shows `-`.
+  occupied : Int32?
 }
 
 ///|
@@ -150,7 +157,7 @@ pub(all) enum Msg {
   TasksLoaded(Array[Task])
   ProjectsLoaded(Array[Project])
   ReposLoaded(Array[Repo])
-  ServiceLoaded(QueueSettings)
+  ServiceLoaded(QueueSettings, occupied~ : Int32?)
   DetailLoaded(TaskDetail)
   Select(TaskId)
   SetFilter(TaskStatus?)
@@ -177,6 +184,8 @@ pub(all) enum Msg {
   DependencyChanged(String)
   DependRequested
   UndependRequested
+  CloseTask
+  RetryRequested
   BodyEditRequested
   BodyDraftChanged(String)
   BodyModeChanged(BodyMode)
@@ -218,6 +227,15 @@ fn initial() -> Model {
     comment: "",
     blocker_text: "",
     body_editor: empty_body_editor(),
+    occupied: None,
+  }
+}
+
+///|
+pub fn Model::slots_used(self : Model) -> Int32 {
+  match self.occupied {
+    Some(value) => value
+    None => 0
   }
 }
 
@@ -359,12 +377,11 @@ fn cmd_load(emit : @cmd.Emit[Msg]) -> @cmd.Cmd {
                 Some(@json.Json::Number(n, ..)) => n.to_int()
                 _ => 1
               }
-              let settings : QueueSettings = {
-                paused,
-                max_concurrency: max,
-                updated_at: 0L,
+              let occupied = match fields.get("occupied") {
+                Some(@json.Json::Number(n, ..)) => Some(n.to_int())
+                _ => None
               }
-              emit(ServiceLoaded(settings))
+              emit(ServiceLoaded({ paused, max_concurrency: max, updated_at: 0L }, occupied=occupied))
             }
             _ => @rabbita.none
           }
@@ -656,12 +673,13 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
     TasksLoaded(tasks) => ({ ..model, tasks, busy: false, }, @rabbita.none)
     ProjectsLoaded(projects) => ({ ..model, projects, }, @rabbita.none)
     ReposLoaded(repos) => ({ ..model, repos, }, @rabbita.none)
-    ServiceLoaded(settings) =>
+    ServiceLoaded(settings, occupied~) =>
       (
         {
           ..model,
           paused: settings.paused,
           max_concurrency: settings.max_concurrency,
+          occupied,
         },
         @rabbita.none,
       )
@@ -728,6 +746,24 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
       )
     SetFilter(filter) => ({ ..model, filter, }, @rabbita.none)
     SetView(view) => ({ ..model, view, }, @rabbita.none)
+    CloseTask => ({ ..model, selected: None, detail: None, }, @rabbita.none)
+    RetryRequested =>
+      match model.selected {
+        Some(id) =>
+          (
+            { ..model, busy: true, },
+            cmd_action(
+              emit,
+              "task.update",
+              @json.Json::object({
+                "id": @json.Json::string(id.to_string()),
+                "status": @json.Json::string("todo"),
+              }),
+              Refresh,
+            ),
+          )
+        None => ({ ..model, error: "select a task first" }, @rabbita.none)
+      }
     TitleChanged(value) => ({ ..model, title: value, }, @rabbita.none)
     BodyChanged(value) => {
       storage_set("gilir.draft.body", value)
@@ -980,6 +1016,9 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
         )
       }
     BodyDraftChanged(value) =>
+      // A draft edit is always recorded, even while a save is in flight: the
+      // textarea is disabled then, but a programmatic or racing input event must
+      // not be dropped. `BodySaved` below keeps such a newer draft.
       (
         {
           ..model,
@@ -1065,6 +1104,34 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
           None => ()
         }
         let accepted = task.body
+        // If the user changed the draft while the save was in flight, keep that
+        // newer draft pinned instead of discarding it. Only the baseline and the
+        // generation move; the editor stays open behind the unsaved bar.
+        let still_current = model.body_editor.draft == submitted
+        let editor = if still_current {
+          {
+            ..model.body_editor,
+            base: accepted,
+            draft: accepted,
+            busy: false,
+            editing: false,
+            pinned: false,
+            touched: false,
+            mode: Write,
+            error: "",
+            base_updated_at: task.updated_at,
+          }
+        } else {
+          {
+            ..model.body_editor,
+            base: accepted,
+            busy: false,
+            pinned: true,
+            touched: true,
+            error: "",
+            base_updated_at: task.updated_at,
+          }
+        }
         (
           {
             ..model,
@@ -1077,18 +1144,7 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
                 }
               None => model.detail
             },
-            body_editor: {
-              ..model.body_editor,
-              base: accepted,
-              draft: accepted,
-              busy: false,
-              editing: false,
-              pinned: false,
-              touched: false,
-              mode: Write,
-              error: "",
-              base_updated_at: task.updated_at,
-            },
+            body_editor: editor,
           },
           @rabbita.none,
         )
@@ -1134,468 +1190,6 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
       }
     }
   }
-}
-
-///|
-fn badge(status : TaskStatus) -> Html {
-  let tone = match status {
-    @domain.Backlog => "muted"
-    @domain.Todo(_) => "todo"
-    @domain.InProgress(_) => "progress"
-    @domain.Waiting(_) => "waiting"
-    @domain.Blocked(_) => "blocked"
-    @domain.Failed => "failed"
-    @domain.InReview => "review"
-    @domain.Done => "done"
-  }
-  span(class="badge badge-" + tone, status.to_string())
-}
-
-///|
-fn priority_badge(priority : Priority) -> Html {
-  span(class="priority priority-" + priority.to_string(), priority.to_string())
-}
-
-///|
-fn task_row(task : Task, selected : TaskId?, emit : @cmd.Emit[Msg]) -> Html {
-  let active = match selected {
-    Some(id) => id == task.id
-    None => false
-  }
-  let blocked = match task.status {
-    @domain.Blocked(_) => true
-    _ => false
-  }
-  let mut classes = "task-row"
-  if active {
-    classes = classes + " selected"
-  }
-  if blocked {
-    classes = classes + " is-blocked"
-  }
-  button(class=classes, on_click=emit(Select(task.id)), [
-    div(class="task-row-open", [
-      div(class="task-row-top", [
-        span(class="task-id", task.id.to_string()),
-        badge(task.status),
-        priority_badge(task.priority),
-      ]),
-      div(class="task-title", task.title),
-      match task.status_detail {
-        "" => text("")
-        detail => small(class="task-detail", detail)
-      },
-    ]),
-  ])
-}
-
-///|
-fn filter_button(
-  label : String,
-  value : TaskStatus?,
-  current : TaskStatus?,
-  emit : @cmd.Emit[Msg],
-) -> Html {
-  let active = match (value, current) {
-    (None, None) => true
-    (Some(left), Some(right)) => left == right
-    _ => false
-  }
-  button(
-    class=if active { "filter active" } else { "filter" },
-    on_click=emit(SetFilter(value)),
-    label,
-  )
-}
-
-///|
-fn markdown_html(source : String, interactive : Bool) -> Html {
-  // The renderer escapes text, drops images and shows raw HTML as text, so the
-  // fragment is safe by construction. Rabbita writes an `inner_html` attribute
-  // as raw HTML, which is why the sanitizing happens before this point.
-  let attrs = @html.Attrs::build().inner_html(
-    @markdown.render(source, interactive~),
-  )
-  div(class="markdown", attrs~, "")
-}
-
-///|
-fn comment_text(message : String) -> Html {
-  markdown_html(message, false)
-}
-
-///|
-fn body_block(model : Model, emit : @cmd.Emit[Msg]) -> Html {
-  let editor = model.body_editor
-  let view_mode = !editor.editing
-  let unsaved = editor.dirty()
-  if view_mode {
-    div(class="task-body-block", [
-      div(class="task-body-head", [
-        if !unsaved {
-          button(
-            class="btn btn-ghost btn-sm",
-            on_click=emit(BodyEditRequested),
-            "Edit",
-          )
-        } else {
-          text("")
-        },
-      ]),
-      if unsaved {
-        div(class="task-body-unsaved", [
-          span(class="task-body-unsaved-label", "Unsaved changes"),
-          div(class="action-group", [
-            button(
-              class="btn btn-primary btn-sm",
-              on_click=emit(BodySaveRequested),
-              if editor.busy { "Saving…" } else { "Save" },
-            ),
-            button(
-              class="btn btn-secondary btn-sm",
-              on_click=emit(BodyEditRequested),
-              "Edit",
-            ),
-            button(
-              class="btn btn-ghost btn-sm",
-              on_click=emit(BodyDiscardRequested),
-              "Discard",
-            ),
-          ]),
-        ])
-      } else {
-        text("")
-      },
-      if editor.draft.trim().length() == 0 {
-        button(
-          class="task-body-placeholder",
-          on_click=emit(BodyEditRequested),
-          "Add a body…",
-        )
-      } else {
-        div(
-          class="task-body-view",
-          attrs=@html.Attrs::build().data_set("body-host", ""),
-          [markdown_html(editor.draft, true)],
-        )
-      },
-      if editor.error.length() > 0 {
-        div(class="inline-alert task-body-error", editor.error)
-      } else {
-        text("")
-      },
-    ])
-  } else {
-    div(class="task-body-block", [
-      div(class="composer-box", [
-        div(class="segmented", [
-          button(
-            class=if editor.mode == Write {
-              "segmented-item active"
-            } else {
-              "segmented-item"
-            },
-            on_click=emit(BodyModeChanged(Write)),
-            "Write",
-          ),
-          button(
-            class=if editor.mode == Preview {
-              "segmented-item active"
-            } else {
-              "segmented-item"
-            },
-            on_click=emit(BodyModeChanged(Preview)),
-            "Preview",
-          ),
-        ]),
-        if editor.mode == Write {
-          textarea(
-            class="composer-textarea task-body-textarea",
-            placeholder="Add a body…",
-            value=editor.draft,
-            attrs=@html.Attrs::build().data_set("body-editor", ""),
-            on_input=@cmd.Emit(fn(value) { emit(BodyDraftChanged(value)) }),
-            "",
-          )
-        } else {
-          div(class="markdown-preview-well task-body-preview", [
-            markdown_html(editor.draft, false),
-          ])
-        },
-        div(class="composer-actions", [
-          button(
-            class="btn btn-primary btn-sm",
-            on_click=emit(BodySaveRequested),
-            if editor.busy { "Saving…" } else { "Save" },
-          ),
-          button(
-            class="btn btn-secondary btn-sm",
-            on_click=emit(BodyModeChanged(if editor.mode == Write {
-              Preview
-            } else {
-              Write
-            })),
-            if editor.mode == Write { "Preview" } else { "Write" },
-          ),
-          button(
-            class="btn btn-ghost btn-sm",
-            on_click=emit(BodyDiscardRequested),
-            "Cancel",
-          ),
-        ]),
-        if editor.error.length() > 0 {
-          div(class="inline-alert task-body-error", editor.error)
-        } else {
-          text("")
-        },
-      ]),
-    ])
-  }
-}
-
-///|
-fn activity_item(activity : Activity) -> Html {
-  let message = match activity.data {
-    @json.Json::Object(fields) =>
-      match fields.get("comment") {
-        Some(@json.Json::Object(comment)) =>
-          match comment.get("message") {
-            Some(@json.Json::String(value)) => value
-            _ => ""
-          }
-        _ => ""
-      }
-    _ => ""
-  }
-  div(class="activity-item", [
-    span(class="activity-kind", activity.kind),
-    small(class="activity-actor", activity.actor),
-    if message.length() > 0 {
-      p(class="comment", message)
-    } else {
-      text("")
-    },
-  ])
-}
-
-///|
-fn detail_pane(model : Model, emit : @cmd.Emit[Msg]) -> Html {
-  match model.detail {
-    None => div(class="empty", "Select a task to inspect it.")
-    Some(detail) => {
-      let task = detail.task
-      section(class="detail-pane", [
-        div(class="detail-head", [
-          h2(task.id.to_string() + " · " + task.title),
-          badge(task.status),
-        ]),
-        body_block(model, emit),
-        div(class="actions", [
-          button(on_click=emit(UnblockRequested), "Unblock"),
-          button(on_click=emit(ApproveRequested), "Approve"),
-          button(on_click=emit(ChangesRequested), "Request changes"),
-          button(class="danger", on_click=emit(BlockRequested), "Block"),
-        ]),
-        textarea(
-          placeholder="Review or block message",
-          value=model.message,
-          on_input=@cmd.Emit(fn(value) { emit(MessageChanged(value)) }),
-          "",
-        ),
-        div(class="meta", [
-          strong("Blockers: "),
-          span(
-            if detail.blockers.length() == 0 {
-              "none"
-            } else {
-              detail.blockers.map(fn(id) { id.to_string() }).join(", ")
-            },
-          ),
-        ]),
-        div(class="deps", [
-          input(
-            placeholder="Blocker id, e.g. GILIR-2",
-            value=model.blocker_text,
-            on_input=@cmd.Emit(fn(value) { emit(DependencyChanged(value)) }),
-          ),
-          button(on_click=emit(DependRequested), "Add blocker"),
-          button(on_click=emit(UndependRequested), "Remove blocker"),
-        ]),
-        h3("Comments"),
-        ul(
-          class="comments",
-          detail.comments.map(fn(comment) {
-            li(class="comment", [
-              div(class="comment-head", [
-                small(class="comment-actor", comment.actor),
-                small(class="comment-time", format_time(comment.created_at)),
-                button(
-                  class="link",
-                  on_click=emit(CommentRemoveRequested(comment.id)),
-                  "remove",
-                ),
-              ]),
-              p(comment_text(comment.message)),
-            ])
-          }),
-        ),
-        div(class="comment-box", [
-          textarea(
-            placeholder="Write a comment",
-            value=model.comment,
-            on_input=@cmd.Emit(fn(value) { emit(CommentChanged(value)) }),
-            "",
-          ),
-          button(on_click=emit(CommentRequested), "Comment"),
-        ]),
-        h3("Activity"),
-        ul(
-          class="activity",
-          detail.activity.map(fn(item) { activity_item(item) }),
-        ),
-      ])
-    }
-  }
-}
-
-///|
-fn new_task_pane(model : Model, emit : @cmd.Emit[Msg]) -> Html {
-  section(class="new-task", [
-    h2("New task"),
-    label("Title"),
-    input(
-      value=model.title,
-      on_input=@cmd.Emit(fn(value) { emit(TitleChanged(value)) }),
-      placeholder="What needs doing?",
-    ),
-    label("Body"),
-    textarea(
-      value=model.body,
-      on_input=@cmd.Emit(fn(value) { emit(BodyChanged(value)) }),
-      placeholder="Markdown details",
-      "",
-    ),
-    label("Repository ID"),
-    input(
-      value=model.repo_text,
-      on_input=@cmd.Emit(fn(value) { emit(RepoChanged(value)) }),
-      placeholder="1",
-    ),
-    div(class="actions", [
-      button(class="primary", on_click=emit(CreateRequested), "Create task"),
-    ]),
-  ])
-}
-
-///|
-fn projects_view(model : Model) -> Html {
-  section(class="projects", [
-    h2("Projects"),
-    ul(
-      class="project-list",
-      model.projects.map(fn(project) {
-        li([strong(project.name), small(" #" + project.id.to_string())])
-      }),
-    ),
-    h2("Repositories"),
-    ul(
-      class="repo-list",
-      model.repos.map(fn(repo) {
-        li([
-          code(repo.path),
-          small(
-            " projects " +
-            repo.project_ids.map(fn(id) { id.to_string() }).join(","),
-          ),
-        ])
-      }),
-    ),
-  ])
-}
-
-///|
-fn view(model : Model, emit : @cmd.Emit[Msg]) -> Html {
-  let status_class = if model.paused { "paused" } else { "running" }
-  let status_label = if model.paused { "paused" } else { "running" }
-  let visible = match model.filter {
-    None => model.tasks
-    Some(filter) =>
-      model.tasks.filter(fn(task) {
-        task.status == filter || task.status.is_within(filter)
-      })
-  }
-  let task_rows = visible.map(fn(task) { task_row(task, model.selected, emit) })
-  let todo : TaskStatus = @domain.Todo(@domain.Queued)
-  let working : TaskStatus = @domain.InProgress(@domain.Starting)
-  let review : TaskStatus = @domain.InReview
-  let done : TaskStatus = @domain.Done
-  div(class="app", [
-    header(class="topbar", [
-      div(class="brand", [
-        h1("Gilir"),
-        span(class="status-dot " + status_class, ""),
-        small(status_label),
-      ]),
-      nav(class="views", [
-        button(
-          class=if model.view == Queue { "tab active" } else { "tab" },
-          on_click=emit(SetView(Queue)),
-          "Queue",
-        ),
-        button(
-          class=if model.view == NewTask { "tab active" } else { "tab" },
-          on_click=emit(SetView(NewTask)),
-          "New task",
-        ),
-        button(
-          class=if model.view == Projects { "tab active" } else { "tab" },
-          on_click=emit(SetView(Projects)),
-          "Projects",
-        ),
-      ]),
-      div(class="controls", [
-        button(
-          on_click=emit(PauseRequested(!model.paused)),
-          if model.paused {
-            "Resume"
-          } else {
-            "Pause"
-          },
-        ),
-        button(
-          on_click=emit(
-            ConcurrencyRequested(if model.max_concurrency > 1 { 1 } else { 2 }),
-          ),
-          "Concurrency " + model.max_concurrency.to_string(),
-        ),
-        button(on_click=emit(Refresh), "Refresh"),
-      ]),
-    ]),
-    if model.error.length() > 0 {
-      div(class="banner error", model.error)
-    } else {
-      text("")
-    },
-    div(class="layout", [
-      aside(class="sidebar", [
-        div(class="filters", [
-          filter_button("All", None, model.filter, emit),
-          filter_button("Todo", Some(todo), model.filter, emit),
-          filter_button("In progress", Some(working), model.filter, emit),
-          filter_button("Review", Some(review), model.filter, emit),
-          filter_button("Done", Some(done), model.filter, emit),
-        ]),
-        ul(class="task-list", task_rows),
-      ]),
-      section(class="content", [
-        match model.view {
-          Queue => detail_pane(model, emit)
-          NewTask => new_task_pane(model, emit)
-          Projects => projects_view(model)
-        },
-      ]),
-    ]),
-  ])
 }
 
 ///|
@@ -1669,7 +1263,7 @@ fn app() -> @rabbita.Val[Html] {
     update~,
     subscriptions~,
   )
-  model.view(fn(model) { view(model, emit) })
+  model.view(fn(model) { main_view(model, emit) })
 }
 
 ///|

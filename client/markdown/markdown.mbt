@@ -87,12 +87,30 @@ pub fn toggle_task(source : String, index : Int32) -> String {
 }
 
 ///|
-/// The task marker's state character sits one past the opening bracket the
-/// parser reports.
-fn mark_offset(item : ListItem) -> Int32? {
+/// The GFM task state character of an item, or `None` when the item is not a
+/// task item. cmark reports any single-character bracket (`- [a] text`) as a
+/// task marker, but GFM only defines ` `, `x` and `X`; anything else is literal
+/// text and must not become a checkbox. The full bracketed span is checked so a
+/// marker that merely looks like a task item can never shift the offsets.
+fn task_state(item : ListItem, source : String) -> Char? {
   match item.ext_task_marker {
-    Some(node) => Some(node.meta.loc.first_ccode + 1)
     None => None
+    Some(node) => {
+      let offset = node.meta.loc.first_ccode.to_int() + 1
+      if offset <= 0 || offset + 1 >= source.length() {
+        return None
+      }
+      if source.get_char(offset - 1) != Some('[') ||
+        source.get_char(offset + 1) != Some(']') {
+        return None
+      }
+      match source.get_char(offset) {
+        Some(' ') => Some(' ')
+        Some('x') => Some('x')
+        Some('X') => Some('X')
+        _ => None
+      }
+    }
   }
 }
 
@@ -105,18 +123,12 @@ fn collect_offsets(
   match block {
     List(node) => {
       for item in node.v.items.iter() {
-        match mark_offset(item.v) {
-          Some(offset) => {
-            let offset_int = offset.to_int()
-            if offset_int < 0 || offset_int >= source.length() {
-              return false
+        match item.v.ext_task_marker {
+          Some(node) =>
+            match task_state(item.v, source) {
+              Some(_) => out.push(node.meta.loc.first_ccode + 1)
+              None => ()
             }
-            match source.get_char(offset_int) {
-              Some(' ') | Some('x') | Some('X') => ()
-              _ => return false
-            }
-            out.push(offset)
-          }
           None => ()
         }
         if !collect_offsets(item.v.block, source, out) {
@@ -308,44 +320,48 @@ fn render_list(ctx : Context, list : @cmark.BlockList) -> Unit {
     _ => false
   }
   let tag = if ordered { "ol" } else { "ul" }
-  let contains_task = list.items.iter().any(fn(item) {
-    item.v.ext_task_marker is Some(_)
-  })
+  // Only GFM task markers (`[ ]`, `[x]`, `[X]`) become checkboxes. cmark also
+  // reports `- [a] text` as a single-character marker, but that is literal text
+  // in GFM and must stay text, not steal a checkbox index.
+  let states : Array[Char?] = []
+  for item in list.items.iter() {
+    states.push(task_state(item.v, ctx.source))
+  }
+  let contains_task = states.any(fn(state) { state is Some(_) })
   ctx.out.write_string("<" + tag)
   if contains_task {
     ctx.out.write_string(" class=\"contains-task-list\"")
   }
   ctx.out.write_string(">\n")
+  let mut index = 0
   for item in list.items.iter() {
-    let is_task = item.v.ext_task_marker is Some(_)
+    let state = states[index]
+    let is_task = state is Some(_)
     ctx.out.write_string("<li")
     if is_task {
       ctx.out.write_string(" class=\"task-list-item\"")
     }
     ctx.out.write_string(">")
     if is_task {
-      render_checkbox(ctx, item.v)
+      render_checkbox(ctx, item.v, state.unwrap())
     }
     render_block(ctx, item.v.block, tight=list.tight)
     ctx.out.write_string("</li>\n")
+    index = index + 1
   }
   ctx.out.write_string("</" + tag + ">\n")
 }
 
 ///|
-fn render_checkbox(ctx : Context, item : ListItem) -> Unit {
+fn render_checkbox(ctx : Context, item : ListItem, state : Char) -> Unit {
   let index = ctx.checkbox_count
   ctx.checkbox_count = ctx.checkbox_count + 1
   // A marker we cannot map must never be clickable: a guessed index would edit
   // the wrong source item.
   let enabled = ctx.interactive && index < ctx.offset_count
-  let checked = match item.ext_task_marker {
-    Some(node) =>
-      match node.v {
-        'x' | 'X' => true
-        _ => false
-      }
-    None => false
+  let checked = match state {
+    'x' | 'X' => true
+    _ => false
   }
   let label = checkbox_label(item)
   ctx.out.write_string("<input type=\"checkbox\" data-task-index=\"")
@@ -449,8 +465,12 @@ fn render_inline(ctx : Context, inline : Inline) -> Unit {
     }
     Link(node) => render_link(ctx, node.v.text, node.v.reference)
     Image(node) => {
-      // Images are never fetched: render their alt text instead.
-      plain_inline(node.v.text, ctx.out)
+      // Images are never fetched: render their alt text instead. Collect it in
+      // a plain buffer first so it is escaped like any other text and cannot
+      // smuggle markup into the output.
+      let alt = StringBuilder::new()
+      plain_inline(node.v.text, alt)
+      escape(ctx.out, alt.to_string())
     }
     Autolink(node) => {
       let url = node.v.link.v

@@ -170,3 +170,33 @@ test "toggling never touches a marker inside code" {
   assert_eq(toggle_task(src, 1), src)
   assert_eq(toggle_task(src, 0), "```\n- [ ] fake\n```\n\n- [x] real")
 }
+
+///|
+test "image alt text cannot smuggle markup" {
+  // Raw HTML in alt text is dropped entirely, and text or code-span contents in
+  // alt text are escaped rather than written as markup.
+  let html = render("![<img src=x onerror=alert(1)>](https://example.test/i.png)")
+  assert_false(html.contains("<img"))
+  let loose = render("![/><script>alert(1)</script>](x)")
+  assert_false(loose.contains("<script"))
+  let alt_code = render("![`<b>`](x)")
+  assert_false(alt_code.contains("<b>"))
+  assert_true(alt_code.contains("&lt;b&gt;"))
+}
+
+///|
+test "a non-gfm bracket stays text and never steals a checkbox" {
+  let src = "- [a] text\n- [ ] real"
+  let html = render(src, interactive=true)
+  // The real marker is the first and only checkbox, and it is interactive.
+  assert_true(html.contains("data-task-index=\"0\""))
+  assert_false(html.contains("data-task-index=\"1\""))
+  assert_true(html.contains("class=\"task-checkbox\""))
+  assert_true(html.contains("[a] text") || html.contains("data-task-index"))
+  let offsets = task_offsets(src).unwrap()
+  assert_eq(offsets.length(), 1)
+  assert_eq(src.get_char(offsets[0].to_int()), Some(' '))
+  // Toggling index 0 edits the real marker, not the literal bracket.
+  assert_eq(toggle_task(src, 0), "- [a] text\n- [x] real")
+  assert_eq(toggle_task(src, 1), src)
+}

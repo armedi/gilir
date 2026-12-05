@@ -374,3 +374,31 @@ test "a failed save keeps the editor and shows the error" {
   assert_eq(model.body_editor.error, "offline")
   assert_eq(model.body_editor.draft, "new")
 }
+
+///|
+test "edits typed during a save are kept, not discarded" {
+  let emit = no_emit()
+  let (model, _) = update(
+    initial(),
+    DetailLoaded(body_detail(body_task(1, "old", 10L))),
+    emit,
+  )
+  let (model, _) = update(model, BodyEditRequested, emit)
+  let (model, _) = update(model, BodyDraftChanged("first"), emit)
+  let generation = model.body_editor.generation
+  // A keystroke lands while the request is in flight.
+  let (model, _) = update(model, BodyDraftChanged("first plus more"), emit)
+  let (model, _) = update(
+    model,
+    BodySaved(generation, @domain.TaskId::new(1).unwrap(), "first", body_task(
+      1, "first", 20L,
+    )),
+    emit,
+  )
+  // The newer draft survives and stays behind the unsaved bar.
+  assert_eq(model.body_editor.draft, "first plus more")
+  assert_eq(model.body_editor.base, "first")
+  assert_true(model.body_editor.dirty())
+  assert_true(model.body_editor.pinned)
+  assert_false(model.body_editor.busy)
+}
