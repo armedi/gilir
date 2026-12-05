@@ -127,19 +127,23 @@ async fn Client::round_trip(
     headers,
     payload,
   ) catch {
-    e => {
-      let detail = error_message(e)
-      // Main's cap reads "response exceeds N bytes"; the framing layer only
-      // knows "too large", so name the limit here.
-      let detail = if detail.contains("response too large") {
-        "response exceeds " + MAX_RESPONSE_BYTES.to_string() + " bytes"
-      } else {
-        detail
-      }
+    // Main's `client.Do` fails, and so is unreachable, until the response
+    // head is in; only a body failure is a "reading response" error.
+    NoResponse(detail) => raise Unreachable(verb=verb_name, path~, detail~)
+    BodyRead(detail) =>
       raise Failure(
-        "opencode: " + verb_name + " " + path + ": " + detail,
+        "opencode: " + verb_name + " " + path + ": reading response: " + detail,
       )
-    }
+    TooLarge =>
+      raise Failure(
+        "opencode: " +
+        verb_name +
+        " " +
+        path +
+        ": response exceeds " +
+        MAX_RESPONSE_BYTES.to_string() +
+        " bytes",
+      )
   }
   let data = response.body
   if response.status < 200 || response.status >= 300 {
@@ -189,18 +193,20 @@ async fn Client::connect(self : Client, verb : String, path : String) -> Link ra
       None => ()
       Some(stream) => {
         if self.origin.scheme == "https" {
+          // A failed handshake is a failed `client.Do` in main, so it is
+          // unreachable like a refused connection.
           let secure = @tls.Tls::client_from_pair(
             stream as &@io.Reader,
             stream as &@io.Writer,
-            host=self.origin.name,
-            sni=true,
+            host=self.origin.server_name(),
+            sni=self.origin.literal_address() is None,
           ) catch {
             e => {
               stream.close()
-              raise Failure("connecting: " + error_message(e))
+              raise Unreachable(verb~, path~, detail=error_message(e))
             }
           }
-          return Secure(secure)
+          return Secure(secure, stream)
         }
         return Plain(stream)
       }
@@ -249,12 +255,7 @@ async fn Client::loopback_addresses(
   path : String,
 ) -> Array[@socket.Addr] raise Error {
   let candidates : Array[@socket.Addr] = []
-  let literal : @socket.Addr? = try {
-    Some(@socket.Addr::parse(self.origin.host))
-  } catch {
-    _ => None
-  }
-  match literal {
+  match self.origin.literal_address() {
     Some(address) => {
       candidates.push(address)
       return admit_loopback_candidates(candidates, verb, path)
@@ -298,6 +299,29 @@ async fn Client::loopback_addresses(
   }
   // The guard runs over the whole resolved set, not just the first address.
   admit_loopback_candidates(candidates, verb, path)
+}
+
+///|
+/// The address an IP-literal origin names, with its port (explicit or the
+/// scheme default), or `None` for `localhost`.
+fn Origin::literal_address(self : Origin) -> @socket.Addr? {
+  // `name` is bracketed for IPv6, which is the form `Addr::parse` expects.
+  @socket.Addr::parse(self.name + ":" + self.port.to_string()) catch {
+    _ => None
+  } noraise {
+    address => Some(address)
+  }
+}
+
+///|
+/// The TLS server name: the canonical host without port or IPv6 brackets, as
+/// Go's `tls.Config.ServerName` is derived.
+fn Origin::server_name(self : Origin) -> String {
+  if self.name.has_prefix("[") && self.name.has_suffix("]") {
+    self.name[1:self.name.length() - 1].to_owned()
+  } else {
+    self.name
+  }
 }
 
 ///|

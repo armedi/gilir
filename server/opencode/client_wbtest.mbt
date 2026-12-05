@@ -891,10 +891,9 @@ async test "a body one byte over the cap is refused" {
 }
 
 ///|
-async test "a chunked response body is decoded" {
-  // The fixture always sends a Content-Length, so exercise the chunked reader
-  // through a raw server reply is covered by the mock; here assert the normal
-  // path still reads the whole body.
+async test "a Content-Length response body is decoded" {
+  // The fixture always sends a Content-Length; chunked, close-delimited and
+  // bodiless framing are exercised against a raw peer in `wire_wbtest.mbt`.
   let body = "{\"pid\":4242}"
   with_fixture("", replies([("GET /api/info", body)]), async fn(client, _seen, _base) {
     assert_eq(client.server_pid(), 4242L)

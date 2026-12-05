@@ -13,7 +13,8 @@
 pub(all) struct Origin {
   scheme : String
   host : String
-  /// The canonical host without the port, used by the dial guard.
+  /// The canonical host without the port, used by the dial guard. An IPv6
+  /// literal keeps its brackets (`[::1]`).
   name : String
   port : Int
 }
