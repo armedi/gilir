@@ -1237,7 +1237,7 @@ test "a quiet delivered manual block closes its attempt" {
   // A restarted server with the tree still running must not fail live work.
   assert_false(closed({ ..finished, tree_active: true, }, Some(99L), Some(bootstrap)))
   // A resumed session has no bootstrap prompt: its non-bootstrap link plus a
-  // fresh idle timestamp is the finish signal.
+  // quiet, succeeded outcome is the finish signal, with no cutoff.
   let resumed : AttemptObservation = {
     ..finished,
     prompt_delivered_at: None,

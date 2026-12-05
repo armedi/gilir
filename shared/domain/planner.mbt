@@ -214,13 +214,13 @@ fn blocked_session_finished(
     Some(delivered_at) => idle_at >= delivered_at
     None =>
       // No bootstrap delivery evidence. Only a resumed session qualifies: its
-      // linked session is not the deterministic bootstrap one, and it was
-      // already prompted by the attempt that created it, so main treats it as
-      // delivered. A bootstrap with a queued message must stay open.
+      // linked session is not the deterministic bootstrap one. A person's
+      // session was already prompted by the attempt that created it, so main
+      // treats it as delivered with no reattachment-time cutoff; the quiet,
+      // succeeded outcome is the whole finish signal. A bootstrap with a
+      // queued message must stay open.
       match attempt.session_id {
-        Some(session_id) =>
-          session_id != attempt_session_id(attempt.id) &&
-          idle_at >= attempt.created_at
+        Some(session_id) => session_id != attempt_session_id(attempt.id)
         None => false
       }
   }
