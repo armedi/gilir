@@ -24,8 +24,10 @@ fn default_db() -> String raise @protocol.AppError {
 }
 
 ///|
+/// Local URL for reaching a service bound to `host`. Wildcard binds, in any
+/// IPv6 spelling, map to loopback, which the HTTP allowlist always accepts.
 fn service_url(host : String, port : Int32) -> String {
-  let address = match host {
+  let address = match @httpd.normalize_authority(host) {
     "0.0.0.0" => "127.0.0.1"
     "[::]" => "[::1]"
     _ => host

@@ -21,7 +21,7 @@ fn header(
 /// with a bracketed IPv6 literal in WHATWG compressed form. An IPv4-mapped
 /// address is written as two hex groups, so `[::ffff:127.0.0.1]` becomes
 /// `[::ffff:7f00:1]`. A trailing `:port` is kept unchanged.
-fn normalize_authority(authority : String) -> String {
+pub fn normalize_authority(authority : String) -> String {
   let lower = authority.to_lower()
   guard lower.has_prefix("[") && lower.find("]") is Some(close) else {
     return lower

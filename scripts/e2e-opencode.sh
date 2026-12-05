@@ -11,6 +11,7 @@ repo="$work/repo"
 mkdir -p "$repo"
 trap 'kill "${gilir:-}" "${mock:-}" 2>/dev/null || true; rm -rf "$work"' EXIT
 
+./scripts/build_assets.sh
 moon build server/cmd/main --target native --release
 bin="_build/native/release/build/gilir/server/cmd/main/main.exe"
 

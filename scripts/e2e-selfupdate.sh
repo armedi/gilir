@@ -10,6 +10,7 @@ base="http://127.0.0.1:${port}"
 cleanup() { kill "${srv:-}" 2>/dev/null || true; rm -rf "$work"; }
 trap cleanup EXIT
 
+./scripts/build_assets.sh
 moon build server/cmd/main --target native --release
 bin="_build/native/release/build/gilir/server/cmd/main/main.exe"
 
