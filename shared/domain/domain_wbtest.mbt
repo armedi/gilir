@@ -1138,3 +1138,305 @@ test "reattach selection skips owned, blocked and runtime tasks" {
   let ids = selected.map(fn(item) { item.session_id })
   assert_eq(ids, ["ses_newer", "ses_second"])
 }
+
+///|
+/// One task in the given status with one open attempt, for the observation
+/// rule tests below.
+fn observed_setup(status : TaskStatus) -> (Task, DispatchAttempt, StoreSnapshot) {
+  let task = slot_task(1, status)
+  let attempt = slot_attempt(task, true)
+  let snapshot : StoreSnapshot = {
+    tasks: [task],
+    attempts: [attempt],
+    dependencies: [],
+    queue: { paused: false, max_concurrency: 1, updated_at: 0L, },
+    in_review_blockers: [],
+  }
+  (task, attempt, snapshot)
+}
+
+///|
+/// The decisions `reconcile` makes for the single attempt in `observation`.
+fn decisions_of(
+  snapshot : StoreSnapshot,
+  observation : OpenCodeObservation,
+) -> Array[DispatchDecision] {
+  reconcile(snapshot, observation, 0L).decisions
+}
+
+///|
+fn only_observation(
+  attempt : DispatchAttempt,
+  item : AttemptObservation,
+) -> OpenCodeObservation {
+  { health: Available, attempts: [item], server_pid: Some(attempt.server_pid), }
+}
+
+///|
+/// A delivered prompt that ran and failed after delivery fails the attempt.
+test "a failed run after delivery fails the attempt" {
+  let (_, attempt, snapshot) = observed_setup(InProgress(Running))
+  let item : AttemptObservation = {
+    ..AttemptObservation::new(attempt.id),
+    link: Delivered(at=100L),
+    idle_at: Some(200L),
+    outcome: Some("failed"),
+  }
+  let decisions = decisions_of(snapshot, only_observation(attempt, item))
+  match decisions[0] {
+    FailAttempt(detail~, ..) => assert_eq(detail, "OpenCode session failed")
+    _ => fail("a failed run must fail the attempt")
+  }
+}
+
+///|
+/// A failure whose idle time predates the prompt's delivery is a stale outcome
+/// from an earlier turn, and must not fail the fresh attempt.
+test "a failure from before delivery is ignored" {
+  let (_, attempt, snapshot) = observed_setup(InProgress(Running))
+  let item : AttemptObservation = {
+    ..AttemptObservation::new(attempt.id),
+    link: Delivered(at=500L),
+    idle_at: Some(100L),
+    outcome: Some("failed"),
+  }
+  assert_eq(decisions_of(snapshot, only_observation(attempt, item)).length(), 0)
+}
+
+///|
+/// A stale success from before delivery neither settles nor closes a fresh
+/// attempt.
+test "a success from before delivery is ignored" {
+  let (_, attempt, snapshot) = observed_setup(InProgress(Running))
+  let item : AttemptObservation = {
+    ..AttemptObservation::new(attempt.id),
+    link: Delivered(at=500L),
+    idle_at: Some(100L),
+    outcome: Some("succeeded"),
+  }
+  assert_eq(decisions_of(snapshot, only_observation(attempt, item)).length(), 0)
+}
+
+///|
+/// A run that ended before the bootstrap prompt was delivered can only fail.
+test "an interrupted run before delivery fails with main's detail" {
+  let (_, attempt, snapshot) = observed_setup(InProgress(Starting))
+  let item : AttemptObservation = {
+    ..AttemptObservation::new(attempt.id),
+    link: Undelivered,
+    idle_at: Some(100L),
+    outcome: Some("interrupted"),
+  }
+  let decisions = decisions_of(snapshot, only_observation(attempt, item))
+  match decisions[0] {
+    FailAttempt(detail~, ..) =>
+      assert_eq(detail, "OpenCode session interrupted before the task prompt was delivered")
+    _ => fail("an interrupted pre-delivery run must fail")
+  }
+}
+
+///|
+/// Busy wins over a pending question: a tree still working elsewhere is not
+/// waiting on a person.
+test "busy wins over a pending question" {
+  let (_, attempt, snapshot) = observed_setup(InProgress(Running))
+  let item : AttemptObservation = {
+    ..AttemptObservation::new(attempt.id),
+    link: Delivered(at=0L),
+    active: true,
+    busy: true,
+    waiting_for: Some("Waiting on question: Which database?"),
+    idle_at: Some(1L),
+  }
+  assert_eq(decisions_of(snapshot, only_observation(attempt, item)).length(), 0)
+}
+
+///|
+/// A quiet tree with a pending question moves a running task to waiting.input
+/// with main's detail, and a settling task to the same.
+test "a pending question enters waiting.input with its detail" {
+  for status in [InProgress(Running), InProgress(Settling)] {
+    let (_, attempt, snapshot) = observed_setup(status)
+    let item : AttemptObservation = {
+      ..AttemptObservation::new(attempt.id),
+      link: Delivered(at=0L),
+      waiting_for: Some("Waiting on permission: bash rm -rf build"),
+    }
+    let decisions = decisions_of(snapshot, only_observation(attempt, item))
+    match decisions[0] {
+      WaitFor(trigger~, ..) =>
+        assert_eq(trigger, PendingInput(Some("Waiting on permission: bash rm -rf build")))
+      _ => fail("a quiet tree with input must enter waiting.input")
+    }
+  }
+}
+
+///|
+/// A pid change fails a quiet linked attempt before a leftover question is read
+/// as progress.
+test "a server restart fails a quiet attempt before leftover input" {
+  let (_, attempt, snapshot) = observed_setup(InProgress(Running))
+  let item : AttemptObservation = {
+    ..AttemptObservation::new(attempt.id),
+    link: Delivered(at=0L),
+    waiting_for: Some("Waiting on question: Left behind?"),
+    idle_at: Some(1L),
+  }
+  let observation : OpenCodeObservation = {
+    health: Available,
+    attempts: [item],
+    // The attempt was reserved against pid 1; the server now reports 2.
+    server_pid: Some(2L),
+  }
+  let decisions = decisions_of(snapshot, observation)
+  match decisions[0] {
+    FailAttempt(detail~, ..) =>
+      assert_true(detail.contains("OpenCode server restarted (pid 1 -> 2)"))
+    _ => fail("a restart must fail the quiet attempt")
+  }
+}
+
+///|
+/// A busy tree survives a pid change: someone may be running it on the new
+/// server.
+test "a server restart does not fail a busy tree" {
+  let (_, attempt, snapshot) = observed_setup(InProgress(Running))
+  let item : AttemptObservation = {
+    ..AttemptObservation::new(attempt.id),
+    link: Delivered(at=0L),
+    active: true,
+    busy: true,
+    idle_at: Some(1L),
+  }
+  let decisions = decisions_of(
+    snapshot,
+    { health: Available, attempts: [item], server_pid: Some(2L) },
+  )
+  assert_eq(decisions.length(), 0)
+}
+
+///|
+/// A linked session that vanished fails the attempt, unless a shell still runs
+/// under the worktree.
+test "a vanished session fails unless a shell runs" {
+  let (_, attempt, snapshot) = observed_setup(InProgress(Running))
+  let gone : AttemptObservation = {
+    ..AttemptObservation::new(attempt.id),
+    link: Vanished,
+  }
+  let decisions = decisions_of(snapshot, only_observation(attempt, gone))
+  match decisions[0] {
+    FailAttempt(detail~, ..) =>
+      assert_true(detail.contains("no longer exists"))
+    _ => fail("a vanished session must fail the attempt")
+  }
+  let shelled : AttemptObservation = { ..gone, busy: true, }
+  assert_eq(decisions_of(snapshot, only_observation(attempt, shelled)).length(), 0)
+}
+
+///|
+/// An unprompted reservation bound to another pid is settled: abandoned when
+/// the task moved, otherwise failed with main's retry hint.
+test "an unprompted reservation on another pid settles" {
+  let (_, attempt, snapshot) = observed_setup(InProgress(Starting))
+  let item = AttemptObservation::new(attempt.id)
+  let decisions = decisions_of(
+    snapshot,
+    { health: Available, attempts: [item], server_pid: Some(2L) },
+  )
+  match decisions[0] {
+    SettleUnprompted(detail~, ..) =>
+      assert_true(detail.contains("before the task prompt was sent"))
+    _ => fail("a stale unprompted reservation must settle")
+  }
+  // The same pid keeps it a live bootstrap candidate.
+  let same = decisions_of(
+    snapshot,
+    { health: Available, attempts: [item], server_pid: Some(1L) },
+  )
+  assert_eq(same.length(), 0)
+}
+
+///|
+/// A starting attempt whose prompt was accepted is first moved to running,
+/// then classified from there.
+test "a starting attempt with a seen prompt is accepted first" {
+  let (_, attempt, snapshot) = observed_setup(InProgress(Starting))
+  let item : AttemptObservation = {
+    ..AttemptObservation::new(attempt.id),
+    link: Queued,
+    idle_at: Some(1L),
+    outcome: Some("succeeded"),
+  }
+  let decisions = decisions_of(snapshot, only_observation(attempt, item))
+  match decisions[0] {
+    WaitFor(trigger~, ..) => assert_eq(trigger, PromptAccepted)
+    _ => fail("a seen prompt must first accept the prompt")
+  }
+}
+
+///|
+/// A departed task closes only on a delivered success after the prompt, and
+/// only at the status this tick observed.
+test "a departed task closes at the observed status on a delivered success" {
+  let (_, attempt, snapshot) = observed_setup(InReview)
+  let item : AttemptObservation = {
+    ..AttemptObservation::new(attempt.id),
+    link: Delivered(at=100L),
+    idle_at: Some(200L),
+    outcome: Some("succeeded"),
+  }
+  let decisions = decisions_of(snapshot, only_observation(attempt, item))
+  match decisions[0] {
+    CloseDeparted(expected~, outcome~, ..) => {
+      assert_eq(expected, InReview)
+      assert_eq(outcome, Success)
+    }
+    _ => fail("a departed delivered success must close the attempt")
+  }
+  // A failure of the same departed task does not close it: the store leaves
+  // the task where it is and the attempt is failed.
+  let failed : AttemptObservation = { ..item, outcome: Some("failed") }
+  match decisions_of(snapshot, only_observation(attempt, failed))[0] {
+    FailAttempt(..) => ()
+    _ => fail("a departed failed run fails the attempt")
+  }
+}
+
+///|
+/// An attempt the observation does not mention is never settled: absence is not
+/// evidence that a session vanished.
+test "an unobserved attempt is never settled" {
+  let (_, attempt, snapshot) = observed_setup(InProgress(Running))
+  let observation : OpenCodeObservation = {
+    health: Available,
+    attempts: [],
+    server_pid: Some(attempt.server_pid),
+  }
+  assert_eq(decisions_of(snapshot, observation).length(), 0)
+}
+
+///|
+/// A manual block whose delivered run succeeded goes quiet and closes; a manual
+/// block that still waits on a person stays open.
+test "a manual block closes on a delivered success" {
+  let (_, attempt, snapshot) = observed_setup(Blocked(Manual))
+  let done : AttemptObservation = {
+    ..AttemptObservation::new(attempt.id),
+    link: Delivered(at=100L),
+    idle_at: Some(200L),
+    outcome: Some("succeeded"),
+  }
+  match decisions_of(snapshot, only_observation(attempt, done))[0] {
+    CloseDeparted(outcome~, expected~, ..) => {
+      assert_eq(outcome, Success)
+      assert_eq(expected, Blocked(Manual))
+    }
+    _ => fail("a quiet manual block must close")
+  }
+  let waiting : AttemptObservation = {
+    ..done,
+    waiting_for: Some("Waiting on question: Anything else?"),
+  }
+  assert_eq(decisions_of(snapshot, only_observation(attempt, waiting)).length(), 0)
+}

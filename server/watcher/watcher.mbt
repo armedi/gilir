@@ -12,6 +12,7 @@ pub async fn tick(
   store : @store.Store,
   client : @opencode.Client,
   service_url : String,
+  now~ : (() -> Int64) = @store.Store::now,
 ) -> @domain.WatcherPlan raise @protocol.AppError {
   let mut tasks = store.list_tasks({
     project_id: None,
@@ -42,7 +43,7 @@ pub async fn tick(
       client.url(),
       pid,
       roots,
-      Some(@store.Store::now()),
+      Some(now()),
     )
     let _ = resumed
     tasks = store.list_tasks({
@@ -58,6 +59,7 @@ pub async fn tick(
     trees,
     attempts,
     pid,
+    now~,
   )
   let snapshot : StoreSnapshot = {
     tasks,
@@ -69,7 +71,7 @@ pub async fn tick(
   // One tick is one observation: every scheduler trigger below is stamped with
   // this time, so settle and wait timers run on the watcher's clock rather than
   // whenever a write happens to land.
-  let observed_at = @store.Store::now()
+  let observed_at = now()
   let plan = @domain.reconcile(snapshot, observation, observed_at)
   for decision in plan.decisions {
     match decision {

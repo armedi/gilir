@@ -42,15 +42,16 @@ pub async fn observe_active(
   active : ActiveTrees,
   attempts : Array[DispatchAttempt],
   server_pid : Int64,
+  now~ : (() -> Int64) = @async.now,
 ) -> OpenCodeObservation raise @protocol.AppError {
   let observations : Array[AttemptObservation] = []
-  let now = @async.now()
+  let clock = now()
   // One session cache for the whole tick, so walking several trees does not
   // refetch a shared ancestor.
   let cache = active.sessions
   for attempt in attempts {
     observations.push(
-      observe_attempt(client, active, attempt, server_pid, now, cache),
+      observe_attempt(client, active, attempt, server_pid, clock, cache),
     )
   }
   {
