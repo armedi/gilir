@@ -352,14 +352,14 @@ test "watcher pauses with the queue and honors capacity" {
 }
 
 ///|
-test "a pending input expires into a timeout" {
+test "a pending input is entered from running and expires into a timeout" {
   let task : Task = {
     id: TaskId::new(1).unwrap(),
     project_id: 1L,
     repo_id: 1L,
     title: "waiting",
     body: "",
-    status: Waiting(Input),
+    status: InProgress(Running),
     status_detail: "",
     status_since: 0L,
     priority: Medium,
@@ -397,19 +397,11 @@ test "a pending input expires into a timeout" {
     server_pid: None,
     attempts: [
       {
-        attempt_id: "att-1",
-        tree_active: true,
+        ..AttemptObservation::new("att-1"),
+        link: Delivered(at=0L),
+        active: true,
         own_tree_active: true,
-        pending_input: true,
-        quiet: false,
-        failed: false,
-        session_id: Some("ses_1"),
-        session_url: None,
-        failure_detail: None,
-        settle_elapsed: false,
-        wait_elapsed: false,
-        idle_at: None,
-        outcome: None,
+        waiting_for: Some("Waiting on question: Proceed?"),
       },
     ],
   }
@@ -417,31 +409,36 @@ test "a pending input expires into a timeout" {
   match plan.decisions[0] {
     WaitFor(attempt_id~, trigger~) => {
       assert_eq(attempt_id, "att-1")
-      assert_eq(trigger, PendingInput(None))
+      assert_eq(trigger, PendingInput(Some("Waiting on question: Proceed?")))
     }
     _ => fail("expected a pending-input decision")
+  }
+  // Once the task is waiting.input, the same pending question re-fires nothing
+  // until the shared wait clock expires.
+  let waiting_task : Task = { ..task, status: Waiting(Input), }
+  let waiting_attempt : DispatchAttempt = {
+    ..attempt,
+    task_status: Waiting(Input),
+  }
+  let waiting_snapshot : StoreSnapshot = {
+    ..snapshot,
+    tasks: [waiting_task],
+    attempts: [waiting_attempt],
   }
   let expired : OpenCodeObservation = {
     ..observation,
     attempts: [
       {
-        attempt_id: "att-1",
-        tree_active: true,
+        ..AttemptObservation::new("att-1"),
+        link: Delivered(at=0L),
+        active: true,
         own_tree_active: true,
-        pending_input: true,
-        quiet: false,
-        failed: false,
-        session_id: Some("ses_1"),
-        session_url: None,
-        failure_detail: None,
-        settle_elapsed: false,
+        waiting_for: Some("Waiting on question: Proceed?"),
         wait_elapsed: true,
-        idle_at: None,
-        outcome: None,
       },
     ],
   }
-  let plan = reconcile(snapshot, expired, 0L)
+  let plan = reconcile(waiting_snapshot, expired, 0L)
   match plan.decisions[0] {
     WaitFor(attempt_id~, trigger~) => {
       assert_eq(attempt_id, "att-1")
@@ -584,19 +581,13 @@ test "a running task is never timed out by a stale wait clock" {
     server_pid: None,
     attempts: [
       {
-        attempt_id: "att-1",
-        tree_active: true,
+        ..AttemptObservation::new("att-1"),
+        link: Delivered(at=0L),
+        active: true,
+        busy: true,
         own_tree_active: true,
-        pending_input: false,
-        quiet: false,
-        failed: false,
-        session_id: Some("ses_1"),
-        session_url: None,
-        failure_detail: None,
         settle_elapsed: true,
         wait_elapsed: true,
-        idle_at: None,
-        outcome: None,
       },
     ],
   }
@@ -728,19 +719,11 @@ test "waiting.idle also expires into a timeout" {
     server_pid: None,
     attempts: [
       {
-        attempt_id: "att-1",
-        tree_active: false,
-        own_tree_active: false,
-        pending_input: false,
-        quiet: true,
-        failed: false,
-        session_id: Some("ses_1"),
-        session_url: None,
-        failure_detail: None,
-        settle_elapsed: false,
+        ..AttemptObservation::new("att-1"),
+        link: Delivered(at=0L),
         wait_elapsed: true,
-        idle_at: None,
-        outcome: None,
+        idle_at: Some(1L),
+        outcome: Some("succeeded"),
       },
     ],
   }
@@ -968,19 +951,10 @@ fn slot_observation(
   own_tree_active : Bool,
 ) -> AttemptObservation {
   {
-    attempt_id,
-    tree_active,
+    ..AttemptObservation::new(attempt_id),
+    active: tree_active,
+    busy: tree_active,
     own_tree_active,
-    pending_input: false,
-    quiet: !tree_active && !own_tree_active,
-    failed: false,
-    settle_elapsed: false,
-    wait_elapsed: false,
-    idle_at: None,
-    outcome: None,
-    session_id: None,
-    session_url: None,
-    failure_detail: None,
   }
 }
 

@@ -22,124 +22,49 @@ pub async fn tick(
   let mut attempts = store.list_open_attempts()
   let dependencies = store.all_dependencies()
   let queue = store.queue_settings()
-  // Read the active session trees once: they decide which sessions a person
-  // resumed and what every attempt's tree is doing. An unreadable server says
-  // nothing about either, so the observation below fails closed.
-  let active : @opencode.ActiveTrees? = Some(client.active_trees()) catch {
-    _ => None
-  }
+  // The server identity and its active session trees are read once per tick.
+  // Both are required: without the pid a reservation cannot be verified and a
+  // restart cannot be detected, and without the trees an attempt's work cannot
+  // be classified. Either failing fails the whole tick before any write, so the
+  // state is left untouched rather than guessed at.
+  let pid = client.server_pid()
+  let trees = client.active_trees()
   // Re-attach tasks whose linked sessions a person continued by hand before the
   // attempts are observed. This runs while paused too: pausing stops new
   // dispatch, not observation. The new attempts are read back so the same tick
   // observes and counts them.
-  match active {
-    Some(trees) => {
-      let pid = client.server_pid() catch { _ => 0L }
-      if pid > 0L {
-        let roots = @domain.reattach_roots(
-          attempts,
-          trees.trees.keys().to_array(),
-        )
-        if roots.length() > 0 {
-          // A failure here is not a racing state machine refusal: the selection
-          // and the transition read the same rows in one transaction. Surface it
-          // rather than silently retrying a broken write every tick.
-          let resumed = store.resume_sessions(
-            client.url(),
-            pid,
-            roots,
-            Some(@store.Store::now()),
-          )
-          let _ = resumed
-          tasks = store.list_tasks({
-            project_id: None,
-            repo_id: None,
-            status: None,
-            priority: None,
-          })
-          attempts = store.list_open_attempts()
-        }
-      }
-    }
-    None => ()
+  let roots = @domain.reattach_roots(attempts, trees.trees.keys().to_array())
+  if roots.length() > 0 {
+    // A failure here is not a racing state machine refusal: the selection and
+    // the transition read the same rows in one transaction. Surface it rather
+    // than silently retrying a broken write every tick.
+    let resumed = store.resume_sessions(
+      client.url(),
+      pid,
+      roots,
+      Some(@store.Store::now()),
+    )
+    let _ = resumed
+    tasks = store.list_tasks({
+      project_id: None,
+      repo_id: None,
+      status: None,
+      priority: None,
+    })
+    attempts = store.list_open_attempts()
   }
-  // A failed active-tree read must fail the tick closed. Re-reading here would
-  // let a later success dispatch without the re-attach pass that depends on the
-  // same read, admitting a slot the resumed session will then also take.
-  let observation : OpenCodeObservation = match active {
-    Some(trees) => @opencode.observe_active(client, trees, attempts)
-    None => {
-      health: @domain.Unavailable(message="cannot read OpenCode sessions"),
-      attempts: [],
-      server_pid: None,
-    }
-  }
+  let observation : OpenCodeObservation = @opencode.observe_active(
+    client,
+    trees,
+    attempts,
+    pid,
+  )
   let snapshot : StoreSnapshot = {
     tasks,
     attempts,
     dependencies,
     queue,
     in_review_blockers: [],
-  }
-  // A task that is still in-progress.starting has a reserved attempt whose
-  // bootstrap did not finish (a crash or restart between reservation and
-  // PromptAccepted). Resume it with the same IDs instead of leaving it stuck:
-  // every step below is idempotent, so re-running is safe. A paused or full
-  // queue holds instead, exactly as it does for a fresh reservation, so a crash
-  // can never push the queue past `max_concurrency`.
-  // Counting is a read; when it fails there is no evidence the queue has room,
-  // so the recovery pass holds rather than risking an oversubscription.
-  let before_recovery = try {
-    Some(store.open_slot_count(observation))
-  } catch {
-    _ => None
-  }
-  let recovery_allowed = match before_recovery {
-    Some(occupied) => !queue.paused && occupied < queue.max_concurrency
-    None => false
-  }
-  match observation.health {
-    @domain.Available =>
-      if recovery_allowed {
-        for attempt in attempts {
-          if attempt.task_status == @domain.InProgress(@domain.Starting) &&
-            attempt.state == @domain.AttemptState::Reserved {
-            // Only resume against the server that reserved it: same origin and
-            // same pid, so a restarted or replaced OpenCode is refused.
-            let pid = observation.server_pid
-            let same_pid = match pid {
-              Some(current) => current == attempt.server_pid
-              None => false
-            }
-            let same_server = same_pid && client.url() == attempt.server_url
-            // Never send a new prompt into a tree that is already running: a
-            // session that started before its link was persisted (or that a
-            // person resumed) must be followed, not steered. It keeps its slot
-            // through `attempt_holds_slot`; once the tree goes quiet the resume
-            // below can create, link and prompt idempotently.
-            let busy = match observation.attempt(attempt.id) {
-              Some(item) => item.own_tree_active
-              None => false
-            }
-            if same_server && !busy {
-              match find_task(tasks, attempt.task_id) {
-                Some(task) =>
-                  if task.status == @domain.InProgress(@domain.Starting) {
-                    start_attempt(
-                      store,
-                      client,
-                      service_url,
-                      attempt,
-                      attempt.task_id,
-                    )
-                  }
-                None => ()
-              }
-            }
-          }
-        }
-      }
-    _ => ()
   }
   // One tick is one observation: every scheduler trigger below is stamped with
   // this time, so settle and wait timers run on the watcher's clock rather than
@@ -148,47 +73,26 @@ pub async fn tick(
   let plan = @domain.reconcile(snapshot, observation, observed_at)
   for decision in plan.decisions {
     match decision {
-      @domain.WaitFor(attempt_id~, trigger~) =>
-        match find_attempt_task(attempts, attempt_id) {
-          Some(task_id) => {
-            // A trigger the task's state rejects means the task already left
-            // the run (a person moved it to review, blocked it, ...). That is a
-            // normal end of the attempt, not a tick failure: close it once its
-            // tree stops, and keep processing the other attempts.
-            let outcome : Unit? = (() => {
-              let (next, _) = store.transition_attempt(
-                attempt_id,
-                trigger,
-                Some(observed_at),
-              )
-              if !next.status.scheduler_owned() &&
-                next.status != Blocked(Manual) &&
-                !tree_active_for(observation, attempt_id) {
-                close_attempt(store, attempt_id)
-              }
-              Some(())
-            })() catch {
-              (error : @protocol.AppError) => {
-                match error {
-                  Conflict(_) =>
-                    close_if_departed(
-                      store,
-                      attempt_id,
-                      task_id,
-                      observation,
-                    )
-                  _ =>
-                    // Unreadable or unwritable state: fail closed for this
-                    // tick without touching any other attempt.
-                    ()
-                }
-                None
-              }
+      @domain.WaitFor(attempt_id~, trigger~) => {
+        // A trigger the task's state rejects means a person moved the task
+        // since it was observed. That is a normal race, not a tick failure:
+        // reload is main's behavior, and the attempt is left for the success or
+        // failure evidence to settle. Swallow the conflict and keep processing
+        // the other attempts.
+        let _ : Unit = try {
+          let _ = store.transition_attempt(
+            attempt_id,
+            trigger,
+            Some(observed_at),
+          )
+        } catch {
+          (error : @protocol.AppError) =>
+            match error {
+              Conflict(_) | NotFound(_) => ()
+              _ => raise error
             }
-            let _ = outcome
-          }
-          None => ()
         }
+      }
       @domain.FailAttempt(attempt_id~, detail~) => {
         // The store fails the task itself when the attempt is the task's latest
         // and it is still scheduler-owned, so no separate trigger is needed.
@@ -204,17 +108,17 @@ pub async fn tick(
             }
         }
       }
-      @domain.CloseDeparted(attempt_id~, outcome~, detail~) => {
+      @domain.CloseDeparted(attempt_id~, outcome~, detail~, expected~) => {
         // The task already left the run and its tree has stopped: close the
         // attempt without firing a trigger that the task's state would reject.
-        // The write re-checks the status, so an Unblock between the observation
-        // and here leaves the attempt open instead of stranding the task.
+        // The write re-checks the observed status, so an Unblock between the
+        // observation and here leaves the attempt open instead of stranding the
+        // task.
         let closed = store.finish_attempt_leaving_task(
           attempt_id,
           outcome,
           detail,
-          [InReview, Done, Backlog, Todo(Queued), Todo(ChangesRequested),
-            Todo(Unblocked)],
+          [expected],
         ) catch {
           (error : @protocol.AppError) =>
             match error {
@@ -224,8 +128,87 @@ pub async fn tick(
         }
         let _ = closed
       }
+      @domain.SettleUnprompted(attempt_id~, detail~) => {
+        // The reservation was made against a previous server process. Abandon
+        // it if the task moved away, otherwise fail it visibly so a person can
+        // retry from todo. Either way it must not hold its task forever.
+        let moved = store.abandon_attempt_before_prompt(attempt_id) catch {
+          (error : @protocol.AppError) =>
+            match error {
+              Conflict(_) | NotFound(_) => true
+              _ => raise error
+            }
+        }
+        if !moved {
+          let _ = store.finish_attempt(
+            attempt_id,
+            @domain.AttemptOutcome::Failure,
+            detail,
+          ) catch {
+            (error : @protocol.AppError) =>
+              match error {
+                Conflict(_) | NotFound(_) => ()
+                _ => raise error
+              }
+          }
+        }
+      }
       @domain.Dispatch(..) => ()
       @domain.Idle => ()
+    }
+  }
+  // A task still in in-progress.starting has a reserved attempt whose bootstrap
+  // did not finish (a crash or restart between reservation and PromptAccepted).
+  // Resume it with the same IDs after the decisions above, so an attempt the
+  // observation just failed or settled is not re-created first. A paused or full
+  // queue holds instead, exactly as it does for a fresh reservation, so a crash
+  // can never push the queue past `max_concurrency`.
+  let occupied = store.open_slot_count(observation) catch {
+    _ => return plan
+  }
+  let plan = { ..plan, occupied, }
+  let recovery_allowed = !queue.paused && occupied < queue.max_concurrency
+  if recovery_allowed {
+    // Re-read: the decisions above may have closed attempts or moved tasks.
+    let remaining = store.list_open_attempts()
+    let current_tasks = store.list_tasks({
+      project_id: None,
+      repo_id: None,
+      status: None,
+      priority: None,
+    })
+    for attempt in remaining {
+      if attempt.task_status == @domain.InProgress(@domain.Starting) &&
+        attempt.state == @domain.AttemptState::Reserved &&
+        attempt.server_pid == pid &&
+        client.url() == attempt.server_url {
+        let mut may_start = true
+        match observation.attempt(attempt.id) {
+          // Only an attempt that still awaits its prompt and whose own tree is
+          // not already running is a candidate. A vanished session or a run
+          // that already ended is settled by a decision, never resumed.
+          Some(item) =>
+            if !item.awaits_prompt() || item.own_tree_active {
+              may_start = false
+            }
+          None => may_start = false
+        }
+        if may_start {
+          match find_task(current_tasks, attempt.task_id) {
+            Some(task) =>
+              if task.status == @domain.InProgress(@domain.Starting) {
+                start_attempt(
+                  store,
+                  client,
+                  service_url,
+                  attempt,
+                  attempt.task_id,
+                )
+              }
+            None => ()
+          }
+        }
+      }
     }
   }
   // The decisions above may have released or resumed work (a wait timeout
@@ -235,18 +218,10 @@ pub async fn tick(
   let plan = { ..plan, occupied, }
   match plan.reserve_task {
     Some(_) => {
-      // A failed identity lookup means the server is not verifiably the one
-      // this queue was observed against, so fail closed instead of guessing.
-      let pid = client.server_pid() catch {
-        (error : @protocol.AppError) => {
-          let _ = error
-          return plan
-        }
-      }
-      // `server_pid` suspends, so another request can Unblock a quiet attempt
-      // and make it hold a slot before this reservation. Recount with no
-      // suspension between the check and the reserve, and never reserve on a
-      // paused queue.
+      // `server_pid` and `active_trees` suspend, so another request can Unblock
+      // a quiet attempt and make it hold a slot before this reservation.
+      // Recount with no suspension between the check and the reserve, and never
+      // reserve on a paused queue.
       let occupied = store.open_slot_count(observation) catch {
         _ => return plan
       }
@@ -274,73 +249,10 @@ pub async fn tick(
 }
 
 ///|
-/// Close an attempt whose task is no longer scheduler-owned.
-fn close_attempt(store : @store.Store, attempt_id : String) -> Unit {
-  store.finish_attempt(
-    attempt_id,
-    @domain.AttemptOutcome::Success,
-    "OpenCode session finished",
-  ) catch {
-    _ => ()
-  }
-}
-
-///|
-/// Close the attempt only when the task really left scheduler ownership; a
-/// Conflict for any other reason must not end the attempt. A task that left the
-/// run while its session tree still runs keeps its attempt: closing it would let
-/// the next tick re-attach the session and bounce the task back to running.
-fn close_if_departed(
-  store : @store.Store,
-  attempt_id : String,
-  task_id : @domain.TaskId,
-  observation : @domain.OpenCodeObservation,
-) -> Unit {
-  let _ = (() => {
-    let detail = store.show(task_id)
-    if !detail.task.status.scheduler_owned() &&
-      detail.task.status != Blocked(Manual) &&
-      !tree_active_for(observation, attempt_id) {
-      close_attempt(store, attempt_id)
-    }
-    Some(())
-  })() catch {
-    _ => None
-  }
-}
-
-///|
-/// Whether the tick observed the attempt's own session tree still doing work.
-/// An unobserved attempt counts as quiet: the tick already failed closed for
-/// anything it could not read.
-fn tree_active_for(
-  observation : @domain.OpenCodeObservation,
-  attempt_id : String,
-) -> Bool {
-  match observation.attempt(attempt_id) {
-    Some(item) => item.tree_active
-    None => false
-  }
-}
-
-///|
 fn find_task(tasks : Array[@domain.Task], id : @domain.TaskId) -> @domain.Task? {
   for task in tasks {
     if task.id == id {
       return Some(task)
-    }
-  }
-  None
-}
-
-///|
-fn find_attempt_task(
-  attempts : Array[DispatchAttempt],
-  attempt_id : String,
-) -> @domain.TaskId? {
-  for attempt in attempts {
-    if attempt.id == attempt_id {
-      return Some(attempt.task_id)
     }
   }
   None

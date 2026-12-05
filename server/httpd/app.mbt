@@ -18,7 +18,7 @@ pub fn App::new(store : @store.Store) -> App raise @protocol.AppError {
     instance: store.database_id(),
     started_at: @store.Store::now(),
     occupied: None,
-    watcher_error: "",
+    watcher_error: "not yet polled",
   }
 }
 

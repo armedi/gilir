@@ -253,12 +253,37 @@ fn Client::headers(self : Client) -> Map[@http.CaseInsensitiveString, String] {
 }
 
 ///|
-async fn Client::request(
+/// One answered HTTP exchange. OpenCode tags its error bodies with a `_tag`
+/// field that identifies what the 404 is about (`SessionNotFoundError`,
+/// `MessageNotFoundError`, `LocationNotFoundError`, ...), so callers can tell a
+/// deleted row from a route or a server the client does not understand.
+pub(all) struct HttpResponse {
+  code : Int32
+  tag : String
+  message : String
+  body : @json.Json
+}
+
+///|
+/// The `_tag`/`message` OpenCode reports in a non-2xx body, truncated like
+/// main does. A body that is not an object, or does not name them, yields empty
+/// strings, which read as "untagged".
+fn error_tag(value : @json.Json) -> (String, String) {
+  let tag = json_string(value, "_tag").unwrap_or("")
+  let message = json_string(value, "message").unwrap_or("")
+  (truncate(tag.trim().to_owned(), 100), truncate(message.trim().to_owned(), 300))
+}
+
+///|
+/// Send one request and return its status, tag and body. Transport and
+/// authentication failures are raised; a non-2xx status is returned so the
+/// caller can interpret the tag. This is the one place the tag is read.
+async fn Client::exchange(
   self : Client,
   verb : @http.RequestMethod,
   path : String,
   payload : @json.Json?,
-) -> @json.Json raise @protocol.AppError {
+) -> HttpResponse raise @protocol.AppError {
   let headers = self.headers()
   // `@http.request` writes a `Json` body as empty; send the serialized string
   // so OpenCode actually receives the payload.
@@ -281,26 +306,72 @@ async fn Client::request(
       "cannot authenticate to OpenCode: check OPENCODE_PASSWORD or the managed service password",
     )
   }
+  let text = data.text() catch { _ => "" }
+  let parsed = @json.parse(text) catch { _ => @json.null }
+  let (tag, message) = if response.code >= 200 && response.code < 300 {
+    ("", "")
+  } else {
+    error_tag(parsed)
+  }
+  {
+    code: response.code,
+    tag,
+    message,
+    body: if response.code >= 200 && response.code < 300 {
+      parsed
+    } else {
+      @json.null
+    },
+  }
+}
+
+///|
+/// The `opencode: ...` text for a failed exchange, matching main's formatting.
+fn describe_http(
+  verb : @http.RequestMethod,
+  path : String,
+  response : HttpResponse,
+) -> String {
+  let mut text = "OpenCode " +
+    method_name(verb) +
+    " " +
+    path +
+    ": HTTP " +
+    response.code.to_string()
+  if response.tag.length() > 0 {
+    text = text + " " + response.tag
+  }
+  if response.message.length() > 0 {
+    text = text + ": " + response.message
+  }
+  text
+}
+
+///|
+/// The status a tagged 404 reports, or `None` for any other answer. Only a
+/// tagged 404 means "this row is gone"; an untagged 404 is a routing or server
+/// problem and must fail like any other error.
+fn tagged_404(response : HttpResponse, tag : String) -> Bool {
+  response.code == 404 && response.tag == tag
+}
+
+///|
+async fn Client::request(
+  self : Client,
+  verb : @http.RequestMethod,
+  path : String,
+  payload : @json.Json?,
+) -> @json.Json raise @protocol.AppError {
+  let response = self.exchange(verb, path, payload)
   if response.code == 404 {
     // A tagged 404 is the documented "this row is gone" answer. Callers use it
     // to distinguish a deleted session from an unreadable server.
     raise @protocol.NotFound("OpenCode 404 for \{path}")
   }
   if response.code < 200 || response.code >= 300 {
-    let text = data.text() catch { _ => "" }
-    let detail = if text.trim().length() > 0 {
-      " — " + truncate(text.trim().to_owned(), 200)
-    } else {
-      ""
-    }
-    raise @protocol.Internal(
-      "OpenCode \{method_name(verb)} \{path}: HTTP \{response.code}\{detail}",
-    )
+    raise @protocol.Internal(describe_http(verb, path, response))
   }
-  let text = data.text() catch { _ => "{}" }
-  @json.parse(text) catch {
-    _ => @json.null
-  }
+  response.body
 }
 
 ///|
@@ -470,6 +541,28 @@ fn session_from(value : @json.Json) -> SessionInfo raise @protocol.AppError {
 }
 
 ///|
+/// Request one object, treating only OpenCode's tagged 404 for `tag` as
+/// `NotFound`. An untagged or differently-tagged 404 is an unreadable server or
+/// route, so it fails like any other error instead of masquerading as a
+/// missing row.
+async fn Client::request_tagged(
+  self : Client,
+  verb : @http.RequestMethod,
+  path : String,
+  payload : @json.Json?,
+  tag : String,
+) -> @json.Json raise @protocol.AppError {
+  let response = self.exchange(verb, path, payload)
+  if tagged_404(response, tag) {
+    raise @protocol.NotFound("OpenCode 404 for \{path}")
+  }
+  if response.code < 200 || response.code >= 300 {
+    raise @protocol.Internal(describe_http(verb, path, response))
+  }
+  response.body
+}
+
+///|
 /// `GET /api/session/<id>`. A missing session is a `NotFound` so the watcher
 /// can distinguish a vanished session from an unreadable server.
 pub async fn Client::session(
@@ -479,10 +572,11 @@ pub async fn Client::session(
   if !session_id.has_prefix("ses") {
     raise @protocol.Invalid("invalid OpenCode session id")
   }
-  let value = self.request(
+  let value = self.request_tagged(
     @http.RequestMethod::Get,
     "/api/session/" + encode_path(session_id),
     None,
+    "SessionNotFoundError",
   )
   session_from(data_of(value))
 }
@@ -580,20 +674,20 @@ async fn Client::location(
   if !directory.has_prefix("/") {
     raise @protocol.Invalid("OpenCode location directory must be absolute")
   }
-  let value = self.request(
-    @http.RequestMethod::Get,
-    endpoint + "?location%5Bdirectory%5D=" + encode_query(directory),
-    None,
-  ) catch {
-    (error : @protocol.AppError) =>
-      match error {
-        // OpenCode returns a tagged 404 for a directory it does not know;
-        // that means "no pending items", not an unreadable server.
-        NotFound(_) => return []
-        _ => raise error
-      }
+  let path = endpoint + "?location%5Bdirectory%5D=" + encode_query(directory)
+  let response = self.exchange(@http.RequestMethod::Get, path, None)
+  // Only the tagged LocationNotFoundError means OpenCode does not know this
+  // directory, which reads as "no pending items". An untagged 404 is a broken
+  // route or server and must fail, otherwise a real outage looks quiet.
+  if tagged_404(response, "LocationNotFoundError") {
+    return []
   }
-  location_data(value)
+  if response.code < 200 || response.code >= 300 {
+    raise @protocol.Internal(
+      describe_http(@http.RequestMethod::Get, path, response),
+    )
+  }
+  location_data(response.body)
 }
 
 ///|
@@ -627,6 +721,7 @@ pub(all) struct PendingPermission {
   id : String
   session_id : String
   action : String
+  resources : Array[String]
   message : String
 }
 
@@ -651,10 +746,22 @@ pub async fn Client::location_permissions(
     if action.length() == 0 {
       raise @protocol.Internal("OpenCode permission \{id} has no action")
     }
+    let resources : Array[String] = []
+    match field(entry, "resources") {
+      Some(@json.Json::Array(values)) =>
+        for value in values {
+          match value {
+            @json.Json::String(text) => resources.push(text)
+            _ => ()
+          }
+        }
+      _ => ()
+    }
     items.push({
       id,
       session_id,
       action,
+      resources,
       message: json_string(entry, "message").unwrap_or(""),
     })
   }
@@ -692,10 +799,14 @@ pub async fn Client::inbox(
   self : Client,
   session_id : String,
 ) -> Array[String] raise @protocol.AppError {
-  let value = self.request(
+  if !session_id.has_prefix("ses") {
+    raise @protocol.Invalid("invalid OpenCode session id")
+  }
+  let value = self.request_tagged(
     @http.RequestMethod::Get,
     "/api/session/" + encode_path(session_id) + "/inbox",
     None,
+    "SessionNotFoundError",
   )
   let ids : Array[String] = []
   for entry in location_data(value) {
@@ -706,6 +817,58 @@ pub async fn Client::inbox(
     ids.push(id)
   }
   ids
+}
+
+///|
+/// The creation time (Unix ms) of a delivered user message, or `None` when the
+/// session exists but has not delivered that message yet (OpenCode's tagged
+/// `MessageNotFoundError`). A vanished session raises `NotFound` so the caller
+/// can fail the attempt instead of reading "not delivered".
+pub async fn Client::message_created_at(
+  self : Client,
+  session_id : String,
+  message_id : String,
+) -> Int64? raise @protocol.AppError {
+  if !session_id.has_prefix("ses") {
+    raise @protocol.Invalid("invalid OpenCode session id")
+  }
+  if !message_id.has_prefix("msg_") {
+    raise @protocol.Invalid("invalid OpenCode message id")
+  }
+  let path = "/api/session/" +
+    encode_path(session_id) +
+    "/message/" +
+    encode_path(message_id)
+  let response = self.exchange(@http.RequestMethod::Get, path, None)
+  if tagged_404(response, "MessageNotFoundError") {
+    return None
+  }
+  if tagged_404(response, "SessionNotFoundError") {
+    raise @protocol.NotFound("OpenCode 404 for \{path}")
+  }
+  if response.code < 200 || response.code >= 300 {
+    raise @protocol.Internal(
+      describe_http(@http.RequestMethod::Get, path, response),
+    )
+  }
+  let message = data_of(response.body)
+  if json_string(message, "id") != Some(message_id) ||
+    json_string(message, "type") != Some("user") {
+    raise @protocol.Internal(
+      "OpenCode did not report user message \{message_id}",
+    )
+  }
+  let created = match field(message, "time") {
+    Some(time) => json_int(time, "created")
+    None => None
+  }
+  match created {
+    Some(at) => Some(at)
+    None =>
+      raise @protocol.Internal(
+        "OpenCode message \{message_id} has no creation time",
+      )
+  }
 }
 
 ///|

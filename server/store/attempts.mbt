@@ -907,6 +907,60 @@ pub fn Store::finish_attempt(
 }
 
 ///|
+/// Abandon a reserved attempt whose task left the run (it is no longer in a
+/// scheduler-owned state) before a prompt was sent, in one transaction with the
+/// check. It reports whether the attempt was abandoned, so a watcher racing a
+/// person cannot prompt a task that just left the queue.
+///
+/// A task still in a runtime state keeps its attempt, so a prompt OpenCode
+/// dropped is resent with the same message ID. An attempt whose prompt was
+/// claimed may already have work on the wire; abandoning it would leave live
+/// work attached to a closed attempt, so it is left for observation instead.
+pub fn Store::abandon_attempt_before_prompt(
+  self : Store,
+  attempt_id : String,
+) -> Bool raise AppError {
+  let attempt_id = trim_space(attempt_id)
+  if attempt_id.length() == 0 {
+    raise @protocol.Invalid("attempt ID is required")
+  }
+  let mut abandoned = false
+  self.with_tx(fn() raise AppError {
+    let attempt = match self.open_attempt_by_id(attempt_id) {
+      Some(attempt) => attempt
+      None => raise @protocol.NotFound("dispatch attempt \{attempt_id}")
+    }
+    if !(attempt.state is Reserved) {
+      // Closed by a concurrent write: it is no longer a bootstrap candidate.
+      abandoned = true
+      return
+    }
+    let task = self.task_by_id(attempt.task_id)
+    if task.status.scheduler_owned() || attempt.prompt_claimed {
+      return
+    }
+    let reason = if task.status.is_within(Blocked(Manual)) ||
+      task.status.is_within(Blocked(Timeout(Input))) {
+      "task was blocked before the prompt was sent"
+    } else {
+      "task moved to " +
+      task.status.to_string() +
+      " before the prompt was sent"
+    }
+    // Abandoned never changes task state; only the attempt and its sessions
+    // settle.
+    self.finish_attempt_tx(
+      attempt,
+      @domain.AttemptOutcome::Abandoned,
+      reason,
+      Store::now(),
+    )
+    abandoned = true
+  })
+  abandoned
+}
+
+///|
 /// Whether an attempt is its task's newest attempt. A reserved attempt always
 /// is under the one-reserved-attempt-per-task index, but a direct writer or a
 /// historical row could break that, so the failure path checks it.
