@@ -48,7 +48,7 @@ pub async fn tick(
             client.url(),
             pid,
             roots,
-            @store.Store::now(),
+            Some(@store.Store::now()),
           )
           let _ = resumed
           tasks = store.list_tasks({
@@ -126,7 +126,11 @@ pub async fn tick(
       }
     _ => ()
   }
-  let plan = @domain.reconcile(snapshot, observation, @store.Store::now())
+  // One tick is one observation: every scheduler trigger below is stamped with
+  // this time, so settle and wait timers run on the watcher's clock rather than
+  // whenever a write happens to land.
+  let observed_at = @store.Store::now()
+  let plan = @domain.reconcile(snapshot, observation, observed_at)
   for decision in plan.decisions {
     match decision {
       @domain.WaitFor(attempt_id~, trigger~) =>
@@ -137,7 +141,11 @@ pub async fn tick(
             // normal end of the attempt, not a tick failure: close it once its
             // tree stops, and keep processing the other attempts.
             let outcome : Unit? = (() => {
-              let next = store.fire("system", task_id, trigger)
+              let (next, _) = store.transition_attempt(
+                attempt_id,
+                trigger,
+                Some(observed_at),
+              )
               if !next.status.scheduler_owned() &&
                 next.status != Blocked(Manual) &&
                 !tree_active_for(observation, attempt_id) {
@@ -166,26 +174,21 @@ pub async fn tick(
           }
           None => ()
         }
-      @domain.FailAttempt(attempt_id~, detail~) =>
-        match find_attempt_task(attempts, attempt_id) {
-          Some(task_id) => {
-            store.finish_attempt(
-              attempt_id,
-              @domain.AttemptOutcome::Failure,
-              detail,
-            )
-            // The task may have moved between the observation and this write;
-            // a refused trigger then is a normal end, not a tick failure.
-            let _ = store.fire("system", task_id, SessionFailed(Some(detail))) catch {
-              (error : @protocol.AppError) =>
-                match error {
-                  Conflict(_) => store.show(task_id).task
-                  _ => raise error
-                }
+      @domain.FailAttempt(attempt_id~, detail~) => {
+        // The store fails the task itself when the attempt is the task's latest
+        // and it is still scheduler-owned, so no separate trigger is needed.
+        let _ = store.finish_attempt(
+          attempt_id,
+          @domain.AttemptOutcome::Failure,
+          detail,
+        ) catch {
+          (error : @protocol.AppError) =>
+            match error {
+              Conflict(_) | NotFound(_) => ()
+              _ => raise error
             }
-          }
-          None => ()
         }
+      }
       @domain.CloseDeparted(attempt_id~, outcome~, detail~) => {
         // The task already left the run and its tree has stopped: close the
         // attempt without firing a trigger that the task's state would reject.
@@ -216,7 +219,7 @@ pub async fn tick(
   let occupied = store.open_slot_count(observation) catch { _ => return plan }
   let plan = { ..plan, occupied, }
   match plan.reserve_task {
-    Some(task_id) => {
+    Some(_) => {
       // A failed identity lookup means the server is not verifiably the one
       // this queue was observed against, so fail closed instead of guessing.
       let pid = client.server_pid() catch {
@@ -236,9 +239,17 @@ pub async fn tick(
       if occupied >= settings.max_concurrency || settings.paused {
         return { ..plan, occupied, }
       }
-      match store.reserve(client.url(), pid, task_id) {
+      // The store chooses the task inside its write transaction; the planner's
+      // choice only decides that this tick reserves at all.
+      match store.reserve(client.url(), pid) {
         Some(attempt) =>
-          start_attempt(store, client, service_url, attempt, task_id)
+          start_attempt(
+            store,
+            client,
+            service_url,
+            attempt,
+            attempt.task_id,
+          )
         None => ()
       }
     }
@@ -329,42 +340,19 @@ async fn start_attempt(
   task_id : @domain.TaskId,
 ) -> Unit noraise {
   let _ = start_attempt_inner(store, client, service_url, attempt, task_id) catch {
-    (error : @protocol.AppError) =>
-      try {
-        store.finish_attempt(
-          attempt.id,
-          @domain.AttemptOutcome::Abandoned,
-          error.message(),
-        )
-        let _ = store.fire(
-          "system",
-          task_id,
-          SessionFailed(Some(error.message())),
-        )
-      } catch {
+    (error : @protocol.AppError) => {
+      // A bootstrap that fails leaves the attempt closed and, while the task is
+      // still scheduler-owned, fails the task with the reason so a person can
+      // see it and retry from todo.
+      let _ = store.finish_attempt(
+        attempt.id,
+        @domain.AttemptOutcome::Failure,
+        error.message(),
+      ) catch {
         _ => ()
       }
-  }
-}
-
-///|
-/// A stable slug for a task's worktree, derived from the task id. Retries reuse
-/// the same name so a partially completed bootstrap cannot create a second
-/// worktree.
-fn worktree_name(task_id : @domain.TaskId) -> String {
-  let id = task_id.to_string()
-  let out = StringBuilder()
-  for i = 0; i < id.length(); i = i + 1 {
-    let ch = id.get_char(i).unwrap()
-    if (ch >= 'a' && ch <= 'z') ||
-      (ch >= 'A' && ch <= 'Z') ||
-      (ch >= '0' && ch <= '9') {
-      out.write_char(ch)
-    } else {
-      out.write_char('-')
     }
   }
-  out.to_string()
 }
 
 ///|
@@ -428,54 +416,94 @@ async fn start_attempt_inner(
     Some(existing) => existing
     None => {
       let project = client.project_id(attempt.repo_path)
-      let name = worktree_name(task_id)
-      let created = reusing_worktree(client, project, name)
-      store.set_task_worktree(attempt.id, created)
+      let directories : Array[String] = []
+      for worktree in client.list_worktrees(project) {
+        directories.push(worktree.directory)
+      }
+      let (name, existing) = store.reserve_worktree_name(
+        attempt.id,
+        project,
+        directories,
+      )
+      let directory = if existing {
+        // An earlier tick reserved this exact name and may already have sent
+        // the create request. Adopt the directory it made instead of asking for
+        // a second worktree with the same name.
+        let mut recovered : String? = None
+        for candidate in directories {
+          if candidate == attempt.repo_path ||
+            basename(candidate) != name {
+            continue
+          }
+          match recovered {
+            Some(previous) =>
+              if previous != candidate {
+                let _ = store.finish_attempt(
+                  attempt.id,
+                  @domain.AttemptOutcome::Failure,
+                  "multiple OpenCode worktrees are named \"" +
+                  name +
+                  "\"; resolve the duplicate before retrying",
+                )
+                raise @protocol.Conflict(
+                  "multiple OpenCode worktrees are named \{name}",
+                )
+              }
+            None => recovered = Some(candidate)
+          }
+        }
+        match recovered {
+          Some(path) => path
+          None => {
+            let created = client.create_worktree(project, name)
+            created.directory
+          }
+        }
+      } else {
+        let created = client.create_worktree(project, name)
+        created.directory
+      }
+      store.set_task_worktree(attempt.id, directory)
     }
   }
   // 2. Create the session with a deterministic id so a retry cannot duplicate
   //    it, then link it before prompting.
   let session_id = @domain.attempt_session_id(attempt.id)
   let session = client.create_session(session_id, task.title, worktree)
-  store.link_session(attempt.id, session.id, client.link(session.id), "active")
+  store.link_session(attempt.id, session.id, client.link(session.id), worktree)
   if !attempt.prompt_claimed {
     // 3. Claim the prompt before sending it: a crash between these steps leaves
-    //    a claimed prompt that the watcher treats as possibly in flight.
-    store.mark_prompt_claimed(attempt.id)
+    //    a claimed prompt that the watcher treats as possibly in flight. A
+    //    concurrent block or another tick that already claimed it wins, so this
+    //    one sends nothing.
+    if !store.claim_prompt(attempt.id) {
+      return
+    }
     // Re-dispatch of a task that came back for changes carries the review that
     // sent it back, so the agent does not repeat the rejected work. Reservation
     // has already moved the task to starting, so read the feedback by content,
     // not by the current status.
     let review = store.review_feedback(task.id)
-    client.prompt(
-      session.id,
-      @domain.attempt_message_id(attempt.id),
-      brief(task, worktree, review, service_url, "agent:" + session.id),
-    )
-  }
-  // 4. Only now is the session actually running the task.
-  let _ = store.fire("system", task_id, PromptAccepted)
-}
-
-///|
-/// Reuse a worktree with the same slug if an earlier bootstrap created it,
-/// otherwise create one. OpenCode is not idempotent here, so the list check is
-/// what makes a retry safe.
-async fn reusing_worktree(
-  client : @opencode.Client,
-  project : String,
-  name : String,
-) -> String raise @protocol.AppError {
-  for worktree in client.list_worktrees(project) {
-    // Match a whole path component: `contains` would let GILIR-1 reuse
-    // GILIR-10's worktree or any parent directory whose name happens to
-    // include the slug.
-    if basename(worktree.directory) == name {
-      return worktree.directory
+    let sent = try {
+      client.prompt(
+        session.id,
+        @domain.attempt_message_id(attempt.id),
+        brief(task, worktree, review, service_url, "agent:" + session.id),
+      )
+      true
+    } catch {
+      _ => false
+    }
+    if !sent {
+      // Nothing reached OpenCode with this message id, so give the claim back:
+      // the next tick retries with the same deterministic message, or a
+      // concurrent block wins the attempt because nothing was accepted.
+      store.release_prompt(attempt.id) catch { _ => () }
+      raise @protocol.Internal("OpenCode did not accept the task prompt")
     }
   }
-  let created = client.create_worktree(project, name)
-  created.directory
+  // 4. Only now is the session actually running the task.
+  let _ = store.transition_attempt(attempt.id, PromptAccepted, None)
 }
 
 ///|

@@ -89,7 +89,7 @@ pub fn Store::resume_sessions(
   server_url : String,
   server_pid : Int64,
   session_ids : Array[String],
-  observed_at : Int64,
+  observed_at : Int64?,
 ) -> Array[DispatchAttempt] raise AppError {
   let server_url = server_url.trim().to_owned()
   if server_url.length() == 0 {
@@ -111,10 +111,9 @@ pub fn Store::resume_sessions(
   if ids.length() == 0 {
     return []
   }
-  let now = if observed_at > 0L {
-    observed_at
-  } else {
-    Store::now()
+  let now = match observed_at {
+    Some(value) => value
+    None => Store::now()
   }
   let resumed : Array[DispatchAttempt] = []
   self.with_tx(fn() raise AppError {
@@ -145,30 +144,16 @@ pub fn Store::resume_sessions(
         None => ()
         Some(item) => {
           let repo = self.repo_by_id(item.task.repo_id)
-          let attempt_id = self.allocate_attempt_id(item.task.id, now)
-          let insert = self.prepare(
-            "INSERT INTO dispatch_attempts (id, task_id, repo_path, server_url, server_pid, state, detail, created_at, prompt_claimed_at) VALUES (?, ?, ?, ?, ?, 'reserved', '', ?, ?)",
+          let attempt_id = self.insert_reserved_attempt(
+            item.task.id,
+            repo.path,
+            server_url,
+            server_pid,
+            now,
+            true,
           )
-          bind_text(insert, 1, attempt_id)
-          bind_int(insert, 2, item.task.id.value.to_int64())
-          bind_text(insert, 3, repo.path)
-          bind_text(insert, 4, server_url)
-          bind_int(insert, 5, server_pid)
-          bind_int(insert, 6, now)
-          bind_int(insert, 7, now)
-          let inserted = try {
-            let _ = insert.step()
-            None
-          } catch {
-            _ => Some("sqlite: resume attempt insert failed")
-          }
-          Store::finalize(insert)
-          match inserted {
-            Some(message) => raise @protocol.Internal(message)
-            None => ()
-          }
           let relink = self.prepare(
-            "UPDATE sessions SET attempt_id = ?, state = 'active' WHERE id = ?",
+            "UPDATE sessions SET attempt_id = ?, state = 'linked' WHERE id = ?",
           )
           bind_text(relink, 1, attempt_id)
           bind_text(relink, 2, item.session_id)
@@ -183,20 +168,8 @@ pub fn Store::resume_sessions(
             Some(message) => raise @protocol.Internal(message)
             None => ()
           }
-          // The same session now belongs to the new attempt; a linked event
-          // records that without pretending the session was created again.
-          let _ = self.append_event(
-            "system",
-            SessionLinked(
-              task_id=item.task.id,
-              session_id=item.session_id,
-              url=item.session_url,
-              attempt_id~,
-            ),
-            Some(item.task.id),
-            Some(item.task.project_id),
-            now,
-          )
+          // No `session.linked` event: the session was created and audited by
+          // the attempt that first linked it. Only the attempt changes.
           let moved = self.apply_trigger(
             "system",
             item.task,
@@ -373,88 +346,79 @@ pub fn Store::sessions_for_task(
 }
 
 ///|
-/// Reserve the best eligible task. Returns `None` when the queue is paused or
-/// no task is eligible.
-/// Reserve one specific task the planner already chose. The store re-checks
-/// eligibility under the write transaction so a stale plan cannot claim a task
-/// that became ineligible, but the ordering decision stays with the pure
-/// planner instead of being re-derived here with a different tie-break.
+/// The task-selection query, mirroring main's ordering: strict priority, then
+/// `todo.changes_requested`/`todo.unblocked`, then fewer direct blockers
+/// currently in review, then task order. It only returns a task that is in a
+/// todo leaf, has no open attempt, and whose direct blockers are all in-review
+/// or done.
+let dispatch_candidate_sql : String = "SELECT t.seq, r.path, t.worktree FROM tasks t JOIN repos r ON r.id = t.repo_id WHERE t.status IN ('todo.queued', 'todo.changes_requested', 'todo.unblocked') AND NOT EXISTS (SELECT 1 FROM dispatch_attempts a WHERE a.task_id = t.seq AND a.state = 'reserved') AND NOT EXISTS (SELECT 1 FROM task_dependencies d JOIN tasks b ON b.seq = d.depends_on_id WHERE d.task_id = t.seq AND b.status NOT IN ('in-review', 'done')) ORDER BY CASE t.priority WHEN 'urgent' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2 WHEN 'low' THEN 3 ELSE 4 END, CASE WHEN t.status IN ('todo.changes_requested', 'todo.unblocked') THEN 0 ELSE 1 END, (SELECT count(*) FROM task_dependencies d JOIN tasks b ON b.seq = d.depends_on_id WHERE d.task_id = t.seq AND b.status = 'in-review'), t.seq LIMIT 1"
+
+///|
+/// Reserve the best eligible task, choosing it inside the write transaction so
+/// a stale plan can never claim a task that became ineligible. Returns `None`
+/// when the queue is paused or no task is eligible.
+///
+/// Capacity and server health stay scheduler concerns: this only persists the
+/// reservation and moves the task to `in-progress.starting` through the state
+/// machine. A missing candidate or a paused queue is `None`, not an error.
 pub fn Store::reserve(
   self : Store,
   server_url : String,
   server_pid : Int64,
-  task_id : TaskId,
 ) -> DispatchAttempt? raise AppError {
-  if server_url.trim().length() == 0 {
+  let server_url = server_url.trim().to_owned()
+  if server_url.length() == 0 {
     raise @protocol.Invalid("OpenCode server URL is required")
   }
   if server_pid <= 0L {
     raise @protocol.Invalid("OpenCode server PID must be positive")
   }
-  let settings = self.queue_settings()
-  if settings.paused {
-    return None
-  }
-  let open = self.list_open_attempts()
-  let open_ids : Array[TaskId] = []
-  for attempt in open {
-    open_ids.push(attempt.task_id)
-  }
-  let statuses : Array[(TaskId, TaskStatus)] = []
-  let tasks = self.list_tasks({
-    project_id: None,
-    repo_id: None,
-    status: None,
-    priority: None,
-  })
-  for task in tasks {
-    statuses.push((task.id, task.status))
-  }
-  let dependencies = self.load_all_dependencies()
-  let mut candidate : Task? = None
-  for task in tasks {
-    if task.id == task_id &&
-      @domain.dispatch_eligible(dependencies, statuses, task, open_ids) {
-      candidate = Some(task)
-      break
+  let mut attempt : DispatchAttempt? = None
+  self.with_tx(fn() raise AppError {
+    let settings = self.queue_settings()
+    if settings.paused {
+      return
     }
-  }
-  match candidate {
-    None => None
-    Some(task) => {
-      let now = Store::now()
-      let attempt_id = self.allocate_attempt_id(task.id, now)
-      let repo = self.repo_by_id(task.repo_id)
-      let mut attempt : DispatchAttempt? = None
-      self.with_tx(fn() raise AppError {
-        let insert = self.prepare(
-          "INSERT INTO dispatch_attempts (id, task_id, repo_path, server_url, server_pid, state, detail, created_at) VALUES (?, ?, ?, ?, ?, 'reserved', '', ?)",
+    let stmt = self.prepare(dispatch_candidate_sql)
+    let row : (Int64, String)? = try {
+      if stmt.step() {
+        Some((column_int64(stmt, 0), column_text(stmt, 1)))
+      } else {
+        None
+      }
+    } catch {
+      _ => {
+        Store::finalize(stmt)
+        raise @protocol.Internal("sqlite: dispatch candidate read failed")
+      }
+    }
+    Store::finalize(stmt)
+    match row {
+      None => ()
+      Some((task_seq, repo_path)) => {
+        let task_id = @domain.TaskId::new(task_seq.to_int()).unwrap()
+        let now = Store::now()
+        let attempt_id = self.insert_reserved_attempt(
+          task_id,
+          repo_path,
+          server_url,
+          server_pid,
+          now,
+          false,
         )
-        bind_text(insert, 1, attempt_id)
-        bind_int(insert, 2, task.id.value.to_int64())
-        bind_text(insert, 3, repo.path)
-        bind_text(insert, 4, server_url)
-        bind_int(insert, 5, server_pid)
-        bind_int(insert, 6, now)
-        let _ = insert.step() catch {
-          _ => {
-            Store::finalize(insert)
-            raise @protocol.Conflict("task already has an open attempt")
-          }
-        }
-        Store::finalize(insert)
+        let task = self.task_by_id(task_id)
         let _ = self.append_event(
           "system",
-          TaskClaimed(task_id=task.id, attempt_id~, repo_path=repo.path),
-          Some(task.id),
+          TaskClaimed(task_id~, attempt_id~, repo_path~),
+          Some(task_id),
           Some(task.project_id),
           now,
         )
         let next = self.apply_trigger("system", task, Reserve, now)
         attempt = Some({
           id: attempt_id,
-          task_id: task.id,
-          repo_path: repo.path,
+          task_id,
+          repo_path,
           worktree: task.worktree,
           server_url,
           server_pid,
@@ -469,10 +433,55 @@ pub fn Store::reserve(
           task_status_detail: next.status_detail,
           task_status_since: next.status_since,
         })
-      })
-      attempt
+      }
+    }
+  })
+  attempt
+}
+
+///|
+/// Insert a reserved attempt, retrying a few times so an id collision with an
+/// independent Gilir database cannot abort a tick. A resumed attempt starts with
+/// its prompt already claimed, so it is never mistaken for an unprompted
+/// starting attempt.
+fn Store::insert_reserved_attempt(
+  self : Store,
+  task_id : TaskId,
+  repo_path : String,
+  server_url : String,
+  server_pid : Int64,
+  now : Int64,
+  prompt_claimed : Bool,
+) -> String raise AppError {
+  let mut attempt_id = ""
+  for _ in 0..<3 {
+    let candidate = self.allocate_attempt_id(task_id, now)
+    let insert = self.prepare(
+      "INSERT INTO dispatch_attempts (id, task_id, repo_path, server_url, server_pid, state, detail, created_at, prompt_claimed_at) VALUES (?, ?, ?, ?, ?, 'reserved', '', ?, ?)",
+    )
+    bind_text(insert, 1, candidate)
+    bind_int(insert, 2, task_id.value.to_int64())
+    bind_text(insert, 3, repo_path)
+    bind_text(insert, 4, server_url)
+    bind_int(insert, 5, server_pid)
+    bind_int(insert, 6, now)
+    bind_opt_int(insert, 7, if prompt_claimed { Some(now) } else { None })
+    let inserted = try {
+      let _ = insert.step()
+      true
+    } catch {
+      _ => false
+    }
+    Store::finalize(insert)
+    if inserted {
+      attempt_id = candidate
+      break
     }
   }
+  if attempt_id.length() == 0 {
+    raise @protocol.Conflict("could not allocate a unique dispatch attempt id")
+  }
+  attempt_id
 }
 
 ///|
@@ -502,126 +511,248 @@ fn Store::load_all_dependencies(
 }
 
 ///|
+/// Clean an absolute path the way Go's `filepath.Clean` does: collapse repeated
+/// separators and `.` segments, resolve `..` (never above the root), and keep a
+/// single leading `/`. Returns `None` for a relative path, which a worktree can
+/// never be.
+fn clean_absolute_path(path : String) -> String? {
+  if !path.has_prefix("/") {
+    return None
+  }
+  let segments : Array[String] = []
+  for part in path.split("/") {
+    if part.length() == 0 || part == "." {
+      continue
+    }
+    if part == ".." {
+      let _ = segments.pop()
+    } else {
+      segments.push(part.to_owned())
+    }
+  }
+  match segments.length() {
+    0 => Some("/")
+    _ => Some("/" + segments.join("/"))
+  }
+}
+
+///|
+/// Look up one attempt inside the caller's transaction, raising NotFound for a
+/// missing id and Conflict for a finished one.
+fn Store::reserved_attempt_tx(
+  self : Store,
+  attempt_id : String,
+) -> DispatchAttempt raise AppError {
+  match self.open_attempt_by_id(attempt_id) {
+    Some(attempt) if attempt.state is Reserved => attempt
+    Some(_) =>
+      raise @protocol.Conflict("attempt \{attempt_id} is already finished")
+    None => raise @protocol.NotFound("dispatch attempt \{attempt_id}")
+  }
+}
+
+///|
+/// Record the OpenCode worktree directory reserved for a task's attempts. It
+/// must be called while an attempt for the task is open and before the session
+/// is created, so a scheduler retry finds the path instead of creating another
+/// worktree. Repeating the same directory is a no-op without an audit event; a
+/// different directory is a conflict because a task's worktree never changes
+/// once recorded.
 pub fn Store::set_task_worktree(
   self : Store,
   attempt_id : String,
   directory : String,
 ) -> String raise AppError {
+  let attempt_id = attempt_id.trim().to_owned()
+  if attempt_id.length() == 0 {
+    raise @protocol.Invalid("attempt ID is required")
+  }
   let directory = directory.trim().to_owned()
   if directory.length() == 0 {
     raise @protocol.Invalid("worktree directory is required")
   }
+  let directory = match clean_absolute_path(directory) {
+    Some(cleaned) => cleaned
+    None =>
+      raise @protocol.Invalid(
+        "worktree directory \{directory} is not absolute",
+      )
+  }
   let mut recorded = directory
   self.with_tx(fn() raise AppError {
-    let stmt = self.prepare(
-      "SELECT a.task_id, t.worktree FROM dispatch_attempts a JOIN tasks t ON t.seq = a.task_id WHERE a.id = ? AND a.state = 'reserved'",
-    )
-    bind_text(stmt, 1, attempt_id)
-    let row : (Int64, String?)? = try {
-      if stmt.step() {
-        Some((column_int64(stmt, 0), column_opt_text(stmt, 1)))
-      } else {
-        None
-      }
-    } catch {
-      _ => {
-        Store::finalize(stmt)
-        raise @protocol.Internal("sqlite: worktree lookup failed")
-      }
-    }
-    Store::finalize(stmt)
-    match row {
-      None => raise @protocol.NotFound("dispatch attempt \{attempt_id}")
-      Some((task_seq, existing)) =>
-        match existing {
-          Some(current) =>
-            if current != directory {
-              raise @protocol.Conflict("task already uses worktree \{current}")
-            } else {
-              recorded = current
-            }
-          None => {
-            let update = self.prepare(
-              "UPDATE tasks SET worktree = ? WHERE seq = ?",
-            )
-            bind_text(update, 1, directory)
-            bind_int(update, 2, task_seq)
-            let _ = update.step() catch {
-              _ => {
-                Store::finalize(update)
-                raise @protocol.Internal("sqlite: worktree update failed")
-              }
-            }
+    let attempt = self.reserved_attempt_tx(attempt_id)
+    let task = self.task_by_id(attempt.task_id)
+    match task.worktree {
+      Some(current) =>
+        if current != directory {
+          raise @protocol.Conflict(
+            "task \{task.id.to_string()} already uses worktree \{current}",
+          )
+        } else {
+          recorded = current
+        }
+      None => {
+        let now = Store::now()
+        let update = self.prepare(
+          "UPDATE tasks SET worktree = ?, updated_at = ? WHERE seq = ?",
+        )
+        bind_text(update, 1, directory)
+        bind_int(update, 2, now)
+        bind_int(update, 3, task.id.value.to_int64())
+        let _ = update.step() catch {
+          _ => {
             Store::finalize(update)
-            let task_id = @domain.TaskId::new(task_seq.to_int()).unwrap()
-            let _ = self.append_event(
-              "system",
-              TaskWorktreeRecorded(task_id~, worktree=directory),
-              Some(task_id),
-              None,
-              Store::now(),
-            )
+            raise @protocol.Internal("sqlite: worktree update failed")
           }
         }
+        Store::finalize(update)
+        // The directory is recorded, so the reserved name is no longer needed.
+        self.clear_worktree_name(task.id)
+        let _ = self.append_event(
+          "system",
+          TaskWorktreeRecorded(task_id=task.id, worktree=directory),
+          Some(task.id),
+          Some(task.project_id),
+          now,
+        )
+      }
     }
   })
   recorded
 }
 
 ///|
-pub fn Store::mark_prompt_claimed(
+/// Claim the right to send an attempt's first prompt. It returns true exactly
+/// once per attempt: a second caller, or one racing a concurrent block, sees
+/// false and must not send. Claiming before the POST lets a concurrent block or
+/// move see that a prompt may already be in flight.
+pub fn Store::claim_prompt(
   self : Store,
   attempt_id : String,
-) -> Unit raise AppError {
-  let stmt = self.prepare(
-    "UPDATE dispatch_attempts SET prompt_claimed_at = ? WHERE id = ? AND state = 'reserved'",
-  )
-  bind_int(stmt, 1, Store::now())
-  bind_text(stmt, 2, attempt_id)
-  let _ = stmt.step() catch {
-    _ => {
-      Store::finalize(stmt)
-      raise @protocol.Internal("sqlite: attempt update failed")
-    }
+) -> Bool raise AppError {
+  let attempt_id = attempt_id.trim().to_owned()
+  if attempt_id.length() == 0 {
+    raise @protocol.Invalid("attempt ID is required")
   }
-  Store::finalize(stmt)
+  let mut claimed = false
+  self.with_tx(fn() raise AppError {
+    let stmt = self.prepare(
+      "UPDATE dispatch_attempts SET prompt_claimed_at = ? WHERE id = ? AND state = 'reserved' AND prompt_claimed_at IS NULL",
+    )
+    bind_int(stmt, 1, Store::now())
+    bind_text(stmt, 2, attempt_id)
+    let _ = stmt.step() catch {
+      _ => {
+        Store::finalize(stmt)
+        raise @protocol.Internal("sqlite: attempt update failed")
+      }
+    }
+    Store::finalize(stmt)
+    claimed = self.attempt_changed()
+    if !claimed {
+      // Distinguish an already-claimed attempt from a missing one.
+      if self.open_attempt_by_id(attempt_id) is None {
+        raise @protocol.NotFound("dispatch attempt \{attempt_id}")
+      }
+    }
+  })
+  claimed
 }
 
 ///|
+/// Undo a claim whose prompt was definitely not sent, so a later retry can send
+/// the same message id. It never reopens an attempt a concurrent write finished.
+pub fn Store::release_prompt(
+  self : Store,
+  attempt_id : String,
+) -> Unit raise AppError {
+  let attempt_id = attempt_id.trim().to_owned()
+  if attempt_id.length() == 0 {
+    raise @protocol.Invalid("attempt ID is required")
+  }
+  self.with_tx(fn() raise AppError {
+    let stmt = self.prepare(
+      "UPDATE dispatch_attempts SET prompt_claimed_at = NULL WHERE id = ? AND state = 'reserved' AND prompt_claimed_at IS NOT NULL",
+    )
+    bind_text(stmt, 1, attempt_id)
+    let _ = stmt.step() catch {
+      _ => {
+        Store::finalize(stmt)
+        raise @protocol.Internal("sqlite: attempt update failed")
+      }
+    }
+    Store::finalize(stmt)
+  })
+}
+
+///|
+/// Whether the last write through this connection changed a row.
+fn Store::attempt_changed(self : Store) -> Bool {
+  let changed = self.conn.changes() catch { _ => 0L }
+  changed > 0L
+}
+
+///|
+/// Durably record an OpenCode session against a reserved attempt. The session
+/// must run in the task's recorded worktree, which is copied onto the session
+/// row for display. Repeating the same link is a no-op without another audit
+/// event. The session timeline is written before the scheduler prompts the
+/// model.
 pub fn Store::link_session(
   self : Store,
   attempt_id : String,
   session_id : String,
   url : String,
-  state : String,
+  worktree : String,
 ) -> Unit raise AppError {
+  let attempt_id = attempt_id.trim().to_owned()
+  let session_id = session_id.trim().to_owned()
+  let url = url.trim().to_owned()
+  let worktree = worktree.trim().to_owned()
+  if attempt_id.length() == 0 {
+    raise @protocol.Invalid("attempt ID is required")
+  }
+  if session_id.length() == 0 {
+    raise @protocol.Invalid("session ID is required")
+  }
+  if url.length() == 0 {
+    raise @protocol.Invalid("session URL is required")
+  }
+  if worktree.length() == 0 {
+    raise @protocol.Invalid("session worktree is required")
+  }
+  let worktree = match clean_absolute_path(worktree) {
+    Some(cleaned) => cleaned
+    None =>
+      raise @protocol.Invalid(
+        "session worktree \{worktree} is not absolute",
+      )
+  }
   self.with_tx(fn() raise AppError {
-    let stmt = self.prepare(
-      "INSERT OR IGNORE INTO sessions (id, url, state, attempt_id, worktree, created_at) SELECT ?, ?, ?, ?, t.worktree, ? FROM dispatch_attempts a JOIN tasks t ON t.seq = a.task_id WHERE a.id = ?",
-    )
-    bind_text(stmt, 1, session_id)
-    bind_text(stmt, 2, url)
-    bind_text(stmt, 3, state)
-    bind_text(stmt, 4, attempt_id)
-    bind_int(stmt, 5, Store::now())
-    bind_text(stmt, 6, attempt_id)
-    let _ = stmt.step() catch {
-      _ => {
-        Store::finalize(stmt)
-        raise @protocol.Internal("sqlite: session link failed")
-      }
+    let attempt = match self.open_attempt_by_id(attempt_id) {
+      Some(attempt) => attempt
+      None => raise @protocol.NotFound("dispatch attempt \{attempt_id}")
     }
-    Store::finalize(stmt)
-    let lookup = self.prepare(
-      "SELECT a.task_id, t.project_id FROM dispatch_attempts a JOIN tasks t ON t.seq = a.task_id WHERE a.id = ?",
+    if attempt.worktree != Some(worktree) {
+      let current = match attempt.worktree {
+        Some(path) => path
+        None => ""
+      }
+      raise @protocol.Conflict(
+        "session worktree \{worktree} does not match task \{attempt.task_id.to_string()} worktree \{current}",
+      )
+    }
+    let existing = self.prepare(
+      "SELECT attempt_id, url, coalesce(worktree, '') FROM sessions WHERE id = ?",
     )
-    bind_text(lookup, 1, attempt_id)
-    let row : (TaskId, Int64)? = try {
-      if lookup.step() {
+    bind_text(existing, 1, session_id)
+    let row : (String, String, String)? = try {
+      if existing.step() {
         Some(
           (
-            @domain.TaskId::new(column_int64(lookup, 0).to_int()).unwrap(),
-            column_int64(lookup, 1),
+            column_text(existing, 0),
+            column_text(existing, 1),
+            column_text(existing, 2),
           ),
         )
       } else {
@@ -629,37 +760,276 @@ pub fn Store::link_session(
       }
     } catch {
       _ => {
-        Store::finalize(lookup)
-        raise @protocol.Internal("sqlite: session lookup failed")
+        Store::finalize(existing)
+        raise @protocol.Internal("sqlite: session read failed")
       }
     }
-    Store::finalize(lookup)
+    Store::finalize(existing)
     match row {
-      Some((task_id, project_id)) => {
-        let _ = self.append_event(
-          "system",
-          SessionLinked(task_id~, session_id~, url~, attempt_id~),
-          Some(task_id),
-          Some(project_id),
-          Store::now(),
-        )
-      }
+      Some((linked_attempt, linked_url, linked_worktree)) =>
+        // Repeating the same link is a no-op even after the attempt finished,
+        // so a retried bootstrap never fails on its own earlier write.
+        if linked_attempt == attempt_id &&
+          linked_url == url &&
+          linked_worktree == worktree {
+          return
+        } else {
+          raise @protocol.Conflict(
+            "session \{session_id} is already linked elsewhere",
+          )
+        }
       None => ()
     }
+    if !(attempt.state is Reserved) {
+      raise @protocol.Conflict("attempt \{attempt_id} is already finished")
+    }
+    let now = Store::now()
+    let insert = self.prepare(
+      "INSERT INTO sessions (id, url, state, attempt_id, worktree, created_at) VALUES (?, ?, 'linked', ?, ?, ?)",
+    )
+    bind_text(insert, 1, session_id)
+    bind_text(insert, 2, url)
+    bind_text(insert, 3, attempt_id)
+    bind_text(insert, 4, worktree)
+    bind_int(insert, 5, now)
+    let _ = insert.step() catch {
+      _ => {
+        Store::finalize(insert)
+        raise @protocol.Conflict("session \{session_id} is already linked")
+      }
+    }
+    Store::finalize(insert)
+    let task = self.task_by_id(attempt.task_id)
+    let _ = self.append_event(
+      "system",
+      SessionLinked(
+        task_id=task.id,
+        session_id~,
+        url~,
+        attempt_id~,
+      ),
+      Some(task.id),
+      Some(task.project_id),
+      now,
+    )
   })
 }
 
 ///|
+/// Terminalize a reserved attempt exactly once and always audit the outcome. It
+/// never moves a task to in-review: review is an explicit human or agent
+/// decision.
+///
+/// - `Success` only closes the attempt; the scheduler calls it once the task has
+///   already left the runtime states.
+/// - `Failure` also fails the task (`failed`, with the detail as its status
+///   detail) when the attempt is the task's latest and the task is still in a
+///   scheduler-owned runtime state. A manual block stays in place.
+/// - `Abandoned` never changes task state.
 pub fn Store::finish_attempt(
   self : Store,
   attempt_id : String,
   outcome : AttemptOutcome,
   detail : String,
 ) -> Unit raise AppError {
+  let attempt_id = attempt_id.trim().to_owned()
+  if attempt_id.length() == 0 {
+    raise @protocol.Invalid("attempt ID is required")
+  }
   self.with_tx(fn() raise AppError {
-    let attempt = self.require_reserved_attempt(attempt_id)
-    self.finish_attempt_tx(attempt, outcome, detail)
+    let attempt = self.reserved_attempt_tx(attempt_id)
+    let task = self.task_by_id(attempt.task_id)
+    let latest = self.is_latest_attempt(attempt)
+    let now = Store::now()
+    self.finish_attempt_tx(attempt, outcome, detail, now)
+    if outcome is Failure && latest && task.status.scheduler_owned() {
+      let _ = self.apply_trigger(
+        "system",
+        task,
+        SessionFailed(Some(detail)),
+        now,
+      )
+    }
   })
+}
+
+///|
+/// Whether an attempt is its task's newest attempt. A reserved attempt always
+/// is under the one-reserved-attempt-per-task index, but a direct writer or a
+/// historical row could break that, so the failure path checks it.
+fn Store::is_latest_attempt(
+  self : Store,
+  attempt : DispatchAttempt,
+) -> Bool raise AppError {
+  let stmt = self.prepare(
+    "SELECT count(*) FROM dispatch_attempts WHERE task_id = ? AND seq > (SELECT seq FROM dispatch_attempts WHERE id = ?)",
+  )
+  bind_int(stmt, 1, attempt.task_id.value.to_int64())
+  bind_text(stmt, 2, attempt.id)
+  let newer = try {
+    let _ = stmt.step()
+    column_int64(stmt, 0)
+  } catch {
+    _ => {
+      Store::finalize(stmt)
+      raise @protocol.Internal("sqlite: latest attempt read failed")
+    }
+  }
+  Store::finalize(stmt)
+  newer == 0L
+}
+
+///|
+/// Fire one scheduler trigger for the task of an open attempt, in one
+/// transaction with loading both, and return the task plus whether it changed.
+///
+/// It is idempotent: a trigger the machine ignores in the current state (the
+/// same observation repeated) writes nothing and reports `false`. A trigger the
+/// machine refuses because a person moved the task since the scheduler last read
+/// it is a Conflict, and so is a finished attempt.
+///
+/// `observed_at` is when the scheduler observed the condition; it stamps the new
+/// `status_since` and the audit rows so the scheduler's settle and wait timers
+/// run on its own clock. `None` means now.
+///
+/// `WAIT_TIMEOUT` also records an explanatory comment from the scheduler: what
+/// OpenCode waits on, that the session was left running, and how to resume.
+pub fn Store::transition_attempt(
+  self : Store,
+  attempt_id : String,
+  trigger : Trigger,
+  observed_at : Int64?,
+) -> (Task, Bool) raise AppError {
+  let attempt_id = attempt_id.trim().to_owned()
+  if attempt_id.length() == 0 {
+    raise @protocol.Invalid("attempt ID is required")
+  }
+  match trigger {
+    PromptAccepted
+    | TreeActive
+    | TreeQuiet
+    | SettleElapsed
+    | PendingInput(_)
+    | WaitTimeout => ()
+    _ =>
+      raise @protocol.Invalid(
+        "\{trigger.reason()} is not a scheduler attempt trigger",
+      )
+  }
+  let mut task = self.task_by_id(@domain.TaskId::new(1).unwrap())
+  let mut changed = false
+  self.with_tx(fn() raise AppError {
+    let attempt = self.reserved_attempt_tx(attempt_id)
+    let before = self.task_by_id(attempt.task_id)
+    let now = match observed_at {
+      Some(value) => value
+      None => Store::now()
+    }
+    task = self.apply_trigger("system", before, trigger, now)
+    changed =
+      task.status != before.status || task.status_detail != before.status_detail
+    if changed && trigger is WaitTimeout {
+      let message = wait_timeout_comment(
+        before,
+        task,
+        self.first_session_of(attempt_id),
+        now,
+      )
+      let _ = self.insert_comment(
+        "system",
+        task,
+        message,
+        "wait_timeout",
+        now,
+      )
+    }
+  })
+  (task, changed)
+}
+
+///|
+/// Round a duration in milliseconds to whole minutes the way Go's
+/// `time.Duration.Round(time.Minute).String()` does: half away from zero, then
+/// `0s`, `<m>m0s` or `<h>h<m>m0s`.
+fn format_rounded_duration(ms : Int64) -> String {
+  let sign = if ms < 0 { "-" } else { "" }
+  let magnitude = if ms < 0 { -ms } else { ms }
+  // Round to the nearest minute, half away from zero.
+  let minutes = (magnitude + 30_000L) / 60_000L
+  let hours = minutes / 60L
+  let rest = minutes - hours * 60L
+  if hours > 0L {
+    sign + hours.to_string() + "h" + rest.to_string() + "m0s"
+  } else if minutes > 0L {
+    sign + minutes.to_string() + "m0s"
+  } else {
+    "0s"
+  }
+}
+
+///|
+/// The first linked session of an attempt, id and URL, in link order.
+fn Store::first_session_of(
+  self : Store,
+  attempt_id : String,
+) -> (String, String)? raise AppError {
+  let stmt = self.prepare(
+    "SELECT id, url FROM sessions WHERE attempt_id = ? ORDER BY seq LIMIT 1",
+  )
+  bind_text(stmt, 1, attempt_id)
+  let row : (String, String)? = try {
+    if stmt.step() {
+      Some((column_text(stmt, 0), column_text(stmt, 1)))
+    } else {
+      None
+    }
+  } catch {
+    _ => {
+      Store::finalize(stmt)
+      raise @protocol.Internal("sqlite: attempt session read failed")
+    }
+  }
+  Store::finalize(stmt)
+  row
+}
+
+///|
+/// Explain a WAIT_TIMEOUT block to the people reading the task: what OpenCode
+/// waits on, that its session keeps running, and how to resume.
+fn wait_timeout_comment(
+  before : Task,
+  after : Task,
+  open : (String, String)?,
+  now : Int64,
+) -> String {
+  let waited = format_rounded_duration(now - before.status_since)
+  let session = match open {
+    Some((session_id, url)) =>
+      if url.length() > 0 {
+        "OpenCode session " + session_id + " (" + url + ")"
+      } else {
+        "OpenCode session " + session_id
+      }
+    None => "Its OpenCode session"
+  }
+  let detail = match after.status_detail.strip_suffix(".") {
+    Some(trimmed) => trimmed.to_owned()
+    None => after.status_detail
+  }
+  let next_step = match after.status {
+    Blocked(Timeout(Input)) =>
+      "Answer the pending question or permission in OpenCode and the task resumes automatically."
+    _ =>
+      "Continue the session in OpenCode to resume automatically, move the task to in-review if the work is done, or unblock it for a fresh attempt."
+  }
+  "Gilir stopped counting this task against the concurrency limit after waiting " +
+  waited +
+  ": " +
+  detail +
+  ".\n\n" +
+  session +
+  " was left running and was not interrupted. " +
+  next_step
 }
 
 ///|
@@ -676,28 +1046,19 @@ pub fn Store::finish_attempt_leaving_task(
   detail : String,
   expected : Array[TaskStatus],
 ) -> Bool raise AppError {
+  let attempt_id = attempt_id.trim().to_owned()
+  if attempt_id.length() == 0 {
+    raise @protocol.Invalid("attempt ID is required")
+  }
   let mut closed = false
   self.with_tx(fn() raise AppError {
-    let attempt = self.require_reserved_attempt(attempt_id)
+    let attempt = self.reserved_attempt_tx(attempt_id)
     if expected.contains(attempt.task_status) {
-      self.finish_attempt_tx(attempt, outcome, detail)
+      self.finish_attempt_tx(attempt, outcome, detail, Store::now())
       closed = true
     }
   })
   closed
-}
-
-///|
-fn Store::require_reserved_attempt(
-  self : Store,
-  attempt_id : String,
-) -> DispatchAttempt raise AppError {
-  match self.open_attempt_by_id(attempt_id) {
-    Some(attempt) if attempt.state is Reserved => attempt
-    Some(_) =>
-      raise @protocol.Conflict("attempt \{attempt_id} is already finished")
-    None => raise @protocol.NotFound("dispatch attempt \{attempt_id}")
-  }
 }
 
 ///|
@@ -708,13 +1069,13 @@ fn Store::finish_attempt_tx(
   attempt : DispatchAttempt,
   outcome : AttemptOutcome,
   detail : String,
+  now : Int64,
 ) -> Unit raise AppError {
   let state = match outcome {
     AttemptOutcome::Success => "success"
     AttemptOutcome::Failure => "failure"
     AttemptOutcome::Abandoned => "abandoned"
   }
-  let now = Store::now()
   let stmt = self.prepare(
     "UPDATE dispatch_attempts SET state = ?, outcome = ?, detail = ?, finished_at = ? WHERE id = ? AND state = 'reserved'",
   )

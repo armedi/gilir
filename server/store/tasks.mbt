@@ -244,6 +244,9 @@ pub fn Store::delete_task(
       }
     }
     Store::finalize(edges)
+    // A deleted task releases its reserved worktree name; nothing will record a
+    // directory for it.
+    self.clear_worktree_name(id)
     let stmt = self.prepare("DELETE FROM tasks WHERE seq = ?")
     bind_int(stmt, 1, id.value.to_int64())
     let _ = stmt.step() catch {
@@ -404,6 +407,7 @@ pub fn Store::update_task(
         // repository invalidates it; the next dispatch reserves a fresh one.
         if next.repo_id != repo_id {
           next = { ..next, repo_id, worktree: None, }
+          self.clear_worktree_name(id)
         } else {
           next = { ..next, repo_id, }
         }
@@ -1058,26 +1062,6 @@ fn Store::activity_for_task(
     Some(message) => raise @protocol.Internal(message)
     None => items
   }
-}
-
-///|
-/// Fire a watcher trigger against a task in its own transaction.
-pub fn Store::fire(
-  self : Store,
-  actor : String,
-  id : TaskId,
-  trigger : Trigger,
-) -> Task raise AppError {
-  let actor = match @domain.normalize_actor(actor) {
-    Some(value) => value
-    None => raise @protocol.Invalid("actor must be non-empty")
-  }
-  let mut result = self.task_by_id(id)
-  self.with_tx(fn() raise AppError {
-    let task = self.task_by_id(id)
-    result = self.apply_trigger(actor, task, trigger, Store::now())
-  })
-  result
 }
 
 ///|
