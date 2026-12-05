@@ -355,11 +355,12 @@ fn waiting_on(waiting : Array[String]) -> String? {
 ///|
 /// Main's fallback for a form with no title.
 fn or_untitled(title : String) -> String {
-  let trimmed = title.trim().to_owned()
-  if trimmed.length() == 0 {
+  // Main keeps the title exactly as reported; only an all-whitespace title is
+  // replaced. Trimming a real title would change the detail text.
+  if title.trim().length() == 0 {
     "untitled"
   } else {
-    trimmed
+    title
   }
 }
 
