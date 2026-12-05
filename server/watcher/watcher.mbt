@@ -84,42 +84,57 @@ pub async fn tick(
   // A task that is still in-progress.starting has a reserved attempt whose
   // bootstrap did not finish (a crash or restart between reservation and
   // PromptAccepted). Resume it with the same IDs instead of leaving it stuck:
-  // every step below is idempotent, so re-running is safe.
+  // every step below is idempotent, so re-running is safe. A paused or full
+  // queue holds instead, exactly as it does for a fresh reservation, so a crash
+  // can never push the queue past `max_concurrency`.
+  // Counting is a read; when it fails there is no evidence the queue has room,
+  // so the recovery pass holds rather than risking an oversubscription.
+  let before_recovery = try {
+    Some(store.open_slot_count(observation))
+  } catch {
+    _ => None
+  }
+  let recovery_allowed = match before_recovery {
+    Some(occupied) => !queue.paused && occupied < queue.max_concurrency
+    None => false
+  }
   match observation.health {
     @domain.Available =>
-      for attempt in attempts {
-        if attempt.task_status == @domain.InProgress(@domain.Starting) &&
-          attempt.state == @domain.AttemptState::Reserved {
-          // Only resume against the server that reserved it: same origin and
-          // same pid, so a restarted or replaced OpenCode is refused.
-          let pid = observation.server_pid
-          let same_pid = match pid {
-            Some(current) => current == attempt.server_pid
-            None => false
-          }
-          let same_server = same_pid && client.url() == attempt.server_url
-          // Never send a new prompt into a tree that is already running: a
-          // session that started before its link was persisted (or that a
-          // person resumed) must be followed, not steered. It keeps its slot
-          // through `attempt_holds_slot`; once the tree goes quiet the resume
-          // below can create, link and prompt idempotently.
-          let busy = match observation.attempt(attempt.id) {
-            Some(item) => item.own_tree_active
-            None => false
-          }
-          if same_server && !busy {
-            match find_task(tasks, attempt.task_id) {
-              Some(task) =>
-                if task.status == @domain.InProgress(@domain.Starting) {
-                  start_attempt(
-                    store,
-                    client,
-                    service_url,
-                    attempt,
-                    attempt.task_id,
-                  )
-                }
-              None => ()
+      if recovery_allowed {
+        for attempt in attempts {
+          if attempt.task_status == @domain.InProgress(@domain.Starting) &&
+            attempt.state == @domain.AttemptState::Reserved {
+            // Only resume against the server that reserved it: same origin and
+            // same pid, so a restarted or replaced OpenCode is refused.
+            let pid = observation.server_pid
+            let same_pid = match pid {
+              Some(current) => current == attempt.server_pid
+              None => false
+            }
+            let same_server = same_pid && client.url() == attempt.server_url
+            // Never send a new prompt into a tree that is already running: a
+            // session that started before its link was persisted (or that a
+            // person resumed) must be followed, not steered. It keeps its slot
+            // through `attempt_holds_slot`; once the tree goes quiet the resume
+            // below can create, link and prompt idempotently.
+            let busy = match observation.attempt(attempt.id) {
+              Some(item) => item.own_tree_active
+              None => false
+            }
+            if same_server && !busy {
+              match find_task(tasks, attempt.task_id) {
+                Some(task) =>
+                  if task.status == @domain.InProgress(@domain.Starting) {
+                    start_attempt(
+                      store,
+                      client,
+                      service_url,
+                      attempt,
+                      attempt.task_id,
+                    )
+                  }
+                None => ()
+              }
             }
           }
         }
@@ -467,16 +482,37 @@ async fn start_attempt_inner(
     }
   }
   // 2. Create the session with a deterministic id so a retry cannot duplicate
-  //    it, then link it before prompting.
+  //    it, then link it before prompting. A pre-existing session in another
+  //    directory cannot serve this attempt, so refuse it rather than prompting
+  //    a checkout the task does not own.
   let session_id = @domain.attempt_session_id(attempt.id)
   let session = client.create_session(session_id, task.title, worktree)
+  if clean_directory(session.directory) != clean_directory(worktree) {
+    let _ = store.finish_attempt(
+      attempt.id,
+      @domain.AttemptOutcome::Failure,
+      "OpenCode session " +
+      session.id +
+      " exists in \"" +
+      session.directory +
+      "\", not the task worktree \"" +
+      worktree +
+      "\"; delete the session or recreate the task",
+    )
+    return
+  }
   store.link_session(attempt.id, session.id, client.link(session.id), worktree)
   if !attempt.prompt_claimed {
     // 3. Claim the prompt before sending it: a crash between these steps leaves
     //    a claimed prompt that the watcher treats as possibly in flight. A
     //    concurrent block or another tick that already claimed it wins, so this
     //    one sends nothing.
-    if !store.claim_prompt(attempt.id) {
+    //
+    // The worktree and session calls above suspend, so a person may have moved
+    // or blocked the task since the reservation was read. Re-read it in the
+    // same transaction as the claim: a task that left `in-progress.starting`
+    // must not start a run, and its attempt is left for the watcher to settle.
+    if !store.claim_prompt_for_starting(attempt.id) {
       return
     }
     // Re-dispatch of a task that came back for changes carries the review that
@@ -495,9 +531,8 @@ async fn start_attempt_inner(
       _ => false
     }
     if !sent {
-      // Nothing reached OpenCode with this message id, so give the claim back:
-      // the next tick retries with the same deterministic message, or a
-      // concurrent block wins the attempt because nothing was accepted.
+      // Nothing was accepted with this message id, so the claim is given back
+      // rather than left looking possibly in flight.
       store.release_prompt(attempt.id) catch { _ => () }
       raise @protocol.Internal("OpenCode did not accept the task prompt")
     }
@@ -507,14 +542,47 @@ async fn start_attempt_inner(
 }
 
 ///|
-fn basename(path : String) -> String {
-  let mut start = 0
-  for i = 0; i < path.length(); i = i + 1 {
-    if path.get_char(i).unwrap() == '/' {
-      start = i + 1
+/// Compare two directory paths after collapsing `.`/`..` and repeated or
+/// trailing separators, so a session the server reports with a normalized path
+/// still matches the worktree the task requested.
+fn clean_directory(path : String) -> String {
+  if !path.has_prefix("/") {
+    return path.trim().to_owned()
+  }
+  let segments : Array[String] = []
+  for part in path.split("/") {
+    if part.length() == 0 || part == "." {
+      continue
+    }
+    if part == ".." {
+      let _ = segments.pop()
+    } else {
+      segments.push(part.to_owned())
     }
   }
-  path[start:].to_owned()
+  match segments.length() {
+    0 => "/"
+    _ => "/" + segments.join("/")
+  }
+}
+
+///|
+/// The last path component, ignoring trailing separators. Matching whole
+/// components is what keeps `GILIR-1` from reusing `GILIR-10`'s worktree.
+fn basename(path : String) -> String {
+  if path.length() == 0 {
+    return "."
+  }
+  let segments : Array[String] = []
+  for part in path.split("/") {
+    if part.length() > 0 {
+      segments.push(part.to_owned())
+    }
+  }
+  match segments.length() {
+    0 => "/"
+    _ => segments[segments.length() - 1]
+  }
 }
 
 ///|

@@ -236,6 +236,8 @@ test "dispatch order prefers fewer in-review blockers then task order" {
   }
   let blocker_one = TaskId::new(10).unwrap()
   let blocker_two = TaskId::new(11).unwrap()
+  let blocker_task_one = make(10, InReview, Low)
+  let blocker_task_two = make(11, InReview, Low)
   let blocked = make(3, Todo(Queued), Medium)
   let plain = make(4, Todo(Queued), Medium)
   let edges : Array[Dependency] = [
@@ -249,7 +251,7 @@ test "dispatch order prefers fewer in-review blockers then task order" {
     (blocker_two, InReview),
   ]
   let snapshot : StoreSnapshot = {
-    tasks: [blocked, plain],
+    tasks: [blocked, plain, blocker_task_one, blocker_task_two],
     attempts: [],
     dependencies: edges,
     queue: { paused: false, max_concurrency: 1, updated_at: 0L, },
@@ -268,14 +270,13 @@ test "dispatch order prefers fewer in-review blockers then task order" {
   let plan = reconcile(snapshot, observation, 0L)
   assert_eq(plan.reserve_task, Some(plain.id))
   // Priority still wins over the blocker count.
-  let blocker_task = make(10, InReview, Low)
   let urgent_blocked = make(5, Todo(Queued), Urgent)
   let urgent_edges : Array[Dependency] = [
-    { task_id: urgent_blocked.id, depends_on: blocker_task.id },
+    { task_id: urgent_blocked.id, depends_on: blocker_task_one.id },
   ]
   let urgent_snapshot : StoreSnapshot = {
     ..snapshot,
-    tasks: [urgent_blocked, plain, blocker_task],
+    tasks: [urgent_blocked, plain, blocker_task_one, blocker_task_two],
     dependencies: urgent_edges,
   }
   let urgent_plan = reconcile(urgent_snapshot, observation, 0L)

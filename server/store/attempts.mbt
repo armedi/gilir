@@ -8,7 +8,7 @@ fn attempt_from_row(
     id: column_text(stmt, 0),
     task_id: @domain.TaskId::new(column_int64(stmt, 1).to_int()).unwrap(),
     repo_path: column_text(stmt, 2),
-    worktree: column_opt_text(stmt, 3),
+    worktree: column_opt_worktree(stmt, 3),
     server_url: column_text(stmt, 4),
     server_pid: column_int64(stmt, 5),
     state: match column_text(stmt, 6) {
@@ -91,7 +91,7 @@ pub fn Store::resume_sessions(
   session_ids : Array[String],
   observed_at : Int64?,
 ) -> Array[DispatchAttempt] raise AppError {
-  let server_url = server_url.trim().to_owned()
+  let server_url = trim_space(server_url)
   if server_url.length() == 0 {
     raise @protocol.Invalid("OpenCode server URL is required")
   }
@@ -101,7 +101,7 @@ pub fn Store::resume_sessions(
   let seen : Map[String, Bool] = Map([])
   let ids : Array[String] = []
   for raw in session_ids {
-    let id = raw.trim().to_owned()
+    let id = trim_space(raw)
     if id.length() == 0 || seen.contains(id) {
       continue
     }
@@ -250,7 +250,7 @@ fn Store::resume_rows(
           status_detail: column_text(stmt, 12),
           status_since: column_int64(stmt, 13),
           priority: column_priority(stmt, 14),
-          worktree: column_opt_text(stmt, 15),
+          worktree: column_opt_worktree(stmt, 15),
           created_at: column_int64(stmt, 16),
           updated_at: column_int64(stmt, 17),
         }
@@ -330,7 +330,7 @@ pub fn Store::sessions_for_task(
         url: column_text(stmt, 1),
         state: column_text(stmt, 2),
         attempt_id: column_text(stmt, 3),
-        worktree: column_opt_text(stmt, 4),
+        worktree: column_opt_worktree(stmt, 4),
         created_at: column_int64(stmt, 5),
       })
     }
@@ -366,7 +366,7 @@ pub fn Store::reserve(
   server_url : String,
   server_pid : Int64,
 ) -> DispatchAttempt? raise AppError {
-  let server_url = server_url.trim().to_owned()
+  let server_url = trim_space(server_url)
   if server_url.length() == 0 {
     raise @protocol.Invalid("OpenCode server URL is required")
   }
@@ -470,7 +470,14 @@ fn Store::insert_reserved_attempt(
       let _ = insert.step()
       true
     } catch {
-      _ => false
+      (error : @sqlite3.SqliteError) => {
+        if is_constraint_error(error) {
+          false
+        } else {
+          Store::finalize(insert)
+          raise @protocol.Internal("sqlite: attempt insert failed")
+        }
+      }
     }
     Store::finalize(insert)
     if inserted {
@@ -483,7 +490,6 @@ fn Store::insert_reserved_attempt(
   }
   attempt_id
 }
-
 ///|
 fn Store::load_all_dependencies(
   self : Store,
@@ -563,11 +569,11 @@ pub fn Store::set_task_worktree(
   attempt_id : String,
   directory : String,
 ) -> String raise AppError {
-  let attempt_id = attempt_id.trim().to_owned()
+  let attempt_id = trim_space(attempt_id)
   if attempt_id.length() == 0 {
     raise @protocol.Invalid("attempt ID is required")
   }
-  let directory = directory.trim().to_owned()
+  let directory = trim_space(directory)
   if directory.length() == 0 {
     raise @protocol.Invalid("worktree directory is required")
   }
@@ -630,7 +636,7 @@ pub fn Store::claim_prompt(
   self : Store,
   attempt_id : String,
 ) -> Bool raise AppError {
-  let attempt_id = attempt_id.trim().to_owned()
+  let attempt_id = trim_space(attempt_id)
   if attempt_id.length() == 0 {
     raise @protocol.Invalid("attempt ID is required")
   }
@@ -660,13 +666,56 @@ pub fn Store::claim_prompt(
 }
 
 ///|
+/// Claim an attempt's first prompt only while its task is still
+/// `in-progress.starting`, in one transaction with the claim. The worktree and
+/// session calls before a prompt suspend for a long time, so a person can move
+/// or block the task in between: sending then would start a run the task no
+/// longer owns. Returns false when the attempt is finished, already claimed, or
+/// its task has left the starting state.
+pub fn Store::claim_prompt_for_starting(
+  self : Store,
+  attempt_id : String,
+) -> Bool raise AppError {
+  let attempt_id = trim_space(attempt_id)
+  if attempt_id.length() == 0 {
+    raise @protocol.Invalid("attempt ID is required")
+  }
+  let mut claimed = false
+  self.with_tx(fn() raise AppError {
+    match self.open_attempt_by_id(attempt_id) {
+      None => raise @protocol.NotFound("dispatch attempt \{attempt_id}")
+      Some(attempt) =>
+        if !(attempt.state is Reserved) ||
+          attempt.prompt_claimed ||
+          attempt.task_status != InProgress(Starting) {
+          return
+        }
+    }
+    let stmt = self.prepare(
+      "UPDATE dispatch_attempts SET prompt_claimed_at = ? WHERE id = ? AND state = 'reserved' AND prompt_claimed_at IS NULL",
+    )
+    bind_int(stmt, 1, Store::now())
+    bind_text(stmt, 2, attempt_id)
+    let _ = stmt.step() catch {
+      _ => {
+        Store::finalize(stmt)
+        raise @protocol.Internal("sqlite: attempt update failed")
+      }
+    }
+    Store::finalize(stmt)
+    claimed = self.attempt_changed()
+  })
+  claimed
+}
+
+///|
 /// Undo a claim whose prompt was definitely not sent, so a later retry can send
 /// the same message id. It never reopens an attempt a concurrent write finished.
 pub fn Store::release_prompt(
   self : Store,
   attempt_id : String,
 ) -> Unit raise AppError {
-  let attempt_id = attempt_id.trim().to_owned()
+  let attempt_id = trim_space(attempt_id)
   if attempt_id.length() == 0 {
     raise @protocol.Invalid("attempt ID is required")
   }
@@ -705,10 +754,10 @@ pub fn Store::link_session(
   url : String,
   worktree : String,
 ) -> Unit raise AppError {
-  let attempt_id = attempt_id.trim().to_owned()
-  let session_id = session_id.trim().to_owned()
-  let url = url.trim().to_owned()
-  let worktree = worktree.trim().to_owned()
+  let attempt_id = trim_space(attempt_id)
+  let session_id = trim_space(session_id)
+  let url = trim_space(url)
+  let worktree = trim_space(worktree)
   if attempt_id.length() == 0 {
     raise @protocol.Invalid("attempt ID is required")
   }
@@ -793,9 +842,13 @@ pub fn Store::link_session(
     bind_text(insert, 4, worktree)
     bind_int(insert, 5, now)
     let _ = insert.step() catch {
-      _ => {
+      (error : @sqlite3.SqliteError) => {
         Store::finalize(insert)
-        raise @protocol.Conflict("session \{session_id} is already linked")
+        if is_constraint_error(error) {
+          raise @protocol.Conflict("session \{session_id} is already linked")
+        } else {
+          raise @protocol.Internal("sqlite: session link failed")
+        }
       }
     }
     Store::finalize(insert)
@@ -832,7 +885,7 @@ pub fn Store::finish_attempt(
   outcome : AttemptOutcome,
   detail : String,
 ) -> Unit raise AppError {
-  let attempt_id = attempt_id.trim().to_owned()
+  let attempt_id = trim_space(attempt_id)
   if attempt_id.length() == 0 {
     raise @protocol.Invalid("attempt ID is required")
   }
@@ -900,7 +953,7 @@ pub fn Store::transition_attempt(
   trigger : Trigger,
   observed_at : Int64?,
 ) -> (Task, Bool) raise AppError {
-  let attempt_id = attempt_id.trim().to_owned()
+  let attempt_id = trim_space(attempt_id)
   if attempt_id.length() == 0 {
     raise @protocol.Invalid("attempt ID is required")
   }
@@ -916,7 +969,7 @@ pub fn Store::transition_attempt(
         "\{trigger.reason()} is not a scheduler attempt trigger",
       )
   }
-  let mut task = self.task_by_id(@domain.TaskId::new(1).unwrap())
+  let mut result : Task? = None
   let mut changed = false
   self.with_tx(fn() raise AppError {
     let attempt = self.reserved_attempt_tx(attempt_id)
@@ -925,7 +978,7 @@ pub fn Store::transition_attempt(
       Some(value) => value
       None => Store::now()
     }
-    task = self.apply_trigger("system", before, trigger, now)
+    let task = self.apply_trigger("system", before, trigger, now)
     changed =
       task.status != before.status || task.status_detail != before.status_detail
     if changed && trigger is WaitTimeout {
@@ -943,8 +996,12 @@ pub fn Store::transition_attempt(
         now,
       )
     }
+    result = Some(task)
   })
-  (task, changed)
+  match result {
+    Some(task) => (task, changed)
+    None => raise @protocol.Internal("attempt transition produced no task")
+  }
 }
 
 ///|
@@ -1046,7 +1103,7 @@ pub fn Store::finish_attempt_leaving_task(
   detail : String,
   expected : Array[TaskStatus],
 ) -> Bool raise AppError {
-  let attempt_id = attempt_id.trim().to_owned()
+  let attempt_id = trim_space(attempt_id)
   if attempt_id.length() == 0 {
     raise @protocol.Invalid("attempt ID is required")
   }

@@ -265,6 +265,48 @@ pub fn bind_opt_int(
 }
 
 ///|
+/// Trim whitespace the way Go's `strings.TrimSpace` does, which includes the
+/// Unicode spaces MoonBit's ASCII-only `trim` leaves behind. A value made only
+/// of a non-breaking space must read as empty at the storage boundary.
+pub fn trim_space(text : String) -> String {
+  let chars = text.iter().collect()
+  let mut begin = 0
+  while begin < chars.length() && is_unicode_space(chars[begin]) {
+    begin = begin + 1
+  }
+  let mut end = chars.length()
+  while end > begin && is_unicode_space(chars[end - 1]) {
+    end = end - 1
+  }
+  let out = StringBuilder()
+  for index = begin; index < end; index = index + 1 {
+    out.write_char(chars[index])
+  }
+  out.to_string()
+}
+
+///|
+fn is_unicode_space(ch : Char) -> Bool {
+  let code = ch.to_int()
+  code == 0x09 ||
+  code == 0x0A ||
+  code == 0x0B ||
+  code == 0x0C ||
+  code == 0x0D ||
+  code == 0x20 ||
+  code == 0x85 ||
+  code == 0xA0 ||
+  (code >= 0x1680 && code <= 0x1680) ||
+  (code >= 0x2000 && code <= 0x200A) ||
+  code == 0x2028 ||
+  code == 0x2029 ||
+  code == 0x202F ||
+  code == 0x205F ||
+  code == 0x3000 ||
+  code == 0xFEFF
+}
+
+///|
 pub fn column_text(
   stmt : @sqlite3.Statement,
   index : Int32,
@@ -321,13 +363,42 @@ pub fn column_opt_int64(
 }
 
 ///|
+/// A stored worktree path, treating a blank value as absent. Main normalizes a
+/// blank recorded worktree to "no worktree" on read, so a legacy row with `''`
+/// cannot look like a directory that matches a session.
+pub fn column_opt_worktree(
+  stmt : @sqlite3.Statement,
+  index : Int32,
+) -> String? raise AppError {
+  match column_opt_text(stmt, index) {
+    Some(text) =>
+      if text.trim().length() == 0 {
+        None
+      } else {
+        Some(text)
+      }
+    None => None
+  }
+}
+
+///|
 pub fn column_status(
   stmt : @sqlite3.Statement,
   index : Int32,
 ) -> TaskStatus raise AppError {
   let text = column_text(stmt, index)
   match TaskStatus::parse(text) {
-    Some(status) => status
+    Some(status) =>
+      // Only leaves are persisted. A stored parent alias (`todo`, `waiting`)
+      // would silently become a leaf and could be dispatched or re-attached as
+      // one, so reject it rather than guess.
+      if text == status.to_string() {
+        status
+      } else {
+        raise @protocol.Internal(
+          "database contains non-leaf task status \{text}",
+        )
+      }
     None =>
       raise @protocol.Internal("database contains unknown task status \{text}")
   }
@@ -352,6 +423,17 @@ pub fn parse_json_field(text : String, key : String) -> @json.Json {
   match value {
     @json.Json::Object(fields) => fields.get(key).unwrap_or(@json.null)
     _ => @json.null
+  }
+}
+
+///|
+/// Whether an SQLite error is a constraint violation (unique, foreign key or
+/// check). Only those are safe to report as a conflict; an I/O or misuse error
+/// must surface as an internal failure instead of being retried or relabelled.
+pub fn is_constraint_error(error : @sqlite3.SqliteError) -> Bool {
+  match error {
+    @sqlite3.SqliteError(code=@sqlite3.Constraint, ..) => true
+    _ => false
   }
 }
 

@@ -55,25 +55,40 @@ test "linking a session requires a matching recorded worktree" {
   assert_true(early)
   let worktree = record_worktree(store, attempt.id)
 
-  let invalid_calls : Array[() -> Unit raise @protocol.AppError] = [
+  // Each rejection has main's specific error kind, not merely "some error".
+  let invalid : Array[() -> Unit raise @protocol.AppError] = [
     () => store.link_session("", "session", "http://session", worktree),
     () => store.link_session(attempt.id, " ", "http://session", worktree),
     () => store.link_session(attempt.id, "session", " ", worktree),
     () => store.link_session(attempt.id, "session", "http://session", " "),
     () => store.link_session(attempt.id, "session", "http://session", "rel/tree"),
-    () => store.link_session("missing", "session", "http://session", worktree),
-    () => store.link_session(attempt.id, "session", "http://session", "/work/other"),
   ]
-  for call in invalid_calls {
+  for call in invalid {
     let rejected = try {
       call()
       false
     } catch {
-      @protocol.Invalid(_) | @protocol.NotFound(_) | @protocol.Conflict(_) => true
+      @protocol.Invalid(_) => true
       _ => false
     }
     assert_true(rejected)
   }
+  let unknown = try {
+    store.link_session("missing", "session", "http://session", worktree)
+    false
+  } catch {
+    @protocol.NotFound(_) => true
+    _ => false
+  }
+  assert_true(unknown)
+  let other_tree = try {
+    store.link_session(attempt.id, "session", "http://session", "/work/other")
+    false
+  } catch {
+    @protocol.Conflict(_) => true
+    _ => false
+  }
+  assert_true(other_tree)
 
   let session_one = "ses_gilir_" + attempt.id
   let session_two = "ses_gilir_alt_" + attempt.id
@@ -211,10 +226,12 @@ test "recording a task worktree is write-once and normalizes the path" {
     priority: None,
   })
   let attempt = store.reserve("http://127.0.0.1:4096", 100L).unwrap()
-  let before = store.show(task.id).task.updated_at
+  // Recording a worktree bumps `updated_at` even when the store clock has not
+  // advanced, so the write is visible to a reader that compares timestamps.
+  store.exec("UPDATE tasks SET updated_at = 12345 WHERE seq = \{task.id.value}")
   let first = store.set_task_worktree(attempt.id, "/tmp/a/../b/")
   assert_eq(first, "/tmp/b")
-  assert_true(store.show(task.id).task.updated_at >= before)
+  assert_true(store.show(task.id).task.updated_at > 12345)
   // A repeat returns the same path without another event.
   let cursor = store.latest_event_id()
   assert_eq(store.set_task_worktree(attempt.id, "/tmp/b"), first)
@@ -223,18 +240,26 @@ test "recording a task worktree is write-once and normalizes the path" {
     () => store.set_task_worktree("", first),
     () => store.set_task_worktree(attempt.id, "  "),
     () => store.set_task_worktree(attempt.id, "tree"),
-    () => store.set_task_worktree(attempt.id, "/work/other"),
   ]
   for call in invalid_calls {
     let rejected = try {
       let _ = call()
       false
     } catch {
-      @protocol.Invalid(_) | @protocol.Conflict(_) => true
+      @protocol.Invalid(_) => true
       _ => false
     }
     assert_true(rejected)
   }
+  // A different directory conflicts rather than being invalid.
+  let different = try {
+    let _ = store.set_task_worktree(attempt.id, "/work/other")
+    false
+  } catch {
+    @protocol.Conflict(_) => true
+    _ => false
+  }
+  assert_true(different)
   store.finish_attempt(attempt.id, Abandoned, "")
   // Even the identical directory is a conflict once the attempt is finished.
   let finished = try {
@@ -1036,8 +1061,9 @@ test "worktree name reservation validates the attempt" {
 }
 
 ///|
-/// A dependency cycle cannot be introduced, and the reserved name for a deleted
-/// task is released.
+/// Deleting a task releases its reserved worktree name, so a new task reusing
+/// the title is not pushed onto a `-2` suffix for a directory nobody will
+/// record.
 test "deleting a task releases its reserved worktree name" {
   let store = Store::open(":memory:")
   defer store.close()
@@ -1051,11 +1077,9 @@ test "deleting a task releases its reserved worktree name" {
     status: Some(Todo(Queued)),
     priority: None,
   })
-  let _ = store.reserve_worktree_name(
-    store.reserve("http://127.0.0.1:4096", 100L).unwrap().id,
-    "prj",
-    [],
-  )
+  let attempt = store.reserve("http://127.0.0.1:4096", 100L).unwrap()
+  let (name, _) = store.reserve_worktree_name(attempt.id, "prj", [])
+  assert_eq(name, "doomed")
   // The delete is refused while the attempt is open.
   let refused = try {
     store.delete_task("user", task.id)
@@ -1065,6 +1089,26 @@ test "deleting a task releases its reserved worktree name" {
     _ => false
   }
   assert_true(refused)
+  // Once the attempt is finished and the task deleted, the name is free.
+  store.finish_attempt(attempt.id, Abandoned, "")
+  store.delete_task("user", task.id)
+  let sibling = store.create_task("user", {
+    project_id: None,
+    repo_id: repo.id,
+    title: "Doomed",
+    body: "",
+    status: Some(Todo(Queued)),
+    priority: None,
+  })
+  let sibling_attempt = store.reserve("http://127.0.0.1:4096", 100L).unwrap()
+  assert_eq(sibling_attempt.task_id, sibling.id)
+  let (sibling_name, existing) = store.reserve_worktree_name(
+    sibling_attempt.id,
+    "prj",
+    [],
+  )
+  assert_eq(sibling_name, "doomed")
+  assert_false(existing)
 }
 
 ///|
@@ -1112,4 +1156,320 @@ async test "two connections never reserve the same task" {
   }
   assert_eq(writer.list_open_attempts().length(), 3)
   assert_eq(reader.list_open_attempts().length(), 3)
+}
+
+///|
+/// Resuming only the older of a task's two historical sessions still opens the
+/// task's newest attempt, keeps the newer link where it was, and a failure of
+/// the resumed attempt fails the task.
+test "resuming an older session keeps newer history intact" {
+  let store = Store::open(":memory:")
+  defer store.close()
+  let project = store.create_project("user", "O")
+  let repo = store.add_repo("user", Some(project.id), "/tmp/opencode/older")
+  let task = store.create_task("user", {
+    project_id: None,
+    repo_id: repo.id,
+    title: "two sessions",
+    body: "",
+    status: Some(Todo(Queued)),
+    priority: None,
+  })
+  let first = store.reserve("http://127.0.0.1:4096", 100L).unwrap()
+  let worktree = link_into_worktree(store, first.id, "ses_older")
+  let _ = store.claim_prompt(first.id)
+  let _ = store.transition_attempt(first.id, PromptAccepted, None)
+  let _ = store.update_task("alice", task.id, {
+    title: None,
+    body: None,
+    priority: None,
+    repo_id: None,
+    status: Some(InReview),
+    message: None,
+  })
+  store.finish_attempt(first.id, Success, "ready")
+  let _ = store.review("alice", task.id, false, Some("again"))
+  let second = store.reserve("http://127.0.0.1:4096", 100L).unwrap()
+  store.link_session(second.id, "ses_newer", "http://oc/s/newer", worktree)
+  let _ = store.claim_prompt(second.id)
+  let _ = store.transition_attempt(second.id, PromptAccepted, None)
+  let _ = store.update_task("alice", task.id, {
+    title: None,
+    body: None,
+    priority: None,
+    repo_id: None,
+    status: Some(InReview),
+    message: None,
+  })
+  store.finish_attempt(second.id, Success, "ready again")
+
+  let resumed = store.resume_sessions(
+    "http://127.0.0.1:4096",
+    100L,
+    ["ses_older"],
+    None,
+  )
+  assert_eq(resumed.length(), 1)
+  assert_eq(resumed[0].session_id, Some("ses_older"))
+  let after = store.show(task.id)
+  assert_eq(after.sessions.length(), 2)
+  let links : Map[String, String] = Map([])
+  for session in after.sessions {
+    links[session.id] = session.attempt_id
+  }
+  assert_eq(links["ses_older"], resumed[0].id)
+  assert_eq(links["ses_newer"], second.id)
+  // The prior attempt rows keep their own outcome.
+  store.finish_attempt(resumed[0].id, Failure, "resumed session failed")
+  let failed = store.show(task.id)
+  assert_eq(failed.task.status, Failed)
+  assert_eq(failed.task.status_detail, "resumed session failed")
+  assert_true(failed.attempt is None)
+}
+
+///|
+/// A scheduler trigger keeps working after task 1 is deleted: the transition
+/// reads only its own attempt and task inside the transaction.
+test "a transition works after task one was deleted" {
+  let store = Store::open(":memory:")
+  defer store.close()
+  let project = store.create_project("user", "DEL")
+  let repo = store.add_repo("user", Some(project.id), "/tmp/opencode/deleted")
+  let doomed = store.create_task("user", {
+    project_id: None,
+    repo_id: repo.id,
+    title: "doomed",
+    body: "",
+    status: None,
+    priority: None,
+  })
+  assert_eq(doomed.id, @domain.TaskId::new(1).unwrap())
+  store.delete_task("user", doomed.id)
+  let survivor = store.create_task("user", {
+    project_id: None,
+    repo_id: repo.id,
+    title: "survivor",
+    body: "",
+    status: Some(Todo(Queued)),
+    priority: None,
+  })
+  let attempt = store.reserve("http://127.0.0.1:4096", 100L).unwrap()
+  assert_eq(attempt.task_id, survivor.id)
+  let (moved, changed) = store.transition_attempt(
+    attempt.id,
+    PromptAccepted,
+    None,
+  )
+  assert_true(changed)
+  assert_eq(moved.id, survivor.id)
+  assert_eq(moved.status, InProgress(Running))
+  // A missing attempt still names the attempt it was asked about.
+  let missing = try {
+    let _ = store.transition_attempt("missing", TreeActive, None)
+    false
+  } catch {
+    @protocol.NotFound(message) => message.contains("missing")
+    _ => false
+  }
+  assert_true(missing)
+}
+
+///|
+/// An epoch-zero observation time is a real timestamp, not a "use the store
+/// clock" sentinel, so a scheduler can stamp a transition at the epoch.
+test "an epoch observation time is preserved" {
+  let store = Store::open(":memory:")
+  defer store.close()
+  let project = store.create_project("user", "E")
+  let repo = store.add_repo("user", Some(project.id), "/tmp/opencode/epoch")
+  let task = store.create_task("user", {
+    project_id: None,
+    repo_id: repo.id,
+    title: "epoch",
+    body: "",
+    status: Some(Todo(Queued)),
+    priority: None,
+  })
+  let attempt = store.reserve("http://127.0.0.1:4096", 100L).unwrap()
+  let (moved, changed) = store.transition_attempt(
+    attempt.id,
+    PromptAccepted,
+    Some(0L),
+  )
+  assert_true(changed)
+  assert_eq(moved.status_since, 0L)
+  assert_eq(store.show(task.id).task.status_since, 0L)
+  let last = store.show(task.id).activity
+  assert_eq(last[last.length() - 1].timestamp, 0L)
+}
+
+///|
+/// A vacuum can make the store's own clock read the same millisecond for two
+/// writes; the wait comment still derives its duration from the observed times,
+/// not from a clock sampled at the write.
+test "the wait comment duration comes from the observed times" {
+  let store = Store::open(":memory:")
+  defer store.close()
+  let project = store.create_project("user", "WD")
+  let repo = store.add_repo("user", Some(project.id), "/tmp/opencode/waitdur")
+  let task = store.create_task("user", {
+    project_id: None,
+    repo_id: repo.id,
+    title: "duration",
+    body: "",
+    status: Some(Todo(Queued)),
+    priority: None,
+  })
+  let attempt = store.reserve("http://127.0.0.1:4096", 100L).unwrap()
+  let start = 1_000_000L
+  let _ = store.transition_attempt(attempt.id, PromptAccepted, Some(start))
+  let _ = store.transition_attempt(
+    attempt.id,
+    PendingInput(Some("Pick a name")),
+    Some(start + 1_000L),
+  )
+  // 125 minutes later: the comment says 2h5m0s, from the observation times.
+  let _ = store.transition_attempt(
+    attempt.id,
+    WaitTimeout,
+    Some(start + 125L * 60L * 1000L),
+  )
+  let comments = store.comments_for_task(task.id)
+  assert_eq(comments.length(), 1)
+  assert_true(comments[0].message.contains("after waiting 2h5m0s:"))
+}
+
+///|
+/// A supplementary character in the title or a directory name must not split a
+/// UTF-16 surrogate pair; both are pure string processing here.
+test "worktree names handle supplementary characters" {
+  assert_eq(worktree_slug("Fix 🚀 the build"), "fix-the-build")
+  assert_eq(worktree_slug("Ship 🚀"), "ship")
+  assert_eq(path_basename("/tmp/opencode/🚀"), "🚀")
+  assert_eq(path_basename("/tmp/opencode/repo/"), "repo")
+  assert_eq(path_basename(""), ".")
+  assert_eq(path_basename("/"), "/")
+}
+
+///|
+/// A session prompt is claimed only while the task is still starting: a person
+/// who blocks or moves the task while the worktree and session are being
+/// created wins, and no prompt is sent into a run the task no longer owns.
+test "claiming a prompt for starting rechecks task ownership" {
+  let store = Store::open(":memory:")
+  defer store.close()
+  let project = store.create_project("user", "CS")
+  let repo = store.add_repo("user", Some(project.id), "/tmp/opencode/claim-start")
+  let task = store.create_task("user", {
+    project_id: None,
+    repo_id: repo.id,
+    title: "claim start",
+    body: "",
+    status: Some(Todo(Queued)),
+    priority: None,
+  })
+  let attempt = store.reserve("http://127.0.0.1:4096", 100L).unwrap()
+  // A task still starting can claim.
+  assert_true(store.claim_prompt_for_starting(attempt.id))
+  // A claimed attempt cannot claim again.
+  assert_false(store.claim_prompt_for_starting(attempt.id))
+
+  // A blocked task never claims: the person's decision wins over the bootstrap.
+  let blocked_task = store.create_task("user", {
+    project_id: None,
+    repo_id: repo.id,
+    title: "blocked start",
+    body: "",
+    status: Some(Todo(Queued)),
+    priority: None,
+  })
+  store.finish_attempt(attempt.id, Abandoned, "")
+  let second = store.reserve("http://127.0.0.1:4096", 100L).unwrap()
+  assert_eq(second.task_id, blocked_task.id)
+  let _ = store.block("alice", blocked_task.id, "stop")
+  assert_false(store.claim_prompt_for_starting(second.id))
+  let missing = try {
+    let _ = store.claim_prompt_for_starting("missing")
+    false
+  } catch {
+    @protocol.NotFound(_) => true
+    _ => false
+  }
+  assert_true(missing)
+  let _task = task
+}
+
+///|
+/// Whitespace validation matches Go's `TrimSpace`: a value made only of a
+/// non-breaking space is empty, not a valid session URL or attempt ID.
+test "whitespace validation covers unicode spaces" {
+  assert_eq(trim_space("\u00A0\t x \u3000"), "x")
+  assert_eq(trim_space("\u00A0"), "")
+  assert_eq(trim_space("  "), "")
+  let store = Store::open(":memory:")
+  defer store.close()
+  let blank = try {
+    let _ = store.claim_prompt("\u00A0")
+    false
+  } catch {
+    @protocol.Invalid(_) => true
+    _ => false
+  }
+  assert_true(blank)
+}
+
+///|
+/// A stored parent status is rejected rather than silently treated as a leaf,
+/// so a corrupted row cannot be dispatched or re-attached under a guessed leaf.
+test "a stored parent status is rejected on read" {
+  let store = Store::open(":memory:")
+  defer store.close()
+  let project = store.create_project("user", "LS")
+  let repo = store.add_repo("user", Some(project.id), "/tmp/opencode/leaf")
+  let task = store.create_task("user", {
+    project_id: None,
+    repo_id: repo.id,
+    title: "leaf",
+    body: "",
+    status: Some(Todo(Queued)),
+    priority: None,
+  })
+  store.exec("UPDATE tasks SET status = 'todo' WHERE seq = \{task.id.value}")
+  let rejected = try {
+    let _ = store.show(task.id)
+    false
+  } catch {
+    @protocol.Internal(message) => message.contains("non-leaf")
+    _ => false
+  }
+  assert_true(rejected)
+}
+
+///|
+/// A blank recorded worktree reads as "no worktree", as main normalizes it, so a
+/// legacy empty string cannot satisfy a session link.
+test "a blank recorded worktree reads as absent" {
+  let store = Store::open(":memory:")
+  defer store.close()
+  let project = store.create_project("user", "BW")
+  let repo = store.add_repo("user", Some(project.id), "/tmp/opencode/blankwt")
+  let task = store.create_task("user", {
+    project_id: None,
+    repo_id: repo.id,
+    title: "blank worktree",
+    body: "",
+    status: Some(Todo(Queued)),
+    priority: None,
+  })
+  let attempt = store.reserve("http://127.0.0.1:4096", 100L).unwrap()
+  store.exec("UPDATE tasks SET worktree = '' WHERE seq = \{task.id.value}")
+  assert_eq(store.task_worktree(task.id), None)
+  let refused = try {
+    store.link_session(attempt.id, "ses_x", "http://oc/s/x", "/tmp/x")
+    false
+  } catch {
+    @protocol.Conflict(_) => true
+    _ => false
+  }
+  assert_true(refused)
 }

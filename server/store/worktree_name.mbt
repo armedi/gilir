@@ -17,8 +17,9 @@ fn worktree_slug(title : String) -> String {
   let out = StringBuilder()
   let mut pending_separator = false
   let mut wrote_any = false
-  for i = 0; i < title.length(); i = i + 1 {
-    let ch = title.get_char(i).unwrap()
+  // Iterate Unicode characters: indexing UTF-16 code units would split a
+  // surrogate pair and panic on a supplementary character in the title.
+  for ch in title.iter() {
     let lowered = match lowercase_alnum(ch) {
       Some(value) => value
       None => {
@@ -79,20 +80,43 @@ fn lowercase_alnum(ch : Char) -> Char? {
 
 ///|
 /// The directory basename of a path, stripping trailing separators. The root and
-/// an empty path are `/` and `.`, matching `filepath.Base`.
+/// an empty path are `/` and `.`, matching `filepath.Base`. Iterating characters
+/// avoids splitting a surrogate pair in a directory name.
 fn path_basename(path : String) -> String {
-  let mut end = path.length()
-  while end > 0 && path.get_char(end - 1).unwrap() == '/' {
-    end = end - 1
+  if path.length() == 0 {
+    return "."
   }
-  if end == 0 {
-    return if path.length() > 0 { "/" } else { "." }
+  let segments : Array[String] = []
+  for part in path.split("/") {
+    if part.length() > 0 {
+      segments.push(part.to_owned())
+    }
   }
-  let trimmed = path[:end]
-  match trimmed.rev_find("/") {
-    Some(index) => trimmed[index + 1 :].to_owned()
-    None => trimmed.to_owned()
+  match segments.length() {
+    0 => "/"
+    _ => segments[segments.length() - 1]
   }
+}
+
+///|
+/// Lowercase a directory basename for collision comparison. Go's `strings.ToLower`
+/// lowercases Unicode, but the only non-ASCII runes whose lowercase form can
+/// equal an ASCII slug character are the same two the slug maps explicitly.
+fn lowercase_basename(text : String) -> String {
+  let out = StringBuilder()
+  for ch in text.iter() {
+    let code = ch.to_int()
+    if code >= 'A'.to_int() && code <= 'Z'.to_int() {
+      out.write_char((code + 32).unsafe_to_char())
+    } else if code == 0x130 {
+      out.write_char('i')
+    } else if code == 0x212A {
+      out.write_char('k')
+    } else {
+      out.write_char(ch)
+    }
+  }
+  out.to_string()
 }
 
 ///|
@@ -105,7 +129,7 @@ pub fn Store::reserve_worktree_name(
   project_id : String,
   directories : Array[String],
 ) -> (String, Bool) raise AppError {
-  let attempt_id = attempt_id.trim().to_owned()
+  let attempt_id = trim_space(attempt_id)
   if attempt_id.length() == 0 {
     raise @protocol.Invalid("attempt ID is required")
   }
@@ -144,7 +168,7 @@ pub fn Store::reserve_worktree_name(
       None => {
         let used : Map[String, Bool] = Map([])
         for directory in directories {
-          used[path_basename(directory).to_lower()] = true
+          used[lowercase_basename(path_basename(directory))] = true
         }
         let reserved = self.prepare(
           "SELECT value FROM store_meta WHERE substr(key, 1, length(?)) = ?",

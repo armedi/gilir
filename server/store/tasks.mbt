@@ -32,7 +32,7 @@ fn task_from_row(stmt : @sqlite3.Statement) -> Task raise AppError {
     status_detail: column_text(stmt, 6),
     status_since: column_int64(stmt, 7),
     priority: column_priority(stmt, 8),
-    worktree: column_opt_text(stmt, 9),
+    worktree: column_opt_worktree(stmt, 9),
     created_at: column_int64(stmt, 10),
     updated_at: column_int64(stmt, 11),
   }
@@ -44,17 +44,20 @@ pub fn Store::task_by_id(self : Store, id : TaskId) -> Task raise AppError {
     "SELECT seq, project_id, repo_id, title, body, status, status_detail, status_since, priority, worktree, created_at, updated_at FROM tasks WHERE seq = ?",
   )
   bind_int(stmt, 1, id.value.to_int64())
-  let result : Task? = try {
-    if stmt.step() {
-      Some(task_from_row(stmt))
-    } else {
-      None
-    }
+  let present = try {
+    stmt.step()
   } catch {
     _ => {
       Store::finalize(stmt)
       raise @protocol.Internal("sqlite: task read failed")
     }
+  }
+  // Convert the row after finalizing so a corrupt column (such as a non-leaf
+  // status) raises its own specific error instead of a generic read failure.
+  let result : Task? = if present {
+    Some(task_from_row(stmt))
+  } else {
+    None
   }
   Store::finalize(stmt)
   match result {
