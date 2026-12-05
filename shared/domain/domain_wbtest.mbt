@@ -161,7 +161,7 @@ test "task ids normalize and reject malformed values" {
 ///|
 test "semver compares releases and prereleases" {
   let one = SemVer::parse("1.2.3").unwrap()
-  let two = SemVer::parse("v2.0.0").unwrap()
+  let two = SemVer::parse("2.0.0").unwrap()
   let rc = SemVer::parse("2.0.0-rc.1").unwrap()
   assert_true(one.compare(two) < 0)
   assert_true(two.is_newer(one))

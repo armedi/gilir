@@ -376,94 +376,6 @@ pub fn HookCursor::next_after(
 }
 
 ///|
-#derive(Eq, @debug.Debug)
-pub(all) struct SemVer {
-  major : Int32
-  minor : Int32
-  patch : Int32
-  prerelease : String
-}
-
-///|
-pub fn SemVer::to_string(self : SemVer) -> String {
-  let base = "\{self.major}.\{self.minor}.\{self.patch}"
-  if self.prerelease.length() > 0 {
-    base + "-" + self.prerelease
-  } else {
-    base
-  }
-}
-
-///|
-pub fn SemVer::parse(text : String) -> SemVer? {
-  let trimmed = text.trim().to_owned()
-  let without_v = if trimmed.has_prefix("v") {
-    trimmed[1:].to_owned()
-  } else {
-    trimmed
-  }
-  let mut core = without_v
-  let mut prerelease = ""
-  match find_char(without_v, '-') {
-    Some(index) => {
-      core = without_v[:index].to_owned()
-      prerelease = without_v[index + 1:].to_owned()
-    }
-    None => ()
-  }
-  let parts = core.split(".").to_array()
-  guard parts.length() == 3 else { return None }
-  let major = @string.parse_int(parts[0]) catch { _ => return None }
-  let minor = @string.parse_int(parts[1]) catch { _ => return None }
-  let patch = @string.parse_int(parts[2]) catch { _ => return None }
-  guard major >= 0 && minor >= 0 && patch >= 0 else { return None }
-  Some({ major, minor, patch, prerelease, })
-}
-
-///|
-/// Compare semantic versions. A prerelease sorts before the same release.
-pub fn SemVer::compare(self : SemVer, other : SemVer) -> Int32 {
-  if self.major != other.major {
-    return self.major - other.major
-  }
-  if self.minor != other.minor {
-    return self.minor - other.minor
-  }
-  if self.patch != other.patch {
-    return self.patch - other.patch
-  }
-  match (self.prerelease.length(), other.prerelease.length()) {
-    (0, 0) => 0
-    (0, _) => 1
-    (_, 0) => -1
-    _ => {
-      let left = self.prerelease.split(".").to_array()
-      let right = other.prerelease.split(".").to_array()
-      let mut i = 0
-      while i < left.length() && i < right.length() {
-        let l = left[i]
-        let r = right[i]
-        if l != r {
-          let ln = @string.parse_int(l) catch { _ => -1 }
-          let rn = @string.parse_int(r) catch { _ => -1 }
-          if ln >= 0 && rn >= 0 {
-            return ln - rn
-          }
-          return if l < r { -1 } else { 1 }
-        }
-        i = i + 1
-      }
-      left.length() - right.length()
-    }
-  }
-}
-
-///|
-pub fn SemVer::is_newer(self : SemVer, than : SemVer) -> Bool {
-  self.compare(than) > 0
-}
-
-///|
 /// Browser request origin policy. Requests without an Origin header (CLI,
 /// curl) are allowed; browser origins must be loopback hosts.
 /// Origin policy for browser requests.
@@ -619,16 +531,6 @@ fn ascii_lower(text : String) -> String {
     }
   }
   buffer.to_string()
-}
-
-///|
-fn find_char(text : String, needle : Char) -> Int32? {
-  for i = 0; i < text.length(); i = i + 1 {
-    if text.get_char(i).unwrap() == needle {
-      return Some(i)
-    }
-  }
-  None
 }
 
 ///|

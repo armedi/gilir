@@ -250,6 +250,14 @@ fn release_base_for(configured : String, version : @domain.SemVer) -> String {
 }
 
 ///|
+/// Parse a release version read from an artifact or the build stamp. The VERSION
+/// asset is a text file, so a trailing newline is not part of the version;
+/// `SemVer::parse` itself accepts no surrounding whitespace.
+fn release_version(body : String) -> @domain.SemVer? {
+  @domain.SemVer::parse(body.trim().to_owned())
+}
+
+///|
 pub async fn self_update(check_only : Bool) -> Unit raise @protocol.AppError {
   let configured = @env.get_env_var("GILIR_RELEASE_BASE").unwrap_or(
     DEFAULT_RELEASE_BASE,
@@ -258,13 +266,20 @@ pub async fn self_update(check_only : Bool) -> Unit raise @protocol.AppError {
   // per request, so VERSION, SHA256SUMS and the asset could come from different
   // releases if one is published mid-update.
   let (_, remote_text) = fetch(configured + "/VERSION")
-  let remote = match @domain.SemVer::parse(remote_text) {
+  let remote = match release_version(remote_text) {
     Some(value) => value
     None => raise @protocol.Internal("release VERSION is not valid semver")
   }
-  let current = match @domain.SemVer::parse(cli_version()) {
+  let current = match release_version(cli_version()) {
     Some(value) => value
-    None => @domain.SemVer::{ major: 0, minor: 0, patch: 0, prerelease: "", }
+    None =>
+      @domain.SemVer::{
+        major: 0UL,
+        minor: 0UL,
+        patch: 0UL,
+        prerelease: [],
+        build: "",
+      }
   }
   if !remote.is_newer(current) {
     println("gilir \{current.to_string()} is up to date")

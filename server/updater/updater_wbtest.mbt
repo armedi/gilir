@@ -31,6 +31,18 @@ test "an explicit release replaces latest/download" {
 }
 
 ///|
+test "a release version tolerates the VERSION artifact newline" {
+  // release.yml writes the tag with a trailing newline; the tag itself is bare.
+  assert_eq(release_version("0.6.0\n"), @domain.SemVer::parse("0.6.0"))
+  assert_eq(
+    release_version("0.3.3-0.20261128120000-803e23255e1a+dirty\n"),
+    @domain.SemVer::parse("0.3.3-0.20261128120000-803e23255e1a+dirty"),
+  )
+  assert_eq(release_version("v1.2.3"), None)
+  assert_eq(release_version("01.2.3"), None)
+}
+
+///|
 test "query-only and dot-segment redirects resolve correctly" {
   assert_eq(
     resolve_location("https://host/a/b?old=1", "?new=2"),
