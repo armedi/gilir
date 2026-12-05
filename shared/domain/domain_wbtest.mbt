@@ -406,6 +406,7 @@ test "a pending input expires into a timeout" {
         session_id: Some("ses_1"),
         session_url: None,
         failure_detail: None,
+        prompt_uncertain: false,
         settle_elapsed: false,
         wait_elapsed: false,
         idle_at: None,
@@ -434,6 +435,7 @@ test "a pending input expires into a timeout" {
         session_id: Some("ses_1"),
         session_url: None,
         failure_detail: None,
+        prompt_uncertain: false,
         settle_elapsed: false,
         wait_elapsed: true,
         idle_at: None,
@@ -593,6 +595,7 @@ test "a running task is never timed out by a stale wait clock" {
         session_id: Some("ses_1"),
         session_url: None,
         failure_detail: None,
+        prompt_uncertain: false,
         settle_elapsed: true,
         wait_elapsed: true,
         idle_at: None,
@@ -737,6 +740,7 @@ test "waiting.idle also expires into a timeout" {
         session_id: Some("ses_1"),
         session_url: None,
         failure_detail: None,
+        prompt_uncertain: false,
         settle_elapsed: false,
         wait_elapsed: true,
         idle_at: None,
@@ -981,6 +985,7 @@ fn slot_observation(
     session_id: None,
     session_url: None,
     failure_detail: None,
+    prompt_uncertain: false,
   }
 }
 
@@ -1015,6 +1020,39 @@ test "a starting attempt holds its slot once its own tree runs" {
   let hot = reconcile(snapshot, running, 0L)
   assert_eq(hot.occupied, 1)
   assert_false(hot.will_reserve())
+}
+
+///|
+/// An attempt whose first prompt send is uncertain keeps its slot, so a retry
+/// is not admitted a second slot and no new task can start beside it.
+test "an uncertain prompt holds its starting slot" {
+  let starting = slot_task(1, InProgress(Starting))
+  let queued = slot_task(2, Todo(Queued))
+  let attempt = slot_attempt(starting, false)
+  let snapshot : StoreSnapshot = {
+    tasks: [starting, queued],
+    attempts: [attempt],
+    dependencies: [],
+    queue: { paused: false, max_concurrency: 1, updated_at: 0L, },
+    in_review_blockers: [],
+  }
+  let uncertain : OpenCodeObservation = {
+    health: Available,
+    attempts: [{ ..slot_observation(attempt.id, false, false), prompt_uncertain: true, }],
+    server_pid: None,
+  }
+  assert_true(attempt_holds_slot(attempt, uncertain.attempt(attempt.id)))
+  let planned = reconcile(snapshot, uncertain, 0L)
+  assert_eq(planned.occupied, 1)
+  assert_false(planned.will_reserve())
+  // Without the uncertainty flag the same attempt is just a candidate.
+  let quiet : OpenCodeObservation = {
+    health: Available,
+    attempts: [slot_observation(attempt.id, false, false)],
+    server_pid: None,
+  }
+  assert_false(attempt_holds_slot(attempt, quiet.attempt(attempt.id)))
+  assert_eq(reconcile(snapshot, quiet, 0L).occupied, 0)
 }
 
 ///|

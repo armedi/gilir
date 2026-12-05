@@ -1473,3 +1473,108 @@ test "a blank recorded worktree reads as absent" {
   }
   assert_true(refused)
 }
+
+///|
+/// `abandon_attempt_before_prompt` mirrors main's re-gate: a task that left the
+/// run before its prompt was sent is abandoned with a reason naming where it
+/// went, while a still-starting, claimed or finished attempt is left alone.
+test "an attempt is abandoned only when its unprompted task left the run" {
+  let store = Store::open(":memory:")
+  defer store.close()
+  let project = store.create_project("user", "AB")
+  let repo = store.add_repo("user", Some(project.id), "/tmp/opencode/abandon")
+
+  // Still starting: the prompt may still be sent, so the attempt stays open.
+  let _ = store.create_task("user", {
+    project_id: None,
+    repo_id: repo.id,
+    title: "starting",
+    body: "",
+    status: Some(Todo(Queued)),
+    priority: None,
+  })
+  let starting_attempt = store.reserve("http://127.0.0.1:4096", 100L).unwrap()
+  assert_false(store.abandon_attempt_before_prompt(starting_attempt.id))
+  assert_true(store.open_attempt_by_id(starting_attempt.id) is Some(_))
+
+  // A claimed prompt may be on the wire: never abandon it, whoever moved the
+  // task.
+  let claimed = store.create_task("user", {
+    project_id: None,
+    repo_id: repo.id,
+    title: "claimed",
+    body: "",
+    status: Some(Todo(Queued)),
+    priority: None,
+  })
+  let claimed_attempt = store.reserve("http://127.0.0.1:4096", 100L).unwrap()
+  if claimed_attempt.task_id == claimed.id {
+    let _ = store.claim_prompt(claimed_attempt.id)
+    let _ = store.update_task("alice", claimed.id, {
+      title: None,
+      body: None,
+      priority: None,
+      repo_id: None,
+      status: Some(Backlog),
+      message: None,
+    })
+    assert_false(store.abandon_attempt_before_prompt(claimed_attempt.id))
+    assert_true(store.open_attempt_by_id(claimed_attempt.id) is Some(_))
+  }
+
+  // Moved to backlog: abandoned with main's reason, task untouched.
+  let moved = store.create_task("user", {
+    project_id: None,
+    repo_id: repo.id,
+    title: "moved",
+    body: "",
+    status: Some(Todo(Queued)),
+    priority: None,
+  })
+  let moved_attempt = store.reserve("http://127.0.0.1:4096", 100L).unwrap()
+  if moved_attempt.task_id == moved.id {
+    let _ = store.update_task("alice", moved.id, {
+      title: None,
+      body: None,
+      priority: None,
+      repo_id: None,
+      status: Some(Backlog),
+      message: None,
+    })
+    assert_true(store.abandon_attempt_before_prompt(moved_attempt.id))
+    let after = store.open_attempt_by_id(moved_attempt.id).unwrap()
+    assert_eq(after.state, AttemptState::Abandoned)
+    assert_eq(after.detail, "task moved to backlog before the prompt was sent")
+    assert_eq(store.show(moved.id).task.status, Backlog)
+    // A finished attempt reads as already resolved.
+    assert_true(store.abandon_attempt_before_prompt(moved_attempt.id))
+  }
+
+  // Blocked: abandoned with the block-specific reason.
+  let blocked = store.create_task("user", {
+    project_id: None,
+    repo_id: repo.id,
+    title: "blocked",
+    body: "",
+    status: Some(Todo(Queued)),
+    priority: None,
+  })
+  let blocked_attempt = store.reserve("http://127.0.0.1:4096", 100L).unwrap()
+  if blocked_attempt.task_id == blocked.id {
+    let _ = store.block("alice", blocked.id, "hold")
+    assert_true(store.abandon_attempt_before_prompt(blocked_attempt.id))
+    let after = store.open_attempt_by_id(blocked_attempt.id).unwrap()
+    assert_eq(after.detail, "task was blocked before the prompt was sent")
+    assert_eq(store.show(blocked.id).task.status, Blocked(Manual))
+  }
+
+  // An unknown attempt is a not-found, not a silent success.
+  let missing = try {
+    let _ = store.abandon_attempt_before_prompt("att-missing")
+    false
+  } catch {
+    @protocol.NotFound(_) => true
+    _ => false
+  }
+  assert_true(missing)
+}

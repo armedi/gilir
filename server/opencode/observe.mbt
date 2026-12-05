@@ -133,6 +133,8 @@ pub async fn observe_active(
       wait_elapsed: elapsed >= WAIT_TIMEOUT_MS,
       idle_at,
       outcome,
+      // The watcher stamps this from its cross-tick uncertain set.
+      prompt_uncertain: false,
     })
   }
   let pid = client.server_pid() catch { _ => 0L }

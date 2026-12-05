@@ -35,8 +35,9 @@ pub fn OpenCodeObservation::attempt(
 /// The rules, shared with `Store::open_slot_count` so the scheduler and the
 /// pre-reservation recheck cannot drift:
 ///   * waiting, in-progress.running and in-progress.settling always hold one;
-///   * in-progress.starting holds one once its prompt may be in flight, or as
-///     soon as its own session tree runs (the link may not be persisted yet);
+///   * in-progress.starting holds one once its prompt may be in flight, its
+///     send is uncertain, or as soon as its own session tree runs (the link
+///     may not be persisted yet);
 ///   * blocked.manual holds one only while its session tree or worktree shells
 ///     are active;
 ///   * a timed-out block never holds one.
@@ -58,8 +59,13 @@ pub fn attempt_holds_slot(
     Some(item) => item.own_tree_active
     None => false
   }
+  let prompt_uncertain = match observed {
+    Some(item) => item.prompt_uncertain
+    None => false
+  }
   match attempt.task_status {
-    InProgress(Starting) => attempt.prompt_claimed || own_tree_active
+    InProgress(Starting) =>
+      attempt.prompt_claimed || own_tree_active || prompt_uncertain
     Blocked(Manual) =>
       match observed {
         Some(_) => tree_active
@@ -191,6 +197,12 @@ fn decision_for(
     None =>
       FailAttempt(attempt_id=attempt.id, detail="OpenCode session vanished")
     Some(item) => {
+      // An attempt whose first prompt send is uncertain keeps its slot, but it
+      // is never settled while it is still starting: a `TreeActive` observation
+      // means the prompt did land and only its acknowledgement was lost (the
+      // state machine moves a starting task to running from it), and a `quiet`
+      // one is left for the pass-2 resend of the same message id. The slot is
+      // held by `attempt_holds_slot`, not by a decision here.
       // A task that left scheduler ownership (review, done, backlog, todo)
       // keeps its attempt open until its session tree stops. Closing it while
       // the tree runs would make the next tick re-attach the session and bounce

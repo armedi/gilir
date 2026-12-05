@@ -17,7 +17,7 @@ trap 'kill "${gilir:-}" "${mock:-}" 2>/dev/null || true; rm -rf "$work"' EXIT
 moon build server/cmd/main --target native --release
 bin="_build/native/release/build/gilir/server/cmd/main/main.exe"
 
-MOCK_DIRECTORY="$repo" python3 scripts/mock_opencode.py "$oc_port" "$work/state.json" &
+MOCK_DIRECTORY="$repo" MOCK_WORKTREE_ROOT="$work/worktrees" python3 scripts/mock_opencode.py "$oc_port" "$work/state.json" &
 mock=$!
 for _ in $(seq 1 60); do
   curl -fsS "http://127.0.0.1:$oc_port/api/info" >/dev/null 2>&1 && break

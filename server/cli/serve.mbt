@@ -63,7 +63,7 @@ async fn serve_run(options : Options) -> Unit raise @protocol.AppError {
         // The watcher owns the published `occupied` count: it is the number the
         // scheduler actually compares with `max_concurrency`, and only its own
         // tick can tell whether the count is known.
-        @watcher.run(store, client, service_url, 500, fn(status) {
+        @watcher.run(store, client, @watcher.TICK_INTERVAL_MS, fn(status) {
           app.set_runtime(status.occupied, status.error)
         })
       })

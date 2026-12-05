@@ -135,17 +135,17 @@ showed errors.
 | W4 | H | Pending input not scoped to the attempt's session tree; status detail (“Waiting on permission: …”) lost. | `watcher.go:635-673` | `observe.mbt:44-53`, `planner.mbt:237-242` |
 | W5 | H | Vanished linked session is settled/timed out instead of failed. | `watcher.go:380-388` | `observe.mbt:84-93` |
 | W6 | H | OpenCode server restart (pid change) not detected for linked attempts. | `watcher.go:488-493,704-713` | `watcher.mbt:95-110` |
-| W7 | H | Any send error (incl. 503/lost response) abandons the attempt; main keeps it “uncertain” and retries with the same message id, failing only on definitive 4xx. | `watcher.go:277-303,780-798`, `queue.go:908-968` | `watcher.mbt:324-348,441-455` |
-| W8 | H | Created session's directory not verified (pre-existing same-ID session elsewhere is accepted). | `client.go:639-646` | `client.mbt:850-861` |
-| W9 | H | Bootstrap not re-gated on queue pause / task leaving the run before prompting. | `watcher.go:757-779,921-972` | `watcher.mbt:88-128,418-457` |
-| W10 | H | No guard against prompting an already-running session. | `watcher.go:726-769` | `watcher.mbt:218-246` |
+| W7 | H ✔ | Any send error (incl. 503/lost response) abandons the attempt; main keeps it “uncertain” and retries with the same message id, failing only on definitive 4xx. | `watcher.go:277-303,780-798`, `queue.go:908-968` | `watcher.mbt` `Watcher::bootstrap`/`rejected`/`definitive`, `opencode/error.mbt` |
+| W8 | H ✔ | Created session's directory not verified (pre-existing same-ID session elsewhere is accepted). | `client.go:639-646` | `server/opencode/client.mbt` `create_session` (`DirectoryMismatch`), `watcher.mbt` `bootstrap` |
+| W9 | H ✔ | Bootstrap not re-gated on queue pause / task leaving the run before prompting. | `watcher.go:757-779,921-972` | `watcher.mbt` `Watcher::ready`, `store/attempts.mbt` `abandon_attempt_before_prompt` |
+| W10 | H ✔ | No guard against prompting an already-running session. | `watcher.go:726-769` | `watcher.mbt` `Watcher::running` (re-reads active trees before sending) |
 | W11 | M | OpenCode discovery is one-shot at startup: no re-discovery, backoff, 401 refresh or password redaction. | `connector.go:77-166` | `serve.mbt:17-19` |
 | W12 | M | Web-UI link uses padded std base64 and an uncanonicalized origin. | `client.go:158-213` | `client.mbt:37-70,233-242` |
-| W13 | M | Worktree create omits `from: repo_path`. | `client.go:304-342` | `client.mbt:798-820` |
-| W14 | M | Recorded worktree reused without checking it still exists. | `watcher.go:810-825` | `watcher.mbt:427-435` |
+| W13 | M ✔ | Worktree create omits `from: repo_path`. | `client.go:304-342` | `server/opencode/client.mbt` `create_worktree(from~)` |
+| W14 | M ✔ | Recorded worktree reused without checking it still exists. | `watcher.go:810-825` | `watcher.mbt` `Watcher::worktree` (`@fs.kind`, restore hint) |
 | W15 | M | All 404s treated as “empty”; loses tagged location/project errors. | `client.go:95-106,458-481` | `client.mbt:284-288,575-597` |
 | W16 | M | No server-URL mismatch check, loopback check, no-redirect, 8 MiB cap, 30 s timeout. | `client.go:24-28,112-202` | `client.mbt:207-304` |
-| W17 | L | Worktree name from task id rather than reserved title slug; session title is raw title vs `Gilir task <id>`; tick 500 ms vs 1 s; looser discovery parsing; `ServerPID` unwraps `data`. | `watcher.go:40,741,846-917` | `watcher.mbt:354-439`, `serve.mbt:66` |
+| W17 | L ✔ | Worktree name from task id rather than reserved title slug; session title is raw title vs `Gilir task <id>`; tick 500 ms vs 1 s; looser discovery parsing; `ServerPID` unwraps `data`. | `watcher.go:40,741,846-917` | `watcher.mbt` `TICK_INTERVAL_MS`, `bootstrap` session title; reserved title slug is GILIR-11 (`store/worktree_name.mbt`) |
 
 ## 3. Store / state machine (`server/store`, `shared/domain`)
 
@@ -252,7 +252,7 @@ per-area reports also add detail to the IDs above. ✔ = re-checked by hand.
 |---|---|---|
 | N8 | H | Moving a settling / waiting.idle / timeout_idle task to in-review or done leaves its attempt `reserved` (main closes it `success`). The slot stays held. |
 | N9 | H | A stale `succeeded`/`failed` from an earlier turn of the same session closes a freshly prompted attempt: no `idle_at >= delivered_at` check (`observe.mbt:97-104`, `planner.mbt:225-236`). |
-| N10 | M ✔ | Crash recovery resumes every stranded `starting` attempt in one tick, even while paused (`watcher.mbt:88-128`). Main does one per tick, gated on the queue. |
+| N10 | M ✔ | Crash recovery resumes every stranded `starting` attempt in one tick, even while paused. Main does one per tick, gated on the queue. Fixed: `watcher.mbt` pass 2 bootstraps at most one candidate per tick, only while unpaused and under `max_concurrency`. |
 | N11 | H | Reservation picks the task outside the write transaction (`Reserve` takes a pre-chosen task), leaving a stale-read window. |
 | N12 | H | Prompt claim is unconditional with no “claimed” result (not exactly-once). No release of the claim after a definite send failure. |
 | N13 | H | Scheduler triggers bypass attempt-state checks and the scheduler-trigger whitelist, and use the store clock instead of `observedAt`. |

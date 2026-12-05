@@ -869,6 +869,57 @@ pub fn Store::link_session(
 }
 
 ///|
+/// Abandon a reserved attempt whose task left the run before a prompt was
+/// sent, in one transaction with the check. It reports whether the attempt was
+/// abandoned, so the watcher re-gating a bootstrap cannot prompt a task that
+/// just left the queue: the write reads the same state it acts on.
+///
+/// A task still in a scheduler-owned state keeps its attempt, so a prompt
+/// OpenCode dropped is resent with the same message id. A claimed prompt is
+/// left alone too: it may already be on the wire, and abandoning it would
+/// strand live work on a closed attempt.
+pub fn Store::abandon_attempt_before_prompt(
+  self : Store,
+  attempt_id : String,
+) -> Bool raise AppError {
+  let attempt_id = trim_space(attempt_id)
+  if attempt_id.length() == 0 {
+    raise @protocol.Invalid("attempt ID is required")
+  }
+  let mut abandoned = false
+  self.with_tx(fn() raise AppError {
+    let attempt = match self.open_attempt_by_id(attempt_id) {
+      Some(attempt) => attempt
+      None => raise @protocol.NotFound("dispatch attempt \{attempt_id}")
+    }
+    if attempt.state != AttemptState::Reserved {
+      // A concurrent write closed it; it is no longer a candidate.
+      abandoned = true
+      return
+    }
+    let task = self.task_by_id(attempt.task_id)
+    if task.status.scheduler_owned() || attempt.prompt_claimed {
+      return
+    }
+    let reason = match task.status {
+      Blocked(_) => "task was blocked before the prompt was sent"
+      _ =>
+        "task moved to " +
+        task.status.to_string() +
+        " before the prompt was sent"
+    }
+    self.finish_attempt_tx(
+      attempt,
+      AttemptOutcome::Abandoned,
+      reason,
+      Store::now(),
+    )
+    abandoned = true
+  })
+  abandoned
+}
+
+///|
 /// Terminalize a reserved attempt exactly once and always audit the outcome. It
 /// never moves a task to in-review: review is an explicit human or agent
 /// decision.

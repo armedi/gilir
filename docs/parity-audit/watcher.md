@@ -1,3 +1,43 @@
+## 0. Status (GILIR-14)
+
+GILIR-14 fixed **Part 1** (bootstrap safety/retry: W7, W8, W9, W10, W13, W14, N1/N10,
+W17 tick) and **Part 2** (the dispatch prompt: W1, W1a–W1e, W17 session title).
+Rows below are the audit as first written; treat W1, W7–W10, W13, W14 and N10 as
+closed. Port decisions made while restoring them:
+
+- **Prompt text lives in `server/watcher/prompt.mbt`**, a direct port of
+  `internal/watcher/prompt.go` (`xml_escape`, `dispatch_prompt`, `dispatch_note`,
+  `abandoned_after_work`). The comment/note adjacency rule compares *activity*
+  ids (the port keeps comments in their own table, so the live text is resolved
+  through the `comment.id` each `task.commented` event carries; an edit or removal
+  is honoured by reading the live comment list).
+- **The unblock note** is found from either neighbour of the `todo.unblocked`
+  status change. Main writes the comment before the change; the port currently
+  writes it after (GILIR-4 will align the order and add `purpose` to the event
+  data). The port reads the note's purpose from the live comment (`purpose`
+  column, exposed on `domain.Comment` but not on the wire JSON), so the note
+  fires today and stays correct once GILIR-4 reorders the write.
+- **Uncertain sends** are carried across ticks in `Watcher.uncertain`, like main's
+  map, and surface to the planner as `AttemptObservation.prompt_uncertain` so the
+  single `attempt_holds_slot` rule keeps the slot. An uncertain attempt that the
+  tick observes landing (`tree_active`) is cleared and moves to running, so a
+  prompt whose response was lost is followed rather than resent; an uncertain
+  attempt bound to a different server/pid is dropped so it cannot hold its slot
+  after a restart. Send failures are typed by `server/opencode/error.mbt`
+  (`OpenCodeError::Status`); `definitive` fails on 4xx except 401/403/408/429.
+- **Stale prompt claims** (a crash after `claim_prompt`, before the send) are
+  resent with the same message id rather than left holding the slot forever. This
+  is safe because the message id is deterministic and resending returns the
+  original; main cannot reach the state because it has no persistent claim gate,
+  but the port's claim is intentionally durable.
+- **Pass 2** (bootstrap) recounts slots after each `Resolved` candidate with
+  `open_slot_count` instead of main's arithmetic subtraction; the port's unclaimed
+  busy attempt already holds its slot through `own_tree_active`, so subtraction
+  would admit an extra reservation.
+- `Store::abandon_attempt_before_prompt` is the port's `AbandonAttemptBeforePrompt`.
+- `create_worktree` now takes `from~`; `create_session` raises `DirectoryMismatch`
+  for a reused id in another directory.
+
 # Watcher / dispatch prompt parity audit — GAPS ONLY
 
 Scope: `MAIN/internal/watcher/watcher.go` (996 lines) and
