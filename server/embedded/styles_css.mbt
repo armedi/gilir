@@ -1552,27 +1552,79 @@ let embedded_styles_css : String =
   #|  border-bottom: 1px solid var(--border);
   #|}
   #|
-  #|.task-body-display {
-  #|  min-height: 1.55em;
+  #|.task-body-head {
+  #|  display: flex;
+  #|  justify-content: flex-end;
+  #|  margin-bottom: 6px;
+  #|}
+  #|
+  #|.task-body-view {
   #|  color: var(--ink);
+  #|}
+  #|
+  #|.task-body-placeholder {
+  #|  width: 100%;
+  #|  border: 0;
+  #|  background: none;
+  #|  padding: 0;
+  #|  color: var(--muted);
   #|  font-size: var(--text-body);
   #|  line-height: 1.55;
-  #|  white-space: pre-wrap;
-  #|  overflow-wrap: anywhere;
+  #|  text-align: left;
   #|  cursor: text;
   #|}
   #|
-  #|.task-body-textbox:focus {
-  #|  outline: none;
+  #|.task-body-placeholder:hover:not(:disabled) {
+  #|  color: var(--ink-secondary);
   #|}
   #|
-  #|.task-body-empty,
-  #|.task-body-textbox.is-empty::before {
-  #|  color: var(--muted);
+  #|.task-body-unsaved {
+  #|  display: flex;
+  #|  flex-wrap: wrap;
+  #|  align-items: center;
+  #|  gap: 8px;
+  #|  margin-bottom: 12px;
+  #|  border: 1px solid var(--warning-border);
+  #|  border-radius: var(--radius-sm);
+  #|  background: var(--warning-soft);
+  #|  padding: 6px 8px 6px 12px;
+  #|  color: var(--warning);
+  #|  font-size: var(--text-sm);
   #|}
   #|
-  #|.inline-title-textbox:empty::before,
-  #|.task-body-textbox.is-empty::before {
+  #|.task-body-unsaved-label {
+  #|  margin-right: auto;
+  #|  font-weight: 600;
+  #|}
+  #|
+  #|.task-body-editor-tabs {
+  #|  display: flex;
+  #|  border-bottom: 1px solid var(--surface-subtle);
+  #|  background: var(--surface-muted);
+  #|  padding: 6px 8px;
+  #|}
+  #|
+  #|.task-body-textarea {
+  #|  min-height: 180px;
+  #|  max-height: 60vh;
+  #|}
+  #|
+  #|.task-body-textarea[hidden] {
+  #|  display: none;
+  #|}
+  #|
+  #|.task-body-preview {
+  #|  min-height: 180px;
+  #|  margin: 8px 10px;
+  #|  border: 0;
+  #|  border-radius: var(--radius-sm);
+  #|}
+  #|
+  #|.task-body-editor > .composer-toolbar {
+  #|  margin-top: 0;
+  #|}
+  #|
+  #|.inline-title-textbox:empty::before {
   #|  content: attr(data-placeholder);
   #|  position: absolute;
   #|  pointer-events: none;
@@ -2094,7 +2146,7 @@ let embedded_styles_css : String =
   #|  font-size: var(--text-body);
   #|  line-height: 1.6;
   #|  overflow-wrap: anywhere;
-  #|  max-width: 65ch;
+  #|  max-width: 68ch;
   #|}
   #|
   #|.markdown > :first-child {
@@ -2106,27 +2158,80 @@ let embedded_styles_css : String =
   #|}
   #|
   #|.markdown p {
-  #|  margin: 0.5em 0;
+  #|  margin: 0.55em 0;
   #|}
   #|
   #|.markdown h1,
   #|.markdown h2,
   #|.markdown h3,
-  #|.markdown h4 {
-  #|  margin: 0.75em 0 0.35em;
+  #|.markdown h4,
+  #|.markdown h5,
+  #|.markdown h6 {
+  #|  margin: 1.15em 0 0.45em;
   #|  color: var(--ink);
+  #|  font-weight: 600;
+  #|  line-height: 1.3;
+  #|  letter-spacing: -0.011em;
+  #|}
+  #|
+  #|.markdown h1 {
+  #|  font-size: 1.375rem;
+  #|  letter-spacing: -0.02em;
+  #|}
+  #|
+  #|.markdown h2 {
+  #|  font-size: 1.1875rem;
+  #|  letter-spacing: -0.015em;
+  #|}
+  #|
+  #|.markdown h3 {
+  #|  font-size: 1.0625rem;
+  #|}
+  #|
+  #|.markdown h4,
+  #|.markdown h5,
+  #|.markdown h6 {
   #|  font-size: var(--text-body);
-  #|  font-weight: 650;
+  #|}
+  #|
+  #|.markdown h1:first-child,
+  #|.markdown h2:first-child,
+  #|.markdown h3:first-child {
+  #|  margin-top: 0;
+  #|}
+  #|
+  #|.markdown h2 {
+  #|  padding-bottom: 0.25em;
+  #|  border-bottom: 1px solid var(--border);
   #|}
   #|
   #|.markdown ul,
   #|.markdown ol {
-  #|  margin: 0.5em 0;
+  #|  margin: 0.55em 0;
   #|  padding-left: 1.4em;
   #|}
   #|
   #|.markdown li {
-  #|  margin: 0.2em 0;
+  #|  margin: 0.22em 0;
+  #|}
+  #|
+  #|.markdown li::marker {
+  #|  color: var(--muted);
+  #|}
+  #|
+  #|.markdown li > p {
+  #|  margin: 0.25em 0;
+  #|}
+  #|
+  #|.markdown li > p:first-child {
+  #|  margin-top: 0;
+  #|}
+  #|
+  #|.markdown ul ul,
+  #|.markdown ul ol,
+  #|.markdown ol ul,
+  #|.markdown ol ol {
+  #|  margin: 0.18em 0;
   #|}
   #|
   #|.markdown a {
@@ -2136,21 +2241,32 @@ let embedded_styles_css : String =
   #|  text-underline-offset: 2px;
   #|}
   #|
+  #|.markdown a:hover {
+  #|  color: var(--accent-hover);
+  #|}
+  #|
+  #|.markdown strong {
+  #|  color: var(--ink);
+  #|  font-weight: 600;
+  #|}
+  #|
   #|.markdown code {
   #|  border: 1px solid var(--border);
   #|  border-radius: 4px;
   #|  background: var(--surface-subtle);
   #|  padding: 0.08em 0.35em;
+  #|  color: var(--ink);
   #|  font-family: var(--font-mono);
   #|  font-size: var(--text-sm);
   #|}
   #|
   #|.markdown pre {
   #|  overflow-x: auto;
-  #|  border-radius: var(--radius-sm);
-  #|  background: #171a1f;
-  #|  padding: 12px 14px;
-  #|  color: #ebedf0;
+  #|  border: 0;
+  #|  border-radius: 0;
+  #|  background: transparent;
+  #|  padding: 10px 12px;
+  #|  color: var(--ink);
   #|  font-family: var(--font-mono);
   #|  font-size: var(--text-sm);
   #|  line-height: 1.55;
@@ -2161,17 +2277,124 @@ let embedded_styles_css : String =
   #|  background: none;
   #|  padding: 0;
   #|  color: inherit;
+  #|  font-size: inherit;
+  #|}
+  #|
+  #|/* Code blocks: light mineral surface, hairline frame, language label, copy. */
+  #|.markdown .md-code-block {
+  #|  max-width: 100%;
+  #|  margin: 0.75em 0;
+  #|  overflow: hidden;
+  #|  border: 1px solid var(--border);
+  #|  border-radius: var(--radius-sm);
+  #|  background: var(--surface-muted);
+  #|}
+  #|
+  #|.markdown .md-code-block > pre {
+  #|  margin: 0;
+  #|}
+  #|
+  #|.markdown .md-code-head {
+  #|  display: flex;
+  #|  align-items: center;
+  #|  gap: 8px;
+  #|  min-height: 28px;
+  #|  border-bottom: 1px solid var(--border);
+  #|  background: var(--surface-subtle);
+  #|  padding: 2px 4px 2px 12px;
+  #|  color: var(--muted);
+  #|  font-family: var(--font-mono);
+  #|  font-size: var(--text-sm);
+  #|}
+  #|
+  #|.markdown .md-code-lang {
+  #|  overflow: hidden;
+  #|  text-overflow: ellipsis;
+  #|  white-space: nowrap;
+  #|  text-transform: lowercase;
+  #|}
+  #|
+  #|.markdown .md-code-copy {
+  #|  margin-left: auto;
+  #|  border: 0;
+  #|  border-radius: 4px;
+  #|  background: transparent;
+  #|  padding: 2px 8px;
+  #|  color: var(--muted);
+  #|  font-family: var(--font-sans);
+  #|  font-size: var(--text-sm);
+  #|  font-weight: 550;
+  #|  opacity: 0.55;
+  #|  transition:
+  #|    opacity 140ms var(--ease-out),
+  #|    background-color 140ms var(--ease-out),
+  #|    color 140ms var(--ease-out);
+  #|}
+  #|
+  #|.markdown .md-code-block:hover .md-code-copy,
+  #|.markdown .md-code-block:focus-within .md-code-copy,
+  #|.markdown .md-code-copy:focus-visible {
+  #|  opacity: 1;
+  #|}
+  #|
+  #|.markdown .md-code-copy:hover {
+  #|  background: var(--surface-hover);
+  #|  color: var(--ink);
+  #|}
+  #|
+  #|/* Task lists: hide only the task item markers so ordinary bullets and numbers
+  #|   in a mixed list keep their gutter. */
+  #|.markdown .task-list-item {
+  #|  position: relative;
+  #|  list-style: none;
+  #|}
+  #|
+  #|.markdown .contains-task-list .contains-task-list {
+  #|  padding-left: 1.4em;
+  #|}
+  #|
+  #|.markdown .task-checkbox {
+  #|  width: 14px;
+  #|  height: 14px;
+  #|  margin: 0 0.5em 0 0;
+  #|  vertical-align: -2px;
+  #|  accent-color: var(--accent);
+  #|}
+  #|
+  #|.markdown .task-checkbox:not(:disabled) {
+  #|  cursor: pointer;
+  #|}
+  #|
+  #|.markdown .task-checkbox:disabled {
+  #|  cursor: default;
   #|}
   #|
   #|.markdown blockquote {
-  #|  margin: 0.5em 0;
+  #|  margin: 0.7em 0;
   #|  border-left: 3px solid var(--border-strong);
-  #|  padding-left: 12px;
+  #|  padding: 0.05em 0 0.05em 12px;
   #|  color: var(--muted);
   #|}
   #|
+  #|.markdown blockquote > :first-child {
+  #|  margin-top: 0;
+  #|}
+  #|
+  #|.markdown blockquote > :last-child {
+  #|  margin-bottom: 0;
+  #|}
+  #|
+  #|.markdown hr {
+  #|  margin: 1.35em 0;
+  #|  border: 0;
+  #|  border-top: 1px solid var(--border);
+  #|}
+  #|
   #|.markdown table {
-  #|  width: 100%;
+  #|  display: block;
+  #|  width: max-content;
+  #|  max-width: 100%;
+  #|  overflow-x: auto;
   #|  border-collapse: collapse;
   #|  font-size: var(--text-sm);
   #|}
@@ -2179,8 +2402,14 @@ let embedded_styles_css : String =
   #|.markdown th,
   #|.markdown td {
   #|  border: 1px solid var(--border);
-  #|  padding: 6px 8px;
+  #|  padding: 6px 10px;
   #|  text-align: left;
+  #|}
+  #|
+  #|.markdown th {
+  #|  background: var(--surface-muted);
+  #|  color: var(--ink);
+  #|  font-weight: 600;
   #|}
   #|
   #|.markdown img {

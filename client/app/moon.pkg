@@ -1,6 +1,7 @@
 import {
   "gilir/shared/domain",
   "gilir/shared/protocol",
+  "gilir/client/markdown",
   "moonbit-community/rabbita",
   "moonbit-community/rabbita/html",
   "moonbit-community/rabbita/cmd",

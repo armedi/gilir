@@ -66,6 +66,61 @@ pub(all) enum View {
 }
 
 ///|
+/// Which half of the body composer is visible.
+#derive(Eq, @debug.Debug)
+pub(all) enum BodyMode {
+  Write
+  Preview
+}
+
+///|
+/// The task body editor's state. The draft is the user's own once a keystroke
+/// or a checkbox toggle pins it; polling and live updates must then leave it
+/// alone until it is saved or discarded.
+pub struct BodyEditor {
+  task : TaskId?
+  base : String
+  draft : String
+  error : String
+  editing : Bool
+  busy : Bool
+  /// The draft diverges from the accepted body (or a stored draft exists).
+  pinned : Bool
+  /// The user actually edited the body this session. An untouched editor keeps
+  /// following the accepted server body, so merely opening it never rewrites a
+  /// CRLF body the textarea normalises.
+  touched : Bool
+  mode : BodyMode
+  /// Bumped whenever the pane loads a task, so a save that resolves after
+  /// leaving and returning cannot wipe a newer draft.
+  generation : Int32
+  /// The accepted body's `updated_at`, used to ignore a stale poll snapshot.
+  base_updated_at : Int64
+}
+
+///|
+pub fn empty_body_editor() -> BodyEditor {
+  {
+    task: None,
+    base: "",
+    draft: "",
+    error: "",
+    editing: false,
+    busy: false,
+    pinned: false,
+    touched: false,
+    mode: Write,
+    generation: 0,
+    base_updated_at: 0L,
+  }
+}
+
+///|
+pub fn BodyEditor::dirty(self : BodyEditor) -> Bool {
+  self.draft != self.base
+}
+
+///|
 pub struct Model {
   tasks : Array[Task]
   projects : Array[Project]
@@ -86,6 +141,7 @@ pub struct Model {
   drafts : String
   comment : String
   blocker_text : String
+  body_editor : BodyEditor
 }
 
 ///|
@@ -121,6 +177,14 @@ pub(all) enum Msg {
   DependencyChanged(String)
   DependRequested
   UndependRequested
+  BodyEditRequested
+  BodyDraftChanged(String)
+  BodyModeChanged(BodyMode)
+  BodyTaskToggled(Int32)
+  BodyDiscardRequested
+  BodySaveRequested
+  BodySaved(Int32, TaskId, String, Task)
+  BodySaveFailed(Int32, TaskId, String)
 }
 
 ///|
@@ -153,6 +217,7 @@ fn initial() -> Model {
     drafts: storage_get("gilir.draft.body"),
     comment: "",
     blocker_text: "",
+    body_editor: empty_body_editor(),
   }
 }
 
@@ -415,6 +480,168 @@ fn cmd_action(
 }
 
 ///|
+/// Load the body editor for a task. A stored draft that matches the saved body
+/// carries no information and is dropped; a different one surfaces in view mode
+/// with the unsaved bar, so returning to a task is not a mode switch.
+fn load_body_editor(
+  editor : BodyEditor,
+  task : Task,
+) -> BodyEditor {
+  let key = body_draft_key(task.id)
+  let base = task.body
+  let stored = storage_get_opt(key)
+  let has_draft = match stored {
+    Some(value) => value != base
+    None => false
+  }
+  match stored {
+    Some(value) =>
+      if value == base {
+        storage_remove(key)
+      }
+    None => ()
+  }
+  {
+    task: Some(task.id),
+    base,
+    draft: if has_draft {
+      match stored {
+        Some(value) => value
+        None => base
+      }
+    } else {
+      base
+    },
+    error: "",
+    editing: false,
+    busy: false,
+    pinned: has_draft,
+    touched: false,
+    mode: Write,
+    generation: editor.generation + 1,
+    base_updated_at: task.updated_at,
+  }
+}
+
+///|
+fn body_draft_key(id : TaskId) -> String {
+  "gilir.draft.v2.task-body." + id.to_string()
+}
+
+///|
+/// Follow live updates into the draft without ever overwriting the user's own
+/// work. A pinned draft that now matches the server body is dropped.
+fn follow_body(
+  editor : BodyEditor,
+  task : Task,
+) -> BodyEditor {
+  // A poll that predates the accepted baseline says nothing new.
+  if task.updated_at < editor.base_updated_at {
+    return editor
+  }
+  let incoming = task.body
+  if editor.pinned {
+    if editor.draft == incoming {
+      match editor.task {
+        Some(id) => storage_remove(body_draft_key(id))
+        None => ()
+      }
+      {
+        ..editor,
+        base: incoming,
+        draft: incoming,
+        pinned: false,
+        touched: false,
+        base_updated_at: task.updated_at,
+      }
+    } else {
+      { ..editor, base: incoming, base_updated_at: task.updated_at }
+    }
+  } else if !editor.editing || !editor.touched {
+    {
+      ..editor,
+      base: incoming,
+      draft: incoming,
+      base_updated_at: task.updated_at,
+    }
+  } else {
+    { ..editor, base: incoming, base_updated_at: task.updated_at }
+  }
+}
+
+///|
+/// Record an edit to the draft. The draft is the user's own whenever it diverges
+/// from the accepted body, and the stored draft follows it.
+fn update_body_draft(editor : BodyEditor, value : String) -> BodyEditor {
+  let changed = value != editor.base
+  match editor.task {
+    Some(id) =>
+      if changed {
+        storage_set(body_draft_key(id), value)
+      } else {
+        storage_remove(body_draft_key(id))
+      }
+    None => ()
+  }
+  {
+    ..editor,
+    draft: value,
+    error: "",
+    pinned: changed,
+    touched: editor.touched || changed,
+  }
+}
+
+///|
+fn discard_body(editor : BodyEditor) -> BodyEditor {
+  match editor.task {
+    Some(id) => storage_remove(body_draft_key(id))
+    None => ()
+  }
+  {
+    ..editor,
+    draft: editor.base,
+    error: "",
+    editing: false,
+    busy: false,
+    pinned: false,
+    touched: false,
+    mode: Write,
+  }
+}
+
+///|
+fn body_save_cmd(
+  emit : @cmd.Emit[Msg],
+  id : TaskId,
+  generation : Int32,
+  submitted : String,
+) -> @cmd.Cmd {
+  @rabbita.attempt(
+    fn(result : Result[@json.Json, @protocol.AppError]) {
+      match result {
+        Ok(value) => {
+          let task = @protocol.task_from_json(value) catch {
+            _ => return emit(BodySaveFailed(generation, id, "cannot decode the saved task"))
+          }
+          emit(BodySaved(generation, id, submitted, task))
+        }
+        Err(error) => emit(BodySaveFailed(generation, id, error.message()))
+      }
+    },
+    async fn() -> @json.Json raise @protocol.AppError {
+      rpc(
+        "task.update",
+        @json.Json::object({
+          "id": @json.Json::string(id.to_string()),
+          "body": @json.Json::string(submitted),
+        }),
+      )
+    },
+  )
+}
+
+///|
 fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) {
   match msg {
     Refresh => {
@@ -444,20 +671,53 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
       match model.selected {
         Some(selected) =>
           if selected == detail.task.id {
-            ({ ..model, detail: Some(detail), busy: false, }, @rabbita.none)
+            // A poll that predates the body editor's baseline would flash the
+            // old body back over a newer one; drop the whole snapshot, not just
+            // the draft, so the pane and the editor never disagree.
+            let stale = match model.body_editor.task {
+              Some(loaded) =>
+                loaded == detail.task.id &&
+                detail.task.updated_at < model.body_editor.base_updated_at
+              None => false
+            }
+            if stale {
+              (model, @rabbita.none)
+            } else {
+              let editor = match model.body_editor.task {
+                Some(loaded) =>
+                  if loaded == detail.task.id {
+                    follow_body(model.body_editor, detail.task)
+                  } else {
+                    load_body_editor(model.body_editor, detail.task)
+                  }
+                None => load_body_editor(model.body_editor, detail.task)
+              }
+              (
+                {
+                  ..model,
+                  detail: Some(detail),
+                  busy: false,
+                  body_editor: editor,
+                },
+                @rabbita.none,
+              )
+            }
           } else {
             (model, @rabbita.none)
           }
-        None =>
+        None => {
+          let editor = load_body_editor(model.body_editor, detail.task)
           (
             {
               ..model,
               detail: Some(detail),
               selected: Some(detail.task.id),
               busy: false,
+              body_editor: editor,
             },
             @rabbita.none,
           )
+        }
       }
     Select(id) =>
       // Drop the previous detail so actions cannot act on the task that was
@@ -701,6 +961,155 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
             @rabbita.none,
           )
       }
+    BodyEditRequested =>
+      if model.body_editor.busy {
+        (model, @rabbita.none)
+      } else {
+        focus_body_editor()
+        (
+          {
+            ..model,
+            body_editor: {
+              ..model.body_editor,
+              editing: true,
+              mode: Write,
+              error: "",
+            },
+          },
+          @rabbita.none,
+        )
+      }
+    BodyDraftChanged(value) =>
+      (
+        {
+          ..model,
+          body_editor: update_body_draft(model.body_editor, value),
+        },
+        @rabbita.none,
+      )
+    BodyModeChanged(mode) =>
+      (
+        { ..model, body_editor: { ..model.body_editor, mode, } },
+        @rabbita.none,
+      )
+    BodyTaskToggled(index) => {
+      // A checkbox click edits the draft only, never the server: saving stays an
+      // explicit action, surfaced behind the unsaved bar.
+      if model.body_editor.busy || model.body_editor.editing {
+        (model, @rabbita.none)
+      } else {
+        let next = @markdown.toggle_task(model.body_editor.draft, index)
+        if next == model.body_editor.draft {
+          (model, @rabbita.none)
+        } else {
+          (
+            {
+              ..model,
+              body_editor: update_body_draft(model.body_editor, next),
+            },
+            @rabbita.none,
+          )
+        }
+      }
+    }
+    BodyDiscardRequested =>
+      if model.body_editor.busy {
+        (model, @rabbita.none)
+      } else {
+        (
+          { ..model, body_editor: discard_body(model.body_editor), },
+          @rabbita.none,
+        )
+      }
+    BodySaveRequested =>
+      match (model.detail, model.body_editor.task) {
+        (Some(detail), Some(loaded)) if !model.body_editor.busy && detail.task.id == loaded => {
+          // An unchanged draft sends no request, which also keeps an untouched
+          // editor from rewriting a CRLF body the textarea normalises.
+          if !model.body_editor.dirty() {
+            (
+              { ..model, body_editor: discard_body(model.body_editor), },
+              @rabbita.none,
+            )
+          } else {
+            let submitted = model.body_editor.draft
+            let generation = model.body_editor.generation
+            (
+              {
+                ..model,
+                body_editor: {
+                  ..model.body_editor,
+                  busy: true,
+                  error: "",
+                },
+              },
+              body_save_cmd(emit, detail.task.id, generation, submitted),
+            )
+          }
+        }
+        _ => (model, @rabbita.none)
+      }
+    BodySaved(generation, id, submitted, task) =>
+      // Only the load that started this save may apply its result; leaving and
+      // returning to the same task bumps the generation.
+      if generation != model.body_editor.generation ||
+        model.body_editor.task != Some(id) {
+        (model, @rabbita.none)
+      } else {
+        let key = body_draft_key(id)
+        match storage_get_opt(key) {
+          Some(stored) =>
+            if stored == submitted {
+              storage_remove(key)
+            }
+          None => ()
+        }
+        let accepted = task.body
+        (
+          {
+            ..model,
+            detail: match model.detail {
+              Some(detail) =>
+                if detail.task.id == id {
+                  Some({ ..detail, task, })
+                } else {
+                  Some(detail)
+                }
+              None => model.detail
+            },
+            body_editor: {
+              ..model.body_editor,
+              base: accepted,
+              draft: accepted,
+              busy: false,
+              editing: false,
+              pinned: false,
+              touched: false,
+              mode: Write,
+              error: "",
+              base_updated_at: task.updated_at,
+            },
+          },
+          @rabbita.none,
+        )
+      }
+    BodySaveFailed(generation, id, message) =>
+      if generation != model.body_editor.generation ||
+        model.body_editor.task != Some(id) {
+        (model, @rabbita.none)
+      } else {
+        (
+          {
+            ..model,
+            body_editor: {
+              ..model.body_editor,
+              busy: false,
+              error: message,
+            },
+          },
+          @rabbita.none,
+        )
+      }
     ServerEvent(text) => {
       let parsed = @json.parse(text) catch { _ => @json.null }
       let id = match parsed {
@@ -800,12 +1209,148 @@ fn filter_button(
 }
 
 ///|
+fn markdown_html(source : String, interactive : Bool) -> Html {
+  // The renderer escapes text, drops images and shows raw HTML as text, so the
+  // fragment is safe by construction. Rabbita writes an `inner_html` attribute
+  // as raw HTML, which is why the sanitizing happens before this point.
+  let attrs = @html.Attrs::build().inner_html(
+    @markdown.render(source, interactive~),
+  )
+  div(class="markdown", attrs~, "")
+}
+
+///|
 fn comment_text(message : String) -> Html {
-  // `marked` + `DOMPurify` when the page provides them, otherwise the same FFI
-  // HTML-escapes the text. Rabbita writes `innerHTML` attributes as raw HTML,
-  // which is why the sanitizing happens in the FFI before this point.
-  let attrs = @html.Attrs::build().inner_html(render_markdown(message))
-  div(attrs~, "")
+  markdown_html(message, false)
+}
+
+///|
+fn body_block(model : Model, emit : @cmd.Emit[Msg]) -> Html {
+  let editor = model.body_editor
+  let view_mode = !editor.editing
+  let unsaved = editor.dirty()
+  if view_mode {
+    div(class="task-body-block", [
+      div(class="task-body-head", [
+        if !unsaved {
+          button(
+            class="btn btn-ghost btn-sm",
+            on_click=emit(BodyEditRequested),
+            "Edit",
+          )
+        } else {
+          text("")
+        },
+      ]),
+      if unsaved {
+        div(class="task-body-unsaved", [
+          span(class="task-body-unsaved-label", "Unsaved changes"),
+          div(class="action-group", [
+            button(
+              class="btn btn-primary btn-sm",
+              on_click=emit(BodySaveRequested),
+              if editor.busy { "Saving…" } else { "Save" },
+            ),
+            button(
+              class="btn btn-secondary btn-sm",
+              on_click=emit(BodyEditRequested),
+              "Edit",
+            ),
+            button(
+              class="btn btn-ghost btn-sm",
+              on_click=emit(BodyDiscardRequested),
+              "Discard",
+            ),
+          ]),
+        ])
+      } else {
+        text("")
+      },
+      if editor.draft.trim().length() == 0 {
+        button(
+          class="task-body-placeholder",
+          on_click=emit(BodyEditRequested),
+          "Add a body…",
+        )
+      } else {
+        div(
+          class="task-body-view",
+          attrs=@html.Attrs::build().data_set("body-host", ""),
+          [markdown_html(editor.draft, true)],
+        )
+      },
+      if editor.error.length() > 0 {
+        div(class="inline-alert task-body-error", editor.error)
+      } else {
+        text("")
+      },
+    ])
+  } else {
+    div(class="task-body-block", [
+      div(class="composer-box", [
+        div(class="segmented", [
+          button(
+            class=if editor.mode == Write {
+              "segmented-item active"
+            } else {
+              "segmented-item"
+            },
+            on_click=emit(BodyModeChanged(Write)),
+            "Write",
+          ),
+          button(
+            class=if editor.mode == Preview {
+              "segmented-item active"
+            } else {
+              "segmented-item"
+            },
+            on_click=emit(BodyModeChanged(Preview)),
+            "Preview",
+          ),
+        ]),
+        if editor.mode == Write {
+          textarea(
+            class="composer-textarea task-body-textarea",
+            placeholder="Add a body…",
+            value=editor.draft,
+            attrs=@html.Attrs::build().data_set("body-editor", ""),
+            on_input=@cmd.Emit(fn(value) { emit(BodyDraftChanged(value)) }),
+            "",
+          )
+        } else {
+          div(class="markdown-preview-well task-body-preview", [
+            markdown_html(editor.draft, false),
+          ])
+        },
+        div(class="composer-actions", [
+          button(
+            class="btn btn-primary btn-sm",
+            on_click=emit(BodySaveRequested),
+            if editor.busy { "Saving…" } else { "Save" },
+          ),
+          button(
+            class="btn btn-secondary btn-sm",
+            on_click=emit(BodyModeChanged(if editor.mode == Write {
+              Preview
+            } else {
+              Write
+            })),
+            if editor.mode == Write { "Preview" } else { "Write" },
+          ),
+          button(
+            class="btn btn-ghost btn-sm",
+            on_click=emit(BodyDiscardRequested),
+            "Cancel",
+          ),
+        ]),
+        if editor.error.length() > 0 {
+          div(class="inline-alert task-body-error", editor.error)
+        } else {
+          text("")
+        },
+      ]),
+    ])
+  }
 }
 
 ///|
@@ -844,7 +1389,7 @@ fn detail_pane(model : Model, emit : @cmd.Emit[Msg]) -> Html {
           h2(task.id.to_string() + " · " + task.title),
           badge(task.status),
         ]),
-        p(class="body", task.body),
+        body_block(model, emit),
         div(class="actions", [
           button(on_click=emit(UnblockRequested), "Unblock"),
           button(on_click=emit(ApproveRequested), "Approve"),
@@ -1058,7 +1603,48 @@ fn subscriptions(model : Model, emit : @cmd.Emit[Msg]) -> @sub.Sub {
   let _ = model
   // The SSE stream is the primary signal; the timer is a safety net for
   // environments where EventSource is blocked.
-  @sub.batch([@sub.every(5000, emit(EventTick)), start_events(emit)])
+  @sub.batch([
+    @sub.every(5000, emit(EventTick)),
+    start_events(emit),
+    start_body_clicks(emit),
+    start_body_keys(emit),
+  ])
+}
+
+///|
+/// Cmd/Ctrl+Enter saves the body and Esc discards it. The handler lives in JS
+/// so it can skip IME composition, which owns the keyboard until it commits.
+fn start_body_keys(emit : @cmd.Emit[Msg]) -> @sub.Sub {
+  @sub.custom_sub(
+    "body-keys",
+    @sub.Global,
+    (NoEventPayload : Error),
+    @sub.SubLoader(fn(_payload, scheduler) {
+      let _ = bind_body_keys(
+        fn() { scheduler.add(emit(BodySaveRequested)) },
+        fn() { scheduler.add(emit(BodyDiscardRequested)) },
+      )
+      Some({ unload: fn(_scheduler) { () }, update_tagger: fn(_error) { () }, })
+    }),
+  )
+}
+
+///|
+/// Delegated clicks on the rendered task body: a task checkbox toggles the
+/// draft, and the Copy button is handled in JS. Delegation survives the
+/// re-render a toggle causes.
+fn start_body_clicks(emit : @cmd.Emit[Msg]) -> @sub.Sub {
+  @sub.custom_sub(
+    "body-clicks",
+    @sub.Global,
+    (NoEventPayload : Error),
+    @sub.SubLoader(fn(_payload, scheduler) {
+      let _ = bind_body_clicks(fn(index) {
+        scheduler.add(emit(BodyTaskToggled(index)))
+      })
+      Some({ unload: fn(_scheduler) { () }, update_tagger: fn(_error) { () }, })
+    }),
+  )
 }
 
 ///|
