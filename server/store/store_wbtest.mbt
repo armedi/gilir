@@ -49,6 +49,115 @@ test "project, repo and task lifecycle" {
 }
 
 ///|
+test "attempt closure records each linked session outcome atomically" {
+  let store = test_store(":memory:")
+  defer store.close()
+  let project = store.create_project("user", "Core")
+  let repo = store.add_repo("user", Some(project.id), "/tmp/opencode/repo")
+  let task = store.create_task("user", {
+    project_id: None,
+    repo_id: repo.id,
+    title: "Close attempt",
+    body: "",
+    status: Some(Todo(Queued)),
+    priority: None,
+  })
+  let attempt = store.reserve("http://127.0.0.1:1", 1L, task.id).unwrap()
+  store.link_session(attempt.id, "ses_root", "http://oc/s/root", "active")
+  store.link_session(attempt.id, "ses_child", "http://oc/s/child", "active")
+  let cursor = store.latest_event_id()
+  assert_false(
+    store.finish_attempt_leaving_task(attempt.id, Success, "finished", [Done]),
+  )
+  assert_eq(store.latest_event_id(), cursor)
+
+  store.exec(
+    "CREATE TRIGGER reject_child_outcome BEFORE INSERT ON events WHEN NEW.type = 'session.outcome' AND json_extract(NEW.data, '$.data.session_id') = 'ses_child' BEGIN SELECT RAISE(ABORT, 'test event failure'); END",
+  )
+  let rejected = try {
+    store.finish_attempt(attempt.id, Success, "finished")
+    false
+  } catch {
+    @protocol.Internal(_) => true
+    error => raise error
+  }
+  assert_true(rejected)
+  let pending = store.show(task.id)
+  assert_eq(pending.attempt.unwrap().id, attempt.id)
+  assert_eq(pending.sessions.map(fn(session) { session.state }), [
+    "active", "active",
+  ])
+  assert_eq(store.latest_event_id(), cursor)
+  assert_false(
+    pending.activity.any(fn(entry) { entry.kind == "session.outcome" }),
+  )
+  store.exec("DROP TRIGGER reject_child_outcome")
+
+  store.mark_prompt_claimed(attempt.id)
+  let _ = store.fire("system", task.id, PromptAccepted)
+  let moved = store.update_task("user", task.id, {
+    title: None,
+    body: None,
+    priority: None,
+    repo_id: None,
+    status: Some(InReview),
+    message: None,
+  })
+  let cursor = store.latest_event_id()
+  assert_true(
+    store.finish_attempt_leaving_task(attempt.id, Success, "finished", [
+      InReview,
+    ]),
+  )
+  let finished = store.show(task.id)
+  assert_eq(finished.task.status, moved.status)
+  assert_true(finished.attempt is None)
+  assert_eq(finished.sessions.map(fn(session) { session.state }), [
+    "success", "success",
+  ])
+  let activity = finished.activity.filter(fn(entry) {
+    entry.kind == "session.outcome"
+  })
+  let events = store.event_envelopes(cursor, 10)
+  assert_eq(activity.length(), 2)
+  assert_eq(events.length(), 2)
+  for index, session_id in ["ses_root", "ses_child"] {
+    let payload = @json.Json::object({
+      "task_id": @json.Json::string(task.id.to_string()),
+      "session_id": @json.Json::string(session_id),
+      "outcome": @json.Json::string("success"),
+      "detail": @json.Json::string("finished"),
+    })
+    assert_eq(activity[index].task_id, Some(task.id))
+    assert_eq(activity[index].project_id, Some(project.id))
+    assert_eq(activity[index].data, payload)
+    match events[index] {
+      { "type": "session.outcome", "data": data, .. } =>
+        assert_eq(data, payload)
+      _ => fail("expected a session.outcome event")
+    }
+  }
+
+  let rejected = try {
+    store.finish_attempt(attempt.id, Failure, "duplicate")
+    false
+  } catch {
+    @protocol.Conflict(_) => true
+    error => raise error
+  }
+  assert_true(rejected)
+  let missing = try {
+    store.finish_attempt("unknown", Failure, "missing")
+    false
+  } catch {
+    @protocol.NotFound(_) => true
+    error => raise error
+  }
+  assert_true(missing)
+  assert_eq(store.event_envelopes(cursor, 10).length(), 2)
+}
+
+///|
 test "dependency cycles are rejected" {
   let path = "/tmp/opencode/gilir-dag-test-" +
     @env.now().to_string() +
@@ -853,6 +962,9 @@ test "resume_sessions attaches the newest session once" {
   assert_eq(failed.task.status, Failed)
   assert_eq(failed.task.status_detail, "resumed session failed")
   assert_true(failed.attempt is None)
+  assert_eq(failed.sessions.map(fn(session) { session.state }), [
+    "success", "failure",
+  ])
   store.close()
 }
 

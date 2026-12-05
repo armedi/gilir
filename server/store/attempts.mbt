@@ -656,27 +656,9 @@ pub fn Store::finish_attempt(
   outcome : AttemptOutcome,
   detail : String,
 ) -> Unit raise AppError {
-  let state = match outcome {
-    AttemptOutcome::Success => "success"
-    AttemptOutcome::Failure => "failure"
-    AttemptOutcome::Abandoned => "abandoned"
-  }
-  self.with_tx(fn() {
-    let stmt = self.prepare(
-      "UPDATE dispatch_attempts SET state = ?, outcome = ?, detail = ?, finished_at = ? WHERE id = ? AND state = 'reserved'",
-    )
-    bind_text(stmt, 1, state)
-    bind_text(stmt, 2, state)
-    bind_text(stmt, 3, detail)
-    bind_int(stmt, 4, Store::now())
-    bind_text(stmt, 5, attempt_id)
-    let _ = stmt.step() catch {
-      _ => {
-        Store::finalize(stmt)
-        raise @protocol.Internal("sqlite: attempt finish failed")
-      }
-    }
-    Store::finalize(stmt)
+  self.with_tx(fn() raise AppError {
+    let attempt = self.require_reserved_attempt(attempt_id)
+    self.finish_attempt_tx(attempt, outcome, detail)
   })
 }
 
@@ -694,46 +676,93 @@ pub fn Store::finish_attempt_leaving_task(
   detail : String,
   expected : Array[TaskStatus],
 ) -> Bool raise AppError {
+  let mut closed = false
+  self.with_tx(fn() raise AppError {
+    let attempt = self.require_reserved_attempt(attempt_id)
+    if expected.contains(attempt.task_status) {
+      self.finish_attempt_tx(attempt, outcome, detail)
+      closed = true
+    }
+  })
+  closed
+}
+
+///|
+fn Store::require_reserved_attempt(
+  self : Store,
+  attempt_id : String,
+) -> DispatchAttempt raise AppError {
+  match self.open_attempt_by_id(attempt_id) {
+    Some(attempt) if attempt.state is Reserved => attempt
+    Some(_) =>
+      raise @protocol.Conflict("attempt \{attempt_id} is already finished")
+    None => raise @protocol.NotFound("dispatch attempt \{attempt_id}")
+  }
+}
+
+///|
+/// Close a reserved attempt, its sessions, and record outcomes in the caller's
+/// write transaction.
+fn Store::finish_attempt_tx(
+  self : Store,
+  attempt : DispatchAttempt,
+  outcome : AttemptOutcome,
+  detail : String,
+) -> Unit raise AppError {
   let state = match outcome {
     AttemptOutcome::Success => "success"
     AttemptOutcome::Failure => "failure"
     AttemptOutcome::Abandoned => "abandoned"
   }
-  let mut closed = false
-  self.with_tx(fn() {
-    let attempt = match self.open_attempt_by_id(attempt_id) {
-      Some(attempt) => attempt
-      None => raise @protocol.Conflict("attempt \{attempt_id} is already finished")
+  let now = Store::now()
+  let stmt = self.prepare(
+    "UPDATE dispatch_attempts SET state = ?, outcome = ?, detail = ?, finished_at = ? WHERE id = ? AND state = 'reserved'",
+  )
+  defer Store::finalize(stmt)
+  bind_text(stmt, 1, state)
+  bind_text(stmt, 2, state)
+  bind_text(stmt, 3, detail)
+  bind_int(stmt, 4, now)
+  bind_text(stmt, 5, attempt.id)
+  let _ = stmt.step() catch {
+    _ => raise @protocol.Internal("sqlite: attempt finish failed")
+  }
+
+  let update = self.prepare(
+    "UPDATE sessions SET state = ? WHERE attempt_id = ?",
+  )
+  defer Store::finalize(update)
+  bind_text(update, 1, state)
+  bind_text(update, 2, attempt.id)
+  let _ = update.step() catch {
+    _ => raise @protocol.Internal("sqlite: session state update failed")
+  }
+
+  let sessions = self.prepare(
+    "SELECT id FROM sessions WHERE attempt_id = ? ORDER BY seq",
+  )
+  defer Store::finalize(sessions)
+  bind_text(sessions, 1, attempt.id)
+  let session_ids = []
+  try {
+    while sessions.step() {
+      session_ids.push(column_text(sessions, 0))
     }
-    let task = self.task_by_id(attempt.task_id)
-    let mut matched = false
-    for status in expected {
-      if task.status == status {
-        matched = true
-        break
-      }
-    }
-    if !matched {
-      return
-    }
-    let stmt = self.prepare(
-      "UPDATE dispatch_attempts SET state = ?, outcome = ?, detail = ?, finished_at = ? WHERE id = ? AND state = 'reserved'",
+  } catch {
+    _ => raise @protocol.Internal("sqlite: attempt sessions read failed")
+  }
+
+  let task_id = attempt.task_id
+  let project_id = self.task_by_id(task_id).project_id
+  for session_id in session_ids {
+    let _ = self.append_event(
+      "system",
+      SessionOutcome(task_id~, session_id~, outcome=state, detail~),
+      Some(task_id),
+      Some(project_id),
+      now,
     )
-    bind_text(stmt, 1, state)
-    bind_text(stmt, 2, state)
-    bind_text(stmt, 3, detail)
-    bind_int(stmt, 4, Store::now())
-    bind_text(stmt, 5, attempt_id)
-    let _ = stmt.step() catch {
-      _ => {
-        Store::finalize(stmt)
-        raise @protocol.Internal("sqlite: attempt finish failed")
-      }
-    }
-    Store::finalize(stmt)
-    closed = true
-  })
-  closed
+  }
 }
 
 ///|
