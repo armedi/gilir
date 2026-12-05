@@ -2,7 +2,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-port="${GILIR_E2E_PORT:-44557}"
+port="${GILIR_E2E_PORT:-$(scripts/free_port.sh)}"
 data="$(mktemp -d)"
 db="$data/e2e.sqlite"
 base="http://127.0.0.1:${port}"

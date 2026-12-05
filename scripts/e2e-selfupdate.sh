@@ -5,7 +5,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 work="$(mktemp -d)"
-port="${GILIR_E2E_UPDATE_PORT:-44558}"
+port="${GILIR_E2E_UPDATE_PORT:-$(scripts/free_port.sh)}"
 base="http://127.0.0.1:${port}"
 cleanup() { kill "${srv:-}" 2>/dev/null || true; rm -rf "$work"; }
 trap cleanup EXIT

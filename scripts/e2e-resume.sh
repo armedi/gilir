@@ -7,8 +7,8 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 work="$(mktemp -d)"
-oc_port="${GILIR_E2E_RESUME_OC:-44706}"
-gilir_port="${GILIR_E2E_RESUME_GILIR:-44707}"
+oc_port="${GILIR_E2E_RESUME_OC:-$(scripts/free_port.sh)}"
+gilir_port="${GILIR_E2E_RESUME_GILIR:-$(scripts/free_port.sh "$oc_port")}"
 repo="$work/repo"
 mkdir -p "$repo"
 trap 'kill "${gilir:-}" "${mock:-}" 2>/dev/null || true; rm -rf "$work"' EXIT

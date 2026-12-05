@@ -8,10 +8,10 @@ moon build server/cmd/main --target native --release
 bin="_build/native/release/build/gilir/server/cmd/main/main.exe"
 
 export XDG_DATA_HOME="$(mktemp -d)"
-export GILIR_SERVICE_PORT="${GILIR_E2E_SERVICE_PORT:-44559}"
+export GILIR_SERVICE_PORT="${GILIR_E2E_SERVICE_PORT:-$(scripts/free_port.sh)}"
 export GILIR_SERVICE_DB="$XDG_DATA_HOME/gilir.sqlite"
-GILIR_E2E_FOREGROUND="${GILIR_E2E_FOREGROUND_PORT:-44560}"
-GILIR_E2E_SIGTERM="${GILIR_E2E_SIGTERM_PORT:-44561}"
+GILIR_E2E_FOREGROUND="${GILIR_E2E_FOREGROUND_PORT:-$(scripts/free_port.sh "$GILIR_SERVICE_PORT")}"
+GILIR_E2E_SIGTERM="${GILIR_E2E_SIGTERM_PORT:-$(scripts/free_port.sh "$GILIR_SERVICE_PORT" "$GILIR_E2E_FOREGROUND")}"
 unset GILIR_URL
 trap '"$bin" service stop >/dev/null 2>&1 || true; rm -rf "$XDG_DATA_HOME"' EXIT
 
