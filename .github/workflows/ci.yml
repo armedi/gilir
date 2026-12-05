@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # MoonBit publishes this stable toolchain and core under the latest channel.
+      - uses: hustcer/setup-moonbit@v1
+      - name: Install SMT solver
+        run: sudo apt-get update && sudo apt-get install -y z3
+      - name: Toolchain
+        run: moon version --all
+      - name: Update MoonBit package index
+        run: moon update
+      # server/embedded needs the dashboard bundle before any native check.
+      - name: Build and embed dashboard
+        run: ./scripts/build_assets.sh
+      - name: Check
+        run: moon check
+      - name: Test
+        run: moon test
+      - name: Prove
+        run: moon -C shared prove
+      - name: Build native service
+        run: moon build server/cmd/main --target native --release
+      - name: End-to-end
+        run: |
+          ./scripts/e2e.sh
+          ./scripts/e2e-service.sh
+          ./scripts/e2e-selfupdate.sh
+          ./scripts/e2e-opencode.sh
+          ./scripts/e2e-recovery.sh
+          ./scripts/e2e-resume.sh

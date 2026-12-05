@@ -1,0 +1,9 @@
+import {
+  "gilir/shared/domain",
+  "gilir/shared/protocol",
+  "gilir/server/store",
+  "gilir/server/opencode",
+  "moonbitlang/async",
+}
+
+supported_targets = "native"

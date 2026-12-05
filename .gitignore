@@ -1,5 +1,8 @@
-node_modules
-/npm/dist/
-/npm/release.json
 .DS_Store
 /gilir
+_build
+.mooncakes
+pkg.generated.mbti
+.dev-data
+/server/embedded/app_js.mbt
+/server/embedded/styles_css.mbt

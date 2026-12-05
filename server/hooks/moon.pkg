@@ -1,0 +1,14 @@
+import {
+  "gilir/shared/domain",
+  "gilir/shared/protocol",
+  "gilir/server/store",
+  "moonbitlang/async",
+  "moonbitlang/async/http",
+  "moonbitlang/async/process",
+  "moonbitlang/async/fs",
+  "moonbitlang/async/io",
+  "moonbitlang/core/json",
+  "moonbitlang/core/env",
+}
+
+supported_targets = "native"

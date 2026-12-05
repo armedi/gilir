@@ -1,0 +1,25 @@
+rule(
+  name: "embed-css",
+  command: ":embed --name embedded_styles_css -i $input -o $output",
+)
+
+dev_build(
+  rule: "embed-css",
+  input: "../../client/styles.css",
+  output: "styles_css.mbt",
+)
+
+rule(
+  name: "embed-app",
+  command: "sh ../scripts/embed_app.sh $output",
+)
+
+// The release JS bundle is an input, so any rebuild re-embeds a newer bundle.
+// Build it first with `scripts/build_assets.sh`.
+dev_build(
+  rule: "embed-app",
+  input: ["assets.mbt", "../../_build/js/release/build/gilir/client/app/app.js"],
+  output: "app_js.mbt",
+)
+
+supported_targets = "native"

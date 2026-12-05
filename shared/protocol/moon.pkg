@@ -1,0 +1,6 @@
+import {
+  "moonbitlang/core/json",
+  "gilir/shared/domain",
+}
+
+supported_targets = "wasm+js+native"
