@@ -265,10 +265,12 @@ async test "the CLI timeout is reported" {
     @fs.rmdir(dir, recursive=true) catch { _ => () }
   }
   defer cleanup()
-  let path = write_fake_cli(dir, "exec sleep 5\n") catch {
+  let path = write_fake_cli(dir, "sleep 30\n") catch {
     _ => fail("write fake cli")
   }
-  let cli : Cli = { path, timeout_ms: 300 }
+  // A whole second leaves margin for spawning the shell under a loaded test
+  // run; the command itself sleeps far longer, so a timeout is unambiguous.
+  let cli : Cli = { path, timeout_ms: 1000 }
   let message = cli.url() catch { e => error_message(e) }
   assert_true(message.contains("did not respond in time"))
 }
