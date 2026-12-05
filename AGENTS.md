@@ -17,8 +17,8 @@ Gilir is a MoonBit workspace. The three members are:
 moon check
 moon test
 moon -C shared prove
+./scripts/build_assets.sh
 moon build server/cmd/main --target native
-moon build client/app --target js
 ```
 
 `moon prove` must be run from a workspace member, not the workspace root.

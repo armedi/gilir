@@ -27,8 +27,8 @@ Or build from source:
 moon check
 moon test
 moon -C shared prove
+./scripts/build_assets.sh
 moon build server/cmd/main --target native --release
-moon build client/app --target js --release
 ```
 
 The native binary embeds the compiled dashboard, so a single `gilir` executable

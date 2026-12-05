@@ -31,13 +31,8 @@ jobs:
         run: moon update
       - name: Stamp version
         run: scripts/stamp_version.sh "${GITHUB_REF_NAME#v}"
-      - name: Build dashboard
-        run: moon build client/app --target js --release
-      - name: Embed dashboard
-        run: |
-          cp _build/js/release/build/gilir/client/app/app.js server/embedded/app.js
-          rm -f server/embedded/app_js.mbt
-          (cd server && moon check embedded)
+      - name: Build and embed dashboard
+        run: ./scripts/build_assets.sh
       - name: Build service
         run: moon build server/cmd/main --target native --release
       - name: Package

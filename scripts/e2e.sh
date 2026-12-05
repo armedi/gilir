@@ -9,6 +9,7 @@ base="http://127.0.0.1:${port}"
 lan="gilir.lan:$port"
 tailnet="gilir.example.ts.net:$port"
 
+./scripts/build_assets.sh
 moon build server/cmd/main --target native --release
 bin="_build/native/release/build/gilir/server/cmd/main/main.exe"
 
@@ -32,6 +33,14 @@ test -f "$db"
 "$bin" show GILIR-1 | grep -q '"status": "in-review"'
 
 curl -fsS "$base/" | grep -q 'assets/app.js'
+curl -fsS -o "$data/styles.css" "$base/assets/styles.css"
+grep -q ':root' "$data/styles.css"
+curl -fsS -o "$data/app.js" "$base/assets/app.js"
+if grep -q 'dashboard assets were not built' "$data/app.js"; then
+  echo "e2e: served placeholder app.js instead of compiled dashboard" >&2
+  exit 1
+fi
+grep -q 'rabbita' "$data/app.js"
 rpc='{"id":"x","command":"task.list","args":{}}'
 curl -fsS -H "Host: $lan" -H "Origin: http://$lan" \
   -H 'content-type: application/json' -d "$rpc" "$base/api/v1/rpc" | grep -q 'GILIR-1'

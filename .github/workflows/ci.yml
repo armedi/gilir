@@ -19,26 +19,14 @@ jobs:
         run: moon update
       - name: Check
         run: moon check
-      - name: Release binary is up to date
-        # The binary embeds the compiled dashboard, so a stale checked-in
-        # app.js would ship an old UI. Rebuilding it must not change the tree.
-        run: |
-          moon build client/app --target js --release
-          cp _build/js/release/build/gilir/client/app/app.js server/embedded/app.js
-          rm -f server/embedded/app_js.mbt
-          (cd server && moon check embedded)
-          git diff --exit-code server/embedded || {
-            echo "server/embedded is stale; run scripts/build_assets.sh" >&2
-            exit 1
-          }
       - name: Test
         run: moon test
       - name: Prove
         run: moon -C shared prove
+      - name: Build and embed dashboard
+        run: ./scripts/build_assets.sh
       - name: Build native service
         run: moon build server/cmd/main --target native --release
-      - name: Build dashboard
-        run: moon build client/app --target js --release
       - name: End-to-end
         run: |
           ./scripts/e2e.sh
