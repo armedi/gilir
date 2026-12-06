@@ -123,6 +123,10 @@ pub struct Model {
   /// A canonical task id confirmed missing (`not_found`/`invalid`, or
   /// tombstoned), keyed so a different task never flashes "Task not found".
   missing : String?
+  /// Whether a detail request is still outstanding. The periodic tick must not
+  /// supersede it: a server slower than the tick would otherwise never deliver
+  /// a detail reply, because every tick would abort the previous request.
+  detail_pending : Bool
   /// Tombstones: canonical ids of tasks deleted this session. Task ids are
   /// never reused, so a tombstoned id short-circuits to "Task not found"
   /// without a request.
@@ -214,6 +218,7 @@ fn initial() -> Model {
     route: Queue,
     detail_seq: 0,
     missing: None,
+    detail_pending: false,
     deleted: [],
     filter: None,
     title: "",
@@ -263,6 +268,8 @@ pub fn Model::selected_key(self : Model) -> String? {
 ///|
 /// Record a confirmed deletion. Task ids are never reused, so the tombstone
 /// keeps a stale payload captured before the delete from replaying the row.
+/// The detail sequence is bumped so any reply still in flight for the deleted
+/// task is dropped rather than undoing the tombstone.
 pub fn Model::forget_task(self : Model, key : String) -> Model {
   let deleted = if self.deleted.contains(key) {
     self.deleted
@@ -272,7 +279,11 @@ pub fn Model::forget_task(self : Model, key : String) -> Model {
     next
   }
   let tasks = self.tasks.filter(fn(task) { task.id.to_string() != key })
-  { ..self, deleted, tasks }
+  let mut next = { ..self, deleted, tasks, detail_seq: self.detail_seq + 1 }
+  if next.selected_key() == Some(key) {
+    next = { ..next, detail: None, missing: Some(key), detail_pending: false }
+  }
+  next
 }
 
 ///|
@@ -305,6 +316,7 @@ fn apply_route(
     detail_seq: model.detail_seq + 1,
     detail: None,
     missing: None,
+    detail_pending: false,
     body_editor: {
       ..empty_body_editor(),
       generation: model.body_editor.generation + 1,
@@ -316,16 +328,45 @@ fn apply_route(
 ///|
 /// Request the detail for the task the route shows, under a fresh seq. A
 /// tombstoned id short-circuits to the not-found state without a request.
-fn request_detail(model : Model, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) {
+/// `force` is set when a user action or a live event asks for a fresh read even
+/// though a reply is still outstanding; the plain periodic tick leaves an
+/// outstanding request alone so a slow server can still answer.
+fn request_detail(
+  model : Model,
+  emit : @cmd.Emit[Msg],
+  force~ : Bool = false,
+) -> (Model, @cmd.Cmd) {
   match model.selected_key() {
     Some(key) =>
       if model.deleted.contains(key) {
-        ({ ..model, detail: None, missing: Some(key), }, @rabbita.none)
+        (
+          { ..model, detail: None, missing: Some(key), detail_pending: false, },
+          @rabbita.none,
+        )
+      } else if model.detail_pending && !force {
+        (model, @rabbita.none)
       } else {
         let seq = model.detail_seq + 1
-        ({ ..model, detail_seq: seq, }, cmd_detail(emit, key, seq))
+        (
+          { ..model, detail_seq: seq, detail_pending: true, },
+          cmd_detail(emit, key, seq),
+        )
       }
     None => (model, @rabbita.none)
+  }
+}
+
+///|
+/// Where task creation lands: the created task's path, or the queue when the
+/// reply carried no usable id. `main` replaces the composer entry with it.
+pub fn created_path(id : String?) -> String? {
+  match id {
+    Some(key) =>
+      match canonical_task_id(key) {
+        Some(canonical) => Some(task_path(canonical))
+        None => Some("/")
+      }
+    None => Some("/")
   }
 }
 
@@ -717,7 +758,7 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
     Refresh => {
       // One refresh path: lists plus the open detail, whichever triggered it.
       let base = { ..model, busy: true, error: "", }
-      let (base, detail) = request_detail(base, emit)
+      let (base, detail) = request_detail(base, emit, force=true)
       (base, @rabbita.batch([cmd_load(emit), detail]))
     }
     TasksLoaded(tasks) => {
@@ -743,11 +784,14 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
       )
     DetailLoaded(seq, detail) => {
       // A response is stale when a newer route or request has moved on, or when
-      // it describes a different task than the URL. Either way it is dropped.
+      // it describes a different task than the URL. Either way it is dropped. A
+      // task deleted while its reply was in flight is also definitive: the
+      // tombstone wins over any pre-deletion snapshot.
       let current = model.selected_key()
       guard seq == model.detail_seq &&
         current is Some(key) &&
-        detail.task.id.to_string() == key else {
+        detail.task.id.to_string() == key &&
+        !model.deleted.contains(key) else {
         return (model, @rabbita.none)
       }
       // A poll that predates the body editor's baseline would flash the old body
@@ -776,6 +820,7 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
           ..model,
           detail: Some(detail),
           missing: None,
+          detail_pending: false,
           busy: false,
           body_editor: editor,
         },
@@ -791,13 +836,23 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
       // page rather than a generic banner.
       if error.code == "not_found" || error.code == "invalid" {
         (
-          { ..model, detail: None, missing: Some(key), error: "", busy: false, },
+          {
+            ..model,
+            detail: None,
+            missing: Some(key),
+            error: "",
+            busy: false,
+            detail_pending: false,
+          },
           @rabbita.none,
         )
       } else {
         // Other failures leave any detail in place and surface a notice; main's
         // "Could not load this task." banner with Retry is a separate finding.
-        ({ ..model, error: error_text(error.message), busy: false, }, @rabbita.none)
+        (
+          { ..model, error: error_text(error.message), busy: false, detail_pending: false },
+          @rabbita.none,
+        )
       }
     }
     UrlChanged(path) => {
@@ -882,20 +937,21 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
       }
     }
     Created(id) => {
-      // Replace the composer entry so Back cannot reopen a submitted form, and
-      // land on the created task when the reply carried its id.
-      let dest = match id {
-        Some(key) =>
-          match canonical_task_id(key) {
-            Some(canonical) => history_cmd(emit, task_path(canonical), replace=true)
-            None => history_cmd(emit, "/", replace=true)
-          }
-        None => history_cmd(emit, "/", replace=true)
+      // The write may resolve after the user navigated away (cancel, Back). Only
+      // take them to the result when the composer is still the current page;
+      // otherwise the create must not replace the entry they chose. The composer
+      // state is cleared either way, so a later visit starts fresh.
+      let cleared = { ..model, title: "", body: "", comment: "", busy: false }
+      if model.route != NewTask {
+        (cleared, cmd_load(emit))
+      } else {
+        let path = match created_path(id) {
+          Some(path) => path
+          None => "/"
+        }
+        // Replace the composer entry so Back cannot reopen a submitted form.
+        (cleared, @rabbita.batch([cmd_load(emit), history_cmd(emit, path, replace=true)]))
       }
-      (
-        { ..model, title: "", body: "", comment: "", },
-        @rabbita.batch([cmd_load(emit), dest]),
-      )
     }
     BlockRequested =>
       match (model.selected(), model.message.trim().length()) {
@@ -1000,8 +1056,8 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
     // version scanned task-list rows for a numeric id they never carry.
     EventTick => {
       // Polling must refresh the open detail too, or blockers and comments go
-      // stale whenever SSE is unavailable. The refresh re-requests under a new
-      // seq, superseding any detail request still in flight.
+      // stale whenever SSE is unavailable. It does not force: a request still in
+      // flight is left to finish, so a server slower than the tick can answer.
       let (model, detail) = request_detail(model, emit)
       (model, @rabbita.batch([cmd_load(emit), detail]))
     }
@@ -1272,7 +1328,7 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
       }
       if id > model.last_event {
         let base = { ..model, last_event: id, }
-        let (base, detail) = request_detail(base, emit)
+        let (base, detail) = request_detail(base, emit, force=true)
         (base, @rabbita.batch([cmd_load(emit), detail]))
       } else {
         (model, @rabbita.none)

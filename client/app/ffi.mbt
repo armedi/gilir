@@ -64,7 +64,7 @@ extern "js" fn js_rpc(
   #|    }).then(
   #|      (response) => response.text().then(
   #|        (text) => settle('response', response.status, text),
-  #|        () => settle('response', response.status, '')),
+  #|        () => settle(timedOut ? 'timeout' : 'response', response.status, '')),
   #|      () => settle(timedOut ? 'timeout' : 'network', 0, ''))
   #|  } catch (_) { settle('network', 0, '') }
   #|}

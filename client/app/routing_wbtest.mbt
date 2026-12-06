@@ -34,10 +34,26 @@ test "a URL change and a navigation request differ" {
 }
 
 ///|
-test "a poll supersedes an in-flight detail request" {
+test "a tick leaves an in-flight detail request to finish" {
   let (model, _) = update(initial(), UrlChanged("/tasks/GILIR-1"), no_emit())
   let seq = model.detail_seq
+  assert_true(model.detail_pending)
+  // The periodic tick must not abort the read: a server slower than the tick
+  // would otherwise never answer.
   let (model, _) = update(model, EventTick, no_emit())
+  assert_eq(model.detail_seq, seq)
+  // The reply that was in flight still applies.
+  let detail = body_detail(body_task(1, "new", 20L))
+  let (model, _) = update(model, DetailLoaded(seq, detail), no_emit())
+  assert_true(model.detail is Some(_))
+  assert_false(model.detail_pending)
+}
+
+///|
+test "a user refresh supersedes an in-flight detail request" {
+  let (model, _) = update(initial(), UrlChanged("/tasks/GILIR-1"), no_emit())
+  let seq = model.detail_seq
+  let (model, _) = update(model, Refresh, no_emit())
   assert_eq(model.detail_seq, seq + 1)
   // The earlier request's reply is dropped; the newer one applies.
   let stale = body_detail(body_task(1, "old", 10L))
@@ -137,23 +153,67 @@ test "a tombstoned task short-circuits to the not-found state" {
 }
 
 ///|
+test "a reply that lands after the task is deleted cannot undo the tombstone" {
+  let (model, _) = update(initial(), UrlChanged("/tasks/GILIR-4"), no_emit())
+  let seq = model.detail_seq
+  // The task is deleted while its reply is still in flight.
+  let model = model.forget_task("GILIR-4")
+  assert_eq(model.missing, Some("GILIR-4"))
+  // The pre-deletion snapshot must not clear it.
+  let snapshot = body_detail(body_task(4, "old", 10L))
+  let (model, _) = update(model, DetailLoaded(seq, snapshot), no_emit())
+  assert_eq(model.missing, Some("GILIR-4"))
+  assert_true(model.detail is None)
+}
+
+///|
 test "a task opened while Projects is shown opens the task view" {
+  // Navigate the way a row click does: a Navigate request, then the URL change
+  // the effect reports. This is the U14 path, not a direct URL injection.
   let (model, _) = update(initial(), UrlChanged("/projects"), no_emit())
   assert_eq(model.route, Projects)
+  let (model, cmd) = update(model, Navigate("/tasks/GILIR-1"), no_emit())
+  // The push is requested but the route only changes on the reported URL.
+  assert_eq(model.route, Projects)
+  assert_false(@debug.to_string(cmd) == "[]")
   let (model, _) = update(model, UrlChanged("/tasks/GILIR-1"), no_emit())
   assert_eq(model.route, TaskPage("GILIR-1"))
 }
 
 ///|
-test "creating a task clears the composer and lands on the new task" {
+test "creating a task lands on the created task, or the queue without an id" {
   let emit = no_emit()
-  let (model, _) = update(initial(), TitleChanged("Ship it"), emit)
+  let (model, _) = update(initial(), UrlChanged("/tasks/new"), emit)
+  let (model, _) = update(model, TitleChanged("Ship it"), emit)
   let (model, _) = update(model, Created(Some("GILIR-5")), emit)
   assert_eq(model.title, "")
-  // Without a usable id it falls back to the queue.
-  let (model, _) = update(initial(), TitleChanged("Ship it"), emit)
+  // A reply without a usable id falls back to the queue.
+  let (model, _) = update(initial(), UrlChanged("/tasks/new"), emit)
+  let (model, _) = update(model, TitleChanged("Ship it"), emit)
   let (model, _) = update(model, Created(None), emit)
   assert_eq(model.title, "")
+  // The destination helper is what the message uses.
+  assert_eq(created_path(Some("GILIR-5")), Some("/tasks/GILIR-5"))
+  assert_eq(created_path(Some("gilir-5")), Some("/tasks/GILIR-5"))
+  assert_eq(created_path(Some("nonsense")), Some("/"))
+  assert_eq(created_path(None), Some("/"))
+}
+
+///|
+test "a create that resolves after leaving does not replace the newer page" {
+  let emit = no_emit()
+  let (model, _) = update(initial(), UrlChanged("/tasks/new"), emit)
+  let (model, _) = update(model, TitleChanged("Ship it"), emit)
+  // The user cancels while the write is in flight.
+  let (model, _) = update(model, UrlChanged("/projects"), emit)
+  let (model, _) = update(model, Created(Some("GILIR-5")), emit)
+  // The newer page wins: the create did not take the user to GILIR-5.
+  assert_eq(model.route, Projects)
+  assert_eq(model.title, "")
+  // The only command was the list reload, so reporting the still-current URL
+  // changes nothing.
+  let (_, cmd) = update(model, UrlChanged("/projects"), emit)
+  assert_eq(@debug.to_string(cmd), "[]")
 }
 
 ///|

@@ -1188,6 +1188,7 @@ fn new_task_pane(model : Model, emit : @cmd.Emit[Msg]) -> Html {
                 [
                   button(
                     class="segmented-item active",
+                    attrs=@html.Attrs::build().attribute("type", "button"),
                     "Write",
                   ),
                 ],
@@ -1327,15 +1328,11 @@ fn projects_view(model : Model) -> Html {
   ])
 }
 
+
 ///|
-fn main_view(model : Model, emit : @cmd.Emit[Msg]) -> Html {
-  let visible = match model.filter {
-    None => model.tasks
-    Some(filter) =>
-      model.tasks.filter(fn(task) {
-        task.status == filter || task.status.is_within(filter)
-      })
-  }
+/// The app header: brand, service strip and the call to action. Split out so a
+/// test can check the CTA without the queue's own "New task" link matching.
+fn view_header(model : Model, emit : @cmd.Emit[Msg]) -> Html {
   let state = if model.paused { "paused" } else { "running" }
   let state_label = if model.paused { "Paused" } else { "Running" }
   let slots : Array[Html] = []
@@ -1348,6 +1345,103 @@ fn main_view(model : Model, emit : @cmd.Emit[Msg]) -> Html {
       ),
     )
   }
+  header(class="app-header", [
+    div(class="header-inner", [
+      div(class="header-left", [
+        span(class="header-divider", attrs=@html.Attrs::build().attribute("aria-hidden", "true"), ""),
+        div(class="brand", [
+          span(class="brand-mark", attrs=@html.Attrs::build().attribute("aria-hidden", "true"), ""),
+          h1(class="brand-name", "Gilir"),
+        ]),
+      ]),
+      div(class="header-actions", [
+        if model.error.length() > 0 {
+          div(class="header-notice", [
+            span(
+              class="header-notice-dot",
+              attrs=@html.Attrs::build().attribute("aria-hidden", "true"),
+              "",
+            ),
+            span(model.error),
+          ])
+        } else {
+          text("")
+        },
+        div(
+          class="service-strip " + state,
+          attrs=@html.Attrs::build()
+            .attribute("role", "group")
+            .attribute("aria-label", "Dispatch service controls"),
+          [
+            span(class="service-segment service-state", [
+              span(
+                class="service-dot",
+                attrs=@html.Attrs::build().attribute("aria-hidden", "true"),
+                "",
+              ),
+              span(state_label),
+            ]),
+            span(class="service-segment service-meter", [
+              span(class="service-slots", slots),
+              span(
+                model.slots_used().to_string() +
+                "/" +
+                model.max_concurrency.to_string(),
+              ),
+            ]),
+            div(
+              class="stepper-group",
+              attrs=@html.Attrs::build()
+                .attribute("role", "group")
+                .attribute("aria-label", "Max concurrency"),
+              [
+                button(
+                  class="stepper-btn",
+                  attrs=@html.Attrs::build().attribute("aria-label", "Decrease max concurrency"),
+                  on_click=emit(ConcurrencyRequested(
+                    if model.max_concurrency > 1 {
+                      model.max_concurrency - 1
+                    } else {
+                      1
+                    },
+                  )),
+                  "−",
+                ),
+                button(
+                  class="stepper-btn",
+                  attrs=@html.Attrs::build().attribute("aria-label", "Increase max concurrency"),
+                  on_click=emit(ConcurrencyRequested(model.max_concurrency + 1)),
+                  "+",
+                ),
+              ],
+            ),
+            button(
+              class="service-toggle-btn",
+              on_click=emit(PauseRequested(!model.paused)),
+              (if model.paused { "Resume" } else { "Pause" }),
+            ),
+          ],
+        ),
+        route_link(
+          "btn btn-primary header-cta",
+          primary_href(model),
+          emit,
+          [text(primary_label(model))],
+        ),
+      ]),
+    ]),
+  ])
+}
+
+///|
+fn main_view(model : Model, emit : @cmd.Emit[Msg]) -> Html {
+  let visible = match model.filter {
+    None => model.tasks
+    Some(filter) =>
+      model.tasks.filter(fn(task) {
+        task.status == filter || task.status.is_within(filter)
+      })
+  }
   div(class="app", [
     // A fragment link must reach the browser: the captured-link listener would
     // otherwise swallow it.
@@ -1357,92 +1451,7 @@ fn main_view(model : Model, emit : @cmd.Emit[Msg]) -> Html {
       escape=true,
       "Skip to content",
     ),
-    header(class="app-header", [
-      div(class="header-inner", [
-        div(class="header-left", [
-          span(class="header-divider", attrs=@html.Attrs::build().attribute("aria-hidden", "true"), ""),
-          div(class="brand", [
-            span(class="brand-mark", attrs=@html.Attrs::build().attribute("aria-hidden", "true"), ""),
-            h1(class="brand-name", "Gilir"),
-          ]),
-        ]),
-        div(class="header-actions", [
-          if model.error.length() > 0 {
-            div(class="header-notice", [
-              span(
-                class="header-notice-dot",
-                attrs=@html.Attrs::build().attribute("aria-hidden", "true"),
-                "",
-              ),
-              span(model.error),
-            ])
-          } else {
-            text("")
-          },
-          div(
-            class="service-strip " + state,
-            attrs=@html.Attrs::build()
-              .attribute("role", "group")
-              .attribute("aria-label", "Dispatch service controls"),
-            [
-              span(class="service-segment service-state", [
-                span(
-                  class="service-dot",
-                  attrs=@html.Attrs::build().attribute("aria-hidden", "true"),
-                  "",
-                ),
-                span(state_label),
-              ]),
-              span(class="service-segment service-meter", [
-                span(class="service-slots", slots),
-                span(
-                  model.slots_used().to_string() +
-                  "/" +
-                  model.max_concurrency.to_string(),
-                ),
-              ]),
-              div(
-                class="stepper-group",
-                attrs=@html.Attrs::build()
-                  .attribute("role", "group")
-                  .attribute("aria-label", "Max concurrency"),
-                [
-                  button(
-                    class="stepper-btn",
-                    attrs=@html.Attrs::build().attribute("aria-label", "Decrease max concurrency"),
-                    on_click=emit(ConcurrencyRequested(
-                      if model.max_concurrency > 1 {
-                        model.max_concurrency - 1
-                      } else {
-                        1
-                      },
-                    )),
-                    "−",
-                  ),
-                  button(
-                    class="stepper-btn",
-                    attrs=@html.Attrs::build().attribute("aria-label", "Increase max concurrency"),
-                    on_click=emit(ConcurrencyRequested(model.max_concurrency + 1)),
-                    "+",
-                  ),
-                ],
-              ),
-              button(
-                class="service-toggle-btn",
-                on_click=emit(PauseRequested(!model.paused)),
-                (if model.paused { "Resume" } else { "Pause" }),
-              ),
-            ],
-          ),
-          route_link(
-            "btn btn-primary header-cta",
-            primary_href(model),
-            emit,
-            [text(primary_label(model))],
-          ),
-        ]),
-      ]),
-    ]),
+    view_header(model, emit),
     main_(
       class=if model.route == Queue {
         "workbench"

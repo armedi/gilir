@@ -122,11 +122,76 @@ pub fn parse_route(path : String) -> Route {
       if segment.contains("/") {
         return NotFound
       }
-      match canonical_task_id(segment) {
+      // Solid's router percent-decodes a dynamic segment before matching, so
+      // `/tasks/GILIR%2D1` opens GILIR-1. Mirror that: decode, then canonicalise.
+      let decoded = match percent_decode(segment) {
+        Some(value) => value
+        None => return NotFound
+      }
+      match canonical_task_id(decoded) {
         Some(id) => TaskPage(id)
         None => NotFound
       }
     }
+  }
+}
+
+///|
+/// Percent-decode a path segment. Returns `None` for a malformed escape, which
+/// the browser would have rejected too. Only the task segment is decoded: our
+/// own links never carry escapes (canonical ids are `[A-Z0-9-]`), and the
+/// server's page-path check (GILIR-5) compares the raw path, so decoding here
+/// only widens what a direct load can reach — never a path the server refuses.
+fn percent_decode(text : String) -> String? {
+  if !text.contains("%") {
+    return Some(text)
+  }
+  let bytes : Array[Byte] = []
+  let mut i = 0
+  while i < text.length() {
+    let ch = match text.get_char(i) {
+      Some(ch) => ch
+      None => return None
+    }
+    if ch == '%' {
+      if i + 2 >= text.length() {
+        return None
+      }
+      let high = match hex_value(text.get_char(i + 1).unwrap()) {
+        Some(value) => value
+        None => return None
+      }
+      let low = match hex_value(text.get_char(i + 2).unwrap()) {
+        Some(value) => value
+        None => return None
+      }
+      bytes.push(((high * 16) + low).to_byte())
+      i = i + 3
+    } else if ch.to_int() < 128 {
+      bytes.push(ch.to_int().to_byte())
+      i = i + 1
+    } else {
+      // A non-ASCII char cannot come from a decoded path segment; leave the raw
+      // bytes so canonical_task_id still rejects it.
+      return None
+    }
+  }
+  let decoded : String = @utf8.decode(Bytes::from_array(bytes)[:]) catch {
+    _ => return None
+  }
+  Some(decoded)
+}
+
+///|
+fn hex_value(ch : Char) -> Int32? {
+  if ch >= '0' && ch <= '9' {
+    Some(ch.to_int() - '0'.to_int())
+  } else if ch >= 'a' && ch <= 'f' {
+    Some(ch.to_int() - 'a'.to_int() + 10)
+  } else if ch >= 'A' && ch <= 'F' {
+    Some(ch.to_int() - 'A'.to_int() + 10)
+  } else {
+    None
   }
 }
 

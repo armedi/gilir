@@ -38,13 +38,25 @@ test "a non-canonical task segment is not a task route" {
     "/tasks/GILIR-+1",
     "/tasks/12",
     "/tasks/%20GILIR-1",
-    "/tasks/GILIR%2D1",
     "/tasks/GILIR-1/extra",
     "/tasks/",
     "/tasks",
   ] {
     assert_eq(parse_route(path), NotFound)
   }
+}
+
+///|
+test "a percent-encoded task segment decodes like main's router" {
+  // Solid's router decodes the dynamic segment before `isTaskId`, so an escaped
+  // hyphen still names the task.
+  assert_eq(parse_route("/tasks/GILIR%2D1"), TaskPage("GILIR-1"))
+  assert_eq(parse_route("/tasks/gilir%2d12"), TaskPage("GILIR-12"))
+  // A malformed escape is not a page.
+  assert_eq(parse_route("/tasks/GILIR%zz"), NotFound)
+  assert_eq(parse_route("/tasks/GILIR-1%"), NotFound)
+  // Decoding never turns a non-id into an id.
+  assert_eq(parse_route("/tasks/%20GILIR-1"), NotFound)
 }
 
 ///|

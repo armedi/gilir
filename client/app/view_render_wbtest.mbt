@@ -81,7 +81,10 @@ test "opening a task while Projects is shown renders the task view" {
 
 ///|
 test "the header CTA follows the repository state" {
-  let no_repos = render(initial())
+  let header_of = fn(model : Model) -> String {
+    view_header(model, no_emit()).render_to_string()
+  }
+  let no_repos = header_of(initial())
   assert_true(no_repos.contains("href=\"/projects/repos/new\""))
   assert_true(no_repos.contains("Add repository"))
   let repo : @domain.Repo = {
@@ -90,7 +93,31 @@ test "the header CTA follows the repository state" {
     project_ids: [],
   }
   let (model, _) = update(initial(), ReposLoaded([repo]), no_emit())
-  let with_repo = render(model)
+  let with_repo = header_of(model)
   assert_true(with_repo.contains("href=\"/tasks/new\""))
   assert_true(with_repo.contains("New task"))
+}
+
+///|
+test "the new-task Write toggle cannot submit the form" {
+  let (model, _) = update(initial(), UrlChanged("/tasks/new"), no_emit())
+  let html = render(model)
+  // Create is the only submit button; the Write toggle is an inert button.
+  assert_true(html.contains("type=\"submit\""))
+  let write = match html.find("Write") {
+    Some(index) => index
+    None => fail("expected a Write toggle")
+  }
+  let before = html[:write]
+  let last_button = match before.rev_find("<button") {
+    Some(index) => index
+    None => fail("expected a button before Write")
+  }
+  // The opening tag up to its ">" must carry type="button".
+  let tag_end = match before[last_button:].find(">") {
+    Some(index) => last_button + index
+    None => fail("unterminated button tag")
+  }
+  let button_tag = before[last_button:tag_end]
+  assert_true(button_tag.contains("type=\"button\""))
 }
