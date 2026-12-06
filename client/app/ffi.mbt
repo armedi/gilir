@@ -165,16 +165,16 @@ extern "js" fn js_copy_code_hook() -> Unit =
 
 ///|
 /// Focus the body textarea with the caret at the end after Rabbita re-renders.
+/// Runs as an after-render effect, so the textarea the render just mounted is
+/// already in the document.
 extern "js" fn js_focus_body_editor() -> Unit =
   #|() => {
-  #|  if (typeof document === 'undefined' || typeof requestAnimationFrame === 'undefined') return
-  #|  requestAnimationFrame(() => {
-  #|    const editor = document.querySelector('[data-body-editor]')
-  #|    if (!editor) return
-  #|    editor.focus()
-  #|    const end = editor.value.length
-  #|    try { editor.setSelectionRange(end, end) } catch (_) {}
-  #|  })
+  #|  if (typeof document === 'undefined') return
+  #|  const editor = document.querySelector('[data-body-editor]')
+  #|  if (!editor) return
+  #|  editor.focus()
+  #|  const end = editor.value.length
+  #|  try { editor.setSelectionRange(end, end) } catch (_) {}
   #|}
 
 ///|
@@ -294,8 +294,12 @@ extern "js" fn js_bind_body_keys(
 ) -> (() -> Unit) =
   #|(onSave, onDiscard) => {
   #|  const handler = (event) => {
-  #|    const editor = event.target
-  #|    if (!editor || !editor.matches || !editor.matches('[data-body-editor]')) return
+  #|    const target = event.target
+  #|    // The shortcut belongs to the whole editor (textarea and its toolbar), as
+  #|    // main binds it on the wrapper. Caret motion inside the textarea is left
+  #|    // alone: only a modifier+Enter or Escape is ours.
+  #|    const editor = target && target.closest ? target.closest('[data-body-editor-host]') : null
+  #|    if (!editor) return
   #|    if (event.isComposing || event.keyCode === 229) return
   #|    if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') {
   #|      event.preventDefault()
@@ -323,45 +327,76 @@ pub fn bind_body_keys(
 }
 
 ///|
-/// Focus the element a selector names once Rabbita has rendered it. Used for the
-/// delete confirmation, comment rows and title errors, where main moves focus.
+/// Focus the element a selector names. Runs as an after-render effect, so the
+/// node exists by the time it is called (Rabbita patches the DOM first).
 extern "js" fn js_focus_selector(selector : String) -> Unit =
   #|(selector) => {
-  #|  if (typeof document === 'undefined' || typeof requestAnimationFrame === 'undefined') return
-  #|  requestAnimationFrame(() => {
-  #|    let element = null
-  #|    try { element = document.querySelector(selector) } catch (_) { return }
-  #|    if (element && typeof element.focus === 'function') element.focus()
-  #|  })
+  #|  if (typeof document === 'undefined') return
+  #|  let element = null
+  #|  try { element = document.querySelector(selector) } catch (_) { return }
+  #|  if (element && typeof element.focus === 'function') element.focus()
   #|}
 
 ///|
 /// Seed, focus and select-all the inline title editor. Rabbita owns no children
-/// of that element, so a poll can never overwrite what the user types.
+/// of that element, so a poll can never overwrite what the user types. Newlines
+/// collapse the way main's `textContent` seed does.
 extern "js" fn js_open_title_editor(value : String) -> Unit =
   #|(value) => {
-  #|  if (typeof document === 'undefined' || typeof requestAnimationFrame === 'undefined') return
-  #|  requestAnimationFrame(() => {
-  #|    const editor = document.querySelector('[data-title-editor]')
-  #|    if (!editor) return
-  #|    editor.textContent = value
-  #|    editor.focus()
-  #|    const range = document.createRange()
-  #|    range.selectNodeContents(editor)
-  #|    const selection = window.getSelection()
-  #|    if (!selection) return
-  #|    selection.removeAllRanges()
-  #|    selection.addRange(range)
-  #|  })
+  #|  if (typeof document === 'undefined') return
+  #|  const editor = document.querySelector('[data-title-editor]')
+  #|  if (!editor) return
+  #|  editor.textContent = String(value).replace(/[\r\n]+/g, ' ')
+  #|  editor.focus()
+  #|  const range = document.createRange()
+  #|  range.selectNodeContents(editor)
+  #|  const selection = window.getSelection()
+  #|  if (!selection) return
+  #|  selection.removeAllRanges()
+  #|  selection.addRange(range)
   #|}
 
 ///|
-/// The title editor's current text, read at save time (main reads `innerText`).
+/// The title editor's current text, read at save time (main reads the event's
+/// own `innerText`; this falls back to the single editor on the page).
 extern "js" fn js_title_text() -> String =
   #|() => {
   #|  const editor = document.querySelector('[data-title-editor]')
   #|  if (!editor) return ''
   #|  return editor.innerText || editor.textContent || ''
+  #|}
+
+///|
+/// The value of the control that owns `event`. Rabbita re-renders on its own
+/// frame, so a shortcut pressed right after typing must look at the input itself
+/// rather than at the last rendered model.
+extern "js" fn js_event_value(event : @dom.Event) -> String =
+  #|(event) => {
+  #|  const target = (event && event.target) || null
+  #|  return target && typeof target.value === 'string' ? target.value : ''
+  #|}
+
+///|
+/// The title text of the element that owns `event`, which is what main reads.
+extern "js" fn js_event_title_text(event : @dom.Event) -> String =
+  #|(event) => {
+  #|  const target = (event && (event.currentTarget || event.target)) || null
+  #|  if (!target) return ''
+  #|  return target.innerText || target.textContent || ''
+  #|}
+
+///|
+/// main's `safeHttpUrl`: parse against the page and accept only http(s).
+/// Returns `""` when the value is missing or unsafe.
+extern "js" fn js_safe_http_url(value : String) -> String =
+  #|(value) => {
+  #|  if (!value) return ''
+  #|  try {
+  #|    const base = typeof window === 'undefined' ? undefined : window.location.href
+  #|    const url = new URL(value, base)
+  #|    if (url.protocol !== 'http:' && url.protocol !== 'https:') return ''
+  #|    return url.href
+  #|  } catch (_) { return '' }
   #|}
 
 ///|
@@ -389,6 +424,21 @@ pub fn open_title_editor(value : String) -> Unit {
 ///|
 pub fn title_text() -> String {
   js_title_text()
+}
+
+///|
+pub fn event_value(event : @dom.Event) -> String {
+  js_event_value(event)
+}
+
+///|
+pub fn event_title_text(event : @dom.Event) -> String {
+  js_event_title_text(event)
+}
+
+///|
+pub fn safe_http_url(value : String) -> String {
+  js_safe_http_url(value)
 }
 
 ///|

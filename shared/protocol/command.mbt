@@ -538,15 +538,16 @@ pub fn session_from_json(value : @json.Json) -> Session raise AppError {
 }
 
 ///|
-/// The wire spelling of an attempt's lifecycle state. Unknown values fall back
-/// to `Reserved`, the only state an open attempt (which is what `task.show`
-/// returns) can carry.
-fn attempt_state_from_text(text : String) -> AttemptState {
+/// The wire spelling of an attempt's lifecycle state. An unknown value is
+/// rejected rather than read as a live attempt, so a decoder bug can never make
+/// the pane claim a running session (and offer "Unblock").
+fn attempt_state_from_text(text : String) -> AttemptState raise AppError {
   match text {
+    "reserved" => @domain.Reserved
     "success" => @domain.Success
     "failure" => @domain.Failure
     "abandoned" => @domain.Abandoned
-    _ => @domain.Reserved
+    _ => raise Invalid("invalid attempt state \{text}")
   }
 }
 

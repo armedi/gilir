@@ -530,7 +530,10 @@ fn body_block(model : Model, emit : @cmd.Emit[Msg]) -> Html {
       class="task-body-block",
       attrs=@html.Attrs::build().attribute("aria-label", "Task body"),
       [
-      div(class="composer-box task-body-editor", [
+      div(
+        class="composer-box task-body-editor",
+        attrs=@html.Attrs::build().attribute("data-body-editor-host", ""),
+        [
         div(class="task-body-editor-tabs", [
           div(
             class="segmented segmented-compact",
@@ -872,8 +875,10 @@ fn session_url(detail : TaskDetail) -> String? {
   if detail.sessions.length() == 0 {
     return None
   }
-  let url = detail.sessions[detail.sessions.length() - 1].url
-  if url.has_prefix("http://") || url.has_prefix("https://") {
+  // main parses the value against the page and checks the protocol, so a
+  // relative or upper-case form is accepted and a `javascript:` one is not.
+  let url = safe_http_url(detail.sessions[detail.sessions.length() - 1].url)
+  if url.length() > 0 {
     Some(url)
   } else {
     None
@@ -1049,9 +1054,15 @@ fn comment_item(
   }
   let id_text = comment.id.to_string()
   let manageable = activity.actor == DASHBOARD_ACTOR && mode is None
+  // main falls back to "system" when a record carries no actor.
+  let actor = if comment.actor.trim().length() > 0 {
+    comment.actor
+  } else {
+    "system"
+  }
   li(class="activity-comment-item", [
     div(class="activity-comment-head", [
-      span(class="activity-comment-actor", comment.actor),
+      span(class="activity-comment-actor", actor),
       span(class="activity-comment-meta", [
         time(
           class="activity-comment-time",
@@ -1281,9 +1292,11 @@ fn detail_header(
     .on_input(fn(_event) { emit(TitleInput) })
     .on_keydown(fn(event) {
       match key_intent(event) {
-        "enter" => {
+        // main saves on a plain Enter; ⌘↵ must not fall through and submit
+        // anything else, so both variants save the title.
+        "enter" | "mod-enter" => {
           event.prevent_default()
-          emit(TitleSaveRequested(title_text()))
+          emit(TitleSaveRequested(event_title_text(event.as_event())))
         }
         "escape" => {
           event.prevent_default()
@@ -1292,7 +1305,9 @@ fn detail_header(
         _ => @rabbita.none
       }
     })
-    .on_blur(fn(_event) { emit(TitleSaveRequested(title_text())) })
+    .on_blur(fn(event) {
+      emit(TitleSaveRequested(event_title_text(event.as_event())))
+    })
   header(class="center-header", [
     div(class="center-header-inner", [
       div(class="center-head-main", [
@@ -1301,7 +1316,7 @@ fn detail_header(
             div(
               class="center-title inline-title-textbox",
               attrs=editor_attrs,
-              "",
+              ([] : Array[Html]),
             ),
             if model.title_error.length() > 0 {
               p(
@@ -1557,13 +1572,22 @@ fn composer_section(
                 )
                 .on_keydown(fn(event) {
                   match key_intent(event) {
-                    "mod-enter" =>
-                      if has_comment && !any_busy {
-                        event.prevent_default()
-                        emit(CommentRequested)
+                    // main always consumes ⌘↵; only a non-blank composer submits
+                    // it. The control's own value is recorded first, because the
+                    // keystroke may precede the render that would carry it into
+                    // the model; gating on the last render would miss it.
+                    "mod-enter" => {
+                      event.prevent_default()
+                      let value = event_value(event.as_event())
+                      if !any_busy && value.trim().length() > 0 {
+                        @cmd.batch([
+                          emit(CommentChanged(value)),
+                          emit(CommentRequested),
+                        ])
                       } else {
                         @rabbita.none
                       }
+                    }
                     _ => @rabbita.none
                   }
                 }),
@@ -1700,6 +1724,22 @@ fn composer_section(
 }
 
 ///|
+/// Build the activity list as keyed children so Rabbita relocates rows instead of
+/// diffing positionally (main's `keyed={(event) => event.id}`).
+fn keyed_rows(
+  model : Model,
+  detail : TaskDetail,
+  events : Array[Activity],
+  emit : @cmd.Emit[Msg],
+) -> Map[String, Html] {
+  let rows : Map[String, Html] = Map([])
+  for item in events {
+    rows[item.id.to_string()] = activity_item(model, detail, item, emit)
+  }
+  rows
+}
+
+///|
 fn activity_section(
   model : Model,
   detail : TaskDetail,
@@ -1732,10 +1772,9 @@ fn activity_section(
           }),
         ),
       ]),
-      ul(
-        class="activity-list",
-        events.map(fn(item) { activity_item(model, detail, item, emit) }),
-      ),
+      // Rows are keyed by activity id: polling replaces every event object and
+      // removing an earlier row must not unmount or reuse an open editor below.
+      ul(class="activity-list", keyed_rows(model, detail, events, emit)),
     ],
   )
 }

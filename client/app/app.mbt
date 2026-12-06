@@ -152,6 +152,10 @@ pub struct Model {
   /// `cancelled`/selected-id guard: a late reply can never overwrite a newer
   /// view.
   detail_seq : Int32
+  /// Bumped whenever the pane opens a different visit of a task (a route
+  /// change). Per-task replies carry the visit they were issued in, so a late
+  /// reply from an earlier visit cannot touch a fresh editor on the same task.
+  visit : Int32
   /// A canonical task id confirmed missing (`not_found`/`invalid`, or
   /// tombstoned), keyed so a different task never flashes "Task not found".
   missing : String?
@@ -228,21 +232,21 @@ pub(all) enum Msg {
   MoveRequested(String)
   /// A composer write finished. `sent` records whether a message was included,
   /// so only a submitted message is cleared from the composer.
-  ActionDone(String, Action, sent~ : Bool)
-  ActionFailed(String, Action, String)
+  ActionDone(String, Int32, Action, sent~ : Bool)
+  ActionFailed(String, Int32, Action, String)
   /// Delete confirmation and the delete request itself.
   DeleteStarted
   DeleteCancelled
   DeleteConfirmed
-  DeleteDone(String)
-  DeleteFailed(String, String)
+  DeleteDone(String, Int32)
+  DeleteFailed(String, Int32, String)
   /// Inline title editing. The raw editor text is read from the DOM.
   TitleEditStarted
   TitleInput
   TitleSaveRequested(String)
   TitleCancelled
-  TitleSaved(String, Task)
-  TitleSaveFailed(String, String)
+  TitleSaved(String, Int32, Task)
+  TitleSaveFailed(String, Int32, String)
   /// Comment row editors.
   CommentEditStarted(Int64, String)
   CommentRemoveStarted(Int64)
@@ -252,8 +256,8 @@ pub(all) enum Msg {
   CommentEditorClosed(Int64)
   /// A comment mutation finished; `comment` is the edited row, or none after a
   /// removal.
-  CommentMutated(String, Int64, Comment?)
-  CommentMutationFailed(String, Int64, String)
+  CommentMutated(String, Int32, Int64, Comment?)
+  CommentMutationFailed(String, Int32, Int64, String)
   PauseRequested(Bool)
   ConcurrencyRequested(Int32)
   Failed(String)
@@ -291,6 +295,7 @@ fn initial() -> Model {
     repos: [],
     detail: None,
     route: Queue,
+    visit: 0,
     detail_seq: 0,
     missing: None,
     detail_pending: false,
@@ -396,6 +401,7 @@ fn apply_route(
   let base = {
     ..model,
     route,
+    visit: model.visit + 1,
     detail_seq: model.detail_seq + 1,
     detail: None,
     missing: None,
@@ -951,6 +957,7 @@ fn composer_request(
 fn action_cmd(
   emit : @cmd.Emit[Msg],
   key : String,
+  visit : Int32,
   action : Action,
   command : String,
   args : @json.Json,
@@ -961,8 +968,9 @@ fn action_cmd(
     args,
     fn(result) {
       match result {
-        Ok(_) => emit(ActionDone(key, action, sent~))
-        Err(error) => emit(ActionFailed(key, action, error_text(error.message)))
+        Ok(_) => emit(ActionDone(key, visit, action, sent~))
+        Err(error) =>
+          emit(ActionFailed(key, visit, action, error_text(error.message)))
       }
     },
   )
@@ -973,14 +981,16 @@ fn delete_cmd(
   emit : @cmd.Emit[Msg],
   id : TaskId,
   key : String,
+  visit : Int32,
 ) -> @cmd.Cmd {
   rpc_cmd(
     "task.delete",
     @json.Json::object({ "id": @json.Json::string(id.to_string()) }),
     fn(result) {
       match result {
-        Ok(_) => emit(DeleteDone(key))
-        Err(error) => emit(DeleteFailed(key, error_text(error.message)))
+        // Deletion is global: the tombstone applies whoever is showing now.
+        Ok(_) => emit(DeleteDone(key, visit))
+        Err(error) => emit(DeleteFailed(key, visit, error_text(error.message)))
       }
     },
   )
@@ -991,6 +1001,7 @@ fn title_cmd(
   emit : @cmd.Emit[Msg],
   id : TaskId,
   key : String,
+  visit : Int32,
   title : String,
 ) -> @cmd.Cmd {
   rpc_cmd(
@@ -1003,11 +1014,15 @@ fn title_cmd(
       match result {
         Ok(value) => {
           let task = @protocol.task_from_json(value) catch {
-            _ => return emit(TitleSaveFailed(key, "cannot decode the saved task"))
+            _ =>
+              return emit(
+                TitleSaveFailed(key, visit, "cannot decode the saved task"),
+              )
           }
-          emit(TitleSaved(key, task))
+          emit(TitleSaved(key, visit, task))
         }
-        Err(error) => emit(TitleSaveFailed(key, error_text(error.message)))
+        Err(error) =>
+          emit(TitleSaveFailed(key, visit, error_text(error.message)))
       }
     },
   )
@@ -1017,6 +1032,7 @@ fn title_cmd(
 fn comment_cmd(
   emit : @cmd.Emit[Msg],
   key : String,
+  visit : Int32,
   comment_id : Int64,
   command : String,
   args : @json.Json,
@@ -1028,23 +1044,32 @@ fn comment_cmd(
       match result {
         Ok(value) =>
           match command {
-            "task.comment.remove" => emit(CommentMutated(key, comment_id, None))
+            "task.comment.remove" =>
+              emit(CommentMutated(key, visit, comment_id, None))
             _ => {
               let comment = @protocol.comment_from_json(value) catch {
                 _ =>
                   return emit(
                     CommentMutationFailed(
                       key,
+                      visit,
                       comment_id,
                       "cannot decode the saved comment",
                     ),
                   )
               }
-              emit(CommentMutated(key, comment_id, Some(comment)))
+              emit(CommentMutated(key, visit, comment_id, Some(comment)))
             }
           }
         Err(error) =>
-          emit(CommentMutationFailed(key, comment_id, error_text(error.message)))
+          emit(
+            CommentMutationFailed(
+              key,
+              visit,
+              comment_id,
+              error_text(error.message),
+            ),
+          )
       }
     },
   )
@@ -1064,14 +1089,23 @@ pub fn comment_selector(comment_id : Int64, kind : String) -> String {
 }
 
 ///|
-/// Focus an element after the frame that renders it.
+/// Focus an element after Rabbita has patched the DOM, which is when the node
+/// the render just created exists (main does this in the element's ref).
 fn focus_cmd(selector : String) -> @cmd.Cmd {
-  @cmd.custom_cmd(fn(_scheduler) { focus_selector(selector) })
+  @cmd.custom_cmd(fn(_scheduler) { focus_selector(selector) }, kind=@cmd.after_render)
 }
 
 ///|
+/// Focus the body textarea with the caret at the end after the render that
+/// mounts it.
+fn body_focus_cmd() -> @cmd.Cmd {
+  @cmd.custom_cmd(fn(_scheduler) { focus_body_editor() }, kind=@cmd.after_render)
+}
+
+///|
+/// Seed, focus and select the title editor after the render that mounts it.
 fn open_title_cmd(title : String) -> @cmd.Cmd {
-  @cmd.custom_cmd(fn(_scheduler) { open_title_editor(title) })
+  @cmd.custom_cmd(fn(_scheduler) { open_title_editor(title) }, kind=@cmd.after_render)
 }
 
 ///|
@@ -1098,21 +1132,24 @@ pub fn title_plan(current : String, next : String) -> TitlePlan {
 /// main reads `innerText` and collapses every newline run into one space before
 /// trimming; a single-line title never keeps a line break.
 pub fn normalize_title(raw : String) -> String {
-  let mut out = ""
+  // Iterating characters (not UTF-16 units) keeps a surrogate pair such as an
+  // emoji intact, which is what main's `innerText` read preserves.
+  let out = StringBuilder()
   let mut pending_space = false
-  for i = 0; i < raw.length(); i = i + 1 {
-    let ch = raw.get_char(i).unwrap()
+  let mut written = false
+  for ch in raw {
     if ch == '\r' || ch == '\n' {
       pending_space = true
     } else {
-      if pending_space && out.length() > 0 {
-        out = out + " "
+      if pending_space && written {
+        out.write_char(' ')
       }
       pending_space = false
-      out = out + raw[i:i + 1].to_owned()
+      out.write_char(ch)
+      written = true
     }
   }
-  out.trim().to_owned()
+  out.to_string().trim().to_owned()
 }
 
 ///|
@@ -1233,7 +1270,7 @@ fn request_action(
       let sent = model.comment.trim().length() > 0
       (
         { ..model, action_busy: Some(action), composer_error: "", },
-        action_cmd(emit, key, action, command, args, sent),
+        action_cmd(emit, key, model.visit, action, command, args, sent),
       )
     }
     (Err(message), _) =>
@@ -1458,6 +1495,7 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
               action_cmd(
                 emit,
                 key,
+                model.visit,
                 MoveTask,
                 "task.update",
                 @json.Json::object({
@@ -1470,9 +1508,10 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
           _ => (model, @rabbita.none)
         }
       }
-    ActionDone(key, _action, sent~) =>
-      // A reply for a task the URL no longer shows says nothing about this one.
-      if model.selected_key() != Some(key) {
+    ActionDone(key, visit, _action, sent~) =>
+      // A reply for a task (or an earlier visit of it) the pane no longer shows
+      // says nothing about the current one.
+      if visit != model.visit || model.selected_key() != Some(key) {
         (model, @rabbita.none)
       } else {
         let base = {
@@ -1483,8 +1522,8 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
         }
         update(base, Refresh, emit)
       }
-    ActionFailed(key, _action, message) =>
-      if model.selected_key() != Some(key) {
+    ActionFailed(key, visit, _action, message) =>
+      if visit != model.visit || model.selected_key() != Some(key) {
         (model, @rabbita.none)
       } else {
         (
@@ -1526,27 +1565,35 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
     DeleteConfirmed =>
       match (model.detail, model.selected_key()) {
         (Some(detail), Some(key)) =>
-          if model.delete_busy {
+          // Confirm only targets the task whose confirmation is showing, and a
+          // second click while the request runs sends nothing.
+          if model.delete_busy ||
+            !model.confirming_delete ||
+            detail.task.id.to_string() != key {
             (model, @rabbita.none)
           } else {
             (
               { ..model, delete_busy: true, delete_error: "", },
-              delete_cmd(emit, detail.task.id, key),
+              delete_cmd(emit, detail.task.id, key, model.visit),
             )
           }
         _ => (model, @rabbita.none)
       }
-    DeleteDone(key) => {
+    DeleteDone(key, visit) => {
       // Evict first so the row disappears at once; the tombstone keeps an
-      // in-flight list reply from putting it back.
+      // in-flight list reply from putting it back. `forget_task` bumps the
+      // detail sequence, so only clear a still-pending request when the pane is
+      // still showing the deleted task; otherwise another task's request would
+      // be left marked pending and the tick would never retry it.
+      let showing = model.selected_key() == Some(key)
       let base = model.forget_task(key)
-      let base = {
-        ..base,
-        confirming_delete: false,
-        delete_busy: false,
-        delete_error: "",
-      }
-      if base.selected_key() == Some(key) {
+      if showing && visit == model.visit {
+        let base = {
+          ..base,
+          confirming_delete: false,
+          delete_busy: false,
+          delete_error: "",
+        }
         let (base, detail) = apply_route(base, Queue, emit)
         (
           base,
@@ -1557,11 +1604,14 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
           ]),
         )
       } else {
-        (base, cmd_load(emit))
+        (
+          { ..base, detail_pending: false, },
+          cmd_load(emit),
+        )
       }
     }
-    DeleteFailed(key, message) =>
-      if model.selected_key() != Some(key) {
+    DeleteFailed(key, visit, message) =>
+      if visit != model.visit || model.selected_key() != Some(key) {
         (model, @rabbita.none)
       } else {
         (
@@ -1610,7 +1660,7 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
               SendTitle(next) =>
                 (
                   { ..model, title_busy: true, title_error: "", },
-                  title_cmd(emit, detail.task.id, key, next),
+                  title_cmd(emit, detail.task.id, key, model.visit, next),
                 )
             }
           }
@@ -1625,31 +1675,42 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
           @rabbita.none,
         )
       }
-    TitleSaved(key, task) =>
-      if model.selected_key() != Some(key) {
+    TitleSaved(key, visit, task) =>
+      if visit != model.visit || model.selected_key() != Some(key) {
         (model, @rabbita.none)
       } else {
-        (
-          {
-            ..model,
-            editing_title: false,
-            title_busy: false,
-            title_error: "",
-            detail: match model.detail {
-              Some(detail) =>
-                if detail.task.id == task.id {
-                  Some({ ..detail, task, })
-                } else {
-                  Some(detail)
-                }
-              None => None
-            },
+        let base = {
+          ..model,
+          editing_title: false,
+          title_busy: false,
+          title_error: "",
+          // Apply only the accepted title; the rest of the detail may be older
+          // than a poll that already landed.
+          detail: match model.detail {
+            Some(detail) =>
+              if detail.task.id == task.id {
+                Some({
+                  ..detail,
+                  task: { ..detail.task, title: task.title, },
+                })
+              } else {
+                Some(detail)
+              }
+            None => None
           },
-          cmd_load(emit),
-        )
+          // The rename is newer than the editor's baseline, so a pre-save poll
+          // must not be treated as stale against it.
+          body_editor: {
+            ..model.body_editor,
+            base_updated_at: task.updated_at,
+          },
+        }
+        // Supersede any detail request issued before the rename landed; a
+        // pre-save poll would otherwise flash the old title back.
+        request_detail(base, emit, force=true)
       }
-    TitleSaveFailed(key, message) =>
-      if model.selected_key() != Some(key) {
+    TitleSaveFailed(key, visit, message) =>
+      if visit != model.visit || model.selected_key() != Some(key) {
         (model, @rabbita.none)
       } else {
         (
@@ -1708,13 +1769,18 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
                   model.with_comment_editor({ ..editor, error: message, }),
                   focus_cmd(comment_selector(comment_id, "edit")),
                 )
-              CommentClose => (model.close_comment_editor(comment_id), @rabbita.none)
+              CommentClose =>
+                (
+                  model.close_comment_editor(comment_id),
+                  focus_cmd(comment_selector(comment_id, "edit-button")),
+                )
               CommentSend(message) =>
                 (
                   model.with_comment_editor({ ..editor, busy: true, error: "", }),
                   comment_cmd(
                     emit,
                     key,
+                    model.visit,
                     comment_id,
                     "task.comment.edit",
                     @json.Json::object({
@@ -1739,6 +1805,7 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
               comment_cmd(
                 emit,
                 key,
+                model.visit,
                 comment_id,
                 "task.comment.remove",
                 @json.Json::object({
@@ -1772,8 +1839,8 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
           }
         None => (model, @rabbita.none)
       }
-    CommentMutated(key, comment_id, comment) =>
-      if model.selected_key() != Some(key) {
+    CommentMutated(key, visit, comment_id, comment) =>
+      if visit != model.visit || model.selected_key() != Some(key) {
         (model, @rabbita.none)
       } else {
         let base = model.close_comment_editor(comment_id)
@@ -1781,10 +1848,19 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
           Some(detail) => Some(apply_comment_change(detail, comment_id, comment))
           None => None
         }
-        update({ ..base, detail, }, Refresh, emit)
+        let (next, refresh) = update({ ..base, detail, }, Refresh, emit)
+        let focus = focus_cmd(
+          match comment {
+            // An edited row returns to its own trigger, like main's
+            // `close('edit')`, as does a remove whose row is already gone.
+            Some(_) => comment_selector(comment_id, "edit-button")
+            None => comment_selector(comment_id, "remove-button")
+          },
+        )
+        (next, @rabbita.batch([refresh, focus]))
       }
-    CommentMutationFailed(key, comment_id, message) =>
-      if model.selected_key() != Some(key) {
+    CommentMutationFailed(key, visit, comment_id, message) =>
+      if visit != model.visit || model.selected_key() != Some(key) {
         (model, @rabbita.none)
       } else {
         match model.comment_editor(comment_id) {
@@ -1893,7 +1969,6 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
       if model.body_editor.busy {
         (model, @rabbita.none)
       } else {
-        focus_body_editor()
         (
           {
             ..model,
@@ -1904,7 +1979,7 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
               error: "",
             },
           },
-          @rabbita.none,
+          body_focus_cmd(),
         )
       }
     BodyDraftChanged(value) =>
