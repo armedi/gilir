@@ -8,8 +8,8 @@ import {
   "moonbit-community/rabbita/sub",
   "moonbitlang/async/http",
   "moonbitlang/core/json",
-  "moonbitlang/core/string",
   "moonbitlang/core/debug",
+  "moonbitlang/core/encoding/utf8",
 }
 
 pkgtype(kind: "executable")

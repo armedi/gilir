@@ -4,6 +4,13 @@ fn no_emit() -> @cmd.Emit[Msg] {
 }
 
 ///|
+/// A model whose drafts live in a captured map, so a test can seed and inspect
+/// exactly what the browser's `localStorage` would hold.
+fn memory_model() -> Model {
+  initial_with(DraftStore::memory())
+}
+
+///|
 test "filters and views update purely" {
   let emit = no_emit()
   let (model, _) = update(initial(), SetFilter(Some(@domain.InReview)), emit)
@@ -16,20 +23,23 @@ test "filters and views update purely" {
 }
 
 ///|
-test "drafts are applied immediately" {
+test "form fields are applied immediately" {
   let emit = no_emit()
-  let (model, _) = update(initial(), TitleChanged("Ship it"), emit)
-  assert_eq(model.title, "Ship it")
-  let (model, _) = update(model, BodyChanged("details"), emit)
-  assert_eq(model.body, "details")
+  let (model, _) = update(memory_model(), SetView(NewTask), emit)
+  let (model, _) = update(model, FormChanged(FormTitle("Ship it")), emit)
+  assert_eq(model.composer.form.title, "Ship it")
+  let (model, _) = update(model, FormChanged(FormBody("details")), emit)
+  assert_eq(model.composer.form.body, "details")
 }
 
 ///|
 test "creating without a repository is rejected locally" {
   let emit = no_emit()
-  let (model, _) = update(initial(), TitleChanged("Task"), emit)
+  let (model, _) = update(memory_model(), SetView(NewTask), emit)
+  let (model, _) = update(model, FormChanged(FormTitle("Task")), emit)
   let (model, _) = update(model, CreateRequested, emit)
-  assert_true(model.error.contains("repository"))
+  assert_eq(model.composer.error, "Choose a repository.")
+  assert_false(model.composer.busy)
 }
 
 ///|

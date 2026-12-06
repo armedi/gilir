@@ -122,16 +122,16 @@ pub struct Model {
   selected : TaskId?
   filter : TaskStatus?
   view : View
-  title : String
-  body : String
-  repo_text : String
+  /// The new-task composer, including its own form-local error.
+  composer : Composer
+  /// Draft storage. The browser wraps `localStorage`; tests capture a map.
+  store : DraftStore
   message : String
   error : String
   busy : Bool
   paused : Bool
   max_concurrency : Int32
   last_event : Int64
-  drafts : String
   comment : String
   blocker_text : String
   body_editor : BodyEditor
@@ -151,12 +151,12 @@ pub(all) enum Msg {
   Select(TaskId)
   SetFilter(TaskStatus?)
   SetView(View)
-  TitleChanged(String)
-  BodyChanged(String)
-  RepoChanged(String)
+  FormChanged(FormField)
+  ComposerModeChanged(BodyMode)
   MessageChanged(String)
   CreateRequested
-  Created
+  Created(TaskId?)
+  CreateFailed(String)
   BlockRequested
   UnblockRequested
   ApproveRequested
@@ -169,6 +169,7 @@ pub(all) enum Msg {
   ServerEvent(String)
   CommentChanged(String)
   CommentRequested
+  CommentConsumed(TaskId)
   CommentRemoveRequested(Int64)
   DependencyChanged(String)
   DependRequested
@@ -194,7 +195,7 @@ fn field(value : @json.Json, name : String) -> @json.Json? {
 }
 
 ///|
-fn initial() -> Model {
+fn initial_with(store : DraftStore) -> Model {
   {
     tasks: [],
     projects: [],
@@ -203,16 +204,17 @@ fn initial() -> Model {
     selected: None,
     filter: None,
     view: Queue,
-    title: "",
-    body: "",
-    repo_text: storage_get("gilir.draft.repo"),
+    // The new-task draft is read when the composer opens, not here: the
+    // original restores it on mount so a filter change can shape the defaults
+    // first.
+    composer: empty_composer(),
+    store,
     message: "",
     error: "",
     busy: false,
     paused: false,
     max_concurrency: 1,
     last_event: 0L,
-    drafts: storage_get("gilir.draft.body"),
     comment: "",
     blocker_text: "",
     body_editor: empty_body_editor(),
@@ -221,11 +223,24 @@ fn initial() -> Model {
 }
 
 ///|
+fn initial() -> Model {
+  initial_with(DraftStore::browser())
+}
+
+///|
 pub fn Model::slots_used(self : Model) -> Int32 {
   match self.occupied {
     Some(value) => value
     None => 0
   }
+}
+
+///|
+/// The new-task scope. The original derives it from the queue filters; the port
+/// has only the status filter so far, and the filter task fills in the project,
+/// repository and priority fields.
+pub fn Model::new_task_scope(self : Model) -> NewTaskScope {
+  { project: None, repo: None, status: self.filter, priority: None }
 }
 
 ///|
@@ -490,12 +505,13 @@ fn cmd_action(
 /// carries no information and is dropped; a different one surfaces in view mode
 /// with the unsaved bar, so returning to a task is not a mode switch.
 fn load_body_editor(
+  store : DraftStore,
   editor : BodyEditor,
   task : Task,
 ) -> BodyEditor {
-  let key = body_draft_key(task.id)
+  let key = task_body_draft_key(task.id)
   let base = task.body
-  let stored = storage_get_opt(key)
+  let stored = store.load_text(key)
   let has_draft = match stored {
     Some(value) => value != base
     None => false
@@ -503,7 +519,7 @@ fn load_body_editor(
   match stored {
     Some(value) =>
       if value == base {
-        storage_remove(key)
+        store.clear_draft(key)
       }
     None => ()
   }
@@ -530,14 +546,10 @@ fn load_body_editor(
 }
 
 ///|
-fn body_draft_key(id : TaskId) -> String {
-  "gilir.draft.v2.task-body." + id.to_string()
-}
-
-///|
 /// Follow live updates into the draft without ever overwriting the user's own
 /// work. A pinned draft that now matches the server body is dropped.
 fn follow_body(
+  store : DraftStore,
   editor : BodyEditor,
   task : Task,
 ) -> BodyEditor {
@@ -549,7 +561,7 @@ fn follow_body(
   if editor.pinned {
     if editor.draft == incoming {
       match editor.task {
-        Some(id) => storage_remove(body_draft_key(id))
+        Some(id) => store.clear_draft(task_body_draft_key(id))
         None => ()
       }
       {
@@ -578,14 +590,18 @@ fn follow_body(
 ///|
 /// Record an edit to the draft. The draft is the user's own whenever it diverges
 /// from the accepted body, and the stored draft follows it.
-fn update_body_draft(editor : BodyEditor, value : String) -> BodyEditor {
+fn update_body_draft(
+  store : DraftStore,
+  editor : BodyEditor,
+  value : String,
+) -> BodyEditor {
   let changed = value != editor.base
   match editor.task {
     Some(id) =>
       if changed {
-        storage_set(body_draft_key(id), value)
+        store.save_text(task_body_draft_key(id), value)
       } else {
-        storage_remove(body_draft_key(id))
+        store.clear_draft(task_body_draft_key(id))
       }
     None => ()
   }
@@ -599,9 +615,9 @@ fn update_body_draft(editor : BodyEditor, value : String) -> BodyEditor {
 }
 
 ///|
-fn discard_body(editor : BodyEditor) -> BodyEditor {
+fn discard_body(store : DraftStore, editor : BodyEditor) -> BodyEditor {
   match editor.task {
-    Some(id) => storage_remove(body_draft_key(id))
+    Some(id) => store.clear_draft(task_body_draft_key(id))
     None => ()
   }
   {
@@ -648,6 +664,77 @@ fn body_save_cmd(
 }
 
 ///|
+/// The `task.create` request. The created task's ID is decoded from the
+/// response so the dashboard can navigate straight to it, like the original.
+fn cmd_create(emit : @cmd.Emit[Msg], args : @json.Json) -> @cmd.Cmd {
+  @rabbita.attempt(
+    fn(result : Result[@json.Json, @protocol.AppError]) {
+      match result {
+        Ok(value) => {
+          let created = @protocol.task_from_json(value) catch {
+            _ => return emit(Created(None))
+          }
+          emit(Created(Some(created.id)))
+        }
+        Err(error) => {
+          let message = error.message()
+          emit(CreateFailed(
+            if message.trim().length() > 0 {
+              message
+            } else {
+              "Something went wrong."
+            },
+          ))
+        }
+      }
+    },
+    async fn() -> @json.Json raise @protocol.AppError {
+      rpc("task.create", args)
+    },
+  )
+}
+
+///|
+/// The stored new-task draft, if any. A draft that is not an object is corrupt
+/// and reads as absent.
+fn load_new_task_draft(store : DraftStore) -> NewTaskDraft? {
+  match store.load_draft(new_task_draft_key()) {
+    Some(value) => NewTaskDraft::from_json(value)
+    None => None
+  }
+}
+
+///|
+/// Restore the composer for a fresh open: the defaults from the queue scope,
+/// the stored draft on top, then the repository fallback and the two project
+/// effects. Storage is read but never written here, so the draft only ever
+/// holds what the user typed.
+fn open_composer(model : Model) -> Composer {
+  let scope = Model::new_task_scope(model)
+  let defaults = new_task_defaults(scope, model.repos)
+  let form = restore_new_task_form(
+    load_new_task_draft(model.store),
+    defaults,
+    model.repos,
+    model.projects,
+    scope.project,
+  )
+  {
+    form,
+    mode: Write,
+    busy: false,
+    error: "",
+    awaiting_repos: model.repos.length() == 0,
+  }
+}
+
+///|
+/// Persist the form after an edit, exactly like the original's `update()`.
+fn save_new_task_draft(store : DraftStore, form : NewTaskForm) -> Unit {
+  store.save_draft(new_task_draft_key(), encode_new_task_draft(form).to_json())
+}
+
+///|
 fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) {
   match msg {
     Refresh => {
@@ -660,8 +747,35 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
       }
     }
     TasksLoaded(tasks) => ({ ..model, tasks, busy: false, }, @rabbita.none)
-    ProjectsLoaded(projects) => ({ ..model, projects, }, @rabbita.none)
-    ReposLoaded(repos) => ({ ..model, repos, }, @rabbita.none)
+    ProjectsLoaded(projects) => {
+      // Main's composer tracks the project list, so a project arriving later
+      // can complete the auto-selection it deferred.
+      let composer = if model.view == NewTask {
+        {
+          ..model.composer,
+          form: auto_select_project(
+            model.composer.form,
+            model.repos,
+            projects,
+            model.new_task_scope().project,
+          ),
+        }
+      } else {
+        model.composer
+      }
+      ({ ..model, projects, composer }, @rabbita.none)
+    }
+    ReposLoaded(repos) => {
+      // The original mounts the composer only once repositories exist, so the
+      // first arrival re-runs the restore. Later arrivals are polls: re-running
+      // them would undo the user's choice.
+      let composer = if model.view == NewTask && model.composer.awaiting_repos && repos.length() > 0 {
+        { ..open_composer({ ..model, repos }), }
+      } else {
+        model.composer
+      }
+      ({ ..model, repos, composer }, @rabbita.none)
+    }
     ServiceLoaded(settings, occupied~) =>
       (
         {
@@ -678,42 +792,42 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
       match model.selected {
         Some(selected) =>
           if selected == detail.task.id {
-            // A poll that predates the body editor's baseline would flash the
-            // old body back over a newer one; drop the whole snapshot, not just
-            // the draft, so the pane and the editor never disagree.
-            let stale = match model.body_editor.task {
-              Some(loaded) =>
-                loaded == detail.task.id &&
-                detail.task.updated_at < model.body_editor.base_updated_at
-              None => false
-            }
-            if stale {
-              (model, @rabbita.none)
+            // The snapshot is always accepted: activity, blockers and status
+            // must never freeze behind a body save. Only the body is guarded,
+            // and only when the snapshot predates the accepted baseline.
+            let fresh = model.body_editor.task != Some(detail.task.id)
+            let editor = if fresh {
+              load_body_editor(model.store, model.body_editor, detail.task)
             } else {
-              let editor = match model.body_editor.task {
-                Some(loaded) =>
-                  if loaded == detail.task.id {
-                    follow_body(model.body_editor, detail.task)
-                  } else {
-                    load_body_editor(model.body_editor, detail.task)
-                  }
-                None => load_body_editor(model.body_editor, detail.task)
-              }
-              (
-                {
-                  ..model,
-                  detail: Some(detail),
-                  busy: false,
-                  body_editor: editor,
-                },
-                @rabbita.none,
-              )
+              follow_body(model.store, model.body_editor, detail.task)
             }
+            let task = if detail.task.updated_at <
+              model.body_editor.base_updated_at {
+              // Keep the newer accepted body so the pane and the editor agree.
+              { ..detail.task, body: editor.base }
+            } else {
+              detail.task
+            }
+            let comment = if fresh {
+              model.store.load_text(comment_draft_key(detail.task.id)).unwrap_or("")
+            } else {
+              model.comment
+            }
+            (
+              {
+                ..model,
+                detail: Some({ ..detail, task }),
+                busy: false,
+                body_editor: editor,
+                comment,
+              },
+              @rabbita.none,
+            )
           } else {
             (model, @rabbita.none)
           }
         None => {
-          let editor = load_body_editor(model.body_editor, detail.task)
+          let editor = load_body_editor(model.store, model.body_editor, detail.task)
           (
             {
               ..model,
@@ -721,6 +835,9 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
               selected: Some(detail.task.id),
               busy: false,
               body_editor: editor,
+              comment: model.store.load_text(
+                comment_draft_key(detail.task.id),
+              ).unwrap_or(""),
             },
             @rabbita.none,
           )
@@ -734,8 +851,34 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
         cmd_detail(emit, id),
       )
     SetFilter(filter) => ({ ..model, filter, }, @rabbita.none)
-    SetView(view) => ({ ..model, view, }, @rabbita.none)
-    CloseTask => ({ ..model, selected: None, detail: None, }, @rabbita.none)
+    SetView(view) =>
+      // Opening the composer restores the draft and the defaults once; asking
+      // for it again while it is already open must not reset what was typed.
+      if view == NewTask && model.view == NewTask {
+        (model, @rabbita.none)
+      } else if view == NewTask {
+        focus_new_task_title()
+        ({ ..model, view, composer: open_composer(model), }, @rabbita.none)
+      } else {
+        ({ ..model, view, }, @rabbita.none)
+      }
+    CloseTask =>
+      // The original unmounts the detail pane, so reopening the same task
+      // reloads its body and comment drafts. Bumping the generation also
+      // discards a save that resolves after the close.
+      (
+        {
+          ..model,
+          selected: None,
+          detail: None,
+          comment: "",
+          body_editor: {
+            ..empty_body_editor(),
+            generation: model.body_editor.generation + 1,
+          },
+        },
+        @rabbita.none,
+      )
     RetryRequested =>
       match model.selected {
         Some(id) =>
@@ -753,43 +896,74 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
           )
         None => ({ ..model, error: "select a task first" }, @rabbita.none)
       }
-    TitleChanged(value) => ({ ..model, title: value, }, @rabbita.none)
-    BodyChanged(value) => {
-      storage_set("gilir.draft.body", value)
-      ({ ..model, body: value, drafts: value, }, @rabbita.none)
+    FormChanged(field) => {
+      let form = apply_form_field(
+        model.composer.form,
+        field,
+        model.repos,
+        model.projects,
+        model.new_task_scope().project,
+      )
+      save_new_task_draft(model.store, form)
+      ({ ..model, composer: { ..model.composer, form, error: "" } }, @rabbita.none)
     }
-    RepoChanged(value) => {
-      storage_set("gilir.draft.repo", value)
-      ({ ..model, repo_text: value, }, @rabbita.none)
-    }
+    ComposerModeChanged(mode) =>
+      ({ ..model, composer: { ..model.composer, mode } }, @rabbita.none)
     MessageChanged(value) => ({ ..model, message: value, }, @rabbita.none)
     CreateRequested => {
-      let repo_id = @string.parse_int(model.repo_text) catch { _ => 0 }
-      if model.title.trim().length() == 0 || repo_id <= 0 {
-        (
-          { ..model, error: "title and repository are required", },
-          @rabbita.none,
-        )
+      // A double submit must not create two tasks.
+      if model.composer.busy {
+        (model, @rabbita.none)
       } else {
-        (
-          { ..model, busy: true, error: "", },
-          cmd_action(
-            emit,
-            "task.create",
-            @json.Json::object({
-              "title": @json.Json::string(model.title),
-              "body": @json.Json::string(model.body),
-              "repo_id": @json.Json::number(repo_id.to_double()),
-            }),
-            Created,
-          ),
-        )
+        match model.composer.form.submission(model.repos, model.projects) {
+          Err(message) => {
+            if model.composer.form.title.trim().length() == 0 {
+              focus_new_task_title()
+            }
+            (
+              { ..model, composer: { ..model.composer, error: message } },
+              @rabbita.none,
+            )
+          }
+          Ok(args) =>
+            (
+              {
+                ..model,
+                composer: { ..model.composer, busy: true, error: "" },
+              },
+              cmd_create(emit, args),
+            )
+        }
       }
     }
-    Created =>
+    Created(created) => {
+      model.store.clear_draft(new_task_draft_key())
+      let base = {
+        ..model,
+        view: Queue,
+        composer: { ..empty_composer() },
+      }
+      match created {
+        Some(id) =>
+          (
+            {
+              ..base,
+              selected: Some(id),
+              detail: None,
+              busy: true,
+            },
+            @rabbita.batch([cmd_load(emit), cmd_detail(emit, id)]),
+          )
+        None => (base, cmd_load(emit))
+      }
+    }
+    CreateFailed(message) =>
       (
-        { ..model, title: "", body: "", view: Queue, comment: "", },
-        cmd_load(emit),
+        {
+          ..model,
+          composer: { ..model.composer, busy: false, error: message },
+        },
+        @rabbita.none,
       )
     BlockRequested =>
       match (model.selected, model.message.trim().length()) {
@@ -901,22 +1075,39 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
         None => (model, cmd_load(emit))
       }
     EventsSeen(id) => ({ ..model, last_event: id, }, cmd_load(emit))
-    CommentChanged(value) => ({ ..model, comment: value, }, @rabbita.none)
+    CommentChanged(value) => {
+      // The draft follows the composer for the task that is loaded. Polls for
+      // the same task never touch it, so typing is never clobbered.
+      match model.body_editor.task {
+        Some(id) => {
+          let key = comment_draft_key(id)
+          if value.length() > 0 {
+            model.store.save_text(key, value)
+          } else {
+            model.store.clear_draft(key)
+          }
+        }
+        None => ()
+      }
+      ({ ..model, comment: value }, @rabbita.none)
+    }
     DependencyChanged(value) =>
       ({ ..model, blocker_text: value, }, @rabbita.none)
     CommentRequested =>
       match (model.selected, model.comment.trim().length()) {
         (Some(id), n) if n > 0 =>
+          // The text stays until the request succeeds, so a failure keeps it.
           (
-            { ..model, comment: "", },
+            model,
             cmd_action(
               emit,
               "task.comment",
               @json.Json::object({
                 "id": @json.Json::string(id.to_string()),
-                "message": @json.Json::string(model.comment),
+                // The original submits the trimmed text.
+                "message": @json.Json::string(model.comment.trim().to_owned()),
               }),
-              Refresh,
+              CommentConsumed(id),
             ),
           )
         _ =>
@@ -925,6 +1116,17 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
             @rabbita.none,
           )
       }
+    CommentConsumed(id) => {
+      model.store.clear_draft(comment_draft_key(id))
+      // A success that arrives after the user moved to another task clears the
+      // stored draft without wiping the new task's text.
+      let comment = if model.body_editor.task == Some(id) {
+        ""
+      } else {
+        model.comment
+      }
+      ({ ..model, comment }, emit(Refresh))
+    }
     CommentRemoveRequested(comment_id) =>
       match model.selected {
         Some(id) =>
@@ -1011,7 +1213,7 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
       (
         {
           ..model,
-          body_editor: update_body_draft(model.body_editor, value),
+          body_editor: update_body_draft(model.store, model.body_editor, value),
         },
         @rabbita.none,
       )
@@ -1033,7 +1235,7 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
           (
             {
               ..model,
-              body_editor: update_body_draft(model.body_editor, next),
+              body_editor: update_body_draft(model.store, model.body_editor, next),
             },
             @rabbita.none,
           )
@@ -1045,7 +1247,7 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
         (model, @rabbita.none)
       } else {
         (
-          { ..model, body_editor: discard_body(model.body_editor), },
+          { ..model, body_editor: discard_body(model.store, model.body_editor), },
           @rabbita.none,
         )
       }
@@ -1056,7 +1258,7 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
           // editor from rewriting a CRLF body the textarea normalises.
           if !model.body_editor.dirty() {
             (
-              { ..model, body_editor: discard_body(model.body_editor), },
+              { ..model, body_editor: discard_body(model.store, model.body_editor), },
               @rabbita.none,
             )
           } else {
@@ -1084,11 +1286,13 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
         model.body_editor.task != Some(id) {
         (model, @rabbita.none)
       } else {
-        let key = body_draft_key(id)
-        match storage_get_opt(key) {
+        // Clear the stored draft only if it is still the text that was saved:
+        // a keystroke during the request already stored a newer draft.
+        let key = task_body_draft_key(id)
+        match model.store.load_text(key) {
           Some(stored) =>
             if stored == submitted {
-              storage_remove(key)
+              model.store.clear_draft(key)
             }
           None => ()
         }

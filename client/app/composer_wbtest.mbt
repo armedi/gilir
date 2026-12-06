@@ -1,0 +1,166 @@
+///|
+fn alpha_repo() -> Repo {
+  { id: 1L, path: "/srv/alpha", project_ids: [1L] }
+}
+
+///|
+fn beta_repo() -> Repo {
+  { id: 2L, path: "/srv/beta", project_ids: [3L] }
+}
+
+///|
+fn composer_model() -> Model {
+  let (model, _) = update(memory_model(), ReposLoaded([alpha_repo()]), no_emit())
+  let (model, _) = update(model, ProjectsLoaded([{ id: 1L, name: "alpha" }]), no_emit())
+  model
+}
+
+///|
+test "opening the composer defaults the first repository" {
+  let emit = no_emit()
+  let (model, _) = update(composer_model(), SetView(NewTask), emit)
+  assert_eq(model.composer.form.repo_id, Some(1L))
+  assert_eq(model.composer.form.status, CreateTodo)
+  assert_eq(model.composer.form.priority, @domain.Medium)
+  assert_false(model.composer.busy)
+}
+
+///|
+test "opening the composer never writes a draft" {
+  let emit = no_emit()
+  let model = composer_model()
+  let (model, _) = update(model, SetView(NewTask), emit)
+  // Only an edit persists the form; otherwise the filter-derived defaults would
+  // freeze into storage.
+  assert_true(model.store.read(new_task_draft_key()) is None)
+}
+
+///|
+test "opening the composer restores main's stored draft" {
+  let emit = no_emit()
+  let model = composer_model()
+  model.store.write(
+    new_task_draft_key(),
+    "{\"title\":\"from main\",\"body\":\"# body\",\"status\":\"in-review\",\"priority\":\"urgent\",\"repo_id\":\"1\",\"project_id\":\"\"}",
+  )
+  let (model, _) = update(model, SetView(NewTask), emit)
+  assert_eq(model.composer.form.title, "from main")
+  assert_eq(model.composer.form.body, "# body")
+  assert_eq(model.composer.form.status, CreateInReview)
+  assert_eq(model.composer.form.priority, @domain.Urgent)
+  assert_eq(model.composer.form.repo_id, Some(1L))
+}
+
+///|
+test "a field edit persists the draft like main's snapshot" {
+  let emit = no_emit()
+  let (model, _) = update(composer_model(), SetView(NewTask), emit)
+  let (model, _) = update(model, FormChanged(FormTitle("Task")), emit)
+  let (model, _) = update(model, FormChanged(FormBody("details")), emit)
+  let (model, _) = update(model, FormChanged(FormPriority("high")), emit)
+  let stored = model.store.read(new_task_draft_key()).unwrap()
+  let parsed = @json.parse(stored) catch { _ => fail("the draft must be JSON") }
+  assert_eq(json_field(parsed, "title"), Some("Task"))
+  assert_eq(json_field(parsed, "body"), Some("details"))
+  assert_eq(json_field(parsed, "priority"), Some("high"))
+  assert_eq(json_field(parsed, "repo_id"), Some("1"))
+}
+
+///|
+test "reopening the composer while it is open keeps the typed form" {
+  let emit = no_emit()
+  let (model, _) = update(composer_model(), SetView(NewTask), emit)
+  let (model, _) = update(model, FormChanged(FormTitle("draft")), emit)
+  let (model, _) = update(model, SetView(NewTask), emit)
+  assert_eq(model.composer.form.title, "draft")
+}
+
+///|
+test "repositories arriving after the composer opens restore the draft once" {
+  let emit = no_emit()
+  // The composer opens against an empty repo list, as on a direct load.
+  let (model, _) = update(memory_model(), SetView(NewTask), emit)
+  assert_true(model.composer.awaiting_repos)
+  model.store.write(
+    new_task_draft_key(),
+    "{\"title\":\"late\",\"repo_id\":\"2\"}",
+  )
+  let (model, _) = update(model, ReposLoaded([alpha_repo(), beta_repo()]), emit)
+  assert_false(model.composer.awaiting_repos)
+  assert_eq(model.composer.form.repo_id, Some(2L))
+  assert_eq(model.composer.form.title, "late")
+  // A later poll must not undo the user's choice.
+  let (model, _) = update(model, FormChanged(FormRepo("1")), emit)
+  let (model, _) = update(model, ReposLoaded([alpha_repo(), beta_repo()]), emit)
+  assert_eq(model.composer.form.repo_id, Some(1L))
+}
+
+///|
+test "creating a task clears the draft and opens the created task" {
+  let emit = no_emit()
+  let (model, _) = update(composer_model(), SetView(NewTask), emit)
+  let (model, _) = update(model, FormChanged(FormTitle("Ship it")), emit)
+  assert_true(model.store.read(new_task_draft_key()) is Some(_))
+  let (model, _) = update(model, Created(Some(@domain.TaskId::new(7).unwrap())), emit)
+  assert_true(model.store.read(new_task_draft_key()) is None)
+  assert_eq(model.view, Queue)
+  assert_eq(model.selected, @domain.TaskId::new(7))
+  assert_true(model.detail is None)
+  assert_eq(model.composer.form.title, "")
+  assert_eq(model.composer.form.repo_id, None)
+}
+
+///|
+test "creating without a task id still returns to the queue" {
+  let emit = no_emit()
+  let (model, _) = update(composer_model(), SetView(NewTask), emit)
+  let (model, _) = update(model, Created(None), emit)
+  assert_eq(model.view, Queue)
+  assert_eq(model.selected, None)
+}
+
+///|
+test "a create failure keeps the form and shows the message" {
+  let emit = no_emit()
+  let (model, _) = update(composer_model(), SetView(NewTask), emit)
+  let (model, _) = update(model, FormChanged(FormTitle("Ship it")), emit)
+  let (model, _) = update(model, CreateFailed("repository is not a Git repository"), emit)
+  assert_eq(model.composer.error, "repository is not a Git repository")
+  assert_false(model.composer.busy)
+  assert_eq(model.composer.form.title, "Ship it")
+  assert_true(model.store.read(new_task_draft_key()) is Some(_))
+}
+
+///|
+test "creating while busy does nothing" {
+  let emit = no_emit()
+  let (model, _) = update(composer_model(), SetView(NewTask), emit)
+  let (model, _) = update(model, FormChanged(FormTitle("Ship it")), emit)
+  let busy = {
+    ..model,
+    composer: { ..model.composer, busy: true },
+  }
+  let (model, cmd) = update(busy, CreateRequested, emit)
+  assert_eq(model.composer.form.title, "Ship it")
+  let _ = cmd
+}
+
+///|
+test "the composer submits main's arguments for the selected status and priority" {
+  let emit = no_emit()
+  let (model, _) = update(composer_model(), SetView(NewTask), emit)
+  let (model, _) = update(model, FormChanged(FormTitle("  Ship it  ")), emit)
+  let (model, _) = update(model, FormChanged(FormBody("")), emit)
+  let (model, _) = update(model, FormChanged(FormStatus("in-review")), emit)
+  let (model, _) = update(model, FormChanged(FormPriority("urgent")), emit)
+  match model.composer.form.submission(model.repos, model.projects) {
+    Ok(args) => {
+      assert_eq(json_field(args, "title"), Some("Ship it"))
+      assert_eq(json_field(args, "status"), Some("in-review"))
+      assert_eq(json_field(args, "priority"), Some("urgent"))
+      assert_eq(json_field(args, "repo_id"), Some("1"))
+      assert_false(json_has(args, "body"))
+    }
+    Err(message) => fail("the form must submit: " + message)
+  }
+}

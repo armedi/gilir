@@ -99,16 +99,19 @@ extern "js" fn js_copy_code_hook() -> Unit =
   #|}
 
 ///|
-/// Focus the body textarea with the caret at the end after Rabbita re-renders.
-extern "js" fn js_focus_body_editor() -> Unit =
-  #|() => {
+/// Focus the first element matching `selector` once Rabbita has rendered, e.g.
+/// the new-task title or the body textarea.
+extern "js" fn js_focus_selector(selector : String) -> Unit =
+  #|(selector) => {
   #|  if (typeof document === 'undefined' || typeof requestAnimationFrame === 'undefined') return
   #|  requestAnimationFrame(() => {
-  #|    const editor = document.querySelector('[data-body-editor]')
-  #|    if (!editor) return
-  #|    editor.focus()
-  #|    const end = editor.value.length
-  #|    try { editor.setSelectionRange(end, end) } catch (_) {}
+  #|    const element = document.querySelector(selector)
+  #|    if (!element) return
+  #|    element.focus()
+  #|    if (typeof element.value === 'string') {
+  #|      const end = element.value.length
+  #|      try { element.setSelectionRange(end, end) } catch (_) {}
+  #|    }
   #|  })
   #|}
 
@@ -231,7 +234,14 @@ extern "js" fn js_bind_body_keys(
 
 ///|
 pub fn focus_body_editor() -> Unit {
-  js_focus_body_editor()
+  js_focus_selector("[data-body-editor]")
+}
+
+///|
+/// Focus the new-task title after the composer opens or the title is missing on
+/// submit, matching the original's `titleInput?.focus()`.
+pub fn focus_new_task_title() -> Unit {
+  js_focus_selector("[data-new-task-title]")
 }
 
 ///|
