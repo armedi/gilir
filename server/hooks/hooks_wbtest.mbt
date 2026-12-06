@@ -1,12 +1,99 @@
 ///|
-async test "hook cursors follow the shared event feed" {
-  let dir = @fs.tmpdir(prefix="gilir-hooks-test-")
-  defer @fs.rmdir(dir, recursive=true)
+/// Each recorded webhook request together with the hook cursor observed when it
+/// arrived. The cursor reading is what proves an unacknowledged event is never
+/// skipped.
+priv struct Seen {
+  event_id : String
+  content_type : String
+  body : String
+  cursor : Int64
+}
+
+///|
+priv struct WebhookLog {
+  requests : Array[Seen]
+  mut statuses : Array[Int32]
+  store : @store.Store
+  hook : String
+}
+
+///|
+fn header(request : @http.Request, name : String) -> String {
+  match request.headers.get(@http.CaseInsensitiveString(name)) {
+    Some(value) => value
+    None => ""
+  }
+}
+
+///|
+async fn record_webhook(
+  log : WebhookLog,
+  request : @http.Request,
+  body : &@io.Reader,
+  conn : @http.ServerConnection,
+) -> Unit {
+  let text = body.read_all().text() catch { _ => "" }
+  let cursor = try {
+    let (cursor, _) = log.store.hook_cursor(log.hook)
+    cursor
+  } catch {
+    _ => -1L
+  }
+  log.requests.push(
+    {
+      event_id: header(request, "x-gilir-event-id"),
+      content_type: header(request, "content-type"),
+      body: text,
+      cursor,
+    },
+  )
+  let status = if log.statuses.length() > 0 {
+    log.statuses.remove(0)
+  } else {
+    200
+  }
+  let reason = match status {
+    200 => "OK"
+    302 => "Found"
+    500 => "Internal Server Error"
+    _ => "Status"
+  }
+  conn.send_response(status, reason)
+  if status != 200 {
+    // A server-controlled body must never be echoed into a retry report.
+    conn.write_string("reflected secret")
+  }
+  conn.end_response()
+}
+
+///|
+fn new_log(store : @store.Store, hook : String) -> WebhookLog {
+  { requests: [], statuses: [], store, hook }
+}
+
+///|
+async fn eventually(what : String, cond : () -> Bool) -> Unit {
+  let mut waited = 0
+  while !cond() {
+    if waited >= 5000 {
+      fail("timed out waiting for \{what}")
+    }
+    @async.sleep(10)
+    waited = waited + 10
+  }
+}
+
+///|
+async fn seeded_store(prefix : String) -> (@store.Store, @domain.Task) raise {
+  let dir = @fs.tmpdir(prefix=prefix)
   let store = @store.Store::open(dir + "/store.sqlite")
-  defer store.close()
   let project = store.create_project("user", "Hooks")
-  let repo = store.add_repo("user", Some(project.id), "/tmp/opencode/hook-repo")
-  let _ = store.create_task("user", {
+  let repo = store.add_repo(
+    "user",
+    Some(project.id),
+    "/tmp/opencode/" + prefix + "-repo",
+  )
+  let task = store.create_task("user", {
     project_id: None,
     repo_id: repo.id,
     title: "hooked",
@@ -14,77 +101,448 @@ async test "hook cursors follow the shared event feed" {
     status: None,
     priority: None,
   })
-  let latest = store.latest_event_id()
-  assert_true(latest > 0L)
-  let events = store.activity_after(0L, 100)
-  assert_true(events.length() > 0)
-  // The newest delivered activity id equals the event cursor, so a hook that
-  // acks it never re-delivers and never skips.
-  assert_eq(events[events.length() - 1].id, latest)
-  let stale = store.activity_after(latest, 100)
-  assert_eq(stale.length(), 0)
+  (store, task)
 }
 
 ///|
-async test "a failed delivery does not advance the cursor" {
-  let dir = @fs.tmpdir(prefix="gilir-hook-retry-")
-  defer @fs.rmdir(dir, recursive=true)
-  let store = @store.Store::open(dir + "/store.sqlite")
-  defer store.close()
-  let project = store.create_project("user", "Retry")
-  let repo = store.add_repo(
-    "user",
-    Some(project.id),
-    "/tmp/opencode/retry-repo",
-  )
-  let _ = store.create_task("user", {
-    project_id: None,
-    repo_id: repo.id,
-    title: "first",
-    body: "",
-    status: None,
-    priority: None,
+async fn drive(
+  store : @store.Store,
+  configs : Array[HookConfig],
+  service_url : String,
+  report : (String) -> Unit,
+  body : async () -> Unit,
+) -> Unit {
+  @async.with_timeout(10_000, async fn() {
+    @async.with_task_group(async fn(group) {
+      group.spawn_bg(no_wait=true, () => {
+        run(store, configs, service_url, report)
+      })
+      body()
+    })
   })
+}
+
+///|
+test "hook configs reject invalid files" {
+  let cases : Array[(String, String, String)] = [
+    ("empty array", "[]", ""),
+    ("not array", "{\"name\":\"a\",\"url\":\"http://x\"}", "JSON array"),
+    ("null", "null", "JSON array"),
+    ("trailing data", "[] []", "after JSON array"),
+    (
+      "unknown field",
+      "[{\"name\":\"a\",\"url\":\"http://x\",\"shell\":\"echo\"}]",
+      "unknown field",
+    ),
+    ("no destination", "[{\"name\":\"a\"}]", "exactly one"),
+    (
+      "both destinations",
+      "[{\"name\":\"a\",\"url\":\"http://x\",\"command\":[\"true\"]}]",
+      "exactly one",
+    ),
+    ("empty command", "[{\"name\":\"a\",\"command\":[]}]", "non-empty argv"),
+    ("empty program", "[{\"name\":\"a\",\"command\":[\"\"]}]", "non-empty argv"),
+    ("bad name", "[{\"name\":\"a b\",\"url\":\"http://x\"}]", "invalid name"),
+    ("missing name", "[{\"url\":\"http://x\"}]", "invalid name"),
+    (
+      "duplicate name",
+      "[{\"name\":\"a\",\"url\":\"http://x\"},{\"name\":\"a\",\"command\":[\"true\"]}]",
+      "duplicate name",
+    ),
+    (
+      "credentials",
+      "[{\"name\":\"a\",\"url\":\"https://user:secret@example.test/\"}]",
+      "credentials",
+    ),
+    (
+      "scheme",
+      "[{\"name\":\"a\",\"url\":\"file:///etc/passwd\"}]",
+      "http or https",
+    ),
+    ("no host", "[{\"name\":\"a\",\"url\":\"http:///path\"}]", "host"),
+    (
+      "port without host",
+      "[{\"name\":\"a\",\"url\":\"http://:8080/path\"}]",
+      "host",
+    ),
+    (
+      "empty port",
+      "[{\"name\":\"a\",\"url\":\"http://example.test:/path\"}]",
+      "port must not be empty",
+    ),
+    (
+      "malformed path",
+      "[{\"name\":\"a\",\"url\":\"https://example.test/secret%zz\"}]",
+      "not a valid URL",
+    ),
+    (
+      "malformed port",
+      "[{\"name\":\"a\",\"url\":\"https://example.test:secret/\"}]",
+      "not a valid URL",
+    ),
+    (
+      "empty event",
+      "[{\"name\":\"a\",\"url\":\"http://x\",\"events\":[\"\"]}]",
+      "empty event",
+    ),
+  ]
+  for case in cases {
+    let (name, text, want) = case
+    let message = try {
+      let _ = parse_configs("/x/hooks.json", text)
+      None
+    } catch {
+      @protocol.AppError::Invalid(message) => Some(message)
+      _ => Some("unexpected error variant")
+    }
+    if want.length() == 0 {
+      assert_true(message is None, msg="\{name}: expected a valid config")
+    } else {
+      match message {
+        None => fail("\{name}: expected an error containing \{want}")
+        Some(message) => {
+          assert_true(
+            message.contains(want),
+            msg="\{name}: \{message} does not contain \{want}",
+          )
+          assert_false(
+            message.contains("secret"),
+            msg="\{name}: error leaks credentials: \{message}",
+          )
+        }
+      }
+    }
+  }
+}
+
+///|
+test "hook configs parse events and destinations" {
+  let configs = parse_configs(
+    "/x/hooks.json",
+    "[{\"name\":\"notify\",\"events\":[\"task.commented\"],\"url\":\"https://example.test/hook\"},{\"name\":\"local.sh\",\"command\":[\"/bin/echo\",\"$HOME\"]}]",
+  )
+  assert_eq(configs.length(), 2)
+  assert_eq(configs[0].name, "notify")
+  assert_eq(configs[0].events.length(), 1)
+  match configs[0].destination {
+    Webhook(url) => assert_eq(url, "https://example.test/hook")
+    Command(_) => fail("notify must be a webhook")
+  }
+  assert_eq(configs[1].name, "local.sh")
+  match configs[1].destination {
+    Command(argv) => {
+      assert_eq(argv.length(), 2)
+      assert_eq(argv[1], "$HOME")
+    }
+    Webhook(_) => fail("local.sh must be a command")
+  }
+}
+
+///|
+test "captured output is capped and reports truncation" {
+  let cases : Array[(Array[String], String)] = [
+    (["abcd"], "abcd"),
+    (["ab", "cd"], "abcd"),
+    (["abcde"], "abcd...(truncated)"),
+    (["abcd", "e"], "abcd...(truncated)"),
+    (["abc", "de", "f"], "abcd...(truncated)"),
+  ]
+  for case in cases {
+    let (writes, want) = case
+    let capture = OutputCapture::new(4)
+    for text in writes {
+      let bytes = @utf8.encode(text)
+      capture.push(bytes.to_fixedarray(), bytes.length())
+    }
+    assert_eq(capture.text(), want)
+  }
+}
+
+///|
+async test "webhook delivers payload skipping self and unlisted events" {
+  let (store, task) = seeded_store("gilir-hook-webhook-")
+  let log = new_log(store, "notify")
+  let server = @http.Server::Server(@socket.Addr::parse("127.0.0.1:0"))
+  let url = "http://127.0.0.1:" + server.addr.port().to_string()
+  // Read the whole feed so the test decides which events are interesting.
+  store.save_hook_cursor("notify", 0L)
+  let _ = store.comment("hook:notify", task.id, "own write")
+  let own = store.latest_activity_id()
+  let _ = store.comment("agent:example", task.id, "delivered")
+  let agent = store.latest_activity_id()
+  let _ = store.comment("hook:other", task.id, "other hook")
+  let other = store.latest_activity_id()
   let config : HookConfig = {
-    name: "failing",
-    events: [],
-    command: ["sh", "-c", "exit 1"],
-    url: None,
+    name: "notify",
+    events: ["task.commented"],
+    destination: Webhook(url),
   }
-  initialize_cursor(store, config)
-  let (start, _) = store.hook_cursor("failing")
-  // A new event the failing hook selects.
-  let _ = store.create_task("user", {
-    project_id: None,
-    repo_id: repo.id,
-    title: "second",
-    body: "",
-    status: None,
-    priority: None,
+  let reports : Array[String] = []
+  @async.with_timeout(10_000, async fn() {
+    @async.with_task_group(async fn(group) {
+      group.spawn_bg(no_wait=true, () => {
+        server.run_forever((request, body, conn) => {
+          record_webhook(log, request, body, conn)
+        })
+      })
+      group.spawn_bg(no_wait=true, () => {
+        run(store, [config], "", fn(message) { reports.push(message) })
+      })
+      eventually("cursor to reach the last comment", () => {
+        let (cursor, _) = try {
+          store.hook_cursor("notify")
+        } catch {
+          _ => (0L, false)
+        }
+        cursor == other
+      })
+    })
   })
-  let delivered = pump(store, [config], "http://127.0.0.1:1") catch { _ => 0 }
-  assert_eq(delivered, 0)
-  let (after, _) = store.hook_cursor("failing")
-  assert_eq(after, start)
-  // Once the event exists, the same payload is still pending for a retry.
-  let pending = store.activity_after(start, 100)
-  assert_true(pending.length() > 0)
+  assert_eq(log.requests.length(), 2)
+  assert_eq(log.requests[0].event_id, agent.to_string())
+  assert_eq(log.requests[1].event_id, other.to_string())
+  assert_eq(log.requests[0].content_type, "application/json")
+  assert_true(log.requests[0].body.contains("delivered"))
+  assert_true(log.requests[1].body.contains("other hook"))
+  // The hook's own write never comes back to it.
+  for seen in log.requests {
+    assert_false(seen.event_id == own.to_string())
+  }
+  assert_eq(reports.length(), 0)
 }
 
 ///|
-async test "duplicate hook names are rejected" {
-  let dir = @fs.tmpdir(prefix="gilir-hook-dup-")
-  defer @fs.rmdir(dir, recursive=true)
-  let path = dir + "/hooks.json"
-  @fs.write_file(
-    path, "[{\"name\":\"same\",\"url\":\"https://example.test/a\"},{\"name\":\"same\",\"url\":\"https://example.test/b\"}]",
-  )
-  let refused = try {
-    let _ = load_configs(path)
-    false
-  } catch {
-    @protocol.Invalid(_) => true
-    _ => false
+async test "failed delivery retries before later events and holds cursor" {
+  let (store, task) = seeded_store("gilir-hook-retry-")
+  let log = new_log(store, "notify")
+  log.statuses = [302, 500]
+  let server = @http.Server::Server(@socket.Addr::parse("127.0.0.1:0"))
+  let url = "http://127.0.0.1:" + server.addr.port().to_string()
+  store.save_hook_cursor("notify", 0L)
+  // The cursor starts at the beginning, so the setup events read first are
+  // skipped by the filter and only the two comments need delivery.
+  let _ = store.comment("user", task.id, "one")
+  let first = store.latest_activity_id()
+  let _ = store.comment("user", task.id, "two")
+  let second = store.latest_activity_id()
+  let config : HookConfig = {
+    name: "notify",
+    events: ["task.commented"],
+    destination: Webhook(url),
   }
-  assert_true(refused)
+  let reports : Array[String] = []
+  @async.with_timeout(10_000, async fn() {
+    @async.with_task_group(async fn(group) {
+      group.spawn_bg(no_wait=true, () => {
+        server.run_forever((request, body, conn) => {
+          record_webhook(log, request, body, conn)
+        })
+      })
+      group.spawn_bg(no_wait=true, () => {
+        run(store, [config], "", fn(message) { reports.push(message) })
+      })
+      eventually("cursor to reach the second comment", () => {
+        let (cursor, _) = try {
+          store.hook_cursor("notify")
+        } catch {
+          _ => (0L, false)
+        }
+        cursor == second
+      })
+    })
+  })
+  let ids = log.requests.map(fn(seen) { seen.event_id })
+  assert_eq(ids, [first.to_string(), first.to_string(), first.to_string(), second.to_string()])
+  // The cursor never moves past an undelivered event.
+  for seen in log.requests {
+    if seen.event_id == first.to_string() {
+      assert_true(
+        seen.cursor < first,
+        msg="cursor advanced to \{seen.cursor} before event \{first} was acknowledged",
+      )
+    }
+  }
+  let (cursor, _) = store.hook_cursor("notify")
+  assert_eq(cursor, second)
+  assert_eq(reports.length(), 2)
+  assert_true(reports[0].contains("status 302"))
+  assert_true(reports[1].contains("status 500"))
+  for report in reports {
+    assert_false(report.contains("reflected"))
+  }
 }
+
+///|
+async test "a new hook starts at the latest event" {
+  let (store, task) = seeded_store("gilir-hook-fresh-")
+  let log = new_log(store, "fresh")
+  let server = @http.Server::Server(@socket.Addr::parse("127.0.0.1:0"))
+  let url = "http://127.0.0.1:" + server.addr.port().to_string()
+  let config : HookConfig = {
+    name: "fresh",
+    events: [],
+    destination: Webhook(url),
+  }
+  let reports : Array[String] = []
+  @async.with_timeout(10_000, async fn() {
+    @async.with_task_group(async fn(group) {
+      group.spawn_bg(no_wait=true, () => {
+        server.run_forever((request, body, conn) => {
+          record_webhook(log, request, body, conn)
+        })
+      })
+      group.spawn_bg(no_wait=true, () => {
+        run(store, [config], "", fn(message) { reports.push(message) })
+      })
+      eventually("cursor initialization", () => {
+        let (_, initialized) = try {
+          store.hook_cursor("fresh")
+        } catch {
+          _ => (0L, false)
+        }
+        initialized
+      })
+      let _ = store.comment("user", task.id, "after startup")
+      let event = store.latest_activity_id()
+      eventually("cursor to reach the new comment", () => {
+        let (cursor, _) = try {
+          store.hook_cursor("fresh")
+        } catch {
+          _ => (0L, false)
+        }
+        cursor == event
+      })
+      assert_eq(log.requests.length(), 1)
+      assert_eq(log.requests[0].event_id, event.to_string())
+    })
+  })
+  assert_eq(reports.length(), 0)
+}
+
+///|
+async test "command receives argv stdin and hook environment" {
+  let (store, task) = seeded_store("gilir-hook-command-")
+  let dir = @fs.tmpdir(prefix="gilir-hook-env-")
+  let out = dir + "/out"
+  let script = "printf '%s|%s|%s|%s|%s|' \"$1\" \"$GILIR_ACTOR\" \"$GILIR_EVENT_ID\" \"${OPENCODE_PASSWORD-unset}\" \"${GILIR_URL-unset}\" > \"$2\"; cat >> \"$2\""
+  @env.set_env_var("GILIR_ACTOR", "user")
+  @env.set_env_var("GILIR_EVENT_ID", "999")
+  @env.set_env_var("GILIR_URL", "http://inherited.invalid")
+  @env.set_env_var("OPENCODE_PASSWORD", "secret")
+  store.save_hook_cursor("local", 0L)
+  let _ = store.comment("agent:x", task.id, "payload")
+  let event = store.latest_activity_id()
+  let config : HookConfig = {
+    name: "local",
+    events: ["task.commented"],
+    destination: Command(["/bin/sh", "-c", script, "sh", "$HOME;x", out]),
+  }
+  let reports : Array[String] = []
+  @async.with_timeout(10_000, async fn() {
+    drive(store, [config], "", fn(message) { reports.push(message) }, async fn() {
+      eventually("cursor to reach the comment", () => {
+        let (cursor, _) = try {
+          store.hook_cursor("local")
+        } catch {
+          _ => (0L, false)
+        }
+        cursor == event
+      })
+    })
+  })
+  let payload = match store.activity_after(event - 1L, 1) {
+    [activity] => @domain.activity_json(activity).stringify()
+    _ => fail("cannot read the delivered activity")
+  }
+  let seen = @fs.read_file(out).text() catch { _ => "" }
+  let expected = "$HOME;x|hook:local|\{event}|unset|unset|" + payload
+  assert_eq(seen, expected)
+  assert_eq(reports.length(), 0)
+  @env.unset_env_var("GILIR_ACTOR")
+  @env.unset_env_var("GILIR_EVENT_ID")
+  @env.unset_env_var("GILIR_URL")
+  @env.unset_env_var("OPENCODE_PASSWORD")
+}
+
+///|
+async test "command failure is reported and retried" {
+  let (store, task) = seeded_store("gilir-hook-fail-")
+  let marker = @fs.tmpdir(prefix="gilir-hook-marker-") + "/marker"
+  let script = "if [ -e \"$1\" ]; then exit 0; fi; : > \"$1\"; echo boom >&2; exit 3"
+  store.save_hook_cursor("local", 0L)
+  let _ = store.comment("user", task.id, "trigger")
+  let event = store.latest_activity_id()
+  let config : HookConfig = {
+    name: "local",
+    events: ["task.commented"],
+    destination: Command(["/bin/sh", "-c", script, "sh", marker]),
+  }
+  let reports : Array[String] = []
+  @async.with_timeout(10_000, async fn() {
+    drive(store, [config], "", fn(message) { reports.push(message) }, async fn() {
+      eventually("cursor to reach the comment", () => {
+        let (cursor, _) = try {
+          store.hook_cursor("local")
+        } catch {
+          _ => (0L, false)
+        }
+        cursor == event
+      })
+    })
+  })
+  assert_eq(reports.length(), 1)
+  assert_true(reports[0].contains("exit status 3"))
+  assert_true(reports[0].contains("boom"))
+  assert_true(reports[0].contains("retrying in"))
+}
+
+///|
+async test "a cancelled command kills its descendants" {
+  let (store, task) = seeded_store("gilir-hook-tree-")
+  let dir = @fs.tmpdir(prefix="gilir-hook-tree-pid-")
+  let pidfile = dir + "/pid"
+  let script = "sleep 60 & echo $! > \"$1\"; wait"
+  store.save_hook_cursor("local", 0L)
+  let _ = store.comment("user", task.id, "trigger")
+  let event = store.latest_activity_id()
+  let config : HookConfig = {
+    name: "local",
+    events: ["task.commented"],
+    destination: Command(["/bin/sh", "-c", script, "sh", pidfile]),
+  }
+  let reports : Array[String] = []
+  let mut descendant = 0
+  @async.with_timeout(10_000, async fn() {
+    @async.with_task_group(async fn(group) {
+      group.spawn_bg(no_wait=true, () => {
+        run(store, [config], "", fn(message) { reports.push(message) })
+      })
+      let mut waited = 0
+      while descendant == 0 {
+        if waited >= 5000 {
+          fail("timed out waiting for the descendant to start")
+        }
+        let text = try {
+          @fs.read_file(pidfile).text()
+        } catch {
+          _ => ""
+        }
+        descendant = @string.parse_int(text.trim()) catch { _ => 0 }
+        if descendant == 0 {
+          @async.sleep(10)
+        }
+        waited = waited + 10
+      }
+    })
+  })
+  eventually("descendant to exit", () => {
+    !@sys.signal_process(descendant, 0)
+  })
+  let (cursor, _) = store.hook_cursor("local")
+  assert_true(
+    cursor < event,
+    msg="cursor advanced for an interrupted delivery",
+  )
+  let _ = reports
+}
+

@@ -527,56 +527,64 @@ pub fn Store::event_envelopes(
 }
 
 ///|
+/// The audit feed after `after`, in activity-id order. Hooks checkpoint these
+/// ids, so the id a hook sees matches the id `gilir show` lists.
 pub fn Store::activity_after(
   self : Store,
   after : Int64,
   limit : Int32,
 ) -> Array[Activity] raise AppError {
-  // Hooks and SSE share one ordered feed: the `events` table. Its ids are the
-  // only cursor space, so a hook cursor can never be compared with an
-  // unrelated activity sequence.
   let stmt = self.prepare(
-    "SELECT id, timestamp, actor, type, data FROM events WHERE id > ? ORDER BY id LIMIT ?",
+    "SELECT id, timestamp, actor, type, task_id, project_id, data FROM activity WHERE id > ? ORDER BY id LIMIT ?",
   )
   bind_int(stmt, 1, after)
   bind_int(stmt, 2, limit.to_int64())
   let items : Array[Activity] = []
   let failure = try {
     while stmt.step() {
-      let kind = column_text(stmt, 3)
-      let data_text = column_text(stmt, 4)
+      let data_text = column_text(stmt, 6)
       let data = @json.parse(data_text) catch { _ => @json.null }
-      let payload = match data {
-        @json.Json::Object(fields) => fields.get("data").unwrap_or(@json.null)
-        _ => @json.null
-      }
-      let task_id = match payload {
-        @json.Json::Object(fields) =>
-          match fields.get("task_id") {
-            Some(@json.Json::String(text)) => @domain.TaskId::parse(text)
-            _ => None
-          }
-        _ => None
-      }
       items.push({
         id: column_int64(stmt, 0),
-        kind,
-        actor: column_text(stmt, 2),
-        task_id,
-        project_id: None,
         timestamp: column_int64(stmt, 1),
-        data: payload,
+        actor: column_text(stmt, 2),
+        kind: column_text(stmt, 3),
+        task_id: match column_opt_int64(stmt, 4) {
+          Some(value) => @domain.TaskId::new(value.to_int())
+          None => None
+        },
+        project_id: column_opt_int64(stmt, 5),
+        data,
       })
     }
     None
   } catch {
-    _ => Some("sqlite: event read failed")
+    _ => Some("sqlite: activity read failed")
   }
   Store::finalize(stmt)
   match failure {
     Some(message) => raise @protocol.Internal(message)
     None => items
   }
+}
+
+///|
+/// The newest activity id, or 0 when the feed is empty. A new hook starts its
+/// cursor here so it never replays history.
+pub fn Store::latest_activity_id(self : Store) -> Int64 raise AppError {
+  let stmt = self.prepare("SELECT coalesce(max(id), 0) FROM activity")
+  let value = try {
+    let _ = stmt.step()
+    let column : Int64 = stmt.column(index=0)
+    column
+  } catch {
+    _ => {
+      Store::finalize(stmt)
+      raise @protocol.Internal("sqlite: activity cursor failed")
+    }
+  }
+  Store::finalize(stmt)
+  value
 }
 
 ///|
