@@ -1137,8 +1137,11 @@ test "a blank manual block has no detail" {
 test "request changes needs a non-blank message in the machine" {
   let ctx : StepContext = { has_open_attempt: false, }
   for message in ["", "   ", "\u{00a0}", "\t\n"] {
+    // Refused, not ignored: `can_fire` treats an ignored trigger as accepted,
+    // so an `Ignored` here would let a blank request through the store guard.
     let result = step(ctx, InReview, "", RequestChanges(message))
-    assert_false(result is Changed(_))
+    assert_true(result is NotPermitted)
+    assert_false(can_fire(ctx, InReview, RequestChanges(message)))
   }
   match step(ctx, InReview, "", RequestChanges("rework")) {
     Changed(transition) => {
