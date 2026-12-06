@@ -365,3 +365,140 @@ test "an open comment editor renders its draft and controls" {
   assert_true(html.contains(">Remove this comment?</span>"))
   assert_true(html.contains(">Confirm remove</button>"))
 }
+
+// ---------------------------------------------------------------------------
+// Activity feed parity with main's `ActivityFeed` (U15/U18/D21/D26).
+
+///|
+/// The rendered feed for one task carrying `activity`.
+fn feed(activity : Array[@domain.Activity], sessions~ : Array[@domain.Session] = []) -> String {
+  render(
+    loaded(
+      opened(1),
+      action_detail(action_task(1, @domain.Todo(@domain.Queued)), activity~, sessions~),
+    ),
+  )
+}
+
+///|
+/// The part of the rendered page that holds the activity list, so a summary is
+/// only searched for where the feed is.
+fn feed_html(activity : Array[@domain.Activity]) -> String {
+  let html = feed(activity)
+  match html.find("stream-activity-heading") {
+    Some(index) => html[index:].to_owned()
+    None => ""
+  }
+}
+
+///|
+test "the activity feed is an ordered list with an empty state" {
+  let empty = feed([])
+  assert_true(empty.contains("No activity recorded yet."))
+  assert_false(empty.contains("class=\"activity-list\""))
+  let one = feed([action_activity(1, "task.claimed", "{\"attempt_id\":\"a1\"}")])
+  assert_true(one.contains("<ol class=\"activity-list\""))
+  assert_false(one.contains("<ul class=\"activity-list\""))
+}
+
+///|
+test "created and updated tasks carry main's summaries" {
+  let created = feed_html([
+    action_activity(
+      1,
+      "task.created",
+      "{\"status\":\"todo.queued\",\"priority\":\"high\"}",
+    ),
+  ])
+  assert_true(created.contains("Todo, High priority"))
+  let updated = feed_html([
+    action_activity(
+      2,
+      "task.updated",
+      "{\"old\":{\"title\":\"a\",\"priority\":\"low\"},\"new\":{\"priority\":\"high\",\"repo_id\":3}}",
+    ),
+  ])
+  assert_true(updated.contains("Changed priority, repo id"))
+}
+
+///|
+test "dependency events show their blocker" {
+  // The server records `dependency.added`/`dependency.removed`. main's title
+  // map only knows the older `task.dependency_*` spelling, so these humanize
+  // to "Dependency added"/"Dependency removed" on main too.
+  let added = feed_html([action_activity(3, "dependency.added", "{\"depends_on\":\"GILIR-2\"}")])
+  assert_true(added.contains(">GILIR-2<"))
+  assert_true(added.contains(">Dependency added</span>"))
+  let removed = feed_html([action_activity(4, "dependency.removed", "{\"depends_on_id\":\"GILIR-5\"}")])
+  assert_true(removed.contains(">GILIR-5<"))
+  assert_true(removed.contains(">Dependency removed</span>"))
+  // The older spelling keeps its dedicated titles.
+  let legacy = feed_html([action_activity(5, "task.dependency_added", "{\"blocker_id\":\"GILIR-7\"}")])
+  assert_true(legacy.contains(">Added blocker</span>"))
+  assert_true(legacy.contains(">GILIR-7<"))
+}
+
+///|
+test "an in-progress to in-progress move is hidden" {
+  let bookkeeping = feed([
+    action_activity(
+      1,
+      "task.status_changed",
+      "{\"old\":\"in-progress.starting\",\"new\":\"in-progress.running\",\"reason\":\"reserve\"}",
+    ),
+  ])
+  assert_false(bookkeeping.contains("Status"))
+  assert_true(bookkeeping.contains("No activity recorded yet."))
+  let real = feed([
+    action_activity(2, "task.status_changed", "{\"old\":\"todo.queued\",\"new\":\"in-progress.running\"}"),
+  ])
+  assert_true(real.contains("Todo"))
+  assert_true(real.contains("In progress"))
+  assert_true(real.contains("→"))
+}
+
+///|
+test "event rows show the actor and the time" {
+  let html = feed_html([action_activity(1, "task.claimed", "{\"attempt_id\":\"a1\"}", actor="agent:x")])
+  assert_true(html.contains(">agent:x · <time"))
+  let blank = feed_html([action_activity(2, "task.claimed", "{\"attempt_id\":\"a2\"}", actor="  ")])
+  assert_true(blank.contains(">system · <time"))
+}
+
+///|
+test "long ids and outcomes are shortened and lowercased" {
+  let long = "ses_0123456789abcdefghij"
+  let linked = feed_html([
+    action_activity(
+      1,
+      "session.linked",
+      "{\"session_id\":\"" + long + "\",\"url\":\"http://127.0.0.1:4096/session/x\"}",
+    ),
+  ])
+  // 22 characters fit; this one is longer and is cut to 18 plus an ellipsis.
+  assert_true(linked.contains("ses_0123456789abcd…"))
+  assert_false(linked.contains(">" + long + " ↗"))
+  // A capitalised outcome still picks the success tone.
+  let success = feed_html([action_activity(2, "session.outcome", "{\"outcome\":\"Succeeded\"}")])
+  assert_true(success.contains("tone-accent"))
+  let failure = feed_html([action_activity(3, "session.outcome", "{\"outcome\":\"FAILED\"}")])
+  assert_true(failure.contains("tone-danger"))
+}
+
+///|
+test "unknown event kinds are humanized and underscore-normalized" {
+  let html = feed_html([action_activity(1, "task.deleted", "{\"task_id\":\"GILIR-1\"}")])
+  assert_true(html.contains(">Task deleted</span>"))
+  let snapshot = feed_html([action_activity(2, "task.dependency_added", "{\"depends_on\":\"GILIR-2\"}")])
+  assert_true(snapshot.contains(">Added blocker</span>"))
+  // An unknown type still falls back to a humanized label.
+  let queue = feed_html([action_activity(3, "queue.updated", "{\"paused\":true}")])
+  assert_true(queue.contains(">Queue updated</span>"))
+}
+
+///|
+test "a bare-string payload renders as its own paragraph" {
+  let html = feed_html([action_activity(1, "task.updated", "\"raw payload text\"")])
+  assert_true(html.contains("activity-plain"))
+  assert_true(html.contains("raw payload text"))
+}

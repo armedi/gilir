@@ -686,7 +686,80 @@ fn json_text(data : @json.Json, name : String) -> String {
 }
 
 ///|
-fn event_title(kind : String) -> String {
+/// The keys of an object-valued field, in insertion order, which is what
+/// main's `Object.keys(data.new)` lists in a `task.updated` summary.
+fn json_object_keys(data : @json.Json, name : String) -> Array[String] {
+  let keys : Array[String] = []
+  match data {
+    @json.Json::Object(fields) =>
+      match fields.get(name) {
+        Some(@json.Json::Object(changed)) =>
+          for key, _ in changed {
+            keys.push(key.replace_all(old="_", new=" "))
+          }
+        _ => ()
+      }
+    _ => ()
+  }
+  keys
+}
+
+///|
+fn ascii_upper_char(ch : Char) -> Char {
+  if ch >= 'a' && ch <= 'z' {
+    (ch.to_int() - 32).unsafe_to_char()
+  } else {
+    ch
+  }
+}
+
+///|
+/// main's `humanize`: `_`, `.` and `-` become spaces, the text is trimmed and
+/// its first letter upper-cased. An empty value says "Unknown".
+fn humanize(value : String) -> String {
+  let raw = value.trim().to_owned()
+  let mut buffer = ""
+  let mut last_space = false
+  for i = 0; i < raw.length(); i = i + 1 {
+    let ch = raw.get_char(i).unwrap()
+    if ch == '_' || ch == '.' || ch == '-' {
+      if !last_space {
+        buffer = buffer + " "
+        last_space = true
+      }
+    } else {
+      buffer = buffer + ch.to_string()
+      last_space = ch == ' '
+    }
+  }
+  let text = buffer.trim().to_owned()
+  if text.length() == 0 {
+    return "Unknown"
+  }
+  let first = ascii_upper_char(text.get_char(0).unwrap())
+  first.to_string() + text[1:].to_owned()
+}
+
+///|
+/// main's `normalizeType`: a known type is used verbatim, and any other type has
+/// its `_` turned into `.` so an older `task.dependency_added` spelling and the
+/// `task.dependency.added` style both resolve.
+fn normalize_type(kind : String) -> String {
+  let raw = ascii_lower(kind)
+  if event_title_of(raw).length() > 0 {
+    return raw
+  }
+  let mut buffer = ""
+  for i = 0; i < raw.length(); i = i + 1 {
+    let ch = raw.get_char(i).unwrap()
+    buffer = buffer + (if ch == '_' { "." } else { ch.to_string() })
+  }
+  buffer
+}
+
+///|
+/// main's `EVENT_TITLES` lookup. An unknown type yields "".
+fn event_title_of(kind : String) -> String {
   match kind {
     "task.created" => "Created task"
     "task.updated" => "Updated task"
@@ -695,13 +768,25 @@ fn event_title(kind : String) -> String {
     "task.priority_changed" => "Priority"
     "task.worktree_recorded" => "Worktree prepared"
     "task.commented" => "Comment"
-    "task.dependency_added" | "dependency.added" => "Added blocker"
-    "task.dependency_removed" | "dependency.removed" => "Removed blocker"
+    "task.dependency_added" => "Added blocker"
+    "task.dependency_removed" => "Removed blocker"
     "task.review_approved" => "Approved"
     "task.review_changes_requested" => "Requested changes"
     "session.linked" => "OpenCode session"
     "session.outcome" => "Session finished"
-    _ => kind
+    _ => ""
+  }
+}
+
+///|
+/// The event's row title. An unknown type falls back to `humanize` of the raw
+/// value, which also explains the `_`→`.` normalisation above.
+fn event_title(kind : String) -> String {
+  let known = event_title_of(normalize_type(kind))
+  if known.length() > 0 {
+    known
+  } else {
+    humanize(if kind.length() > 0 { kind } else { "activity" })
   }
 }
 
@@ -728,12 +813,26 @@ fn status_from_text(text : String) -> String {
 }
 
 ///|
+/// main's `parentStatus`: the top-level state of a leaf status, so
+/// `todo.changes_requested` is `todo` and `blocked.timeout_input` is `blocked`.
+fn parent_status_of(text : String) -> String {
+  match text.find(".") {
+    Some(index) => text[:index].to_owned()
+    None => text
+  }
+}
+
+///|
+/// main's `eventTone`: outcomes and statuses are compared case-insensitively
+/// and on the parent status, so a capitalised `Succeeded` or a leaf
+/// `in-review.x` picks the right dot colour.
 fn activity_tone(activity : Activity) -> String {
-  match activity.kind {
+  let kind = normalize_type(activity.kind)
+  match kind {
     "task.review_approved" => "accent"
     "task.review_changes_requested" => "review"
     "session.outcome" => {
-      let outcome = json_text(activity.data, "outcome")
+      let outcome = ascii_lower(json_text(activity.data, "outcome"))
       match outcome {
         "success" | "succeeded" => "accent"
         "error" | "failed" => "danger"
@@ -741,15 +840,12 @@ fn activity_tone(activity : Activity) -> String {
       }
     }
     "task.status_changed" => {
-      let next = json_text(activity.data, "new")
-      if next.has_prefix("in-review") {
-        "review"
-      } else if next == "done" {
-        "accent"
-      } else if next == "failed" || next.has_prefix("blocked") {
-        "danger"
-      } else {
-        "neutral"
+      let next = parent_status_of(json_text(activity.data, "new"))
+      match next {
+        "in-review" => "review"
+        "done" => "accent"
+        "failed" | "blocked" => "danger"
+        _ => "neutral"
       }
     }
     _ => "neutral"
@@ -757,75 +853,209 @@ fn activity_tone(activity : Activity) -> String {
 }
 
 ///|
+/// main's `shortId`: ids longer than 22 characters are cut to 18 plus an
+/// ellipsis.
+fn short_id(value : String) -> String {
+  if value.length() <= 22 {
+    value
+  } else {
+    value[:18].to_owned() + "…"
+  }
+}
+
+///|
+/// main's `asText`: a JSON scalar as text, `""` when it is not a string.
+fn json_any_text(data : @json.Json, name : String) -> String {
+  match data {
+    @json.Json::Object(fields) =>
+      match fields.get(name) {
+        Some(@json.Json::String(value)) => value
+        Some(@json.Json::Number(n, ..)) => n.to_string()
+        _ => ""
+      }
+    _ => ""
+  }
+}
+
+///|
+/// The first non-empty text value among `names`, which is how main accepts an
+/// old and a new spelling of the same field.
+fn first_text(data : @json.Json, names : Array[String]) -> String {
+  for name in names {
+    let value = json_any_text(data, name)
+    if value.length() > 0 {
+      return value
+    }
+  }
+  ""
+}
+
+///|
+/// main's `statusLabel` for a raw status string: the parent's label, falling
+/// back to `humanize` for an unknown value.
+fn status_label_text(text : String) -> String {
+  match @domain.TaskStatus::parse(parent_status_of(text)) {
+    Some(status) => status_label(status)
+    None =>
+      humanize(
+        if parent_status_of(text).length() > 0 {
+          parent_status_of(text)
+        } else {
+          "unknown"
+        },
+      )
+  }
+}
+
+///|
+/// main's `priorityLabel` for a raw priority string.
+fn priority_label_text(text : String) -> String {
+  match @domain.Priority::parse(text) {
+    Some(priority) => priority_label(priority)
+    None => humanize(if text.length() > 0 { text } else { "unknown" })
+  }
+}
+
+///|
 /// The human-readable summary line for an activity event, mirroring
-/// `renderSummary` in the original `ActivityFeed`.
-fn activity_summary(activity : Activity) -> Html {
-  match activity.kind {
+/// `renderSummary` in the original `ActivityFeed`. `None` means main renders no
+/// summary span at all.
+fn activity_summary(activity : Activity) -> Html? {
+  let kind = normalize_type(activity.kind)
+  match activity.data {
+    @json.Json::Object(_) => ()
+    _ => return None
+  }
+  match kind {
     "task.status_changed" => {
       let old = json_text(activity.data, "old")
       let new = json_text(activity.data, "new")
+      if old.length() == 0 && new.length() == 0 {
+        return None
+      }
       let reason = status_reason_label(json_text(activity.data, "reason"))
       let detail = json_text(activity.data, "detail").trim().to_owned()
-      span([
-        if reason.length() > 0 {
-          span(reason + ": ")
-        } else {
-          text("")
-        },
-        text(status_from_text(old) + " → "),
-        strong(status_from_text(new)),
-        if detail.length() > 0 {
-          span(class="activity-status-detail", " — " + detail)
-        } else {
-          text("")
-        },
-      ])
+      Some(
+        span([
+          if reason.length() > 0 {
+            span(reason + ": ")
+          } else {
+            text("")
+          },
+          text(status_from_text(old) + " → "),
+          strong(status_from_text(new)),
+          if detail.length() > 0 {
+            span(class="activity-status-detail", " — " + detail)
+          } else {
+            text("")
+          },
+        ]),
+      )
     }
     "task.priority_changed" => {
       let old = json_text(activity.data, "old")
       let new = json_text(activity.data, "new")
-      let label = fn(value : String) -> String {
-        match @domain.Priority::parse(value) {
-          Some(priority) => priority_label(priority)
-          None => value
-        }
+      if old.length() == 0 && new.length() == 0 {
+        return None
       }
-      span([text(label(old) + " → "), strong(label(new))])
+      Some(
+        span([
+          text(priority_label_text(old) + " → "),
+          strong(priority_label_text(new)),
+        ]),
+      )
+    }
+    "task.updated" => {
+      // main reads the changed field names out of `new` and lists them with
+      // their `_` turned into a space.
+      let fields = json_object_keys(activity.data, "new")
+      if fields.length() > 0 {
+        Some(span("Changed " + fields.join(", ")))
+      } else {
+        None
+      }
+    }
+    "task.created" => {
+      let status = json_text(activity.data, "status")
+      let priority = json_text(activity.data, "priority")
+      let parts : Array[String] = []
+      if status.length() > 0 {
+        parts.push(status_label_text(status))
+      }
+      if priority.length() > 0 {
+        parts.push(priority_label_text(priority) + " priority")
+      }
+      if parts.length() > 0 {
+        Some(span(parts.join(", ")))
+      } else {
+        None
+      }
+    }
+    "task.dependency_added"
+    | "task.dependency_removed"
+    | "dependency.added"
+    | "dependency.removed" => {
+      // main accepts `blocker_id`, `depends_on_id` or `id`; the port's server
+      // sends `depends_on`, so read that too.
+      let blocker = first_text(activity.data, [
+        "blocker_id", "depends_on_id", "depends_on", "id",
+      ])
+      if blocker.length() > 0 {
+        Some(span(class="activity-inline-mono", blocker))
+      } else {
+        None
+      }
     }
     "session.linked" => {
       let id = json_text(activity.data, "session_id")
+      let label = if id.length() > 0 { short_id(id) } else { "Open session" }
       // main routes this through `safeHttpUrl`, which accepts relative and
       // upper-case forms and rejects any other protocol.
       let url = safe_http_url(json_text(activity.data, "url"))
       if url.length() > 0 {
-        a(
-          class="activity-inline-mono",
-          href=url,
-          target=Blank,
-          rel="noopener noreferrer",
-          escape=true,
-          id + " ↗",
+        Some(
+          a(
+            class="activity-inline-mono",
+            href=url,
+            target=Blank,
+            rel="noopener noreferrer",
+            escape=true,
+            label + " ↗",
+          ),
         )
       } else if id.length() > 0 {
-        span(class="activity-inline-mono", id)
+        Some(span(class="activity-inline-mono", label))
       } else {
-        span("OpenCode session")
+        None
       }
     }
     "session.outcome" => {
-      let detail = json_text(activity.data, "detail")
-      let outcome = json_text(activity.data, "outcome")
-      span(if detail.length() > 0 { detail } else { outcome })
+      let detail = json_text(activity.data, "detail").trim().to_owned()
+      let outcome = json_text(activity.data, "outcome").trim().to_owned()
+      let value = if detail.length() > 0 { detail } else { outcome }
+      if value.length() > 0 {
+        Some(span(value))
+      } else {
+        None
+      }
     }
     "task.claimed" => {
       let attempt = json_text(activity.data, "attempt_id")
-      span(class="activity-inline-mono", "attempt " + attempt)
+      if attempt.length() > 0 {
+        Some(span(class="activity-inline-mono", "attempt " + short_id(attempt)))
+      } else {
+        None
+      }
     }
     "task.worktree_recorded" => {
       let worktree = json_text(activity.data, "worktree")
-      span(class="activity-inline-mono", worktree)
+      if worktree.length() > 0 {
+        Some(span(class="activity-inline-mono", worktree))
+      } else {
+        None
+      }
     }
-    _ => text("")
+    _ => None
   }
 }
 
@@ -1009,11 +1239,31 @@ fn live_comment(detail : TaskDetail, id : Int64) -> Comment? {
 }
 
 ///|
+/// Whether an event is a move inside in-progress (prompt accepted, the settle
+/// debounce). main's `isSchedulerBookkeeping` hides those: the task is simply in
+/// progress throughout, so the feed would otherwise narrate noise.
+fn is_scheduler_bookkeeping(activity : Activity) -> Bool {
+  if normalize_type(activity.kind) != "task.status_changed" {
+    return false
+  }
+  match activity.data {
+    @json.Json::Object(_) =>
+      parent_status_of(json_text(activity.data, "old")) == "in-progress" &&
+      parent_status_of(json_text(activity.data, "new")) == "in-progress"
+    _ => false
+  }
+}
+
+///|
 /// main's `projectTaskActivity`: comment mutations are folded into the live
-/// comment row they belong to. A removed comment disappears from the feed.
+/// comment row they belong to, and removes/modifies inside in-progress are
+/// dropped. A removed comment disappears from the feed.
 fn project_activity(detail : TaskDetail) -> Array[Activity] {
   let projected : Array[Activity] = []
   for activity in detail.activity {
+    if is_scheduler_bookkeeping(activity) {
+      continue
+    }
     if activity.kind == "task.comment_edited" ||
       activity.kind == "task.comment_removed" {
       continue
@@ -1051,16 +1301,44 @@ fn activity_item(
       None => ()
     }
   }
+  // main trims the actor and falls back to "system" when it is blank.
+  let raw_actor = activity.actor.trim().to_owned()
+  let actor = if raw_actor.length() > 0 { raw_actor } else { "system" }
+  let body : Array[Html] = [
+    span(class="activity-event-label", event_title(activity.kind)),
+  ]
+  match activity_summary(activity) {
+    Some(summary) => body.push(span(class="activity-event-summary", [summary]))
+    None => ()
+  }
+  // A payload that is a bare string is shown verbatim in its own paragraph.
+  let raw_data = match activity.data {
+    @json.Json::String(value) =>
+      if value.trim().length() > 0 {
+        value
+      } else {
+        ""
+      }
+    _ => ""
+  }
+  if raw_data.length() > 0 {
+    body.push(p(class="activity-plain", raw_data))
+  }
   li(class="activity-event tone-" + activity_tone(activity), [
     span(
       class="activity-event-dot",
       attrs=@html.Attrs::build().attribute("aria-hidden", "true"),
       "",
     ),
-    div(class="activity-event-body", [
-      span(class="activity-event-label", event_title(activity.kind)),
-      span(class="activity-event-summary", [activity_summary(activity)]),
-      span(class="activity-event-meta", activity.actor),
+    div(class="activity-event-body", body),
+    span(class="activity-event-meta", [
+      text(actor + " · "),
+      time(
+        attrs=@html.Attrs::build()
+          .attribute("datetime", format_time(activity.timestamp))
+          .attribute("title", format_full_datetime(activity.timestamp)),
+        format_datetime(activity.timestamp),
+      ),
     ]),
   ])
 }
@@ -1819,9 +2097,15 @@ fn activity_section(
           (if events.length() == 1 { " event" } else { " events" }),
         ),
       ]),
-      // Rows are keyed by activity id: polling replaces every event object and
-      // removing an earlier row must not unmount or reuse an open editor below.
-      ul(class="activity-list", keyed_rows(model, detail, events, emit)),
+      // main renders an ordered list, and an empty feed says so instead of
+      // leaving a bare heading.
+      if events.length() == 0 {
+        p(class="muted-small", "No activity recorded yet.")
+      } else {
+        // Rows are keyed by activity id: polling replaces every event object and
+        // removing an earlier row must not unmount or reuse an open editor below.
+        ol(class="activity-list", keyed_rows(model, detail, events, emit))
+      },
     ],
   )
 }
