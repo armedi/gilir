@@ -5,12 +5,6 @@ extern "js" fn js_origin() -> String =
   #|() => (typeof window === "undefined" ? "" : window.location.origin)
 
 ///|
-extern "js" fn js_storage_get(key : String) -> String =
-  #|(key) => {
-  #|  try { return window.localStorage.getItem(key) || "" } catch (_) { return "" }
-  #|}
-
-///|
 extern "js" fn js_storage_set(key : String, value : String) -> Unit =
   #|(key, value) => {
   #|  try { window.localStorage.setItem(key, value) } catch (_) {}
@@ -182,11 +176,6 @@ pub fn format_full_datetime(ms : Int64) -> String {
 ///|
 pub fn origin() -> String {
   js_origin()
-}
-
-///|
-pub fn storage_get(key : String) -> String {
-  js_storage_get(key)
 }
 
 ///|

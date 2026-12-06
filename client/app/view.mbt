@@ -1213,7 +1213,12 @@ fn new_task_pane(model : Model, emit : @cmd.Emit[Msg]) -> Html {
                     id="new-task-repository",
                     class="select",
                     disabled=busy,
-                    attrs=@html.Attrs::build().attribute("aria-required", "true"),
+                    attrs=@html.Attrs::build()
+                      .attribute("aria-required", "true")
+                      .value_prop(match draft.repo_id {
+                        Some(id) => id.to_string()
+                        None => ""
+                      }),
                     on_change=@cmd.Emit(fn(value) { emit(FormChanged(FormRepo(value))) }),
                     model.repos.map(fn(repo) {
                       option(
@@ -1246,10 +1251,12 @@ fn new_task_pane(model : Model, emit : @cmd.Emit[Msg]) -> Html {
                         id="new-task-project",
                         class="select",
                         disabled=busy,
-                        attrs=@html.Attrs::build().attribute(
-                          "aria-required",
-                          "true",
-                        ),
+                        attrs=@html.Attrs::build()
+                          .attribute("aria-required", "true")
+                          .value_prop(match draft.project_id {
+                            Some(id) => id.to_string()
+                            None => ""
+                          }),
                         on_change=@cmd.Emit(fn(value) {
                           emit(FormChanged(FormProject(value)))
                         }),
@@ -1296,6 +1303,7 @@ fn new_task_pane(model : Model, emit : @cmd.Emit[Msg]) -> Html {
                     id="new-task-status",
                     class="select",
                     disabled=busy,
+                    attrs=@html.Attrs::build().value_prop(draft.status.wire()),
                     on_change=@cmd.Emit(fn(value) {
                       emit(FormChanged(FormStatus(value)))
                     }),
@@ -1321,6 +1329,9 @@ fn new_task_pane(model : Model, emit : @cmd.Emit[Msg]) -> Html {
                     id="new-task-priority",
                     class="select",
                     disabled=busy,
+                    attrs=@html.Attrs::build().value_prop(
+                      draft.priority.to_string(),
+                    ),
                     on_change=@cmd.Emit(fn(value) {
                       emit(FormChanged(FormPriority(value)))
                     }),

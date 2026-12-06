@@ -48,6 +48,28 @@ test "the composer renders main's fields, hints and actions" {
 }
 
 ///|
+test "the selects are bound to the form state, matching D10" {
+  let (model, _) = update(composer_model(), SetView(NewTask), no_emit())
+  // Rabbita writes a controlled `value` property on the select itself, so the
+  // bound repository is selected even before the user touches the control.
+  let html = render_composer(model)
+  assert_true(html.contains("value=\"1\""))
+  // Every option is also marked selected for the bound values.
+  assert_true(html.contains("selected"))
+  // A project chosen from the multi-project select is the bound value.
+  let (model2, _) = update(
+    memory_model(),
+    ReposLoaded(multi_project_repos()),
+    no_emit(),
+  )
+  let (model2, _) = update(model2, ProjectsLoaded(multi_project_projects()), no_emit())
+  let (model2, _) = update(model2, SetView(NewTask), no_emit())
+  let html2 = render_composer(model2)
+  assert_true(html2.contains("id=\"new-task-project\""))
+  assert_true(html2.contains("value=\"1\""))
+}
+
+///|
 test "the composer shows the multi-project select and its hint" {
   let (model, _) = update(memory_model(), ReposLoaded(multi_project_repos()), no_emit())
   let (model, _) = update(model, ProjectsLoaded(multi_project_projects()), no_emit())
