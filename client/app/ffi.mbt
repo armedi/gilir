@@ -5,6 +5,71 @@ extern "js" fn js_origin() -> String =
   #|() => (typeof window === "undefined" ? "" : window.location.origin)
 
 ///|
+/// The current pathname. The History API router reads the URL from here rather
+/// than from Rabbita's `@url` helpers, which split the authority on `":"` and so
+/// cannot parse the IPv6 literal hosts Gilir also serves on.
+extern "js" fn js_location_path() -> String =
+  #|() => (typeof window === "undefined" ? "/" : (window.location.pathname || "/"))
+
+///|
+/// Push or replace one history entry without a page load.
+extern "js" fn js_history_go(path : String, replace : Bool) -> Unit =
+  #|(path, replace) => {
+  #|  try {
+  #|    if (replace) window.history.replaceState(null, "", path)
+  #|    else window.history.pushState(null, "", path)
+  #|  } catch (_) {}
+  #|}
+
+///|
+/// Listen for Back/Forward (`popstate`). Returns an unsubscribe function.
+extern "js" fn js_bind_popstate(on_change : () -> Unit) -> (() -> Unit) =
+  #|(onChange) => {
+  #|  const handler = () => onChange()
+  #|  window.addEventListener('popstate', handler)
+  #|  return () => window.removeEventListener('popstate', handler)
+  #|}
+
+///|
+/// The JS half of one RPC round trip. Reports `("response", status, text)`,
+/// `("timeout", 0, "")` or `("network", 0, "")`. A request superseded by a newer
+/// one on the same `slot` is aborted and reports nothing: its successor owns the
+/// slot, so a stale reply can never reach the app.
+extern "js" fn js_rpc(
+  url : String,
+  body : String,
+  timeout_ms : Int32,
+  slot : String,
+  done : (String, Int32, String) -> Unit,
+) -> Unit =
+  #|(url, body, timeoutMs, slot, done) => {
+  #|  const inflight = (globalThis.__gilirRequests ||= new Map())
+  #|  if (slot) { const previous = inflight.get(slot); if (previous) previous.abort() }
+  #|  const controller = new AbortController()
+  #|  if (slot) inflight.set(slot, controller)
+  #|  let timedOut = false
+  #|  const timer = setTimeout(() => { timedOut = true; controller.abort() }, timeoutMs)
+  #|  const settle = (kind, status, text) => {
+  #|    clearTimeout(timer)
+  #|    if (slot && inflight.get(slot) === controller) inflight.delete(slot)
+  #|    if (controller.signal.aborted && !timedOut) return
+  #|    done(kind, status, text)
+  #|  }
+  #|  try {
+  #|    fetch(url, {
+  #|      method: 'POST',
+  #|      body,
+  #|      signal: controller.signal,
+  #|      headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+  #|    }).then(
+  #|      (response) => response.text().then(
+  #|        (text) => settle('response', response.status, text),
+  #|        () => settle(timedOut ? 'timeout' : 'response', response.status, '')),
+  #|      () => settle(timedOut ? 'timeout' : 'network', 0, ''))
+  #|  } catch (_) { settle('network', 0, '') }
+  #|}
+
+///|
 extern "js" fn js_storage_get(key : String) -> String =
   #|(key) => {
   #|  try { return window.localStorage.getItem(key) || "" } catch (_) { return "" }
@@ -179,6 +244,21 @@ pub fn format_full_datetime(ms : Int64) -> String {
 ///|
 pub fn origin() -> String {
   js_origin()
+}
+
+///|
+pub fn current_path() -> String {
+  js_location_path()
+}
+
+///|
+pub fn history_go(path : String, replace : Bool) -> Unit {
+  js_history_go(path, replace)
+}
+
+///|
+pub fn bind_popstate(on_change : () -> Unit) -> (() -> Unit) {
+  js_bind_popstate(on_change)
 }
 
 ///|

@@ -51,14 +51,7 @@ pub impl Eq for Model with fn equal(_self, _other) {
 }
 
 ///|
-#derive(Eq, @debug.Debug)
-pub(all) enum View {
-  Queue
-  Projects
-  NewTask
-}
 
-///|
 /// Which half of the body composer is visible.
 #derive(Eq, @debug.Debug)
 pub(all) enum BodyMode {
@@ -119,9 +112,26 @@ pub struct Model {
   projects : Array[Project]
   repos : Array[Repo]
   detail : TaskDetail?
-  selected : TaskId?
+  /// The address shown, parsed from the URL. The URL is the single source of
+  /// truth for the page and the selected task.
+  route : Route
+  /// Bumped on every route change and every detail request; a detail response
+  /// applies only when it carries the current value. This is main's
+  /// `cancelled`/selected-id guard: a late reply can never overwrite a newer
+  /// view.
+  detail_seq : Int32
+  /// A canonical task id confirmed missing (`not_found`/`invalid`, or
+  /// tombstoned), keyed so a different task never flashes "Task not found".
+  missing : String?
+  /// Whether a detail request is still outstanding. The periodic tick must not
+  /// supersede it: a server slower than the tick would otherwise never deliver
+  /// a detail reply, because every tick would abort the previous request.
+  detail_pending : Bool
+  /// Tombstones: canonical ids of tasks deleted this session. Task ids are
+  /// never reused, so a tombstoned id short-circuits to "Task not found"
+  /// without a request.
+  deleted : Array[String]
   filter : TaskStatus?
-  view : View
   title : String
   body : String
   repo_text : String
@@ -147,16 +157,21 @@ pub(all) enum Msg {
   ProjectsLoaded(Array[Project])
   ReposLoaded(Array[Repo])
   ServiceLoaded(QueueSettings, occupied~ : Int32?)
-  DetailLoaded(TaskDetail)
-  Select(TaskId)
+  DetailLoaded(Int32, TaskDetail)
+  DetailFailed(Int32, RpcError)
+  /// The URL changed (a push/replace we made, or Back/Forward): apply the route.
+  UrlChanged(String)
+  /// Request a navigation to a path; the effect pushes it and reports back
+  /// through `UrlChanged`.
+  Navigate(String)
   SetFilter(TaskStatus?)
-  SetView(View)
   TitleChanged(String)
   BodyChanged(String)
   RepoChanged(String)
   MessageChanged(String)
   CreateRequested
-  Created
+  /// Task creation finished; carries the created id when the reply was usable.
+  Created(String?)
   BlockRequested
   UnblockRequested
   ApproveRequested
@@ -200,9 +215,12 @@ fn initial() -> Model {
     projects: [],
     repos: [],
     detail: None,
-    selected: None,
+    route: Queue,
+    detail_seq: 0,
+    missing: None,
+    detail_pending: false,
+    deleted: [],
     filter: None,
-    view: Queue,
     title: "",
     body: "",
     repo_text: storage_get("gilir.draft.repo"),
@@ -229,49 +247,126 @@ pub fn Model::slots_used(self : Model) -> Int32 {
 }
 
 ///|
-async fn rpc(
-  command : String,
-  args : @json.Json,
-) -> @json.Json raise @protocol.AppError {
-  let request = @json.Json::object({
-    "id": @json.Json::string("web"),
-    "command": @json.Json::string(command),
-    "actor": @json.Json::string("web"),
-    "args": args,
+pub fn Model::selected(self : Model) -> TaskId? {
+  match self.route {
+    TaskPage(key) => TaskId::parse(key)
+    _ => None
+  }
+}
+
+///|
+/// The canonical id of the task shown, even when it is above the port's
+/// `TaskId` (Int32) range and therefore cannot be parsed. The page still needs
+/// the id to say which task is missing.
+pub fn Model::selected_key(self : Model) -> String? {
+  match self.route {
+    TaskPage(key) => Some(key)
+    _ => None
+  }
+}
+
+///|
+/// Record a confirmed deletion. Task ids are never reused, so the tombstone
+/// keeps a stale payload captured before the delete from replaying the row.
+/// The detail sequence is bumped so any reply still in flight for the deleted
+/// task is dropped rather than undoing the tombstone.
+pub fn Model::forget_task(self : Model, key : String) -> Model {
+  let deleted = if self.deleted.contains(key) {
+    self.deleted
+  } else {
+    let next = self.deleted.copy()
+    next.push(key)
+    next
+  }
+  let tasks = self.tasks.filter(fn(task) { task.id.to_string() != key })
+  let mut next = { ..self, deleted, tasks, detail_seq: self.detail_seq + 1 }
+  if next.selected_key() == Some(key) {
+    next = { ..next, detail: None, missing: Some(key), detail_pending: false }
+  }
+  next
+}
+
+///|
+/// Change the URL, then report the resulting path through the same message a
+/// Back/Forward produces, so one code path applies every route change. The
+/// model itself does not change here.
+fn history_cmd(
+  emit : @cmd.Emit[Msg],
+  path : String,
+  replace~ : Bool = false,
+) -> @cmd.Cmd {
+  @cmd.custom_cmd(fn(scheduler) {
+    history_go(path, replace)
+    scheduler.add(emit(UrlChanged(current_path())))
   })
-  let headers : Map[@http.CaseInsensitiveString, String] = Map([])
-  headers[@http.CaseInsensitiveString("content-type")] = "application/json"
-  let (_, body) = @http.post(
-    origin() + "/api/v1/rpc",
-    request.stringify(),
-    headers~,
-  ) catch {
-    _ => raise @protocol.Internal("cannot reach the Gilir service")
+}
+
+///|
+/// Apply a new route. Leaving or changing a task always invalidates in-flight
+/// detail responses and starts a fresh body-editor generation, so a late reply
+/// or a late save from an earlier visit cannot apply.
+fn apply_route(
+  model : Model,
+  route : Route,
+  emit : @cmd.Emit[Msg],
+) -> (Model, @cmd.Cmd) {
+  let base = {
+    ..model,
+    route,
+    detail_seq: model.detail_seq + 1,
+    detail: None,
+    missing: None,
+    detail_pending: false,
+    body_editor: {
+      ..empty_body_editor(),
+      generation: model.body_editor.generation + 1,
+    },
   }
-  let text = body.text() catch { _ => "{}" }
-  let value = @json.parse(text) catch {
-    _ => raise @protocol.Internal("Gilir returned invalid JSON")
-  }
-  let fields = match value {
-    @json.Json::Object(fields) => fields
-    _ => raise @protocol.Internal("Gilir returned an unexpected response")
-  }
-  match fields.get("ok") {
-    Some(@json.Json::True) =>
-      fields
-      .get("result")
-      .unwrap_or(@json.Json::object({ "ok": @json.Json::boolean(true) }))
-    _ => {
-      let message = match fields.get("error") {
-        Some(@json.Json::Object(error)) =>
-          match error.get("message") {
-            Some(@json.Json::String(value)) => value
-            _ => "command failed"
-          }
-        _ => "command failed"
+  request_detail(base, emit)
+}
+
+///|
+/// Request the detail for the task the route shows, under a fresh seq. A
+/// tombstoned id short-circuits to the not-found state without a request.
+/// `force` is set when a user action or a live event asks for a fresh read even
+/// though a reply is still outstanding; the plain periodic tick leaves an
+/// outstanding request alone so a slow server can still answer.
+fn request_detail(
+  model : Model,
+  emit : @cmd.Emit[Msg],
+  force~ : Bool = false,
+) -> (Model, @cmd.Cmd) {
+  match model.selected_key() {
+    Some(key) =>
+      if model.deleted.contains(key) {
+        (
+          { ..model, detail: None, missing: Some(key), detail_pending: false, },
+          @rabbita.none,
+        )
+      } else if model.detail_pending && !force {
+        (model, @rabbita.none)
+      } else {
+        let seq = model.detail_seq + 1
+        (
+          { ..model, detail_seq: seq, detail_pending: true, },
+          cmd_detail(emit, key, seq),
+        )
       }
-      raise @protocol.Internal(message)
-    }
+    None => (model, @rabbita.none)
+  }
+}
+
+///|
+/// Where task creation lands: the created task's path, or the queue when the
+/// reply carried no usable id. `main` replaces the composer entry with it.
+pub fn created_path(id : String?) -> String? {
+  match id {
+    Some(key) =>
+      match canonical_task_id(key) {
+        Some(canonical) => Some(task_path(canonical))
+        None => Some("/")
+      }
+    None => Some("/")
   }
 }
 
@@ -319,41 +414,46 @@ fn repo_array(value : @json.Json) -> Array[Repo] {
 
 ///|
 fn cmd_load(emit : @cmd.Emit[Msg]) -> @cmd.Cmd {
-  let tasks = @rabbita.attempt(
-    fn(result : Result[@json.Json, @protocol.AppError]) {
+  // Each list request owns its slot, so a poll supersedes the previous poll of
+  // the same list instead of racing it.
+  let tasks = rpc_cmd(
+    "task.list",
+    @json.Json::object({}),
+    slot="task.list",
+    fn(result) {
       match result {
         Ok(value) => emit(TasksLoaded(task_array(value)))
-        Err(error) => emit(Failed(error.message()))
+        Err(error) => emit(Failed(error.message))
       }
     },
-    async fn() -> @json.Json raise @protocol.AppError {
-      rpc("task.list", @json.Json::object({}))
-    },
   )
-  let projects = @rabbita.attempt(
-    fn(result : Result[@json.Json, @protocol.AppError]) {
+  let projects = rpc_cmd(
+    "project.list",
+    @json.Json::object({}),
+    slot="project.list",
+    fn(result) {
       match result {
         Ok(value) => emit(ProjectsLoaded(project_array(value)))
-        Err(error) => emit(Failed(error.message()))
+        Err(error) => emit(Failed(error.message))
       }
     },
-    async fn() -> @json.Json raise @protocol.AppError {
-      rpc("project.list", @json.Json::object({}))
-    },
   )
-  let repos = @rabbita.attempt(
-    fn(result : Result[@json.Json, @protocol.AppError]) {
+  let repos = rpc_cmd(
+    "repo.list",
+    @json.Json::object({}),
+    slot="repo.list",
+    fn(result) {
       match result {
         Ok(value) => emit(ReposLoaded(repo_array(value)))
-        Err(error) => emit(Failed(error.message()))
+        Err(error) => emit(Failed(error.message))
       }
     },
-    async fn() -> @json.Json raise @protocol.AppError {
-      rpc("repo.list", @json.Json::object({}))
-    },
   )
-  let status = @rabbita.attempt(
-    fn(result : Result[@json.Json, @protocol.AppError]) {
+  let status = rpc_cmd(
+    "service.status",
+    @json.Json::object({}),
+    slot="service.status",
+    fn(result) {
       match result {
         Ok(value) =>
           match value {
@@ -370,97 +470,104 @@ fn cmd_load(emit : @cmd.Emit[Msg]) -> @cmd.Cmd {
                 Some(@json.Json::Number(n, ..)) => Some(n.to_int())
                 _ => None
               }
-              emit(ServiceLoaded({ paused, max_concurrency: max, updated_at: 0L }, occupied=occupied))
+              emit(
+                ServiceLoaded({ paused, max_concurrency: max, updated_at: 0L }, occupied=occupied),
+              )
             }
             _ => @rabbita.none
           }
-        Err(error) => emit(Failed(error.message()))
+        Err(error) => emit(Failed(error.message))
       }
-    },
-    async fn() -> @json.Json raise @protocol.AppError {
-      rpc("service.status", @json.Json::object({}))
     },
   )
   @rabbita.batch([tasks, projects, repos, status])
 }
 
 ///|
-fn cmd_detail(emit : @cmd.Emit[Msg], id : TaskId) -> @cmd.Cmd {
-  @rabbita.attempt(
-    fn(result : Result[@json.Json, @protocol.AppError]) {
-      match result {
-        Ok(value) => {
-          let detail : TaskDetail? = try {
-            // The wire result is the detail object; decode the task and
-            // keep the remaining payload as the activity feed.
-            let task = @protocol.task_from_json(
-              field(value, "task").unwrap_or(@json.null),
-            )
-            // The wire carries the blocker list; dropping it made every task
-            // claim "no blockers" in the detail pane.
-            let blockers : Array[TaskId] = []
-            match field(value, "blockers") {
-              Some(@json.Json::Array(items)) =>
-                for item in items {
-                  match item {
-                    @json.Json::String(text) =>
-                      match TaskId::parse(text) {
-                        Some(id) => blockers.push(id)
-                        None => ()
-                      }
-                    _ => ()
-                  }
-                }
-              _ => ()
-            }
-            let sessions : Array[Session] = []
-            let activity : Array[Activity] = []
-            match field(value, "activity") {
-              Some(@json.Json::Array(items)) =>
-                for item in items {
-                  let entry = @protocol.activity_from_json(item) catch {
-                    _ => continue
-                  }
-                  activity.push(entry)
-                }
-              _ => ()
-            }
-            let comments : Array[Comment] = []
-            match field(value, "comments") {
-              Some(@json.Json::Array(items)) =>
-                for item in items {
-                  let entry = @protocol.comment_from_json(item) catch {
-                    _ => continue
-                  }
-                  comments.push(entry)
-                }
-              _ => ()
-            }
-            let parsed : TaskDetail = {
-              task,
-              blockers,
-              sessions,
-              attempt: None,
-              activity,
-              comments,
-            }
-            Some(parsed)
-          } catch {
-            _ => None
-          }
-          match detail {
-            Some(value) => emit(DetailLoaded(value))
-            None => emit(Failed("cannot decode task detail"))
+/// Decode a `task.show` result. The wire result is the detail object; keep the
+/// remaining payload as the activity feed.
+fn decode_detail(value : @json.Json) -> TaskDetail? {
+  try {
+    let task = @protocol.task_from_json(field(value, "task").unwrap_or(@json.null))
+    // The wire carries the blocker list; dropping it made every task claim
+    // "no blockers" in the detail pane.
+    let blockers : Array[TaskId] = []
+    match field(value, "blockers") {
+      Some(@json.Json::Array(items)) =>
+        for item in items {
+          match item {
+            @json.Json::String(text) =>
+              match TaskId::parse(text) {
+                Some(id) => blockers.push(id)
+                None => ()
+              }
+            _ => ()
           }
         }
-        Err(error) => emit(Failed(error.message()))
+      _ => ()
+    }
+    let sessions : Array[Session] = []
+    let activity : Array[Activity] = []
+    match field(value, "activity") {
+      Some(@json.Json::Array(items)) =>
+        for item in items {
+          let entry = @protocol.activity_from_json(item) catch { _ => continue }
+          activity.push(entry)
+        }
+      _ => ()
+    }
+    let comments : Array[Comment] = []
+    match field(value, "comments") {
+      Some(@json.Json::Array(items)) =>
+        for item in items {
+          let entry = @protocol.comment_from_json(item) catch { _ => continue }
+          comments.push(entry)
+        }
+      _ => ()
+    }
+    let parsed : TaskDetail = {
+      task,
+      blockers,
+      sessions,
+      attempt: None,
+      activity,
+      comments,
+    }
+    Some(parsed)
+  } catch {
+    _ => None
+  }
+}
+
+///|
+/// Request one task's detail under `seq`. The reply carries the seq so a stale
+/// response cannot be applied; the `task.show` slot means a newer request
+/// aborts this one at the transport.
+fn cmd_detail(
+  emit : @cmd.Emit[Msg],
+  key : String,
+  seq : Int32,
+) -> @cmd.Cmd {
+  rpc_cmd(
+    "task.show",
+    @json.Json::object({ "id": @json.Json::string(key) }),
+    slot="task.show",
+    fn(result) {
+      match result {
+        Ok(value) =>
+          match decode_detail(value) {
+            Some(detail) => emit(DetailLoaded(seq, detail))
+            None =>
+              emit(
+                DetailFailed(seq, {
+                  code: "invalid_response",
+                  message: "The task details were not returned.",
+                  status: 200,
+                }),
+              )
+          }
+        Err(error) => emit(DetailFailed(seq, error))
       }
-    },
-    async fn() -> @json.Json raise @protocol.AppError {
-      rpc(
-        "task.show",
-        @json.Json::object({ "id": @json.Json::string(id.to_string()) }),
-      )
     },
   )
 }
@@ -472,16 +579,18 @@ fn cmd_action(
   args : @json.Json,
   done : Msg,
 ) -> @cmd.Cmd {
-  @rabbita.attempt(
-    fn(result : Result[@json.Json, @protocol.AppError]) {
+  // Writes are never superseded: no slot.
+  rpc_cmd(
+    command,
+    args,
+    fn(result) {
       match result {
         // `done` callers already ask for a refresh, so only refresh here when
         // the message is a completion marker that does not.
         Ok(_) => emit(done)
-        Err(error) => emit(Failed(error.message()))
+        Err(error) => emit(Failed(error.message))
       }
     },
-    async fn() -> @json.Json raise @protocol.AppError { rpc(command, args) },
   )
 }
 
@@ -623,8 +732,13 @@ fn body_save_cmd(
   generation : Int32,
   submitted : String,
 ) -> @cmd.Cmd {
-  @rabbita.attempt(
-    fn(result : Result[@json.Json, @protocol.AppError]) {
+  rpc_cmd(
+    "task.update",
+    @json.Json::object({
+      "id": @json.Json::string(id.to_string()),
+      "body": @json.Json::string(submitted),
+    }),
+    fn(result) {
       match result {
         Ok(value) => {
           let task = @protocol.task_from_json(value) catch {
@@ -632,17 +746,8 @@ fn body_save_cmd(
           }
           emit(BodySaved(generation, id, submitted, task))
         }
-        Err(error) => emit(BodySaveFailed(generation, id, error.message()))
+        Err(error) => emit(BodySaveFailed(generation, id, error.message))
       }
-    },
-    async fn() -> @json.Json raise @protocol.AppError {
-      rpc(
-        "task.update",
-        @json.Json::object({
-          "id": @json.Json::string(id.to_string()),
-          "body": @json.Json::string(submitted),
-        }),
-      )
     },
   )
 }
@@ -653,13 +758,18 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
     Refresh => {
       // One refresh path: lists plus the open detail, whichever triggered it.
       let base = { ..model, busy: true, error: "", }
-      match model.selected {
-        Some(selected) =>
-          (base, @rabbita.batch([cmd_load(emit), cmd_detail(emit, selected)]))
-        None => (base, cmd_load(emit))
-      }
+      let (base, detail) = request_detail(base, emit, force=true)
+      (base, @rabbita.batch([cmd_load(emit), detail]))
     }
-    TasksLoaded(tasks) => ({ ..model, tasks, busy: false, }, @rabbita.none)
+    TasksLoaded(tasks) => {
+      // Tombstoned ids never come back, whatever a pre-delete payload says.
+      let tasks = if model.deleted.length() == 0 {
+        tasks
+      } else {
+        tasks.filter(fn(task) { !model.deleted.contains(task.id.to_string()) })
+      }
+      ({ ..model, tasks, busy: false, }, @rabbita.none)
+    }
     ProjectsLoaded(projects) => ({ ..model, projects, }, @rabbita.none)
     ReposLoaded(repos) => ({ ..model, repos, }, @rabbita.none)
     ServiceLoaded(settings, occupied~) =>
@@ -672,72 +782,98 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
         },
         @rabbita.none,
       )
-    DetailLoaded(detail) =>
-      // A late response for a task the user already navigated away from must
-      // not steal the selection back.
-      match model.selected {
-        Some(selected) =>
-          if selected == detail.task.id {
-            // A poll that predates the body editor's baseline would flash the
-            // old body back over a newer one; drop the whole snapshot, not just
-            // the draft, so the pane and the editor never disagree.
-            let stale = match model.body_editor.task {
-              Some(loaded) =>
-                loaded == detail.task.id &&
-                detail.task.updated_at < model.body_editor.base_updated_at
-              None => false
-            }
-            if stale {
-              (model, @rabbita.none)
-            } else {
-              let editor = match model.body_editor.task {
-                Some(loaded) =>
-                  if loaded == detail.task.id {
-                    follow_body(model.body_editor, detail.task)
-                  } else {
-                    load_body_editor(model.body_editor, detail.task)
-                  }
-                None => load_body_editor(model.body_editor, detail.task)
-              }
-              (
-                {
-                  ..model,
-                  detail: Some(detail),
-                  busy: false,
-                  body_editor: editor,
-                },
-                @rabbita.none,
-              )
-            }
-          } else {
-            (model, @rabbita.none)
-          }
-        None => {
-          let editor = load_body_editor(model.body_editor, detail.task)
-          (
-            {
-              ..model,
-              detail: Some(detail),
-              selected: Some(detail.task.id),
-              busy: false,
-              body_editor: editor,
-            },
-            @rabbita.none,
-          )
-        }
+    DetailLoaded(seq, detail) => {
+      // A response is stale when a newer route or request has moved on, or when
+      // it describes a different task than the URL. Either way it is dropped. A
+      // task deleted while its reply was in flight is also definitive: the
+      // tombstone wins over any pre-deletion snapshot.
+      let current = model.selected_key()
+      guard seq == model.detail_seq &&
+        current is Some(key) &&
+        detail.task.id.to_string() == key &&
+        !model.deleted.contains(key) else {
+        return (model, @rabbita.none)
       }
-    Select(id) =>
-      // Drop the previous detail so actions cannot act on the task that was
-      // visible before the click.
+      // A poll that predates the body editor's baseline would flash the old body
+      // back over a newer one; drop the whole snapshot, not just the draft, so
+      // the pane and the editor never disagree.
+      let stale = match model.body_editor.task {
+        Some(loaded) =>
+          loaded == detail.task.id &&
+          detail.task.updated_at < model.body_editor.base_updated_at
+        None => false
+      }
+      if stale {
+        return (model, @rabbita.none)
+      }
+      let editor = match model.body_editor.task {
+        Some(loaded) =>
+          if loaded == detail.task.id {
+            follow_body(model.body_editor, detail.task)
+          } else {
+            load_body_editor(model.body_editor, detail.task)
+          }
+        None => load_body_editor(model.body_editor, detail.task)
+      }
       (
-        { ..model, selected: Some(id), detail: None, busy: true, },
-        cmd_detail(emit, id),
+        {
+          ..model,
+          detail: Some(detail),
+          missing: None,
+          detail_pending: false,
+          busy: false,
+          body_editor: editor,
+        },
+        @rabbita.none,
       )
+    }
+    DetailFailed(seq, error) => {
+      let current = model.selected_key()
+      guard seq == model.detail_seq && current is Some(key) else {
+        return (model, @rabbita.none)
+      }
+      // A task that is gone is definitive: keep the URL and show the not-found
+      // page rather than a generic banner.
+      if error.code == "not_found" || error.code == "invalid" {
+        (
+          {
+            ..model,
+            detail: None,
+            missing: Some(key),
+            error: "",
+            busy: false,
+            detail_pending: false,
+          },
+          @rabbita.none,
+        )
+      } else {
+        // Other failures leave any detail in place and surface a notice; main's
+        // "Could not load this task." banner with Retry is a separate finding.
+        (
+          { ..model, error: error_text(error.message), busy: false, detail_pending: false },
+          @rabbita.none,
+        )
+      }
+    }
+    UrlChanged(path) => {
+      let route = parse_route(path)
+      // Idempotent: a hash-only popstate or a repeat event for the shown route
+      // changes nothing, so `UrlChanged` can never push and loop.
+      if route == model.route {
+        (model, @rabbita.none)
+      } else {
+        apply_route(model, route, emit)
+      }
+    }
+    Navigate(path) =>
+      match nav_target(model.route, path) {
+        Some(target) => (model, history_cmd(emit, target))
+        None => (model, @rabbita.none)
+      }
     SetFilter(filter) => ({ ..model, filter, }, @rabbita.none)
-    SetView(view) => ({ ..model, view, }, @rabbita.none)
-    CloseTask => ({ ..model, selected: None, detail: None, }, @rabbita.none)
+    CloseTask => update(model, Navigate("/"), emit)
     RetryRequested =>
-      match model.selected {
+      match model.selected() {
         Some(id) =>
           (
             { ..model, busy: true, },
@@ -773,26 +909,52 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
       } else {
         (
           { ..model, busy: true, error: "", },
-          cmd_action(
-            emit,
+          rpc_cmd(
             "task.create",
             @json.Json::object({
               "title": @json.Json::string(model.title),
               "body": @json.Json::string(model.body),
               "repo_id": @json.Json::number(repo_id.to_double()),
             }),
-            Created,
+            fn(result) {
+              match result {
+                Ok(value) => {
+                  let created : Task? = try {
+                    Some(@protocol.task_from_json(value))
+                  } catch {
+                    _ => None
+                  }
+                  match created {
+                    Some(task) => emit(Created(Some(task.id.to_string())))
+                    None => emit(Created(None))
+                  }
+                }
+                Err(error) => emit(Failed(error.message))
+              }
+            },
           ),
         )
       }
     }
-    Created =>
-      (
-        { ..model, title: "", body: "", view: Queue, comment: "", },
-        cmd_load(emit),
-      )
+    Created(id) => {
+      // The write may resolve after the user navigated away (cancel, Back). Only
+      // take them to the result when the composer is still the current page;
+      // otherwise the create must not replace the entry they chose. The composer
+      // state is cleared either way, so a later visit starts fresh.
+      let cleared = { ..model, title: "", body: "", comment: "", busy: false }
+      if model.route != NewTask {
+        (cleared, cmd_load(emit))
+      } else {
+        let path = match created_path(id) {
+          Some(path) => path
+          None => "/"
+        }
+        // Replace the composer entry so Back cannot reopen a submitted form.
+        (cleared, @rabbita.batch([cmd_load(emit), history_cmd(emit, path, replace=true)]))
+      }
+    }
     BlockRequested =>
-      match (model.selected, model.message.trim().length()) {
+      match (model.selected(), model.message.trim().length()) {
         (Some(id), n) if n > 0 =>
           (
             { ..model, busy: true, },
@@ -813,7 +975,7 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
           )
       }
     UnblockRequested =>
-      match model.selected {
+      match model.selected() {
         Some(id) =>
           (
             { ..model, busy: true, },
@@ -827,7 +989,7 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
         None => ({ ..model, error: "select a task first", }, @rabbita.none)
       }
     ApproveRequested =>
-      match model.selected {
+      match model.selected() {
         Some(id) =>
           (
             { ..model, busy: true, },
@@ -844,7 +1006,7 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
         None => ({ ..model, error: "select a task first", }, @rabbita.none)
       }
     ChangesRequested =>
-      match model.selected {
+      match model.selected() {
         Some(id) =>
           if model.message.trim().length() == 0 {
             ({ ..model, error: "a review message is required", }, @rabbita.none)
@@ -888,24 +1050,23 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
         ),
       )
     Failed(message) =>
-      ({ ..model, busy: false, error: message, }, @rabbita.none)
+      ({ ..model, busy: false, error: error_text(message), }, @rabbita.none)
     // The SSE stream is the primary signal. If it is unavailable (a proxy that
     // buffers it), this fallback must still refresh real data; the previous
     // version scanned task-list rows for a numeric id they never carry.
-    EventTick =>
+    EventTick => {
       // Polling must refresh the open detail too, or blockers and comments go
-      // stale whenever SSE is unavailable.
-      match model.selected {
-        Some(selected) =>
-          (model, @rabbita.batch([cmd_load(emit), cmd_detail(emit, selected)]))
-        None => (model, cmd_load(emit))
-      }
+      // stale whenever SSE is unavailable. It does not force: a request still in
+      // flight is left to finish, so a server slower than the tick can answer.
+      let (model, detail) = request_detail(model, emit)
+      (model, @rabbita.batch([cmd_load(emit), detail]))
+    }
     EventsSeen(id) => ({ ..model, last_event: id, }, cmd_load(emit))
     CommentChanged(value) => ({ ..model, comment: value, }, @rabbita.none)
     DependencyChanged(value) =>
       ({ ..model, blocker_text: value, }, @rabbita.none)
     CommentRequested =>
-      match (model.selected, model.comment.trim().length()) {
+      match (model.selected(), model.comment.trim().length()) {
         (Some(id), n) if n > 0 =>
           (
             { ..model, comment: "", },
@@ -926,7 +1087,7 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
           )
       }
     CommentRemoveRequested(comment_id) =>
-      match model.selected {
+      match model.selected() {
         Some(id) =>
           (
             model,
@@ -943,7 +1104,7 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
         None => ({ ..model, error: "select a task first", }, @rabbita.none)
       }
     DependRequested =>
-      match (model.selected, TaskId::parse(model.blocker_text)) {
+      match (model.selected(), TaskId::parse(model.blocker_text)) {
         (Some(id), Some(blocker)) =>
           (
             { ..model, blocker_text: "", },
@@ -965,7 +1126,7 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
           )
       }
     UndependRequested =>
-      match (model.selected, TaskId::parse(model.blocker_text)) {
+      match (model.selected(), TaskId::parse(model.blocker_text)) {
         (Some(id), Some(blocker)) =>
           (
             { ..model, blocker_text: "", },
@@ -1166,14 +1327,9 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
         _ => model.last_event
       }
       if id > model.last_event {
-        match model.selected {
-          Some(selected) =>
-            (
-              { ..model, last_event: id, },
-              @rabbita.batch([cmd_load(emit), cmd_detail(emit, selected)]),
-            )
-          None => ({ ..model, last_event: id, }, cmd_load(emit))
-        }
+        let base = { ..model, last_event: id, }
+        let (base, detail) = request_detail(base, emit, force=true)
+        (base, @rabbita.batch([cmd_load(emit), detail]))
       } else {
         (model, @rabbita.none)
       }
@@ -1189,9 +1345,28 @@ fn subscriptions(model : Model, emit : @cmd.Emit[Msg]) -> @sub.Sub {
   @sub.batch([
     @sub.every(5000, emit(EventTick)),
     start_events(emit),
+    start_history(emit),
     start_body_clicks(emit),
     start_body_keys(emit),
   ])
+}
+
+///|
+/// Back/Forward. Rabbita's own `on_url_changed` is not used because it parses
+/// the URL with `@url`, which splits the authority on `":"` and so fails on the
+/// IPv6 literal hosts Gilir can serve on; a pathname read has no such problem.
+fn start_history(emit : @cmd.Emit[Msg]) -> @sub.Sub {
+  @sub.custom_sub(
+    "history",
+    @sub.Global,
+    (NoEventPayload : Error),
+    @sub.SubLoader(fn(_payload, scheduler) {
+      let _ = bind_popstate(fn() {
+        scheduler.add(emit(UrlChanged(current_path())))
+      })
+      Some({ unload: fn(_scheduler) { () }, update_tagger: fn(_error) { () }, })
+    }),
+  )
 }
 
 ///|
@@ -1248,7 +1423,11 @@ fn start_events(emit : @cmd.Emit[Msg]) -> @sub.Sub {
 ///|
 fn app() -> @rabbita.Val[Html] {
   let (model, emit) = @rabbita.create_state_with_init(
-    init=fn(emit) { (initial(), cmd_load(emit)) },
+    init=fn(emit) {
+      // A direct load or refresh restores the view from the URL.
+      let (model, detail) = apply_route(initial(), parse_route(current_path()), emit)
+      (model, @rabbita.batch([cmd_load(emit), detail]))
+    },
     update~,
     subscriptions~,
   )
