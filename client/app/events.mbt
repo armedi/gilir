@@ -44,6 +44,10 @@ extern "js" fn js_start_events(
   #|    if (!state.active) return
   #|    closeSource()
   #|    clearTimer()
+  #|    // Every new source must prove itself with a frame. In particular a
+  #|    // hidden-tab pause closes a healthy source, and the resume has to fire
+  #|    // `onOpen` again so the app reloads what it missed while hidden.
+  #|    state.ready = false
   #|    const suffix = state.lastId > 0 ? '?last_event_id=' + state.lastId : ''
   #|    let source
   #|    try { source = new EventSource('/api/v1/events' + suffix) } catch (_) {
@@ -68,7 +72,6 @@ extern "js" fn js_start_events(
   #|    }
   #|    source.onerror = () => {
   #|      if (state.source !== source) return
-  #|      state.ready = false
   #|      closeSource()
   #|      onError('Cannot reach the Gilir API.')
   #|      schedule()

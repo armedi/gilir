@@ -263,6 +263,7 @@ client timer that exists only while a read is broken; an action notice in
 `error` ("select a task first") is never retried and never starts that timer.
 A rejected `service.update` puts the optimistic pause/concurrency back. A
 changed `started_at` resets the event cursor (model and bridge) and reloads,
-main's restart reset. The bridge resets its backoff on the first frame rather
-than on open, so a connection that opens and drops before sending anything
-keeps backing off.
+main's restart reset. The bridge resets its backoff, and signals recovery, on
+the first frame rather than on open: a connection that opens and drops before
+sending anything keeps backing off, and a hidden-tab resume has to prove the
+new connection before the dashboard reloads what it missed.

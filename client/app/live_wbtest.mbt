@@ -183,6 +183,8 @@ test "a rejected pause reverts the header" {
 }
 
 ///|
+/// A stream failure shows `Live updates unavailable.` ahead of any watcher
+/// error, with a Retry that reconnects the stream.
 test "a stream failure outranks the watcher warning" {
   let model = live_apply(initial(), ServiceEvent(service_frame(
     false, 1, None, "cannot read OpenCode sessions", 1000L,
@@ -353,20 +355,24 @@ test "an action notice does not start the retry timer" {
 /// A failed list read starts the retry, and a successful reload clears it, so
 /// the timer stops once the read recovers.
 test "a list failure retries and clears on success" {
-  let model = live_apply(initial(), ListFailed("offline"))
-  assert_eq(model.list_error, Some("offline"))
+  let model = live_apply(initial(), ListFailed("tasks", "offline"))
+  assert_eq(model.list_error, Some(("tasks", "offline")))
   let (_, cmd) = update(model, LiveIdle, no_emit())
   assert_false(@debug.to_string(cmd) == "[]")
   assert_true(live_render(model).contains("offline"))
-  // A successful list read clears the failure; the next idle does nothing.
+  // Another list succeeding must not hide the stale one.
+  let other = live_apply(model, ProjectsLoaded([]))
+  assert_eq(other.list_error, Some(("tasks", "offline")))
+  // The list that failed succeeding clears it; the next idle does nothing.
   let recovered = live_apply(model, TasksLoaded([]))
   assert_eq(recovered.list_error, None)
   let (_, cmd) = update(recovered, LiveIdle, no_emit())
   assert_eq(@debug.to_string(cmd), "[]")
-  // Projects or repos recovering also clears it.
-  let model = live_apply(initial(), ListFailed("offline"))
-  assert_eq(live_apply(model, ProjectsLoaded([])).list_error, None)
-  assert_eq(live_apply(model, ReposLoaded([])).list_error, None)
+  // Each list clears only its own failure.
+  let projects = live_apply(initial(), ListFailed("projects", "offline"))
+  assert_eq(live_apply(projects, ProjectsLoaded([])).list_error, None)
+  let repos = live_apply(initial(), ListFailed("repos", "offline"))
+  assert_eq(live_apply(repos, ReposLoaded([])).list_error, None)
 }
 
 ///|
@@ -389,4 +395,29 @@ test "a detail failure does not survive navigation" {
   assert_eq(queue.detail_error, None)
   let (_, cmd) = update(queue, LiveIdle, no_emit())
   assert_eq(@debug.to_string(cmd), "[]")
+}
+
+///|
+/// `read_failed` is the single condition for the retry timer, so a test can
+/// assert it directly rather than through the rendered subscription list.
+test "only a broken read counts as read_failed" {
+  assert_false(initial().read_failed())
+  assert_true(({ ..initial(), list_error: Some(("tasks", "x")) }).read_failed())
+  assert_true(({ ..initial(), service_error: Some("x") }).read_failed())
+  assert_true(({ ..initial(), detail_error: Some("x") }).read_failed())
+  // An action notice is not a read failure.
+  assert_false(({ ..initial(), error: "select a task first" }).read_failed())
+}
+
+///|
+/// A `service` frame proves the queue status is readable, so it clears a stale
+/// "Queue status unavailable." right away instead of waiting for a poll.
+test "a service frame clears the status error" {
+  let model = live_apply(initial(), ServiceFailed("status down"))
+  assert_eq(model.warning(), Some(("Queue status unavailable.", "status down")))
+  let model = live_apply(model, ServiceEvent(service_frame(
+    false, 1, Some(0), "", 1000L,
+  )))
+  assert_eq(model.service_error, None)
+  assert_eq(model.warning(), None)
 }

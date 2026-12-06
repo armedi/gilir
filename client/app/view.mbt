@@ -1393,7 +1393,7 @@ fn view_header(model : Model, emit : @cmd.Emit[Msg]) -> Html {
           // A broken list read outranks an action notice: it says the queue may
           // be stale, not just that one action was rejected.
           let notice = match model.list_error {
-            Some(message) => Some(message)
+            Some((_, message)) => Some(message)
             None =>
               if model.error.length() > 0 {
                 Some(model.error)

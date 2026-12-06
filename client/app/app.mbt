@@ -149,10 +149,11 @@ pub struct Model {
   /// The live stream is down. main shows this ahead of a watcher warning, with a
   /// Retry that reconnects immediately instead of waiting out the backoff.
   live_error : String?
-  /// A list read (`task.list`/`project.list`/`repo.list`) failed. Separate from
-  /// `error`, which carries action notices ("select a task first") that are
-  /// never retried: a notice must not start the retry timer.
-  list_error : String?
+  /// A list read failed, keyed by which list so another list's success cannot
+  /// clear it while it is still stale. Separate from `error`, which carries
+  /// action notices ("select a task first") that are never retried: a notice
+  /// must not start the retry timer.
+  list_error : (String, String)?
   /// The queue-status read failed. main shows it as the last banner level.
   service_error : String?
   /// The open task's read failed. main shows "Live updates paused."/"Could not
@@ -178,8 +179,9 @@ pub(all) enum Msg {
   ReposLoaded(Array[Repo])
   /// A service state arrived: from `service.status` or a live `service` frame.
   ServiceLoaded(LiveService)
-  /// A list read failed.
-  ListFailed(String)
+  /// A list read failed. Carries the list's name so only that list's success
+  /// clears the failure.
+  ListFailed(String, String)
   /// The `service.status` read failed.
   ServiceFailed(String)
   /// A `service.update` was rejected; revert the optimistic header values.
@@ -566,7 +568,7 @@ fn cmd_load(emit : @cmd.Emit[Msg]) -> @cmd.Cmd {
     fn(result) {
       match result {
         Ok(value) => emit(TasksLoaded(task_array(value)))
-        Err(error) => emit(ListFailed(error.message))
+        Err(error) => emit(ListFailed("tasks", error.message))
       }
     },
   )
@@ -577,7 +579,7 @@ fn cmd_load(emit : @cmd.Emit[Msg]) -> @cmd.Cmd {
     fn(result) {
       match result {
         Ok(value) => emit(ProjectsLoaded(project_array(value)))
-        Err(error) => emit(ListFailed(error.message))
+        Err(error) => emit(ListFailed("projects", error.message))
       }
     },
   )
@@ -588,7 +590,7 @@ fn cmd_load(emit : @cmd.Emit[Msg]) -> @cmd.Cmd {
     fn(result) {
       match result {
         Ok(value) => emit(ReposLoaded(repo_array(value)))
-        Err(error) => emit(ListFailed(error.message))
+        Err(error) => emit(ListFailed("repos", error.message))
       }
     },
   )
@@ -750,17 +752,31 @@ fn service_update_cmd(
 }
 
 ///|
+/// Drop the list failure only when the list that failed has now succeeded;
+/// another list recovering first must not hide a stale one.
+fn clear_list_error(model : Model, name : String) -> (String, String)? {
+  match model.list_error {
+    Some((failed, _)) if failed == name => None
+    other => other
+  }
+}
+
+///|
+/// Whether a *read* is broken and worth retrying. An action notice in `error`
+/// ("select a task first") is not a read failure and must not keep the retry
+/// timer alive; only the list, queue-status and detail reads count.
+pub fn Model::read_failed(self : Model) -> Bool {
+  self.list_error is Some(_) ||
+  self.service_error is Some(_) ||
+  self.detail_error is Some(_)
+}
+
+///|
 /// Retry the reads that failed, so a transient failure recovers on the next
-/// idle or reconnect without waiting for an unrelated mutation. main retried a
-/// failed pane on every change response; the keepalive is that periodic signal
-/// here. Nothing is forced: an outstanding read is left to finish.
+/// idle or reconnect without waiting for an unrelated mutation. Nothing is
+/// forced: an outstanding read is left to finish.
 fn reload_failed(model : Model, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) {
-  // Only a broken *read* is retried. An action notice in `error` ("select a
-  // task first") is not a read failure and must not keep the timer alive.
-  let failures = model.list_error is Some(_) ||
-    model.service_error is Some(_) ||
-    model.detail_error is Some(_)
-  if !failures {
+  if !model.read_failed() {
     return (model, @rabbita.none)
   }
   let (base, detail) = request_detail(model, emit)
@@ -948,15 +964,21 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
       } else {
         tasks.filter(fn(task) { !model.deleted.contains(task.id.to_string()) })
       }
-      ({ ..model, tasks, busy: false, list_error: None }, @rabbita.none)
+      (
+        { ..model, tasks, busy: false, list_error: clear_list_error(model, "tasks") },
+        @rabbita.none,
+      )
     }
     ProjectsLoaded(projects) => (
-      { ..model, projects, list_error: None },
+      { ..model, projects, list_error: clear_list_error(model, "projects") },
       @rabbita.none,
     )
-    ReposLoaded(repos) => ({ ..model, repos, list_error: None }, @rabbita.none)
-    ListFailed(message) => (
-      { ..model, list_error: Some(error_text(message)) },
+    ReposLoaded(repos) => (
+      { ..model, repos, list_error: clear_list_error(model, "repos") },
+      @rabbita.none,
+    )
+    ListFailed(name, message) => (
+      { ..model, list_error: Some((name, error_text(message))) },
       @rabbita.none,
     )
     ServiceLoaded(view) => (
@@ -1288,7 +1310,8 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
           let restarted = model.started_at != 0L &&
             view.started_at != 0L &&
             view.started_at != model.started_at
-          let base = model.apply_service(view)
+          // A frame proves the queue status is readable again.
+          let base = { ..model.apply_service(view), service_error: None }
           if restarted {
             // A restart on a different database has lower event ids, so drop
             // the bridge's cursor too or the stream would stay silent. The
@@ -1591,9 +1614,7 @@ fn subscriptions(model : Model, emit : @cmd.Emit[Msg]) -> @sub.Sub {
   // unconditional polling timer: the only timer exists while a read has
   // failed, and it retries that read on the same cadence as main's poll, so a
   // transient error recovers without waiting for the next mutation.
-  let failed = model.list_error is Some(_) ||
-    model.service_error is Some(_) ||
-    model.detail_error is Some(_)
+  let failed = model.read_failed()
   let retry : Array[@sub.Sub] = if failed {
     [@sub.every(RETRY_FAILED_MS, emit(LiveIdle))]
   } else {
