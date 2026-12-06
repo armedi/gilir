@@ -387,23 +387,40 @@ async fn log_tail(path : String, offset : Int64) -> String noraise {
 }
 
 ///|
+/// The OS's reason for a failed syscall in Go's `syscall.Errno` spelling:
+/// `no such file or directory`, `is a directory`. MoonBit's `OSError` display
+/// is `OSError("<call context>: <path>: <reason>")`, and the path is already
+/// in the message the caller builds, so only the reason survives here.
+fn os_reason(error : Error) -> String {
+  let text = match error {
+    @os_error.OSError(_) as os => os.to_string()
+    _ => error.to_string()
+  }
+  // Drop the `OSError(` wrapper so its own parentheses are not a separator.
+  let inner = if text.has_prefix("OSError(") && text.has_suffix(")") {
+    text[8:text.length() - 1]
+  } else {
+    text
+  }
+  // Everything before the last `: ` is the call context and the path.
+  let reason = match inner.rev_find(": ") {
+    Some(at) => inner[at + 2:].to_owned()
+    None => inner.to_owned()
+  }
+  let trimmed = go_trim_space(reason.replace_all(old="\"", new=""))
+  // Go's `syscall.Errno` text is lowercase; MoonBit's `strerror` capitalizes.
+  if trimmed.length() > 0 {
+    trimmed[:1].to_lower().to_owned() + trimmed[1:].to_owned()
+  } else {
+    trimmed
+  }
+}
+
+///|
 /// An I/O error in Go's `op path: reason` form.
 fn os_cause(op : String, path : String, error : Error) -> String {
   match error {
-    @os_error.OSError(_) as os => {
-      // `OSError` prints `<context>: <strerror>`; keep only the reason.
-      let text = os.to_string()
-      let reason = match text.rev_find(": ") {
-        Some(at) => text[at + 2:].to_owned()
-        None => text
-      }
-      let lower = if reason.length() > 0 {
-        reason[:1].to_lower() + reason[1:].to_owned()
-      } else {
-        reason
-      }
-      "\{op} \{path}: \{lower}"
-    }
+    @os_error.OSError(_) => "\{op} \{path}: \{os_reason(error)}"
     @protocol.Internal(message)
     | @protocol.Invalid(message)
     | @protocol.Conflict(message)
@@ -423,6 +440,7 @@ fn error_text(error : Error) -> String {
     | @protocol.Conflict(message)
     | @protocol.Internal(message) => message
     Failure(message) => message
+    @os_error.OSError(_) => os_reason(error)
     other => other.to_string()
   }
 }

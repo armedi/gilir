@@ -137,3 +137,40 @@ test "paths are cleaned like filepath.Clean" {
   inspect(clean_path(""), content=".")
   inspect(clean_path("/"), content="/")
 }
+
+///|
+test "OS error text keeps Go's op path: reason form" {
+  // The MoonBit error displays as `OSError("<call>: <path>": <reason>)`; only
+  // the reason belongs in a message, lowercased as Go's syscall text is.
+  inspect(
+    os_cause(
+      "open",
+      "/tmp/db",
+      @os_error.OSError(2, context="@fs.open(): \"/tmp/db\": No such file or directory"),
+    ),
+    content="open /tmp/db: no such file or directory",
+  )
+  inspect(
+    os_cause(
+      "mkdir",
+      "/tmp/f",
+      @os_error.OSError(21, context="@fs.mkdir(): \"/tmp/f\": Is a directory"),
+    ),
+    content="mkdir /tmp/f: is a directory",
+  )
+  inspect(
+    os_cause(
+      "flock",
+      "/tmp/l",
+      @os_error.OSError(13, context="@fs.File::try_lock(): \"/tmp/l\": Permission denied"),
+    ),
+    content="flock /tmp/l: permission denied",
+  )
+  inspect(
+    error_text(
+      @os_error.OSError(2, context="@fs.open(): \"/tmp/db\": No such file or directory"),
+    ),
+    content="no such file or directory",
+  )
+  inspect(error_text(Failure("plain")), content="plain")
+}
