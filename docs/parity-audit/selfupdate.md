@@ -231,8 +231,11 @@ RFC 3986 resolver with main's ten-hop cap. `install.sh` additionally accepts
 - A `GILIR_RELEASE_BASE` that is neither `/latest/download` nor the target
   tag's `/download/v<ver>` is refused when a version is pinned, rather than
   serving whatever the base happens to contain.
-- Proxy environment variables are not honoured; `@http` in this toolchain does
-  not expose a proxy for the streaming client used here.
+- Proxy environment variables are not honoured: `get_stream` accepts a proxy
+  client, but resolving `HTTPS_PROXY`/`NO_PROXY` and threading it through every
+  hop was left out of this task. `install.sh` inherits curl's proxy support, so
+  a proxied host can install but not self-update; this is the one remaining
+  V12 gap and is recorded as such rather than presented as parity.
 
 **Resolved rows.** V3, V4, V5, V12, V15, N49, N50, N51. V13 stays intentional
 (layout and names). V14 and N48 were resolved by GILIR-22.

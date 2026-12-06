@@ -416,19 +416,21 @@ async test "a bad staged binary is rejected" {
   })
 
   let broken = fixture_for("0.6.0", "gilir-linux-x64")
-  broken.body = "#!/bin/sh\nexit 1\n"
+  broken.body = "#!/bin/sh\nexit 3\n"
   broken.sums = checksum_line(broken.body, broken.asset)
   with_release_server(broken, async fn(base) {
     let deps = test_deps(base, path, "0.5.0", "0.5.0")
-    let failed = try {
+    let message = try {
       let _ = self_update(false, None, deps)
-      false
+      ""
     } catch {
-      error => {
-        message_of(error).contains("does not run")
-      }
+      error => message_of(error)
     }
-    assert_true(failed)
+    // The reason survives: an exit status, not just the constructor name and
+    // not a claim that the child timed out.
+    assert_true(message.contains("does not run"))
+    assert_true(message.contains("exit status 3"), msg=message)
+    assert_false(message.contains("timed out"), msg=message)
     assert_eq(read_text(path), before)
     assert_eq(staging_leftovers(dir).length(), 0)
   })
@@ -635,4 +637,52 @@ async test "the streamed download stops one byte past its cap" {
     assert_true(over.contains("larger than"))
     assert_eq(staging_leftovers(dir).length(), 0)
   })
+}
+
+///|
+/// The canned version read is bounded and keeps its reason. A child that never
+/// exits times out, a flood of output is capped, and a program that cannot run
+/// reports why instead of a timeout.
+async test "the smoke test is bounded and keeps its reason" {
+  let dir = @fs.tmpdir(prefix="gilir-smoke-") catch { _ => panic() }
+  defer @async.protect_from_cancel(async fn() { cleanup_dir(dir) })
+
+  // A child that never exits is killed by the timeout.
+  let hang = dir + "/hang"
+  @fs.write_file(hang, "#!/bin/sh\nsleep 30\n", permission=0o755) catch {
+    _ => panic()
+  }
+  let timeout_message = try {
+    let _ = run_version(hang, 200)
+    ""
+  } catch {
+    error => message_of(error)
+  }
+  assert_true(timeout_message.contains("timed out"), msg=timeout_message)
+
+  // A flood of output is kept only up to the cap.
+  let flood = dir + "/flood"
+  @fs.write_file(
+    flood,
+    "#!/bin/sh\nprintf 'gilir '; yes aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa | head -c 100000\n",
+    permission=0o755,
+  ) catch {
+    _ => panic()
+  }
+  let reported = run_version(flood, SMOKE_TIMEOUT_MS) catch { _ => "" }
+  assert_true(reported.length() <= SMOKE_OUTPUT_CAP + 16)
+
+  // A non-zero exit reports the status, not a timeout.
+  let fail = dir + "/fail"
+  @fs.write_file(fail, "#!/bin/sh\nexit 7\n", permission=0o755) catch {
+    _ => panic()
+  }
+  let status_message = try {
+    let _ = run_version(fail, SMOKE_TIMEOUT_MS)
+    ""
+  } catch {
+    error => message_of(error)
+  }
+  assert_true(status_message.contains("exit status 7"), msg=status_message)
+  assert_false(status_message.contains("timed out"), msg=status_message)
 }

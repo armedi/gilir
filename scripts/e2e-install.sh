@@ -23,19 +23,32 @@ fail() {
 
 # --- the release: two versions plus a deliberately broken asset --------------
 
-mkdir -p "$work/release"
-for version in 0.5.0 0.6.0; do
-  dir="$work/release/v$version"
-  mkdir -p "$dir"
-  cat > "$dir/gilir-linux-x64" <<STUB
+# The asset name the host requests by default, derived the way the installer
+# does. The release carries every published platform so the ARM CI runner and
+# the Rosetta test find theirs.
+host_asset="gilir-linux-x64"
+case $(uname -m) in
+  arm64 | aarch64) host_asset="gilir-linux-arm64" ;;
+esac
+
+make_assets() {
+  dir=$1
+  version=$2
+  for name in gilir-linux-x64 gilir-linux-arm64 gilir-macos-arm64; do
+    cat > "$dir/$name" <<STUB
 #!/bin/sh
 if [ "\$1" = "--version" ]; then echo "gilir $version"; exit 0; fi
 echo "stub $version"
 STUB
-  chmod +x "$dir/gilir-linux-x64"
-  # A macOS arm64 asset lets the platform tests cover the other name.
-  sed 's/linux-x64/x/' "$dir/gilir-linux-x64" > "$dir/gilir-macos-arm64"
-  chmod +x "$dir/gilir-macos-arm64"
+    chmod +x "$dir/$name"
+  done
+}
+
+mkdir -p "$work/release"
+for version in 0.5.0 0.6.0; do
+  dir="$work/release/v$version"
+  mkdir -p "$dir"
+  make_assets "$dir" "$version"
   (cd "$dir" && sha256sum gilir-* > SHA256SUMS)
   printf '%s\n' "$version" > "$dir/VERSION"
 done
@@ -43,16 +56,17 @@ done
 # A broken release: the asset exists but does not run, which must be caught
 # before it can replace anything.
 mkdir -p "$work/release/v9.9.9"
-printf '#!/bin/sh\nexit 1\n' > "$work/release/v9.9.9/gilir-linux-x64"
-chmod +x "$work/release/v9.9.9/gilir-linux-x64"
+make_assets "$work/release/v9.9.9" 9.9.9
+printf '#!/bin/sh\nexit 1\n' > "$work/release/v9.9.9/$host_asset"
+chmod +x "$work/release/v9.9.9/$host_asset"
 (cd "$work/release/v9.9.9" && sha256sum gilir-* > SHA256SUMS)
 printf '9.9.9\n' > "$work/release/v9.9.9/VERSION"
 
 # A checksum-mismatch release: valid binary, wrong digest.
 mkdir -p "$work/release/v7.7.7"
-cp "$work/release/v0.6.0/gilir-linux-x64" "$work/release/v7.7.7/gilir-linux-x64"
+make_assets "$work/release/v7.7.7" 7.7.7
 printf '%s\n' \
-  "0000000000000000000000000000000000000000000000000000000000000000  gilir-linux-x64" \
+  "0000000000000000000000000000000000000000000000000000000000000000  $host_asset" \
   > "$work/release/v7.7.7/SHA256SUMS"
 printf '7.7.7\n' > "$work/release/v7.7.7/VERSION"
 
@@ -137,7 +151,7 @@ fi
 out=$(HOME="$root" SHELL=/bin/zsh \
   GILIR_RELEASE_BASE="$base" GILIR_RELEASE_ALLOW_HTTP=1 \
   sh "$PWD/install.sh" 2>&1) || fail 'a default install failed'
-printf '%s' "$out" | grep -q 'Downloading gilir 0.6.0 (gilir-linux-x64)' ||
+printf '%s' "$out" | grep -q "Downloading gilir 0.6.0 ($host_asset)" ||
   fail "default install output: $out"
 printf '%s' "$out" | grep -q 'Installed gilir 0.6.0 to .*/.local/bin/gilir' ||
   fail "default install did not report the target: $out"
@@ -254,13 +268,17 @@ out=$(HOME="$root" GILIR_RELEASE_BASE="$base" GILIR_RELEASE_ALLOW_HTTP=1 \
 test ! -L "$work/linkdir/gilir" || fail 'the symlink survived'
 test "$("$work/linkdir/gilir" --version)" = "gilir 0.5.0" || fail 'the symlink target was installed'
 
-# --- a directory in the way is replaced ------------------------------------
+# --- a directory in the way is refused -------------------------------------
 
+# A directory named `gilir` cannot be replaced by a rename, so the installer
+# reports that instead of pretending it worked.
 mkdir -p "$work/dirclash/gilir"
 if HOME="$root" GILIR_RELEASE_BASE="$base" GILIR_RELEASE_ALLOW_HTTP=1 \
   sh "$PWD/install.sh" --dir "$work/dirclash" >"$work/dirclash.log" 2>&1; then
-  test -f "$work/dirclash/gilir" || fail 'a directory target was not replaced'
+  fail 'a directory in the way was accepted'
 fi
+grep -q 'cannot replace' "$work/dirclash.log" || fail 'no directory-target message'
+test -d "$work/dirclash/gilir" || fail 'the directory in the way was destroyed'
 
 # --- platforms --------------------------------------------------------------
 
@@ -304,35 +322,113 @@ if HOME="$root" GILIR_RELEASE_BASE="http://127.0.0.1:${port}/releases" \
 fi
 grep -q 'cannot address release' "$work/flat.log" || fail 'no flat-base refusal'
 
-# --- every spelling of the GitHub origin canonicalises ----------------------
+# --- every spelling of the GitHub origin canonicalises to https ------------
 
-# The canonical origin is unreachable in a test, so the observable proof is
-# that each spelling resolves to the same default (https) URL and fails the
-# same way, rather than being treated as a reachable http mirror.
+# A curl shim records the exact arguments and reports failure, so the origin
+# rules are provable without reaching GitHub. The record file is reset before
+# each run and the first recorded call is the VERSION fetch.
+curlshim="$work/curlshim"
+mkdir -p "$curlshim"
+cat > "$curlshim/curl" <<'SH'
+#!/bin/sh
+printf '%s\n' "$*" >> "$CURL_LOG"
+exit 22
+SH
+chmod +x "$curlshim/curl"
+
+assert_origin_fetch() {
+  spelling=$1
+  want_proto=$2
+  : > "$work/curl.log"
+  if PATH="$curlshim:$PATH" CURL_LOG="$work/curl.log" \
+    HOME="$root" SHELL=/bin/bash \
+    GILIR_RELEASE_BASE="$spelling" GILIR_RELEASE_ALLOW_HTTP=1 \
+    sh "$PWD/install.sh" --dir "$work/spelling" >"$work/spelling.log" 2>&1; then
+    fail "the origin '$spelling' installed"
+  fi
+  [ -s "$work/curl.log" ] || fail "the origin '$spelling' made no request"
+  first=$(sed -n '1p' "$work/curl.log")
+  printf '%s' "$first" | grep -q 'https://github.com/armedi/gilir/releases/latest/download/VERSION' ||
+    fail "the origin '$spelling' was not canonicalised (first call: $first)"
+  case $first in
+    *"$want_proto"*) ;;
+    *) fail "the origin '$spelling' fetched without $want_proto (first call: $first)" ;;
+  esac
+}
+
+# Every spelling is the https default, with curl's https-only proto flags.
 for spelling in \
+  "https://github.com/armedi/gilir/releases/latest/download" \
   "http://github.com/armedi/gilir/releases/latest/download" \
   "https://GitHub.com/armedi/gilir/releases/latest/download" \
-  "https://github.com:443/armedi/gilir/releases/latest/download/"; do
-  if HOME="$root" GILIR_RELEASE_BASE="$spelling" GILIR_RELEASE_ALLOW_HTTP=1 \
-    sh "$PWD/install.sh" --dir "$work/spelling" >"$work/spelling.log" 2>&1; then
-    fail "the GitHub spelling '$spelling' installed"
-  fi
-  # It uses the https default, so the failure is a fetch error, not the
-  # plain-HTTP refusal a mirror would get.
-  if grep -q 'must use https' "$work/spelling.log"; then
-    fail "the GitHub spelling '$spelling' was treated as a plain-HTTP mirror"
-  fi
+  "https://github.com:443/armedi/gilir/releases/latest/download/" \
+  "https://github.com:80/armedi/gilir/releases/latest/download"; do
+  assert_origin_fetch "$spelling" "--proto =https --proto-redir =https"
 done
 
-# --- the default origin stays https-only even with the opt-in ---------------
+# A plain-HTTP mirror left un-opted-in is refused before any request.
+: > "$work/curl.log"
+if PATH="$curlshim:$PATH" CURL_LOG="$work/curl.log" \
+  HOME="$root" GILIR_RELEASE_BASE="$http_base" \
+  sh "$PWD/install.sh" --dir "$work/nomirror" >"$work/nomirror.log" 2>&1; then
+  fail 'a plain-HTTP mirror was used without the opt-in'
+fi
+grep -q 'must use https' "$work/nomirror.log" || fail 'no mirror refusal'
+[ -s "$work/curl.log" ] && fail 'a refused mirror still made a request'
 
-# The default origin is not reachable in a test, so assert the refusal message
-# the script prints for a plain-HTTP spelling of it: it canonicalises to the
-# https default and the fetch helper keeps curl's https-only flags.
-if HOME="$root" GILIR_RELEASE_BASE="http://github.com/armedi/gilir/releases/latest/download" \
-  GILIR_RELEASE_ALLOW_HTTP=1 sh "$PWD/install.sh" --dir "$work/gh" \
-  >"$work/gh.log" 2>&1; then
-  fail 'the http spelling of the GitHub origin installed'
+# An uppercase scheme and a non-HTTP scheme are refused too, so the check is
+# not a case-sensitive prefix test.
+for bad_origin in "HTTP://mirror.test/releases/latest/download" \
+  "ftp://mirror.test/releases/latest/download"; do
+  : > "$work/curl.log"
+  if PATH="$curlshim:$PATH" CURL_LOG="$work/curl.log" HOME="$root" \
+    GILIR_RELEASE_BASE="$bad_origin" sh "$PWD/install.sh" --dir "$work/badorigin" \
+    >"$work/badorigin.log" 2>&1; then
+    fail "the origin '$bad_origin' installed"
+  fi
+  grep -q 'must use https' "$work/badorigin.log" ||
+    fail "no refusal for '$bad_origin'"
+done
+
+# With the opt-in, a plain-HTTP mirror is fetched with both schemes allowed.
+: > "$work/curl.log"
+PATH="$curlshim:$PATH" CURL_LOG="$work/curl.log" HOME="$root" \
+  GILIR_RELEASE_BASE="$http_base" GILIR_RELEASE_ALLOW_HTTP=1 \
+  sh "$PWD/install.sh" --dir "$work/optin" >/dev/null 2>&1 || true
+first=$(sed -n '1p' "$work/curl.log")
+printf '%s' "$first" | grep -q -- '--proto =https,http --proto-redir =https,http' ||
+  fail "an opted-in mirror did not allow http (first call: $first)"
+
+# --- SIGINT keeps a non-zero status ----------------------------------------
+
+# The trap must report the signal's conventional status, not the 0 that `$?`
+# holds inside a signal handler.
+slowdir="$work/slow"
+mkdir -p "$slowdir"
+if command -v sleep >/dev/null 2>&1; then
+  cat > "$curlshim/curl" <<'SH'
+#!/bin/sh
+# Every call is slow, so the installer is still running when the signal
+# arrives.
+sleep 5
+exit 0
+SH
+  chmod +x "$curlshim/curl"
+  # `timeout --preserve-status -s INT` delivers the signal to the script and
+  # reports the status it exited with; signalling a background job directly
+  # would instead be ignored by a non-interactive shell.
+  PATH="$curlshim:$PATH" HOME="$root" GILIR_RELEASE_BASE="$base" \
+    GILIR_RELEASE_ALLOW_HTTP=1 timeout --preserve-status -s INT 1 \
+    sh "$PWD/install.sh" --dir "$slowdir" >"$work/sigint.log" 2>&1 || signal_status=$?
+  signal_status=${signal_status:-0}
+  [ "$signal_status" -eq 130 ] || fail "SIGINT exited $signal_status, want 130"
+  # Restore the recording shim for the remaining checks.
+  cat > "$curlshim/curl" <<'SH'
+#!/bin/sh
+printf '%s\n' "$*" >> "$CURL_LOG"
+exit 22
+SH
+  chmod +x "$curlshim/curl"
 fi
 
 # --- "comes first on PATH" note --------------------------------------------

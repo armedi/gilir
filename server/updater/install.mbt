@@ -233,7 +233,7 @@ pub async fn classify_install(
     error =>
       return refusal(
         "self-update cannot replace this binary: " +
-        @protocol.AppError::message(error),
+        error_message(error),
         true,
       )
   }
@@ -394,7 +394,7 @@ pub async fn self_update(
       match error {
         @protocol.Conflict(_) =>
           raise @protocol.Internal("another gilir self-update is already running")
-        _ => raise @protocol.Internal("lock self-update: \{@protocol.AppError::message(error)}")
+        _ => raise @protocol.Internal("lock self-update: \{error_message(error)}")
       }
   }
   defer lock.close()
@@ -415,7 +415,7 @@ pub async fn self_update(
     None => ()
   }
   let base = release_base_for(deps.origin.base, resolved) catch {
-    error => raise @protocol.Internal(@protocol.AppError::message(error))
+    error => raise @protocol.Internal(error_message(error))
   }
   let asset = match deps.asset_override {
     Some(value) => value
@@ -430,7 +430,7 @@ pub async fn self_update(
     error =>
       raise @protocol.Internal(
         "the downloaded \{asset} binary does not run on this system: " +
-        error.to_string(),
+        error_message(error),
       )
   }
   let want = "gilir " + resolved
@@ -447,6 +447,20 @@ pub async fn self_update(
   result.path = state.path
   result.service_running = (deps.probe_service)() catch { _ => false }
   result.to_json()
+}
+
+///|
+/// A raised error's message. A caught `Error` prints as its constructor name,
+/// so an `AppError` has to be taken apart to keep the real reason in a message.
+pub fn error_message(error : Error) -> String {
+  match error {
+    @protocol.NotFound(message)
+    | @protocol.Invalid(message)
+    | @protocol.Conflict(message)
+    | @protocol.Internal(message)
+    | @protocol.Refused(message~, ..) => message
+    _ => error.to_string()
+  }
 }
 
 ///|
@@ -495,7 +509,16 @@ async fn installed_version(
     Some(("gilir", version)) => version.to_owned()
     _ => return None
   }
-  release_version(version.trim().to_owned())
+  // Any parseable version is enough to order against the target. Unlike the
+  // gate this is not deciding whether the file may be replaced, so a dirty or
+  // pseudo build still contributes its precedence here, as main's does.
+  let trimmed = version.trim().to_owned()
+  let stripped = if trimmed.has_prefix("v") {
+    trimmed[1:].to_owned()
+  } else {
+    trimmed
+  }
+  @domain.SemVer::parse(stripped)
 }
 
 ///|
@@ -611,34 +634,45 @@ pub async fn current_install_env() -> InstallEnv {
 }
 
 ///|
-/// The os reported by the kernel, in the release's own names.
+/// The os reported by the kernel, in the release's own names. `uname` is the
+/// only portable answer here; a build cannot know its target OS at compile time
+/// in this toolchain, so a failed lookup yields `unknown` and the gate refuses
+/// with a message that does not read like a missing word.
 pub async fn platform_os() -> String {
   let (code, stdout, _) = @process.collect_output("uname", ["-s"]) catch {
-    _ => return ""
+    _ => return "unknown"
   }
   if code != 0 {
-    return ""
+    return "unknown"
   }
-  normalize_os(stdout.text() catch { _ => "" })
+  let text = (stdout.text() catch { _ => "" }).trim().to_owned()
+  if text.length() == 0 {
+    return "unknown"
+  }
+  normalize_os(text)
 }
 
 ///|
 /// The architecture reported by the kernel, in the release's own names.
 pub async fn platform_arch() -> String {
   let (code, stdout, _) = @process.collect_output("uname", ["-m"]) catch {
-    _ => return ""
+    _ => return "unknown"
   }
   if code != 0 {
-    return ""
+    return "unknown"
   }
-  normalize_arch(stdout.text() catch { _ => "" })
+  let text = (stdout.text() catch { _ => "" }).trim().to_owned()
+  if text.length() == 0 {
+    return "unknown"
+  }
+  normalize_arch(text)
 }
 
 ///|
 /// Whether the npm launcher started this process. The marker is read once and
 /// removed from the environment, so the managed service and the agents it starts
 /// never inherit it and misread their own standalone install.
-fn launched_by_npm() -> Bool {
+pub fn launched_by_npm() -> Bool {
   let present = @env.get_env_var("GILIR_NPM_LAUNCHER").unwrap_or("").length() >
     0
   if present {

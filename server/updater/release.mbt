@@ -236,6 +236,11 @@ pub struct Fetched {
 /// Open a release URL, following at most `MAX_REDIRECTS` redirects. Every hop
 /// passes the scheme check, so a downgrade cannot hide behind a redirect. The
 /// response body is streamed, never buffered here: the caller bounds it.
+///
+/// Connecting and waiting for the response headers is bounded per hop, the way
+/// main's `ResponseHeaderTimeout` is: a server that accepts a connection and
+/// then never answers cannot hang the command. The body read has its own,
+/// longer bound at the call site.
 async fn open(
   origin : Origin,
   url : String,
@@ -244,8 +249,16 @@ async fn open(
   let mut hops = 0
   while hops <= MAX_REDIRECTS {
     ensure_scheme_allowed(origin, target)
-    let (response, client) = @http.get_stream(target) catch {
-      _ => raise @protocol.Internal("cannot reach \{target}")
+    let (response, client) = @async.with_timeout(
+      METADATA_TIMEOUT_MS,
+      error=@protocol.Internal("cannot reach \{target}"),
+      async fn() {
+        @http.get_stream(target) catch {
+          _ => raise @protocol.Internal("cannot reach \{target}")
+        }
+      },
+    ) catch {
+      error => raise @protocol.Internal(error_message(error))
     }
     if response.code >= 300 && response.code < 400 {
       let location = match
@@ -331,7 +344,7 @@ async fn resolve_latest(origin : Origin) -> String raise @protocol.AppError {
   ) catch {
     // Keep the precise reason (a transport error, or the HTTP status the
     // server returned) instead of replacing it with a generic one.
-    error => raise @protocol.Internal(@protocol.AppError::message(error))
+    error => raise @protocol.Internal(error_message(error))
   }
   // The artifact is written with a trailing newline; the version is the first
   // line. A body that is not a version is a broken release, not a version.
@@ -484,15 +497,21 @@ async fn fetch_checksum(
       "download SHA256SUMS for v\{version}: HTTP \{fetched.code}",
     )
   }
+  // Read one byte past the cap rather than failing here, so the parser keeps
+  // its distinct "larger than expected" message for an oversized file, exactly
+  // as main does.
   let bytes = @async.with_timeout(METADATA_TIMEOUT_MS, async fn() {
-    read_capped(fetched.client, MAX_CHECKSUM_BYTES.to_int64())
+    read_capped(fetched.client, MAX_CHECKSUM_BYTES.to_int64() + 1L)
   }) catch {
-    _ => raise @protocol.Internal("download SHA256SUMS for v\{version}: download failed")
+    error =>
+      raise @protocol.Internal(
+        "download SHA256SUMS for v\{version}: \{error_message(error)}",
+      )
   }
   let checksum = parse_sha256sums(bytes, asset) catch {
     error =>
       raise @protocol.Internal(
-        "release v\{version}: \{@protocol.AppError::message(error)}",
+        "release v\{version}: \{error_message(error)}",
       )
   }
   checksum
@@ -539,6 +558,11 @@ async fn stage_binary(
   }
   let hasher = @crypto.SHA256::new()
   let mut total : Int64 = 0
+  // A cancellation is re-raised after cleanup rather than swallowed: the
+  // difference between "the body was too big" and "this process was asked to
+  // stop" must survive, and `protect_from_cancel` keeps the cleanup able to
+  // run. `timed_out` distinguishes the download timeout from those cases.
+  let mut timed_out = false
   let copied = @async.with_timeout(DOWNLOAD_TIMEOUT_MS, async fn() {
     let mut more = true
     let mut ok = true
@@ -564,7 +588,10 @@ async fn stage_binary(
     }
     ok
   }) catch {
-    _ => false
+    error => {
+      timed_out = error_message(error).contains("timed out")
+      false
+    }
   }
   let sync_ok = try {
     file.sync()
@@ -578,6 +605,11 @@ async fn stage_binary(
     if total > cap {
       raise @protocol.Internal(
         "download \{asset}: release asset is larger than \{cap} bytes",
+      )
+    }
+    if timed_out {
+      raise @protocol.Internal(
+        "download \{asset}: timed out after \{DOWNLOAD_TIMEOUT_MS / 1000}s",
       )
     }
     raise @protocol.Internal("download \{asset}: download failed")
@@ -660,6 +692,9 @@ pub async fn run_version(
       raise @protocol.Internal("cannot open /dev/null")
     }
   }
+  // A dedicated timeout error lets the catch below tell "the child never
+  // exited" apart from a real failure (ENOEXEC, EACCES, a non-zero exit), so a
+  // wrong-architecture asset reports why instead of claiming a timeout.
   let captured = @async.with_timeout(timeout_ms, error=@protocol.Internal(
     "timed out after \{timeout_ms / 1000}s",
   ), async fn() {
@@ -693,10 +728,10 @@ pub async fn run_version(
       (code, chunks)
     })
   }) catch {
-    _ => {
+    error => {
       reader.close()
       sink.close()
-      raise @protocol.Internal("timed out after \{timeout_ms / 1000}s")
+      raise @protocol.Internal(error_message(error))
     }
   }
   reader.close()

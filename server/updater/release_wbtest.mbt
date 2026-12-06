@@ -1,6 +1,8 @@
 ///|
 /// Tests for the release layer: origin canonicalisation, redirect resolution,
-/// SHA256SUMS parsing, the download cap and the bounded smoke test.
+/// SHA256SUMS parsing and the release-version rules. The download cap and the
+/// bounded smoke test need a process or a stream, so they live in
+/// `update_wbtest.mbt`.
 ///
 /// These run without a network: the pure parsers are called directly, and the
 /// HTTP paths use an in-process server bound to 127.0.0.1.
@@ -300,7 +302,17 @@ test "the lock path is per-target and short" {
 }
 
 ///|
-test "a staged version is read from a program's --version output" {
+/// The published limits are main's: a 1 MiB SHA256SUMS, a 128 MiB asset and a
+/// 15 s smoke test. A change here is a behavior change, not a detail.
+test "release limits match main" {
+  assert_eq(MAX_CHECKSUM_BYTES, 1 << 20)
+  assert_eq(MAX_ASSET_BYTES, 128L << 20)
+  assert_eq(SMOKE_TIMEOUT_MS, 15_000)
+  assert_eq(MAX_REDIRECTS, 10)
+}
+
+///|
+test "the release-version rules decide what is a release" {
   let version = release_version("0.6.0")
   assert_true(version is Some(_))
   // The versions the gate must refuse are exactly those that name no release.

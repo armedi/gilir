@@ -50,7 +50,10 @@ case $(printf '%s' "$canonical" | tr '[:upper:]' '[:lower:]') in
     releases=$default_releases
     ;;
 esac
-allow_http="${GILIR_RELEASE_ALLOW_HTTP:-}"
+allow_http=0
+case ${GILIR_RELEASE_ALLOW_HTTP:-} in
+  1 | true | TRUE | yes) allow_http=1 ;;
+esac
 
 err() {
   printf 'gilir-install: %s\n' "$*" >&2
@@ -92,32 +95,32 @@ require() {
   done
 }
 
-# All network access goes through one helper so a mirror can use http:// while
-# normal installs stay https-only. curl's proto flags refuse a plain-HTTP hop
-# and a plain-HTTP redirect for the default origin; a mirror opts in explicitly.
+# Every network call goes through one helper. The default origin is HTTPS on
+# every hop, redirects included. A mirror needs the explicit opt-in before it
+# may use plain HTTP or follow an HTTPS -> HTTP redirect, so a typo in a base
+# cannot silently downgrade the download.
 fetch() {
   if [ "$releases" = "$default_releases" ]; then
     curl -fsSL --retry 3 --connect-timeout 20 \
       --proto =https --proto-redir =https "$@"
+  elif [ "$allow_http" = 1 ]; then
+    curl -fsSL --retry 3 --connect-timeout 20 \
+      --proto =https,http --proto-redir =https,http "$@"
   else
-    curl -fsSL --retry 3 --connect-timeout 20 "$@"
+    curl -fsSL --retry 3 --connect-timeout 20 \
+      --proto =https --proto-redir =https "$@"
   fi
 }
 
-# A mirror may only speak plain HTTP with an explicit opt-in, so a typo in a
-# base cannot silently downgrade the download. The canonical origin never needs
-# the opt-in and never honours it.
+# Only an explicit opt-in permits plain HTTP or a non-HTTP(S) scheme, and the
+# check is case-insensitive so `HTTP://` cannot slip past it. The canonical
+# origin is always https and never honours the opt-in.
 ensure_origin_scheme() {
-  case $releases in
+  [ "$allow_http" = 1 ] && return 0
+  case $(printf '%s' "$releases" | tr '[:upper:]' '[:lower:]') in
     https://*) return 0 ;;
-    "$default_releases") return 0 ;;
   esac
-  case $releases in
-    http://* | file://*)
-      [ "$allow_http" = 1 ] || [ "$allow_http" = true ] ||
-        err "release URL must use https: $releases (set GILIR_RELEASE_ALLOW_HTTP=1 for a mirror)"
-      ;;
-  esac
+  err "release URL must use https: $releases (set GILIR_RELEASE_ALLOW_HTTP=1 for a mirror)"
 }
 
 # Hash the content, not the path: macOS shasum escapes filenames that contain a
@@ -279,8 +282,11 @@ path_hint() {
   printf 'OpenCode agents run gilir too, so the OpenCode server needs it on PATH as well.\n'
 }
 
+# Remove what a failed or interrupted run left behind and keep its status. An
+# explicit status argument is used for signals, where `$?` inside the trap is
+# 0 rather than the signal's conventional exit code.
 cleanup() {
-  status=$?
+  status=${1:-$?}
   trap - EXIT INT TERM
   if [ -n "${stage_dir:-}" ]; then
     rm -rf "$stage_dir" 2>/dev/null || true
@@ -384,7 +390,9 @@ main() {
   tmp=$(mktemp -d "${TMPDIR:-/tmp}/gilir-install.XXXXXX") ||
     err 'cannot create a temporary directory'
   stage_dir=
-  trap cleanup EXIT INT TERM
+  trap cleanup EXIT
+  trap 'cleanup 130' INT
+  trap 'cleanup 143' TERM
 
   base=$(release_base "$version")
   sums="$tmp/SHA256SUMS"
@@ -396,7 +404,7 @@ main() {
 
   expected=$(lowercase "$expected")
   is_sha256 "$expected" ||
-    err "release v$version has no usable checksum for $file; reinstall with install.sh --version $version"
+    err "release v$version has no usable checksum for $file; it is not installable with this installer. Download it from https://github.com/${repo}/releases/tag/v${version}"
 
   printf 'Downloading gilir %s (%s)...\n' "$version" "$file"
   binary="$tmp/$file"
