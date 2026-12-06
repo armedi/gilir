@@ -375,13 +375,21 @@ fn task_list(
 ///|
 #warnings("-alert_xss_vulnerable")
 fn markdown_html(source : String, interactive : Bool) -> Html {
-  // The renderer escapes text, drops images and shows raw HTML as text, so the
-  // fragment is safe by construction. Rabbita writes an `inner_html` attribute
-  // as raw HTML, which is why the sanitizing happens before this point.
+  // The renderer's output is generated markup plus raw HTML re-serialised
+  // through the DOMPurify allowlist, so every attribute value and text run is
+  // escaped before it reaches `inner_html`. The status node is the live region
+  // the Copy button announces through, matching main's component.
   let attrs = @html.Attrs::build().inner_html(
     @markdown.render(source, interactive~),
   )
-  div(class="markdown", attrs~, "")
+  @html.fragment([
+    div(class="markdown", attrs~, ""),
+    span(
+      class="sr-only",
+      attrs=@html.Attrs::build().attribute("role", "status"),
+      "",
+    ),
+  ])
 }
 
 ///|

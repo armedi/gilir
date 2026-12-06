@@ -32,26 +32,32 @@ extern "js" fn js_storage_remove(key : String) -> Unit =
   #|}
 
 ///|
-/// Subscribe to clicks on the task body. Checkbox clicks in view mode become
-/// `task_toggle` messages and are not applied by the browser; the Copy button is
-/// handled entirely here because it only touches the clipboard. Returns an
+/// Subscribe to clicks on rendered Markdown. A task checkbox in the editable body
+/// becomes a `task_toggle` message and the browser's native toggle is cancelled;
+/// the Copy button is handled entirely here because it only touches the
+/// clipboard. Copy works in every `.markdown` region (task bodies, comments and
+/// previews), while toggling only applies to the editable body. Returns an
 /// unsubscribe function.
 extern "js" fn js_bind_body_clicks(
   on_toggle : (Int32) -> Unit,
 ) -> (() -> Unit) =
   #|(onToggle) => {
-  #|  const root = () => document.querySelector('[data-body-host]')
   #|  const handler = (event) => {
-  #|    const host = root()
-  #|    if (!host || !host.contains(event.target)) return
-  #|    const copy = event.target.closest && event.target.closest('.md-code-copy')
+  #|    const target = event.target
+  #|    if (!target || !target.closest) return
+  #|    const copy = target.closest('button.md-code-copy')
   #|    if (copy) {
   #|      if (window.__gilirCopyCode) window.__gilirCopyCode(copy)
   #|      return
   #|    }
-  #|    const box = event.target.closest && event.target.closest('input[type="checkbox"][data-task-index]')
-  #|    if (!box || box.disabled) return
+  #|    const box = target.closest('input.task-checkbox[data-task-index]')
+  #|    if (!box) return
+  #|    const host = box.closest('[data-body-host]')
+  #|    if (!host) return
+  #|    // The source Markdown owns the checked state; the browser's native toggle
+  #|    // is discarded and a re-render supplies the new markup.
   #|    event.preventDefault()
+  #|    if (box.disabled) return
   #|    const index = Number(box.getAttribute('data-task-index'))
   #|    if (Number.isInteger(index) && index >= 0) onToggle(index)
   #|  }
@@ -60,8 +66,10 @@ extern "js" fn js_bind_body_clicks(
   #|}
 
 ///|
-/// Copy the raw text of the code block that owns `button`. The async clipboard
-/// needs a secure context and can still reject, so a selection copy backs it up.
+/// Copy the raw text of the code block that owns `button`, announce the outcome
+/// through the region's `role="status"` node, and reset the label. The async
+/// clipboard needs a secure context and can still reject, so a selection copy
+/// backs it up; a late result is ignored once the button was re-rendered.
 extern "js" fn js_copy_code_hook() -> Unit =
   #|() => {
   #|  if (window.__gilirCopyCode) return
@@ -78,24 +86,49 @@ extern "js" fn js_copy_code_hook() -> Unit =
   #|      scratch.remove()
   #|    }
   #|  }
+  #|  const copyText = (value) => {
+  #|    if (navigator.clipboard && navigator.clipboard.writeText) {
+  #|      return navigator.clipboard.writeText(value).catch(() => { legacy(value) })
+  #|    }
+  #|    return Promise.resolve().then(() => { legacy(value) })
+  #|  }
   #|  window.__gilirCopyCode = (button) => {
   #|    const block = button.closest('.md-code-block')
-  #|    const code = block && block.querySelector('pre code')
-  #|    if (!code) return
-  #|    const value = (code.textContent || '').replace(/\n$/, '')
-  #|    const done = (ok) => {
-  #|      button.textContent = ok ? 'Copied' : 'Copy failed'
-  #|      window.setTimeout(() => { button.textContent = 'Copy' }, 1500)
+  #|    const pre = block && block.querySelector('pre')
+  #|    if (!pre) return
+  #|    const text = (pre.textContent || '').replace(/\n$/, '')
+  #|    const region = button.closest('.markdown')
+  #|    const status = region && region.nextElementSibling
+  #|    const announce = (message) => {
+  #|      if (status && status.getAttribute('role') === 'status') status.textContent = message
   #|    }
-  #|    if (navigator.clipboard && navigator.clipboard.writeText) {
-  #|      navigator.clipboard.writeText(value).then(
-  #|        () => done(true),
-  #|        () => { try { legacy(value); done(true) } catch (_) { done(false) } },
-  #|      )
-  #|      return
+  #|    const reset = () => {
+  #|      if (button.isConnected) button.textContent = 'Copy'
   #|    }
-  #|    try { legacy(value); done(true) } catch (_) { done(false) }
+  #|    const settle = (label, message) => {
+  #|      if (!button.isConnected) return
+  #|      button.textContent = label
+  #|      announce(message)
+  #|      window.setTimeout(reset, 1600)
+  #|    }
+  #|    copyText(text).then(
+  #|      () => settle('Copied', 'Code copied to clipboard.'),
+  #|      () => settle('Copy failed', 'Could not copy the code.'),
+  #|    )
   #|  }
+  #|}
+
+///|
+/// Restore keyboard focus to the same task checkbox after a re-render, so Space
+/// keeps working on repeated presses. Runs synchronously so it can sit in
+/// Rabbita's own post-render effect, which is already scheduled.
+extern "js" fn js_focus_task_checkbox(index : Int32) -> Unit =
+  #|(index) => {
+  #|  if (typeof document === 'undefined') return
+  #|  const box = document.querySelector(
+  #|    '[data-body-host] input.task-checkbox[data-task-index="' + index + '"]',
+  #|  )
+  #|  if (box) box.focus()
   #|}
 
 ///|
@@ -232,6 +265,11 @@ extern "js" fn js_bind_body_keys(
 ///|
 pub fn focus_body_editor() -> Unit {
   js_focus_body_editor()
+}
+
+///|
+pub fn focus_task_checkbox(index : Int32) -> Unit {
+  js_focus_task_checkbox(index)
 }
 
 ///|

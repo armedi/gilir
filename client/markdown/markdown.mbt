@@ -1,242 +1,201 @@
 ///|
 /// Safe Markdown rendering for the dashboard.
 ///
-/// The renderer walks the CommonMark AST and emits HTML itself, so it never
-/// trusts raw markup: every text run is escaped, raw HTML is shown as text, and
-/// images are dropped. That keeps the page's strict CSP intact (no inline
-/// scripts, no external assets) and means the result cannot reintroduce markup
-/// a sanitizer would have to remove.
+/// Main renders Markdown with `marked` (GFM, `breaks: true`) and then sanitizes
+/// the result with DOMPurify, so raw HTML is interpreted when it is allowed and
+/// removed when it is not. This module reproduces that pipeline: cmark parses
+/// the document, the block and inline writers emit the same markup marked does,
+/// and raw HTML goes through `sanitize.mbt`, a re-serialising sanitizer built on
+/// the same DOMPurify allowlist.
 ///
-/// GFM task lists are supported. The parser reports the exact source offset of
-/// every task marker, so a checkbox click can flip the character in the user's
-/// own draft without a fragile re-parse of the rendered DOM.
+/// GFM task lists keep their source offsets, so a checkbox click flips the
+/// character in the user's own draft instead of re-parsing the rendered DOM.
 using @cmark {
   type Doc,
   type Block,
   type Inline,
   type ListItem,
-  type ReferenceKind,
 }
 
 ///|
 /// Render Markdown to HTML. With `interactive`, GFM task-list checkboxes are
 /// enabled and carry the index of their source marker so a click can toggle the
 /// draft; otherwise they are disabled. A source whose markers cannot all be
-/// mapped fails closed and renders every checkbox read-only.
+/// mapped fails closed: every checkbox in the render is read-only.
 pub fn render(source : String, interactive~ : Bool = false) -> String {
   if source.trim().length() == 0 {
     return ""
   }
   let doc = @cmark.Doc::from_string(source, strict=false, locs=true)
-  let offsets = task_offsets(source)
+  render_doc(doc, source, interactive)
+}
+
+///|
+/// Render a parsed document. Exposed for tests that need to compare the
+/// offsets the renderer collected against a differently parsed document.
+pub fn render_doc(doc : Doc, source : String, interactive : Bool) -> String {
+  let offsets = task_offsets_of(doc.block, source)
+  let blank = StringBuilder()
   let ctx : Context = {
     doc,
     source,
-    interactive: interactive && offsets != None,
-    offset_count: match offsets {
-      Some(list) => list.length()
-      None => 0
-    },
-    checkbox_count: 0,
     out: StringBuilder(),
+    hidden: blank,
+    mode: Normal,
+    tap: None,
+    checkboxes: [],
+    li_count: 0,
+    in_link: 0,
+    skip_lead_nbsp: false,
+    checkbox_slot: None,
   }
   render_block(ctx, doc.block, tight=false)
-  ctx.out.to_string()
+  let count = ctx.checkboxes.length()
+  let aligned = match offsets {
+    Some(list) => list.length() == count
+    None => false
+  }
+  let enabled = interactive && aligned
+  finalize(ctx.out.to_string(), ctx.checkboxes, enabled)
 }
 
 ///|
-/// The source offset of every GFM task marker's state character (` `, `x` or
-/// `X`). `None` when any marker cannot be aligned exactly, so callers must not
-/// offer interactive checkboxes: toggling a guessed index would edit the wrong
-/// item.
-pub fn task_offsets(source : String) -> Array[Int32]? {
-  let doc = @cmark.Doc::from_string(source, strict=false, locs=true)
-  let offsets : Array[Int32] = []
-  if !collect_offsets(doc.block, source, offsets) {
-    return None
-  }
-  Some(offsets)
-}
-
-///|
-/// Flip the Nth task marker in `source`, returning the input unchanged when the
-/// index is out of range, the alignment failed, or the target is not a marker.
-pub fn toggle_task(source : String, index : Int32) -> String {
-  let offsets = match task_offsets(source) {
-    Some(list) => list
-    None => return source
-  }
-  if index < 0 || index >= offsets.length() {
-    return source
-  }
-  let offset = offsets[index].to_int()
-  let current = source.get_char(offset)
-  let next = match current {
-    Some(' ') => Some('x')
-    Some('x') | Some('X') => Some(' ')
-    _ => None
-  }
-  match next {
-    None => source
-    Some(mark) =>
-      source[:offset].to_owned() +
-      mark.to_string() +
-      source[offset + 1:].to_owned()
-  }
-}
-
-///|
-/// The GFM task state character of an item, or `None` when the item is not a
-/// task item. cmark reports any single-character bracket (`- [a] text`) as a
-/// task marker, but GFM only defines ` `, `x` and `X`; anything else is literal
-/// text and must not become a checkbox. The full bracketed span is checked so a
-/// marker that merely looks like a task item can never shift the offsets.
-fn task_state(item : ListItem, source : String) -> Char? {
-  match item.ext_task_marker {
-    None => None
-    Some(node) => {
-      let offset = node.meta.loc.first_ccode.to_int() + 1
-      if offset <= 0 || offset + 1 >= source.length() {
-        return None
-      }
-      if source.get_char(offset - 1) != Some('[') ||
-        source.get_char(offset + 1) != Some(']') {
-        return None
-      }
-      match source.get_char(offset) {
-        Some(' ') => Some(' ')
-        Some('x') => Some('x')
-        Some('X') => Some('X')
-        _ => None
-      }
-    }
-  }
-}
-
-///|
-fn collect_offsets(
-  block : Block,
-  source : String,
-  out : Array[Int32],
-) -> Bool {
-  match block {
-    List(node) => {
-      for item in node.v.items.iter() {
-        match item.v.ext_task_marker {
-          Some(node) =>
-            match task_state(item.v, source) {
-              Some(_) => out.push(node.meta.loc.first_ccode + 1)
-              None => ()
-            }
-          None => ()
-        }
-        if !collect_offsets(item.v.block, source, out) {
-          return false
+fn finalize(markup : String, checkboxes : Array[Checkbox?], interactive : Bool) -> String {
+  let out = StringBuilder()
+  let mut index = 0
+  while index < markup.length() {
+    if markup.get_char(index) == Some('\u{0}') {
+      let start = index + 1
+      let mut end = start
+      while end < markup.length() {
+        match markup.get_char(end) {
+          Some(c) if c >= '0' && c <= '9' => end = end + 1
+          _ => break
         }
       }
-      true
-    }
-    BlockQuote(node) => collect_offsets(node.v.block, source, out)
-    Blocks(node) => {
-      for child in node.v.iter() {
-        if !collect_offsets(child, source, out) {
-          return false
+      if end > start && markup.get_char(end) == Some('\u{0}') {
+        let raw = markup[start:end].to_owned()
+        let slot = string_to_int(raw)
+        if slot >= 0 && slot < checkboxes.length() {
+          match checkboxes[slot] {
+            Some(box) => write_checkbox(out, slot, box, interactive)
+            None => ()
+          }
         }
+        index = end + 1
+        continue
       }
-      true
     }
-    _ => true
-  }
-}
-
-///|
-priv struct Context {
-  doc : Doc
-  source : String
-  interactive : Bool
-  offset_count : Int32
-  mut checkbox_count : Int32
-  out : StringBuilder
-}
-
-///|
-fn escape(out : StringBuilder, text : String) -> Unit {
-  for char in text {
-    match char {
-      '&' => out.write_string("&amp;")
-      '<' => out.write_string("&lt;")
-      '>' => out.write_string("&gt;")
-      '"' => out.write_string("&quot;")
-      '\'' => out.write_string("&#39;")
-      _ => out.write_char(char)
+    match markup.get_char(index) {
+      Some(c) => out.write_char(c)
+      None => ()
     }
+    index = index + 1
   }
+  out.to_string()
 }
 
 ///|
-fn escape_attr(out : StringBuilder, text : String) -> Unit {
-  escape(out, text)
+fn write_checkbox(out : StringBuilder, index : Int, box : Checkbox, interactive : Bool) -> Unit {
+  out.write_string("<input type=\"checkbox\" data-task-index=\"")
+  out.write_string(index.to_string())
+  out.write_string("\"")
+  if box.checked {
+    out.write_string(" checked=\"\"")
+  }
+  if interactive {
+    out.write_string(" class=\"task-checkbox\"")
+  } else {
+    out.write_string(" disabled=\"\"")
+  }
+  if box.label.length() > 0 {
+    out.write_string(" aria-label=\"")
+    escape_attr(out, box.label)
+    out.write_string("\"")
+  }
+  out.write_string("> ")
 }
 
 ///|
-fn is_http_url(url : String) -> Bool {
-  let lower = url.trim().to_owned()
-  lower.has_prefix("http://") || lower.has_prefix("https://")
+fn checkbox_placeholder(index : Int) -> String {
+  "\u{0}" + index.to_string() + "\u{0}"
 }
 
 ///|
 fn render_block(ctx : Context, block : Block, tight~ : Bool) -> Unit {
   match block {
-    BlankLine(_) | LinkRefDefinition(_) | ExtFootnoteDefinition(_) => ()
-    Blocks(node) =>
-      for child in node.v.iter() {
-        render_block(ctx, child, tight~)
-      }
-    Paragraph(node) => {
-      if tight {
-        render_inline(ctx, node.v.inline)
-      } else {
-        ctx.out.write_string("<p>")
-        render_inline(ctx, node.v.inline)
-        ctx.out.write_string("</p>\n")
-      }
-    }
+    BlankLine(_) | LinkRefDefinition(_) => ()
+    Blocks(node) => render_run(ctx, node.v.to_array(), tight~)
+    // A paragraph or table on its own still goes through the run renderer so a
+    // GFM table without leading pipes is recognised.
+    Paragraph(_) | ExtTable(_) => render_run(ctx, [block], tight~)
     Heading(node) => {
-      let level = node.v.level
-      let tag = if level < 1 {
+      let level = if node.v.level < 1 {
         1
-      } else if level > 6 {
+      } else if node.v.level > 6 {
         6
       } else {
-        level
+        node.v.level
       }
-      ctx.out.write_string("<h" + tag.to_string() + ">")
+      let visible = ctx.wrapper_open("<h" + level.to_string() + ">")
       render_inline(ctx, node.v.inline)
-      ctx.out.write_string("</h" + tag.to_string() + ">\n")
+      ctx.wrapper_close("</h" + level.to_string() + ">\n", visible)
     }
     CodeBlock(node) => render_code(ctx, node.v)
     BlockQuote(node) => {
-      ctx.out.write_string("<blockquote>\n")
+      ctx.markup("<blockquote>\n")
       render_block(ctx, node.v.block, tight=false)
-      ctx.out.write_string("</blockquote>\n")
+      ctx.markup("</blockquote>\n")
     }
     List(node) => render_list(ctx, node.v)
-    ThematicBreak(_) => ctx.out.write_string("<hr>\n")
+    ThematicBreak(_) => ctx.markup("<hr>\n")
     HtmlBlock(node) => {
-      // Raw HTML is shown as text, never interpreted.
-      ctx.out.write_string("<p>")
+      let raw = StringBuilder()
       let mut first = true
       for line in node.v.0.iter() {
         if !first {
-          ctx.out.write_char('\n')
+          raw.write_char('\n')
         }
         first = false
-        escape(ctx.out, line.v)
+        raw.write_string(line.v)
       }
-      ctx.out.write_string("</p>\n")
+      let text = raw.to_string()
+      // `decorate` wraps every `<pre>` that has no code-block wrapper yet, even
+      // one that came from raw HTML.
+      if is_bare_pre_block(text) {
+        ctx.markup("<div class=\"md-code-block\"><div class=\"md-code-head\"><button type=\"button\" class=\"md-code-copy\" aria-label=\"Copy code\">Copy</button></div>")
+        ctx.raw_html(text)
+        ctx.markup("</div>")
+      } else {
+        ctx.raw_html(text)
+      }
+      ctx.html_block_end()
     }
-    ExtMathBlock(_) => ()
-    ExtTable(node) => render_table(ctx, node.v.rows)
+    ExtMathBlock(node) => render_code_like(ctx, node.v)
+    ExtFootnoteDefinition(node) => {
+      // GFM has no footnotes; marked renders the definition as paragraph text.
+      ctx.markup("<p>")
+      render_block(ctx, node.v.block, tight=true)
+      ctx.markup("</p>\n")
+    }
+  }
+}
+
+///|
+fn render_paragraph(ctx : Context, paragraph : @cmark.BlockParagraph, tight~ : Bool) -> Unit {
+  if tight {
+    render_inline(ctx, paragraph.inline)
+  } else {
+    let visible = ctx.wrapper_open("<p>")
+    match ctx.checkbox_slot {
+      Some(slot) => {
+        ctx.checkbox_slot = None
+        ctx.write(checkbox_placeholder(slot))
+      }
+      None => ()
+    }
+    render_inline(ctx, paragraph.inline)
+    ctx.wrapper_close("</p>\n", visible)
   }
 }
 
@@ -250,66 +209,110 @@ fn render_code(ctx : Context, block : @cmark.CodeBlock) -> Unit {
     Some(pair) => pair.0
     None => ""
   }
-  let code = StringBuilder()
+  let body = StringBuilder()
   let mut first = true
   for line in block.code.iter() {
     if !first {
-      code.write_char('\n')
+      body.write_char('\n')
     }
     first = false
-    code.write_string(line.v)
+    body.write_string(line.v)
   }
-  ctx.out.write_string("<div class=\"md-code-block\">\n")
-  ctx.out.write_string("<div class=\"md-code-head\">")
-  if valid_language(language) {
-    ctx.out.write_string("<span class=\"md-code-lang\">")
-    escape(ctx.out, language)
-    ctx.out.write_string("</span>")
-  }
-  let label = if valid_language(language) {
-    "Copy " + language + " code"
+  let text = if block.code.length() == 0 {
+    ""
   } else {
-    "Copy code"
+    body.to_string() + "\n"
   }
-  ctx.out.write_string("<button type=\"button\" class=\"md-code-copy\" aria-label=\"")
-  escape_attr(ctx.out, label)
-  ctx.out.write_string("\">Copy</button>")
-  ctx.out.write_string("</div>\n")
-  if valid_language(language) {
-    ctx.out.write_string("<pre class=\"language-")
-    escape_attr(ctx.out, language)
-    ctx.out.write_string("\"><code class=\"language-")
-    escape_attr(ctx.out, language)
-    ctx.out.write_string("\">")
-  } else {
-    ctx.out.write_string("<pre><code>")
-  }
-  escape(ctx.out, code.to_string())
-  ctx.out.write_string("</code></pre>\n")
-  ctx.out.write_string("</div>\n")
+  write_code_block(ctx, code_language(language), text)
 }
 
 ///|
-/// A code-fence language is a short token; anything else would be rendered as
-/// markup and is dropped.
+fn render_code_like(ctx : Context, block : @cmark.CodeBlock) -> Unit {
+  let info = match block.info_string {
+    Some(node) => node.v.trim().to_owned()
+    None => ""
+  }
+  let body = StringBuilder()
+  let mut first = true
+  for line in block.code.iter() {
+    if !first {
+      body.write_char('\n')
+    }
+    first = false
+    body.write_string(line.v)
+  }
+  let text = if block.code.length() == 0 {
+    ""
+  } else {
+    body.to_string() + "\n"
+  }
+  write_code_block(ctx, info, text)
+}
+
+///|
+fn code_language(language : String) -> String {
+  match @cmark.CodeBlock::language_of_info_string(language + " ") {
+    Some(pair) => pair.0
+    None => ""
+  }
+}
+
+///|
+/// A code fence's language is a short token; anything else would be rendered as
+/// markup and is dropped from the label.
 fn valid_language(language : String) -> Bool {
   if language.length() == 0 || language.length() > 32 {
     return false
   }
-  for char in language {
-    let ok = (char >= 'a' && char <= 'z') ||
-      (char >= 'A' && char <= 'Z') ||
-      (char >= '0' && char <= '9') ||
-      char == '_' ||
-      char == '+' ||
-      char == '#' ||
-      char == '.' ||
-      char == '-'
+  for c in language {
+    let ok = (c >= 'a' && c <= 'z') ||
+      (c >= 'A' && c <= 'Z') ||
+      (c >= '0' && c <= '9') ||
+      c == '_' ||
+      c == '+' ||
+      c == '#' ||
+      c == '.' ||
+      c == '-'
     if !ok {
       return false
     }
   }
   true
+}
+
+///|
+fn write_code_block(ctx : Context, language : String, text : String) -> Unit {
+  let keeps = valid_language(language)
+  ctx.markup("<div class=\"md-code-block\"><div class=\"md-code-head\">")
+  if keeps {
+    ctx.markup("<span class=\"md-code-lang\">")
+    ctx.markup(escape_text_to_string(language))
+    ctx.markup("</span>")
+  }
+  let label = if keeps {
+    "Copy " + language + " code"
+  } else {
+    "Copy code"
+  }
+  ctx.markup("<button type=\"button\" class=\"md-code-copy\" aria-label=\"")
+  ctx.markup(escape_attr_to_string(label))
+  ctx.markup("\">Copy</button></div>")
+  if keeps {
+    ctx.markup("<pre class=\"language-" + escape_attr_to_string(language) + "\">")
+    ctx.markup("<code class=\"language-" + escape_attr_to_string(language) + "\">")
+  } else {
+    ctx.markup("<pre><code>")
+  }
+  // Code text goes to the label tap too: main computes a label from the
+  // rendered text, not the head.
+  let escaped = StringBuilder()
+  escape_text(escaped, text)
+  ctx.write(escaped.to_string())
+  match ctx.tap {
+    Some(tap) => tap.write_string(text)
+    None => ()
+  }
+  ctx.markup("</code></pre></div>\n")
 }
 
 ///|
@@ -319,271 +322,205 @@ fn render_list(ctx : Context, list : @cmark.BlockList) -> Unit {
     _ => false
   }
   let tag = if ordered { "ol" } else { "ul" }
-  // Only GFM task markers (`[ ]`, `[x]`, `[X]`) become checkboxes. cmark also
-  // reports `- [a] text` as a single-character marker, but that is literal text
-  // in GFM and must stay text, not steal a checkbox index.
-  let states : Array[Char?] = []
+  let kinds : Array[ItemKind] = []
+  let mut contains_task = false
   for item in list.items.iter() {
-    states.push(task_state(item.v, ctx.source))
+    let kind = item_kind(item.v, ctx.source)
+    if kind is Task(_) {
+      contains_task = true
+    }
+    kinds.push(kind)
   }
-  let contains_task = states.any(fn(state) { state is Some(_) })
-  ctx.out.write_string("<" + tag)
+  ctx.markup("<" + tag)
+  if ordered {
+    match list.ty {
+      @cmark_base.ListType::Ordered(start, _) =>
+        if start != 1 {
+          ctx.markup(" start=\"" + start.to_string() + "\"")
+        }
+      _ => ()
+    }
+  }
   if contains_task {
-    ctx.out.write_string(" class=\"contains-task-list\"")
+    ctx.markup(" class=\"contains-task-list\"")
   }
-  ctx.out.write_string(">\n")
+  ctx.markup(">\n")
   let mut index = 0
   for item in list.items.iter() {
-    let state = states[index]
-    let is_task = state is Some(_)
-    ctx.out.write_string("<li")
-    if is_task {
-      ctx.out.write_string(" class=\"task-list-item\"")
-    }
-    ctx.out.write_string(">")
-    if is_task {
-      render_checkbox(ctx, item.v, state.unwrap())
-    }
-    render_block(ctx, item.v.block, tight=list.tight)
-    ctx.out.write_string("</li>\n")
+    render_item(ctx, item.v, kinds[index], list.tight)
     index = index + 1
   }
-  ctx.out.write_string("</" + tag + ">\n")
+  ctx.markup("</" + tag + ">\n")
 }
 
 ///|
-fn render_checkbox(ctx : Context, item : ListItem, state : Char) -> Unit {
-  let index = ctx.checkbox_count
-  ctx.checkbox_count = ctx.checkbox_count + 1
-  // A marker we cannot map must never be clickable: a guessed index would edit
-  // the wrong source item.
-  let enabled = ctx.interactive && index < ctx.offset_count
-  let checked = match state {
-    'x' | 'X' => true
-    _ => false
-  }
-  let label = checkbox_label(item)
-  ctx.out.write_string("<input type=\"checkbox\" data-task-index=\"")
-  ctx.out.write_string(index.to_string())
-  ctx.out.write_string("\"")
-  if checked {
-    ctx.out.write_string(" checked=\"\"")
-  }
-  if !enabled {
-    ctx.out.write_string(" disabled=\"\"")
-  } else {
-    ctx.out.write_string(" class=\"task-checkbox\"")
-  }
-  if label.length() > 0 {
-    ctx.out.write_string(" aria-label=\"")
-    escape_attr(ctx.out, label)
-    ctx.out.write_string("\"")
-  }
-  ctx.out.write_string("> ")
-}
-
-///|
-/// A short human-readable label for a task checkbox: the item's own text, with
-/// nested lists removed, trimmed to 120 characters.
-fn checkbox_label(item : ListItem) -> String {
-  let text = StringBuilder()
-  render_plain(item.block, text)
-  let trimmed = text.to_string().trim().to_owned()
-  if trimmed.length() <= 120 {
-    trimmed
-  } else {
-    let end = trimmed.offset_of_nth_char(117).unwrap_or(trimmed.length())
-    trimmed[:end].to_owned() + "…"
-  }
-}
-
-///|
-fn render_plain(block : Block, out : StringBuilder) -> Unit {
-  match block {
-    Paragraph(node) => plain_inline(node.v.inline, out)
-    Heading(node) => plain_inline(node.v.inline, out)
-    Blocks(node) =>
-      for child in node.v.iter() {
-        render_plain(child, out)
+fn render_item(ctx : Context, item : ListItem, kind : ItemKind, tight : Bool) -> Unit {
+  let li_index = ctx.li_count
+  ctx.li_count = ctx.li_count + 1
+  match kind {
+    Task(state~, ..) => {
+      let slot = ctx.checkboxes.length()
+      ctx.checkboxes.push(None)
+      let saved_tap = ctx.tap
+      let tap = StringBuilder()
+      ctx.tap = Some(tap)
+      ctx.markup("<li class=\"task-list-item\">")
+      let first_is_paragraph = match first_block(item.block) {
+        Some(Paragraph(_)) => true
+        _ => false
       }
-    BlockQuote(node) => render_plain(node.v.block, out)
-    // A nested list belongs to its own checkbox, not this label.
-    List(_) | CodeBlock(_) | ExtTable(_) | ExtMathBlock(_) | HtmlBlock(_) =>
-      ()
-    _ => ()
-  }
-}
-
-///|
-fn plain_inline(inline : Inline, out : StringBuilder) -> Unit {
-  match inline {
-    Text(text) => out.write_string(text.v)
-    CodeSpan(code) => out.write_string(code.v.code())
-    Emphasis(node) => plain_inline(node.v.inline, out)
-    StrongEmphasis(node) => plain_inline(node.v.inline, out)
-    ExtStrikethrough(node) => plain_inline(node.v.0, out)
-    Link(node) => plain_inline(node.v.text, out)
-    Inlines(node) =>
-      for child in node.v.iter() {
-        plain_inline(child, out)
-      }
-    Break(_) => out.write_char(' ')
-    Autolink(node) => out.write_string(node.v.link.v)
-    _ => ()
-  }
-}
-
-///|
-fn render_inline(ctx : Context, inline : Inline) -> Unit {
-  match inline {
-    Text(text) => escape(ctx.out, text.v)
-    Break(break_) =>
-      match break_.v.ty {
-        @cmark.InlineBreakType::Hard => ctx.out.write_string("<br>\n")
-        _ => ctx.out.write_string("<br>\n")
-      }
-    CodeSpan(code) => {
-      ctx.out.write_string("<code>")
-      escape(ctx.out, code.v.code())
-      ctx.out.write_string("</code>")
-    }
-    Emphasis(node) => {
-      ctx.out.write_string("<em>")
-      render_inline(ctx, node.v.inline)
-      ctx.out.write_string("</em>")
-    }
-    StrongEmphasis(node) => {
-      ctx.out.write_string("<strong>")
-      render_inline(ctx, node.v.inline)
-      ctx.out.write_string("</strong>")
-    }
-    ExtStrikethrough(node) => {
-      ctx.out.write_string("<del>")
-      render_inline(ctx, node.v.0)
-      ctx.out.write_string("</del>")
-    }
-    Link(node) => render_link(ctx, node.v.text, node.v.reference)
-    Image(node) => {
-      // Images are never fetched: render their alt text instead. Collect it in
-      // a plain buffer first so it is escaped like any other text and cannot
-      // smuggle markup into the output.
-      let alt = StringBuilder()
-      plain_inline(node.v.text, alt)
-      escape(ctx.out, alt.to_string())
-    }
-    Autolink(node) => {
-      let url = node.v.link.v
-      let href = if node.v.is_email { "mailto:" + url } else { url }
-      if is_http_url(href) {
-        ctx.out.write_string("<a href=\"")
-        escape_attr(ctx.out, href)
-        ctx.out.write_string("\" target=\"_blank\" rel=\"noopener noreferrer\">")
-        escape(ctx.out, url)
-        ctx.out.write_string("</a>")
+      if !tight && first_is_paragraph {
+        ctx.checkbox_slot = Some(slot)
       } else {
-        escape(ctx.out, url)
+        ctx.write(checkbox_placeholder(slot))
       }
-    }
-    Inlines(node) =>
-      for child in node.v.iter() {
-        render_inline(ctx, child)
-      }
-    RawHtml(node) => {
-      // Never interpret raw HTML: show the source as text.
-      let mut first = true
-      for part in node.v.0.iter() {
-        if !first {
-          ctx.out.write_char('\n')
+      render_block(ctx, item.block, tight~)
+      match ctx.checkbox_slot {
+        Some(pending) => {
+          ctx.checkbox_slot = None
+          ctx.write(checkbox_placeholder(pending))
         }
-        first = false
-        escape(ctx.out, part.to_string())
+        None => ()
       }
+      ctx.tap = saved_tap
+      let checked = state == 'x' || state == 'X'
+      let label = checkbox_label(tap.to_string(), li_index)
+      ctx.checkboxes[slot] = Some({ checked, label })
+      ctx.markup("</li>\n")
     }
-    ExtMathSpan(node) => {
-      ctx.out.write_string("<code>")
-      escape(ctx.out, node.v.tex())
-      ctx.out.write_string("</code>")
+    Literal(prefix_end~) => {
+      ctx.markup("<li>")
+      let saved_tap = ctx.tap
+      ctx.tap = None
+      render_literal_item(ctx, item, prefix_end, tight)
+      ctx.tap = saved_tap
+      ctx.markup("</li>\n")
+    }
+    Plain => {
+      ctx.markup("<li>")
+      render_block(ctx, item.block, tight~)
+      ctx.markup("</li>\n")
     }
   }
 }
 
 ///|
-fn render_link(
-  ctx : Context,
-  text : Inline,
-  reference : ReferenceKind,
-) -> Unit {
-  // Resolving the reference through the document's definitions is what makes
-  // reference-style links work, and it never trusts the raw source.
-  let destination = match reference {
-    @cmark.ReferenceKind::Inline(node) =>
-      match node.v.dest {
-        Some(dest) => Some(dest.v)
-        None => None
+/// A list item cmark reported a marker for but GFM does not define: the source
+/// from the `[` through the spaces after it is literal text, then the item's
+/// own content follows.
+fn render_literal_item(ctx : Context, item : ListItem, prefix_end : Int, tight : Bool) -> Unit {
+  let bracket = match item.ext_task_marker {
+    Some(node) => {
+      let start = node.meta.loc.first_ccode.to_int()
+      let end = node.meta.loc.first_ccode.to_int() + 3
+      if start >= 0 && end <= ctx.source.length() {
+        ctx.source[start:end].to_owned()
+      } else {
+        "[ ]"
       }
-    _ =>
-      match @cmark.InlineLink::new(text, reference).reference_definition(
-        ctx.doc.defs,
-      ) {
-        Some(@cmark.LabelDef::LinkDef(def)) =>
-          match def.v.dest {
-            Some(dest) => Some(dest.v)
-            None => None
+    }
+    None => ""
+  }
+  ctx.write(escape_text_to_string(bracket))
+  match first_block(item.block) {
+    Some(Paragraph(node)) => {
+      let start = node.meta.loc.first_ccode.to_int()
+      if start >= prefix_end && start <= ctx.source.length() {
+        let gap = ctx.source[prefix_end:start].to_owned()
+        if gap.contains("\n") {
+          ctx.markup("<br>")
+        } else {
+          ctx.write(escape_text_to_string(gap))
+        }
+      } else if start < prefix_end {
+        // The marker node already consumed the spaces after the bracket.
+        let after = match item.ext_task_marker {
+          Some(marker) => marker.meta.loc.last_ccode.to_int() + 1
+          None => prefix_end
+        }
+        if after >= prefix_end && after <= start {
+          ctx.write(escape_text_to_string(ctx.source[prefix_end:after].to_owned()))
+        }
+      }
+      if tight {
+        render_inline(ctx, node.v.inline)
+      } else {
+        ctx.markup("<p>")
+        render_inline(ctx, node.v.inline)
+        ctx.markup("</p>\n")
+      }
+      // Any further blocks follow the first paragraph normally.
+      match item.block {
+        Blocks(blocks) => {
+          let mut seen = false
+          for child in blocks.v.iter() {
+            if !seen {
+              match child {
+                Paragraph(_) => seen = true
+                _ => ()
+              }
+              if seen {
+                continue
+              }
+            }
+            render_block(ctx, child, tight=false)
           }
-        _ => None
+        }
+        _ => ()
       }
-  }
-  match destination {
-    Some(url) =>
-      if is_http_url(url) {
-        ctx.out.write_string("<a href=\"")
-        escape_attr(ctx.out, url)
-        ctx.out.write_string("\" target=\"_blank\" rel=\"noopener noreferrer\">")
-        render_inline(ctx, text)
-        ctx.out.write_string("</a>")
-      } else {
-        render_inline(ctx, text)
-      }
-    None => render_inline(ctx, text)
+    }
+    Some(other) => render_block(ctx, other, tight=false)
+    None => ()
   }
 }
 
 ///|
-fn render_table(
-  ctx : Context,
-  rows : @cmark.Seq[(@cmark.Node[@cmark.TableRow], String)],
-) -> Unit {
-  ctx.out.write_string("<div class=\"md-table\"><table>\n")
-  let mut in_body = false
-  for row in rows.iter() {
-    match row.0.v {
-      @cmark.TableRow::Header(cells) => {
-        ctx.out.write_string("<thead>\n<tr>")
-        for cell in cells.iter() {
-          ctx.out.write_string("<th>")
-          render_inline(ctx, cell.0)
-          ctx.out.write_string("</th>")
-        }
-        ctx.out.write_string("</tr>\n</thead>\n")
-      }
-      @cmark.TableRow::Data(cells) => {
-        if !in_body {
-          ctx.out.write_string("<tbody>\n")
-          in_body = true
-        }
-        ctx.out.write_string("<tr>")
-        for cell in cells.iter() {
-          ctx.out.write_string("<td>")
-          render_inline(ctx, cell.0)
-          ctx.out.write_string("</td>")
-        }
-        ctx.out.write_string("</tr>\n")
-      }
-      @cmark.TableRow::Sep(_) => ()
+/// A short human-readable label for a task checkbox: the item's own rendered
+/// text, with nested lists removed, whitespace collapsed and trimmed to 120
+/// UTF-16 units.
+fn checkbox_label(text : String, li_index : Int) -> String {
+  let collapsed = StringBuilder()
+  let mut pending_space = false
+  for c in text {
+    if is_js_space(c) {
+      pending_space = true
+      continue
     }
+    if pending_space && collapsed.to_string().length() > 0 {
+      collapsed.write_char(' ')
+    }
+    pending_space = false
+    collapsed.write_char(c)
   }
-  if in_body {
-    ctx.out.write_string("</tbody>\n")
+  let trimmed = collapsed.to_string()
+  if trimmed.length() == 0 {
+    return "Task " + (li_index + 1).to_string()
   }
-  ctx.out.write_string("</table></div>\n")
+  if trimmed.length() <= 120 {
+    return trimmed
+  }
+  let mut end = 117
+  // Never split a surrogate pair.
+  match trimmed.get_char(end - 1) {
+    Some(c) if is_high_surrogate(c) => end = end - 1
+    _ => ()
+  }
+  trimmed[:end].to_owned() + "…"
+}
+
+///|
+fn is_high_surrogate(c : Char) -> Bool {
+  let code = c.to_int()
+  code >= 0xD800 && code <= 0xDBFF
+}
+
+///|
+/// Whether a raw HTML block is a single `<pre>…</pre>` that the code-block
+/// decorator would wrap.
+fn is_bare_pre_block(text : String) -> Bool {
+  let lower = ascii_lower(truncate_js(text))
+  lower.has_prefix("<pre") &&
+  lower.has_suffix("</pre>") &&
+  !lower.contains("<pre><code") &&
+  !lower.contains("<pre class=\"language-")
 }
