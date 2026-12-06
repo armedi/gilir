@@ -212,6 +212,39 @@ test "conditional requests follow If-Modified-Since and If-Range" {
 }
 
 ///|
+test "If-Range honors the range only when the date matches" {
+  let headers : Map[@http.CaseInsensitiveString, String] = Map([])
+  let modified = 784111777L
+  headers[@http.CaseInsensitiveString("range")] = "bytes=0-9"
+  // A matching date keeps the range.
+  headers[@http.CaseInsensitiveString("if-range")] = format_http_date(modified)
+  assert_true(
+    match check_preconditions(Get, headers, Some(modified)) {
+      Proceed(range=Some(_)) => true
+      _ => false
+    },
+  )
+  // A stale date drops the range (full body).
+  headers[@http.CaseInsensitiveString("if-range")] = format_http_date(
+    modified - 10L,
+  )
+  assert_true(
+    match check_preconditions(Get, headers, Some(modified)) {
+      Proceed(range=None) => true
+      _ => false
+    },
+  )
+  // An empty If-Range is not a validator; the range stays.
+  headers[@http.CaseInsensitiveString("if-range")] = ""
+  assert_true(
+    match check_preconditions(Get, headers, Some(modified)) {
+      Proceed(range=Some(_)) => true
+      _ => false
+    },
+  )
+}
+
+///|
 test "a 5xx error never exposes the internal message" {
   let json = error_json(@protocol.Internal("database password secret")).stringify()
   assert_false(json.contains("password"))

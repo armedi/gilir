@@ -1280,6 +1280,16 @@ async test "a long actor is stored verbatim" {
     priority: None,
   })
   assert_eq(task.id.value > 0, true)
+  // The actor is persisted verbatim, not truncated: the created event keeps it.
+  let detail = store.show(task.id)
+  let mut saw_actor = false
+  for item in detail.activity {
+    if item.kind == "task.created" {
+      assert_eq(item.actor, actor)
+      saw_actor = true
+    }
+  }
+  assert_true(saw_actor)
 }
 
 ///|
