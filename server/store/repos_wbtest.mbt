@@ -623,3 +623,40 @@ test "path helpers follow filepath.Base and Dir" {
   assert_eq(path_dir(""), ".")
   assert_eq(path_dir("a"), ".")
 }
+
+///|
+/// `task.list` returns creation order, as main's `ORDER BY seq`; the dashboard
+/// applies its own display sort on top. Mixed priorities must not reorder the
+/// result.
+async test "task listing follows creation order" {
+  let dir = @fs.tmpdir(prefix="gilir-repos-task-order-")
+  defer @fs.rmdir(dir, recursive=true)
+  let store = Store::open(dir + "/store.sqlite")
+  defer store.close()
+  let project = store.create_project("alice", "Queue")
+  let repo = store.add_repo("alice", Some(project.id), git_repo(dir))
+  let created : Array[@domain.TaskId] = []
+  for (title, priority) in [
+    ("first", @domain.Low),
+    ("second", @domain.Urgent),
+    ("third", @domain.Medium),
+    ("fourth", @domain.High),
+  ] {
+    let task = store.create_task("alice", {
+      project_id: None,
+      repo_id: repo.id,
+      title,
+      body: "",
+      status: None,
+      priority: Some(priority),
+    })
+    created.push(task.id)
+  }
+  let listed = store.list_tasks({
+    project_id: None,
+    repo_id: None,
+    status: None,
+    priority: None,
+  })
+  assert_eq(listed.map(fn(task) { task.id }), created)
+}

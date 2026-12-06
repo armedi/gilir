@@ -402,3 +402,35 @@ test "edits typed during a save are kept, not discarded" {
   assert_true(model.body_editor.pinned)
   assert_false(model.body_editor.busy)
 }
+
+///|
+/// The queue's display order inside a status group is main's: priority rank,
+/// then the most recently updated, then the newest id.
+test "task display order matches main's comparator" {
+  let task = fn(id : Int32, priority : @domain.Priority, updated : Int64) -> @domain.Task {
+    {
+      id: @domain.TaskId::new(id).unwrap(),
+      project_id: 1L,
+      repo_id: 1L,
+      title: "t",
+      body: "",
+      status: @domain.Todo(@domain.Queued),
+      status_detail: "",
+      status_since: 0L,
+      priority,
+      worktree: None,
+      created_at: 0L,
+      updated_at: updated,
+    }
+  }
+  let ordered : Array[@domain.Task] = [
+    task(1, @domain.Low, 500L),
+    task(2, @domain.Urgent, 100L),
+    task(3, @domain.Urgent, 400L),
+    task(4, @domain.Urgent, 400L),
+  ]
+  ordered.sort_by(task_display_order)
+  // Urgent first; the newer update wins; equal timestamps fall back to the
+  // larger id first, exactly as main's localeCompare(numeric) does.
+  assert_eq(ordered.map(fn(item) { item.id.value }), [4, 3, 2, 1])
+}

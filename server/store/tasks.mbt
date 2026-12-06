@@ -981,17 +981,9 @@ pub fn Store::list_tasks(
   Store::finalize(stmt)
   match failure {
     Some(message) => raise @protocol.Internal(message)
-    None => {
-      items.sort_by(fn(left, right) {
-        let priority = left.priority.rank() - right.priority.rank()
-        if priority != 0 {
-          priority
-        } else {
-          left.id.value - right.id.value
-        }
-      })
-      items
-    }
+    // Creation order, as main's `ORDER BY seq`. The dashboard applies its own
+    // display sort (priority, then most recently updated) on top.
+    None => items
   }
 }
 
