@@ -354,8 +354,7 @@ async fn start_attempt(
 fn worktree_name(task_id : @domain.TaskId) -> String {
   let id = task_id.to_string()
   let out = StringBuilder()
-  for i = 0; i < id.length(); i = i + 1 {
-    let ch = id.get_char(i).unwrap()
+  for ch in id {
     if (ch >= 'a' && ch <= 'z') ||
       (ch >= 'A' && ch <= 'Z') ||
       (ch >= '0' && ch <= '9') {
@@ -480,13 +479,10 @@ async fn reusing_worktree(
 
 ///|
 fn basename(path : String) -> String {
-  let mut start = 0
-  for i = 0; i < path.length(); i = i + 1 {
-    if path.get_char(i).unwrap() == '/' {
-      start = i + 1
-    }
+  match path.rev_find("/") {
+    Some(slash) => path[slash + 1:].to_owned()
+    None => path
   }
-  path[start:].to_owned()
 }
 
 ///|

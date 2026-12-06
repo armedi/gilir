@@ -501,3 +501,76 @@ test "self-update result rendering" {
     content="gilir 0.5.0 is up to date.\n",
   )
 }
+
+/// Go's `%q` escapes everything `unicode.IsPrint` rejects. The cases below are
+/// the exact outputs of Go's `%q` for the same input, checked against a Go
+/// program that printed them.
+test "go_quote matches Go's %q for non-printable Unicode" {
+  let cases : Array[(String, String)] = [
+    ("a\u{00A0}b", "a\\u00a0b"),
+    ("a\u{2028}b", "a\\u2028b"),
+    ("a\u{0085}b", "a\\u0085b"),
+    ("a\u{FEFF}b", "a\\ufeffb"),
+    ("a\u{200B}b", "a\\u200bb"),
+    ("\u{007F}", "\\x7f"),
+    ("\u{0000}", "\\x00"),
+    ("é", "é"),
+    ("😀", "😀"),
+    ("a\u{00AD}b", "a\\u00adb"),
+    ("a\u{3000}b", "a\\u3000b"),
+  ]
+  for c in cases {
+    assert_eq(go_quote(c.0), "\"" + c.1 + "\"")
+  }
+}
+
+///|
+/// Status and activity labels: `-`, `_` and `.` become spaces and the first
+/// character is the only one upper-cased. Every label comes from the ASCII
+/// status vocabulary.
+test "issue_label humanises the status vocabulary" {
+  let cases : Array[(String, String)] = [
+    ("backlog", "Backlog"),
+    ("in-progress", "In progress"),
+    ("in-review", "In review"),
+    ("todo.changes_requested", "Todo changes requested"),
+    ("blocked.timeout_idle", "Blocked timeout idle"),
+    ("", ""),
+    ("a", "A"),
+    ("_x", " x"),
+  ]
+  for entry in cases {
+    assert_eq(issue_label(entry.0), entry.1)
+  }
+}
+
+///|
+/// `go_quote` must decide printability exactly as Go's `unicode.IsPrint` does.
+/// These are Go's own answers for boundary code points of every category that
+/// matters, so a drift in the table shows up as a quoting change.
+test "go_quote printable classes match Go's unicode.IsPrint" {
+  let cases : Array[(Int, Bool)] = [
+    (0x0000, false), (0x0009, false), (0x001F, false), (0x0020, true),
+    (0x007E, true), (0x007F, false), (0x0080, false), (0x009F, false),
+    (0x00A0, false), (0x00AD, false), (0x1680, false), (0x2000, false),
+    (0x200B, false), (0x200F, false), (0x2028, false), (0x202F, false),
+    (0x205F, false), (0x3000, false), (0x0600, false), (0x0605, false),
+    (0x061C, false), (0x06DD, false), (0x070F, false), (0x0890, false),
+    (0x08E2, false), (0x180E, false), (0x2060, false), (0x206F, false),
+    (0xFEFF, false), (0xFFF9, false), (0xFFFB, false), (0xFFFD, true),
+    (0x110BD, false), (0x110CD, false), (0x13430, false), (0x1343F, false),
+    (0x1BCA0, false), (0x1BCA3, false), (0xE0001, false), (0xE0020, false),
+    (0xE007F, false), (0xE000, false), (0xF8FF, false), (0xFDD0, false),
+    (0xFDEF, false), (0xFFFE, false), (0xFFFF, false), (0x1D173, false),
+    (0x1D17A, false), (0xF0000, false), (0x10FFFF, false), (0x00E9, true),
+    (0x4E00, true), (0x1F600, true),
+  ]
+  for entry in cases {
+    let ch = Int::unsafe_to_char(entry.0)
+    // A printable character is emitted as itself between the two quotes; an
+    // escaped one adds `\u`/`\U` and hex digits. Compare characters, not code
+    // units, so a non-BMP emoji counts as one.
+    let printed = go_quote(ch.to_string()).to_array().length() == 3
+    assert_eq(printed, entry.1, msg="U+\{entry.0.to_string()}")
+  }
+}

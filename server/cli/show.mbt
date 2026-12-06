@@ -198,11 +198,14 @@ fn trim_right_newlines(text : String) -> String {
 
 ///|
 /// Humanise a machine label: `in-progress` becomes `In progress`, and `_`/`.`
-/// separate words. The first code unit is upper-cased when it is ASCII.
+/// separate words. The first character is upper-cased when it is ASCII; every
+/// label this renders comes from the ASCII status vocabulary, so main's
+/// Unicode-aware `unicode.ToUpper` never differs here.
 pub fn issue_label(value : String) -> String {
   let out = StringBuilder()
-  for i = 0; i < value.length(); i = i + 1 {
-    let ch = value.get_char(i).unwrap()
+  // Characters, not code units: server-provided labels can carry any Unicode,
+  // and a surrogate's second unit has no character of its own.
+  for ch in value {
     if ch == '-' || ch == '_' || ch == '.' {
       out.write_char(' ')
     } else {
@@ -210,11 +213,17 @@ pub fn issue_label(value : String) -> String {
     }
   }
   let replaced = out.to_string()
-  if replaced.length() == 0 {
-    return ""
+  let mut first = true
+  let capitalised = StringBuilder()
+  for ch in replaced {
+    if first {
+      capitalised.write_char(ch.to_ascii_uppercase())
+      first = false
+    } else {
+      capitalised.write_char(ch)
+    }
   }
-  let first = replaced.get_char(0).unwrap().to_ascii_uppercase()
-  first.to_string() + replaced[1:].to_owned()
+  capitalised.to_string()
 }
 
 ///|

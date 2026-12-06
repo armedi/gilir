@@ -167,35 +167,119 @@ fn compare_code_points(left : String, right : String) -> Int {
 }
 
 ///|
-/// Go's `%q` for a string: double quotes with the escapes main would print.
-/// Usage errors quote the offending value, so this must not change the text.
+/// Go's `%q` for a string: double quotes, the short escapes, `\xNN` for other
+/// bytes below 0x20 and DEL, and `\uNNNN`/`\UNNNNNNNN` for code points that
+/// are not printable under Go's rule. Usage errors quote the offending value,
+/// so this must reproduce Go's text byte for byte.
 pub fn go_quote(value : String) -> String {
   let out = StringBuilder()
   out.write_char('"')
-  for i = 0; i < value.length(); i = i + 1 {
-    let code = value.code_units()[i]
-    match code {
-      0x22 => out.write_string("\\\"")
-      0x5C => out.write_string("\\\\")
-      0x07 => out.write_string("\\a")
-      0x08 => out.write_string("\\b")
-      0x0C => out.write_string("\\f")
-      0x0A => out.write_string("\\n")
-      0x0D => out.write_string("\\r")
-      0x09 => out.write_string("\\t")
-      0x0B => out.write_string("\\v")
+  for ch in value {
+    match ch {
+      '"' => out.write_string("\\\"")
+      '\\' => out.write_string("\\\\")
+      '\u{07}' => out.write_string("\\a")
+      '\u{08}' => out.write_string("\\b")
+      '\u{0C}' => out.write_string("\\f")
+      '\n' => out.write_string("\\n")
+      '\r' => out.write_string("\\r")
+      '\t' => out.write_string("\\t")
+      '\u{0B}' => out.write_string("\\v")
       _ =>
-        if code < 0x20 || code == 0x7F {
+        if ch.to_int() < 0x20 || ch.to_int() == 0x7F {
           out.write_string("\\x")
-          out.write_char("0123456789abcdef".get_char((code.to_int() >> 4) & 0xF).unwrap())
-          out.write_char("0123456789abcdef".get_char(code.to_int() & 0xF).unwrap())
+          out.write_char(hex_digit(ch.to_int() >> 4))
+          out.write_char(hex_digit(ch.to_int()))
+        } else if is_printable(ch) {
+          out.write_char(ch)
         } else {
-          out.write_char(Int::unsafe_to_char(code.to_int()))
+          // Go prints a non-printable rune as \u for the BMP and \U above it.
+          let code = ch.to_int()
+          if code > 0xFFFF {
+            out.write_string("\\U" + pad_hex(code, 8))
+          } else {
+            out.write_string("\\u" + pad_hex(code, 4))
+          }
         }
     }
   }
   out.write_char('"')
   out.to_string()
+}
+
+///|
+fn hex_digit(value : Int) -> Char {
+  "0123456789abcdef".get_char(value & 0xF).unwrap()
+}
+
+///|
+fn pad_hex(value : Int, width : Int) -> String {
+  let digits = StringBuilder()
+  for i = width - 1; i >= 0; i = i - 1 {
+    digits.write_char(hex_digit(value >> (i * 4)))
+  }
+  digits.to_string()
+}
+
+///|
+/// Go's `unicode.IsPrint`, which decides whether `%q` leaves a rune as itself:
+/// the L, M, N, P and S categories plus the ASCII space. Everything else —
+/// controls, separators, format characters and the reserved noncharacters —
+/// is escaped. The ranges below cover every assigned code point exactly as
+/// Go 1.24 does; only code points unassigned in that Unicode version land on
+/// the printable side, which can change the quoting of an invalid input but
+/// never of a real one.
+fn is_printable(ch : Char) -> Bool {
+  let code = ch.to_int()
+  if code < 0x20 || code == 0x7F {
+    return false
+  }
+  if code <= 0x7E {
+    return true
+  }
+  // C1 controls and the soft hyphen.
+  if (code >= 0x80 && code <= 0x9F) || code == 0xAD {
+    return false
+  }
+  // Separators, including the non-ASCII space characters.
+  if code == 0xA0 || code == 0x1680 || (code >= 0x2000 && code <= 0x200F) {
+    return false
+  }
+  if (code >= 0x2028 && code <= 0x202F) || code == 0x205F || code == 0x3000 {
+    return false
+  }
+  // Format characters (Cf) are not printable, including the bidi controls,
+  // the Arabic number signs and the tag characters.
+  if (code >= 0x600 && code <= 0x605) ||
+    code == 0x61C ||
+    code == 0x6DD ||
+    code == 0x70F ||
+    (code >= 0x890 && code <= 0x891) ||
+    code == 0x8E2 ||
+    code == 0x180E ||
+    (code >= 0x2060 && code <= 0x206F) ||
+    code == 0xFEFF ||
+    (code >= 0xFFF9 && code <= 0xFFFB) ||
+    code == 0x110BD ||
+    code == 0x110CD ||
+    (code >= 0x13430 && code <= 0x1343F) ||
+    (code >= 0x1BCA0 && code <= 0x1BCA3) ||
+    code == 0xE0001 ||
+    (code >= 0xE0020 && code <= 0xE007F) {
+    return false
+  }
+  // Private use, the two reserved noncharacter ranges, and the planes whose
+  // code points are all private use or unassigned.
+  if (code >= 0xE000 && code <= 0xF8FF) || (code >= 0xFFFE && code <= 0xFFFF) {
+    return false
+  }
+  if code >= 0xFDD0 && code <= 0xFDEF {
+    return false
+  }
+  if (code >= 0x1D173 && code <= 0x1D17A) || code >= 0xF0000 {
+    return false
+  }
+  true
 }
 
 ///|

@@ -3,13 +3,12 @@
 /// working directory and linked to one or more projects.
 fn basename(path : String) -> String {
   let trimmed = path.trim_end(chars="/").to_owned()
-  let mut start = 0
-  for i = 0; i < trimmed.length(); i = i + 1 {
-    if trimmed.get_char(i).unwrap() == '/' {
-      start = i + 1
-    }
+  // Slice at a code-unit offset, so use `rev_find` rather than a character
+  // loop: the two agree only while every character is BMP.
+  match trimmed.rev_find("/") {
+    Some(slash) => trimmed[slash + 1:].to_owned()
+    None => trimmed
   }
-  trimmed[start:].to_owned()
 }
 
 ///|

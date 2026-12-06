@@ -2,6 +2,7 @@ import {
   "gilir/shared/domain",
   "gilir/shared/protocol",
   "gilir/server/version",
+  "gilir/server/sys",
   "moonbitlang/async",
   "moonbitlang/async/http",
   "moonbitlang/async/fs",

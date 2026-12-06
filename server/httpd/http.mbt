@@ -113,14 +113,10 @@ fn security_headers(html : Bool) -> Map[String, String] {
 
 ///|
 fn strip_query(path : String) -> String {
-  let mut end = path.length()
-  for i = 0; i < path.length(); i = i + 1 {
-    if path.get_char(i).unwrap() == '?' {
-      end = i
-      break
-    }
+  match path.find("?") {
+    Some(end) => path[:end].to_owned()
+    None => path
   }
-  path[:end].to_owned()
 }
 
 ///|
@@ -544,13 +540,32 @@ pub struct BoundServer {
 }
 
 ///|
-pub fn listen_address(
+pub async fn listen_address(
   host : String,
   port : Int32,
 ) -> @socket.Addr raise @protocol.AppError {
-  @socket.Addr::parse("\{host}:\{port}") catch {
-    _ => raise @protocol.Invalid("invalid listen address \{host}:\{port}")
+  // An IPv6 literal must be bracketed so its colons are not read as the port
+  // separator. A host name such as `localhost` is not an address literal, so
+  // it is resolved instead of parsed.
+  let literal = if host.contains_char(':') && !host.has_prefix("[") {
+    "[\{host}]:\{port}"
+  } else {
+    "\{host}:\{port}"
   }
+  let parsed = try {
+    @socket.Addr::parse(literal)
+  } catch {
+    _ => {
+      let resolved = @socket.Addr::resolve(host, port~) catch {
+        _ =>
+          raise @protocol.Invalid(
+            "invalid listen address \{host}:\{port}; the address must be an IP literal or resolve",
+          )
+      }
+      resolved
+    }
+  }
+  parsed
 }
 
 ///|

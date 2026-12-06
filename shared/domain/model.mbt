@@ -29,12 +29,11 @@ pub fn TaskId::parse(text : String) -> TaskId? {
   guard upper.has_prefix("gilir-") else { return None }
   let suffix = upper[6:].to_owned()
   guard suffix.length() > 0 else { return None }
-  for i = 0; i < suffix.length(); i = i + 1 {
-    let ch = suffix.get_char(i).unwrap()
+  for ch in suffix {
     guard ch >= '0' && ch <= '9' else { return None }
   }
   // Reject leading zeros so GILIR-01 and GILIR-1 cannot alias two rows.
-  if suffix.length() > 1 && suffix.get_char(0).unwrap() == '0' {
+  if suffix.length() > 1 && suffix[0] == '0' {
     return None
   }
   let value = @string.parse_int(suffix) catch { _ => return None }
@@ -533,8 +532,7 @@ fn port_is_numeric(port : StringView) -> Bool {
     return false
   }
   let mut value = 0
-  for i = 0; i < port.length(); i = i + 1 {
-    let ch = port.get_char(i).unwrap()
+  for ch in port {
     if ch < '0' || ch > '9' {
       return false
     }
@@ -610,8 +608,10 @@ fn civil_from_days(days_since_epoch : Int32) -> (Int32, Int32, Int32) {
 /// Validate an audit actor: non-empty after trimming, bounded in length.
 fn ascii_lower(text : String) -> String {
   let buffer = StringBuilder()
-  for i = 0; i < text.length(); i = i + 1 {
-    let ch = text.get_char(i).unwrap()
+  // Iterate characters, not UTF-16 code units: a surrogate pair's second unit
+  // has no character of its own, so indexing by `length()` would panic on any
+  // non-BMP input such as an emoji in a task ID.
+  for ch in text {
     if ch >= 'A' && ch <= 'Z' {
       buffer.write_char((ch.to_int() + 32).unsafe_to_char())
     } else {
@@ -623,12 +623,10 @@ fn ascii_lower(text : String) -> String {
 
 ///|
 fn find_char(text : String, needle : Char) -> Int32? {
-  for i = 0; i < text.length(); i = i + 1 {
-    if text.get_char(i).unwrap() == needle {
-      return Some(i)
-    }
-  }
-  None
+  // The result slices `text`, so it must be a code-unit offset: `String::find`
+  // and slicing share that index space. `for i, ch` yields *character*
+  // indices instead, which disagree past the first non-BMP character.
+  text.find(needle.to_string())
 }
 
 ///|

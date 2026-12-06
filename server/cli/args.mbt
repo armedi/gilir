@@ -125,7 +125,9 @@ pub fn parse_arguments(
           fail("flag --actor requires a value")
           continue
         }
-        if value.trim().length() == 0 {
+        // Go trims with `strings.TrimSpace`, which covers Unicode spaces too;
+        // an explicitly blank `--actor` must be rejected, not sent on.
+        if go_trim_space(value).length() == 0 {
           fail("flag --actor requires a non-empty value")
           continue
         }

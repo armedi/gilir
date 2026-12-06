@@ -107,16 +107,16 @@ async fn serve_run(
 
 ///|
 async fn ensure_parent_dir(path : String) -> Unit raise @protocol.AppError {
-  let mut slash = -1
-  for i = 0; i < path.length(); i = i + 1 {
-    if path.get_char(i).unwrap() == '/' {
-      slash = i
-    }
-  }
-  if slash > 0 {
-    let dir = path[:slash].to_owned()
-    @fs.mkdir(dir, permission=0o755, recursive=true, allow_exist=true) catch {
-      _ => raise @protocol.Internal("cannot create database directory \{dir}")
-    }
+  // The last `/` before the file name; its result slices `path`, so it must be
+  // a code-unit offset, which `rev_find` reports.
+  match path.rev_find("/") {
+    Some(slash) if slash > 0 =>
+      {
+        let dir = path[:slash].to_owned()
+        @fs.mkdir(dir, permission=0o755, recursive=true, allow_exist=true) catch {
+          _ => raise @protocol.Internal("cannot create database directory \{dir}")
+        }
+      }
+    _ => ()
   }
 }

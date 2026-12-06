@@ -256,9 +256,22 @@ fn release_base_for(configured : String, version : @domain.SemVer) -> String {
 /// `Refused` with the hint, so a caller can show the outcome and fail.
 pub async fn self_update(
   check_only : Bool,
-) -> @json.Json raise @protocol.AppError {
-  let current_display = @version.VERSION
+) -> @json.Json raise {
   let state = classify_install()
+  run_self_update(state, check_only)
+}
+
+///|
+/// The half of `self-update` that acts on a classification. It is separate
+/// from `self_update` for the same reason main splits `classifyInstall` from
+/// `runSelfUpdate`: the eligibility decision is a pure function of the build,
+/// and every branch below is reachable from a given `InstallState` without
+/// depending on what this particular binary happens to be.
+pub async fn run_self_update(
+  state : InstallState,
+  check_only : Bool,
+) -> @json.Json raise {
+  let current_display = @version.VERSION
   let args : Map[String, @json.Json] = Map([
     ("current", @json.Json::string(current_display)),
     ("target", @json.Json::string("")),
@@ -277,17 +290,35 @@ pub async fn self_update(
     // `--check` is read-only: it resolves the latest release and reports
     // whether this build could take it, without downloading anything.
     let remote = latest_release(configured)
+    // A local build has no place in the release ordering, so `--check` never
+    // guesses: the hint explains why, and the answer stays false.
+    let available = state.is_release && remote.is_newer(state.current)
     result = with_fields(result, [
       ("target", @json.Json::string(remote.to_string())),
-      ("update_available", @json.Json::boolean(remote.is_newer(state.current))),
+      ("update_available", @json.Json::boolean(available)),
     ])
+    if !state.is_release && state.hint.length() == 0 {
+      result = with_fields(result, [
+        (
+          "hint",
+          @json.Json::string(
+            "this build reports \"" +
+            current_display +
+            "\", which is not a release version; --check cannot tell whether " +
+            remote.to_string() +
+            " is newer. Reinstall with install.sh.",
+          ),
+        ),
+      ])
+    }
     return result
   }
-  // A build that cannot replace itself stops before any network access and
-  // returns the hint; the caller reports it as a refusal so the result shape
-  // survives while the command still exits non-zero.
+  // A build that cannot replace itself stops before any network access. It
+  // still has a result to show — what it is and why it cannot update — so it
+  // raises a refusal: JSON callers keep the documented result shape on stdout
+  // while the command exits non-zero, and a human sees the hint on stderr.
   if !state.can_self_update {
-    return result
+    raise @protocol.Refused(result~, message=state.hint)
   }
   let remote = latest_release(configured)
   result = with_fields(result, [
@@ -391,6 +422,9 @@ pub async fn self_update(
   with_fields(result, [
     ("updated", @json.Json::boolean(true)),
     ("path", @json.Json::string(exe)),
+    // The new binary is on disk, but a running service still executes the old
+    // one until it restarts. Report it so the human output can say so.
+    ("service_running", @json.Json::boolean(service_running())),
   ])
 }
 
@@ -417,6 +451,10 @@ pub(all) struct InstallState {
   can_self_update : Bool
   hint : String
   current : @domain.SemVer
+  /// Whether this build names a release at all. A local or pseudo-version
+  /// build cannot be ordered against a release, so `--check` reports its hint
+  /// instead of an answer.
+  is_release : Bool
 }
 
 ///|
@@ -424,12 +462,19 @@ pub(all) struct InstallState {
 /// writeable directory, on a supported platform. Anything else reports a hint
 /// instead of attempting a download it cannot finish.
 fn classify_install() -> InstallState {
+  classify_install_for(@version.VERSION)
+}
+
+///|
+/// Classify an arbitrary reported version. `self-update` passes this build's
+/// `VERSION`; taking the display string as an argument keeps the decision
+/// testable, since the binary's own version is a compile-time constant.
+pub fn classify_install_for(display : String) -> InstallState {
   let fallback = @domain.SemVer::{ major: 0, minor: 0, patch: 0, prerelease: "", }
-  let current = match @domain.SemVer::parse(@version.VERSION) {
+  let current = match @domain.SemVer::parse(display) {
     Some(value) => value
     None => fallback
   }
-  let display = @version.VERSION
   // A version with a prerelease suffix or a build marker is a local build, not
   // a release install.sh placed.
   if current.prerelease.length() > 0 || display.contains("+") {
@@ -439,12 +484,14 @@ fn classify_install() -> InstallState {
         display +
         "\". Reinstall with install.sh, or run \"npm install -g @armedi/gilir@latest\".",
       current,
+      is_release: false,
     }
   }
   {
     can_self_update: true,
     hint: "",
     current,
+    is_release: true,
   }
 }
 
@@ -549,5 +596,32 @@ fn random_suffix() -> String {
       out.to_string()
     }
     None => @async.now().to_string()
+  }
+}
+
+///|
+/// Whether a managed service is running the binary that was just replaced.
+/// It reads the same singleton record `service status` uses, so the reminder
+/// is about this install's service, not an arbitrary `GILIR_URL`.
+async fn service_running() -> Bool {
+  let dir = match @env.get_env_var("XDG_DATA_HOME") {
+    Some(value) if value.length() > 0 => value
+    _ =>
+      match @env.get_env_var("HOME") {
+        Some(home) if home.length() > 0 => home + "/.local/share"
+        _ => return false
+      }
+  }
+  let path = dir + "/gilir/service.json"
+  let text = @fs.read_file(path).text() catch { _ => return false }
+  let value = @json.parse(text) catch { _ => return false }
+  let fields = match value {
+    @json.Json::Object(fields) => fields
+    _ => return false
+  }
+  // A stale record with a dead pid must not trigger the reminder.
+  match fields.get("pid") {
+    Some(@json.Json::Number(pid, ..)) => @sys.signal_process(pid.to_int(), 0)
+    _ => false
   }
 }

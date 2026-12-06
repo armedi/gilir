@@ -770,12 +770,11 @@ fn parse_ipv4(text : String) -> Bool {
     if digits.length() == 0 || digits.length() > 3 {
       return false
     }
-    if digits.length() > 1 && digits.get_char(0).unwrap() == '0' {
+    if digits.length() > 1 && digits[0] == '0' {
       return false
     }
     let mut value = 0
-    for i = 0; i < digits.length(); i = i + 1 {
-      let ch = digits.get_char(i).unwrap()
+    for ch in digits {
       if ch < '0' || ch > '9' {
         return false
       }
@@ -812,11 +811,19 @@ fn parse_ipv6(text : String) -> Bool {
   } else {
     tail.split(":").to_array()
   }
+  // An IPv4 tail stands for the last two groups, and only at the very end of
+  // the address. With `::` after it, it is not at the end, so
+  // `1.2.3.4::` is rejected, as is an IPv4 part anywhere but the last group.
+  let ipv4_in_head = !has_compression &&
+    head_groups.length() > 0 &&
+    head_groups[head_groups.length() - 1].contains(".")
+  let ipv4_in_tail = tail_groups.length() > 0 &&
+    tail_groups[tail_groups.length() - 1].contains(".")
   let mut groups = 0
-  let total = head_groups.length() + tail_groups.length()
   for i, group in head_groups {
-    if i == head_groups.length() - 1 && group.contains(".") {
-      if !parse_ipv4(group.to_owned()) {
+    let last = i == head_groups.length() - 1
+    if group.contains(".") {
+      if !last || !ipv4_in_head || !parse_ipv4(group.to_owned()) {
         return false
       }
       groups = groups + 2
@@ -827,8 +834,9 @@ fn parse_ipv6(text : String) -> Bool {
     }
   }
   for i, group in tail_groups {
-    if i == tail_groups.length() - 1 && group.contains(".") {
-      if !parse_ipv4(group.to_owned()) {
+    let last = i == tail_groups.length() - 1
+    if group.contains(".") {
+      if !last || !ipv4_in_tail || !parse_ipv4(group.to_owned()) {
         return false
       }
       groups = groups + 2
@@ -838,13 +846,10 @@ fn parse_ipv6(text : String) -> Bool {
       groups = groups + 1
     }
   }
-  if total == 0 && !has_compression {
-    return false
-  }
   if has_compression {
-    // `::` stands for at least one zero group, so the literal must not already
-    // hold all eight.
-    groups >= 1 && groups <= 7
+    // `::` stands for at least one zero group, so the literal must hold seven
+    // at most; `::` alone is the unspecified address and is valid.
+    groups <= 7
   } else {
     groups == 8
   }
@@ -855,8 +860,7 @@ fn valid_hex_group(group : StringView) -> Bool {
   if group.length() == 0 || group.length() > 4 {
     return false
   }
-  for i = 0; i < group.length(); i = i + 1 {
-    let ch = group.get_char(i).unwrap()
+  for ch in group {
     let hex = (ch >= '0' && ch <= '9') ||
       (ch >= 'a' && ch <= 'f') ||
       (ch >= 'A' && ch <= 'F')
@@ -963,8 +967,7 @@ pub fn is_positive_integer(value : String) -> Bool {
   if value.length() == 0 {
     return false
   }
-  for i = 0; i < value.length(); i = i + 1 {
-    let ch = value.get_char(i).unwrap()
+  for ch in value {
     if ch < '0' || ch > '9' {
       return false
     }
@@ -1016,8 +1019,7 @@ pub fn validate_version(input : String, value : String) -> Unit raise Usage {
   if value.length() == 0 {
     raise UsageError("invalid version \{go_quote(input)}: must not be empty")
   }
-  for i = 0; i < value.length(); i = i + 1 {
-    let ch = value.get_char(i).unwrap()
+  for ch in value {
     let allowed = (ch >= '0' && ch <= '9') ||
       (ch >= 'A' && ch <= 'Z') ||
       (ch >= 'a' && ch <= 'z') ||

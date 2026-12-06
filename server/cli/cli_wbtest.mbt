@@ -79,10 +79,30 @@ fn id(value : Int64) -> @json.Json {
 }
 
 ///|
-/// A canonical rendering of a JSON object for comparison: keys sorted, so two
-/// payloads that differ only in insertion order are equal.
+/// A canonical rendering of a JSON value for comparison: keys sorted, but
+/// values keep their JSON type, so `"1"` and `1` do not compare equal. The
+/// human formatter is deliberately not used here — it renders both as `1`,
+/// which would hide a payload-type regression.
 fn sort_json(value : @json.Json) -> String {
-  human_text(value)
+  match value {
+    @json.Json::Object(fields) => {
+      let keys = fields.keys().to_array()
+      keys.sort()
+      let parts : Array[String] = []
+      for key in keys {
+        parts.push(@json.Json::string(key).stringify() + ":" + sort_json(fields[key]))
+      }
+      "{" + parts.join(",") + "}"
+    }
+    @json.Json::Array(items) => {
+      let parts : Array[String] = []
+      for item in items {
+        parts.push(sort_json(item))
+      }
+      "[" + parts.join(",") + "]"
+    }
+    _ => value.stringify()
+  }
 }
 
 ///|
@@ -102,42 +122,48 @@ fn assert_call(
 
 ///|
 async test "flag placement and actor precedence" {
-  let cases : Array[(Array[String], String, String, @json.Json)] = [
+  let cases : Array[(Array[String], String, String, @json.Json, String)] = [
     (
       ["--actor", "agent:before", "--json", "show", "GILIR-7"],
       "agent:before",
       "task.show",
       obj([("id", str("GILIR-7"))]),
+      "null\n",
     ),
     (
       ["show", "GILIR-7", "--json", "--actor=agent:after"],
       "agent:after",
       "task.show",
       obj([("id", str("GILIR-7"))]),
+      "null\n",
     ),
     (
       ["show", "GILIR-7"],
       "user",
       "task.show",
       obj([("id", str("GILIR-7"))]),
+      "ok\n",
     ),
     (
       ["comment", "GILIR-7", "--", "--json"],
       "user",
       "task.comment",
       obj([("id", str("GILIR-7")), ("message", str("--json"))]),
+      "ok\n",
     ),
     (
       ["comment", "GILIR-7", "-v"],
       "user",
       "task.comment",
       obj([("id", str("GILIR-7")), ("message", str("-v"))]),
+      "ok\n",
     ),
     (
       ["create", "-v", "--repo", "1"],
       "user",
       "task.create",
       obj([("title", str("-v")), ("repo_id", id(1))]),
+      "ok\n",
     ),
     (
       ["edit-comment", "GILIR-7", "9", "new body"],
@@ -148,24 +174,28 @@ async test "flag placement and actor precedence" {
         ("comment_id", id(9)),
         ("message", str("new body")),
       ]),
+      "ok\n",
     ),
     (
       ["remove-comment", "GILIR-7", "9"],
       "user",
       "task.comment.remove",
       obj([("id", str("GILIR-7")), ("comment_id", id(9))]),
+      "ok\n",
     ),
     (
       ["delete", "GILIR-7"],
       "user",
       "task.delete",
       obj([("id", str("GILIR-7"))]),
+      "ok\n",
     ),
     (
       ["approve", "GILIR-7"],
       "user",
       "task.review",
       obj([("id", str("GILIR-7")), ("approve", @json.Json::boolean(true))]),
+      "ok\n",
     ),
     (
       ["approve", "GILIR-7", "--message", "looks good"],
@@ -176,6 +206,7 @@ async test "flag placement and actor precedence" {
         ("approve", @json.Json::boolean(true)),
         ("message", str("looks good")),
       ]),
+      "ok\n",
     ),
     (
       ["request-changes", "GILIR-7", "--message", "add tests"],
@@ -186,30 +217,35 @@ async test "flag placement and actor precedence" {
         ("approve", @json.Json::boolean(false)),
         ("message", str("add tests")),
       ]),
+      "ok\n",
     ),
     (
       ["block", "GILIR-7", "--message", "Waiting on **ledger**"],
       "user",
       "task.block",
       obj([("id", str("GILIR-7")), ("message", str("Waiting on **ledger**"))]),
+      "ok\n",
     ),
     (
       ["unblock", "GILIR-7"],
       "user",
       "task.unblock",
       obj([("id", str("GILIR-7"))]),
+      "ok\n",
     ),
     (
       ["unblock", "GILIR-7", "--message", "Migration landed"],
       "user",
       "task.unblock",
       obj([("id", str("GILIR-7")), ("message", str("Migration landed"))]),
+      "ok\n",
     ),
     (
       ["serve"],
       "user",
       "serve",
       obj([]),
+      "",
     ),
     (
       [
@@ -228,66 +264,77 @@ async test "flag placement and actor precedence" {
         ("port", @json.Json::number(9000.0)),
         ("db", str("/tmp/dev.sqlite")),
       ]),
+      "",
     ),
     (
       ["service", "start"],
       "user",
       "service.start",
       obj([]),
+      "ok\n",
     ),
     (
       ["service", "start", "--host", "0.0.0.0", "--port", "9000"],
       "user",
       "service.start",
       obj([("host", str("0.0.0.0")), ("port", @json.Json::number(9000.0))]),
+      "ok\n",
     ),
     (
       ["service", "start", "--host=127.0.0.1", "--port=9000"],
       "user",
       "service.start",
       obj([("host", str("127.0.0.1")), ("port", @json.Json::number(9000.0))]),
+      "ok\n",
     ),
     (
       ["service", "start", "--db", "/tmp/dev.sqlite"],
       "user",
       "service.start",
       obj([("db", str("/tmp/dev.sqlite"))]),
+      "ok\n",
     ),
     (
       ["service", "restart", "--port", "9000"],
       "user",
       "service.restart",
       obj([("port", @json.Json::number(9000.0))]),
+      "ok\n",
     ),
     (
       ["service", "stop"],
       "user",
       "service.stop",
       obj([]),
+      "ok\n",
     ),
     (
       ["service", "status"],
       "user",
       "service.status",
       obj([]),
+      "ok\n",
     ),
     (
       ["service", "pause"],
       "user",
       "service.pause",
       obj([]),
+      "ok\n",
     ),
     (
       ["service", "resume"],
       "user",
       "service.resume",
       obj([]),
+      "ok\n",
     ),
     (
       ["service", "concurrency", "3"],
       "user",
       "service.concurrency",
       obj([("max_concurrency", @json.Json::number(3.0))]),
+      "ok\n",
     ),
   ]
   for entry in cases {
@@ -296,13 +343,9 @@ async test "flag placement and actor precedence" {
     assert_eq(outcome.code, 0)
     assert_eq(outcome.stderr, "")
     assert_call(executor, entry.2, entry.1, entry.3)
-    if entry.2 == "serve" {
-      assert_eq(outcome.stdout, "")
-    } else {
-      // A nil result is `ok` for a human and JSON `null` under --json.
-      let trimmed = outcome.stdout.trim().to_owned()
-      assert_true(trimmed == "ok" || trimmed == "null")
-    }
+    // The expected stream is written out per case: `--json` after `--` is a
+    // positional, so the argv text cannot tell whether JSON was requested.
+    assert_eq(outcome.stdout, entry.4)
   }
 }
 
@@ -894,5 +937,80 @@ test "every command flag has help metadata" {
     for flag in spec.required {
       assert_true(spec.flags.contains(flag), msg="\{spec.path}: required --\{flag} is not in its flag list")
     }
+  }
+}
+
+///|
+/// A non-BMP character in a task id must be a usage error, not a panic. The
+/// old character loop indexed by `length()` (UTF-16 units) and unwrapped a
+/// missing low surrogate.
+async test "a non-BMP task id is a usage error, not a panic" {
+  let executor = recorder()
+  let outcome = run_cli(executor, ["show", "GILIR-1😀"])
+  assert_eq(outcome.code, 2)
+  assert_eq(outcome.stdout, "")
+  assert_eq(
+    outcome.stderr,
+    "gilir: show: invalid task id \"GILIR-1😀\": expected GILIR-<positive integer>\n",
+  )
+  assert_eq(executor.calls.length(), 0)
+}
+
+///|
+/// Go trims `--actor` with `strings.TrimSpace`, so a Unicode space is blank
+/// too. A blank actor must be rejected before the command runs.
+async test "a unicode-space actor is rejected as blank" {
+  let executor = recorder()
+  let outcome = run_cli(executor, ["show", "GILIR-1", "--actor", "\u{00A0}"])
+  assert_eq(outcome.code, 2)
+  assert_eq(outcome.stderr, "gilir: flag --actor requires a non-empty value\n")
+  assert_eq(executor.calls.length(), 0)
+
+  // A vertical tab and an em space are whitespace to Go as well.
+  for blank in ["\u{000B}", "\u{2003}"] {
+    let executor = recorder()
+    let outcome = run_cli(executor, ["show", "GILIR-1", "--actor", blank])
+    assert_eq(outcome.code, 2)
+    assert_eq(executor.calls.length(), 0)
+  }
+}
+
+///|
+/// Host validation follows Go's `net.ParseIP`: `::` is the unspecified IPv6
+/// address and is valid, an IPv4 part may only end the address, and a zone is
+/// refused because a listen address cannot carry one.
+test "host literals follow net.ParseIP" {
+  let valid = [
+    "::",
+    "::1",
+    "1::",
+    "1::2",
+    "::ffff:192.168.0.1",
+    "0:0:0:0:0:0:0:0",
+    "1:2:3:4:5:6:7::",
+    "::1:2:3:4:5:6:7",
+    "1::2.3.4.5",
+    "1:2:3:4:5:6:1.2.3.4",
+    "::1.2.3.4",
+    "::ffff:1.2.3.4",
+    "127.0.0.1",
+    "localhost",
+  ]
+  for host in valid {
+    assert_true(valid_host_value(host), msg="expected valid: \{host}")
+  }
+  let invalid = [
+    "[::]",
+    "1.2.3.4::",
+    "1.2.3::4",
+    "1:2:3:4:5:6:7:1.2.3.4",
+    "::1:2:3:4:5:6:7:8",
+    "fe80::1%eth0",
+    "256.0.0.1",
+    "1.2.3",
+    "",
+  ]
+  for host in invalid {
+    assert_false(valid_host_value(host), msg="expected invalid: \{host}")
   }
 }

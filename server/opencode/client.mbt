@@ -220,12 +220,10 @@ pub fn Client::url(self : Client) -> String {
   } else {
     0
   }
-  let mut end = self.base.length()
-  for i = start; i < self.base.length(); i = i + 1 {
-    if self.base.get_char(i).unwrap() == '/' {
-      end = i
-      break
-    }
+  let rest = self.base[start:]
+  let end = match rest.find("/") {
+    Some(offset) => start + offset
+    None => self.base.length()
   }
   self.base[:end].to_owned()
 }
