@@ -2,7 +2,7 @@
 /// Repository operations. A repo is globally registered by its canonical
 /// working directory and linked to one or more projects.
 ///
-/// `add_repo` resolves the GitHub work tree before the transaction: the
+/// `add_repo` resolves the Git work tree before the transaction: the
 /// canonical root is what the port stores, duplicates are detected on it, and
 /// `auto_project_name` is derived from it. Everything resembling I/O runs
 /// outside `with_tx`, which cannot await.
@@ -23,25 +23,116 @@ fn path_base(path : String) -> String {
 }
 
 ///|
-/// `filepath.Dir`: everything before the last element, cleaned of trailing
-/// separators. An empty path is `.`, and `/` stays `/`.
+/// `filepath.Dir`: the path up to and including the last separator, cleaned,
+/// or `.` when there is none. A trailing separator is itself the "last
+/// separator", so `Dir("/a/b/")` is `/a/b` and `Dir("/a/b")` is `/a`.
 fn path_dir(path : String) -> String {
   if path.length() == 0 {
     return "."
   }
-  let trimmed = path.trim_end(chars="/").to_owned()
-  if trimmed.length() == 0 {
-    return "/"
+  let mut cut = -1
+  let mut i = path.length() - 1
+  while i >= 0 {
+    if path.get_char(i).unwrap() == '/' {
+      cut = i
+      break
+    }
+    i = i - 1
   }
-  match trimmed.rev_find("/") {
-    Some(index) =>
-      if index == 0 {
-        "/"
-      } else {
-        trimmed[:index].to_owned().trim_end(chars="/").to_owned()
+  if cut < 0 {
+    return "."
+  }
+  clean_path(path[:cut + 1].to_owned())
+}
+
+///|
+/// Lexically clean a path, implementing Go's `filepath.Clean` on POSIX: drop
+/// empty and `.` elements, fold `..` against the preceding element, and keep a
+/// leading `/`. An empty result is `.` for a relative path and `/` for an
+/// absolute one. Symlinks are not resolved; this is the purely lexical step
+/// `filepath.Abs` applies before `EvalSymlinks`.
+fn clean_path(path : String) -> String {
+  let absolute = path.length() > 0 && path.get_char(0).unwrap() == '/'
+  let parts : Array[String] = []
+  for part in path.split("/") {
+    let part = part.to_owned()
+    if part.length() == 0 || part == "." {
+      continue
+    }
+    if part == ".." {
+      match parts {
+        [] => if !absolute { parts.push("..") }
+        [.., last] if last == ".." => parts.push("..")
+        _ => {
+          let _ = parts.pop()
+        }
       }
-    None => "."
+    } else {
+      parts.push(part)
+    }
   }
+  let joined = parts.join("/")
+  if absolute {
+    "/" + joined
+  } else if joined.length() == 0 {
+    "."
+  } else {
+    joined
+  }
+}
+
+///|
+/// `filepath.Abs`: a relative path is joined to the working directory and then
+/// cleaned, and an absolute path is only cleaned.
+fn absolute_path(path : String) -> String raise AppError {
+  if path.length() > 0 && path.get_char(0).unwrap() == '/' {
+    return clean_path(path)
+  }
+  let cwd = match @env.current_dir() {
+    Some(value) if value.length() > 0 => value
+    _ => raise @protocol.Invalid("resolve repository path: working directory is unavailable")
+  }
+  clean_path(cwd + "/" + path)
+}
+
+///|
+/// `filepath.Join` for two elements: concatenate, then clean.
+fn join_path(parent : String, name : String) -> String {
+  clean_path(parent + "/" + name)
+}
+
+///|
+/// Quote a path like Go's `%q`, which main uses for repository paths and
+/// project names. The two agree on ordinary paths and differ only in how
+/// control characters are escaped, so this keeps main's `\a`, `\x7f` spelling.
+fn quote_text(text : String) -> String {
+  let out = StringBuilder()
+  out.write_char('"')
+  for ch in text {
+    match ch {
+      '"' => out.write_string("\\\"")
+      '\\' => out.write_string("\\\\")
+      '\u{07}' => out.write_string("\\a")
+      '\u{08}' => out.write_string("\\b")
+      '\u{0C}' => out.write_string("\\f")
+      '\n' => out.write_string("\\n")
+      '\r' => out.write_string("\\r")
+      '\t' => out.write_string("\\t")
+      '\u{0B}' => out.write_string("\\v")
+      _ =>
+        if ch.to_int() < 0x20 || ch.to_int() == 0x7F {
+          let code = ch.to_int()
+          let hex = "0123456789abcdef"
+          out.write_string("\\x")
+          out.write_char(hex.get_char((code >> 4) & 0xF).unwrap())
+          out.write_char(hex.get_char(code & 0xF).unwrap())
+        } else {
+          out.write_char(ch)
+        }
+    }
+  }
+  out.write_char('"')
+  out.to_string()
 }
 
 ///|
@@ -50,14 +141,27 @@ fn path_dir(path : String) -> String {
 fn os_reason(error : Error) -> String {
   match error {
     @os_error.OSError(_, ..) => {
-      // `OSError` renders as `OSError(context: reason)`; the trailing reason is
-      // the platform's message, which Go lower-cases at the start of a `%v`.
+      // `OSError` renders as `OSError("context: reason")`; the reason follows
+      // the last `": "` and ends before the closing quote and parenthesis.
       let text = error.to_string()
-      let reason = match text.rev_find(": ") {
-        Some(index) => text[index + 2:].to_owned()
-        None => text
+      let reason = match text.rev_find(": \"") {
+        Some(index) => text[index + 3:].to_owned()
+        None =>
+          match text.rev_find(": ") {
+            Some(index) => text[index + 2:].to_owned()
+            None => text
+          }
       }
-      let reason = reason.trim_end(chars=")\"").to_owned()
+      let mut end = reason.length()
+      while end > 0 {
+        let ch = reason.get_char(end - 1).unwrap_or(' ')
+        if ch == '"' || ch == ')' {
+          end = end - 1
+        } else {
+          break
+        }
+      }
+      let reason = reason[:end].to_owned()
       match reason.get_char(0) {
         Some(first) if first >= 'A' && first <= 'Z' =>
           ((first.to_int() + 32).unsafe_to_char()).to_string() +
@@ -74,18 +178,36 @@ fn os_reason(error : Error) -> String {
 /// tree. The input may be any directory inside the work tree, including a
 /// symlinked path; a non-directory and a path outside any work tree are
 /// refused. This is the port's `canonicalGitRoot`.
+///
+/// Like main, the path is first made absolute and lexically cleaned, and only
+/// then are symlinks resolved. Cleaning first is observable: `missing/../root`
+/// and `link/..` must behave as they do on main, not as a raw `realpath` would.
 async fn canonical_git_root(path : String) -> String raise AppError {
   let path = trim_unicode_space(path)
   if path.length() == 0 {
     raise @protocol.Invalid("repository path is required")
   }
-  // `realpath` performs `filepath.Abs` and `filepath.EvalSymlinks` in one
-  // step, resolving a relative path against the process working directory.
-  let resolved = @fs.realpath(path) catch {
-    error => raise @protocol.Invalid("resolve repository path: \{os_reason(error)}")
+  let absolute = absolute_path(path)
+  // `realpath` passes the path to the OS as a C string, so an embedded NUL
+  // would silently truncate it. Main's `os.Stat` refuses it instead.
+  for ch in absolute {
+    if ch == '\u{00}' {
+      raise @protocol.Invalid(
+        "resolve repository path: lstat \{absolute}: invalid argument",
+      )
+    }
+  }
+  let resolved = @fs.realpath(absolute) catch {
+    error =>
+      raise @protocol.Invalid(
+        "resolve repository path: lstat \{absolute}: \{os_reason(error)}",
+      )
   }
   let kind = @fs.kind(resolved) catch {
-    error => raise @protocol.Invalid("inspect repository path: \{os_reason(error)}")
+    error =>
+      raise @protocol.Invalid(
+        "inspect repository path: stat \{resolved}: \{os_reason(error)}",
+      )
   }
   if kind != @fs.FileKind::Directory {
     raise @protocol.Invalid("repository path is not a directory")
@@ -102,14 +224,18 @@ async fn canonical_git_root(path : String) -> String raise AppError {
   let text = trim_unicode_space(output.text() catch { _ => "" })
   if code != 0 {
     raise @protocol.Invalid(
-      "\{path.escape()} is not inside a Git work tree: \{text}",
+      "\{quote_text(path)} is not inside a Git work tree: \{text}",
     )
   }
   if text.length() == 0 {
     raise @protocol.Invalid("git did not report a top-level directory")
   }
-  let root = @fs.realpath(text) catch {
-    error => raise @protocol.Invalid("resolve Git root: \{os_reason(error)}")
+  let root = absolute_path(text)
+  let root = @fs.realpath(root) catch {
+    error =>
+      raise @protocol.Invalid(
+        "resolve Git root: lstat \{root}: \{os_reason(error)}",
+      )
   }
   let kind = @fs.kind(root) catch {
     _ => raise @protocol.Invalid("Git root is not an accessible directory")
@@ -171,7 +297,7 @@ fn Store::register_repo_root(
     match self.repo_by_path(root) {
       Some(found) =>
         raise @protocol.Conflict(
-          "repository \{root.escape()} is already registered as repo \{found.id}",
+          "repository \{quote_text(root)} is already registered as repo \{found.id}",
         )
       None => ()
     }
@@ -184,7 +310,7 @@ fn Store::register_repo_root(
     step_write(
       stmt,
       "repository insert",
-      duplicate="repository \{root.escape()} is already registered",
+      duplicate="repository \{quote_text(root)} is already registered",
     )
     let repo_id = self.last_insert_id()
     let link = self.prepare(

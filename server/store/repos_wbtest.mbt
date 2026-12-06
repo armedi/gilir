@@ -119,6 +119,28 @@ async test "add_repo canonicalizes the path" {
   let from_link = store.add_repo("alice", Some(project.id), dir + "/link/deep")
   assert_eq(from_link.path, linked_root)
 
+  // Re-adding the same root through the symlink, under the original project
+  // and under a different explicit one, is the same conflict and writes
+  // nothing.
+  let other_project = store.create_project("alice", "Other")
+  let cursor = store.latest_activity_id()
+  let duplicate_here = add_error(store, Some(project.id), dir + "/link")
+  let duplicate_there = add_error(store, Some(other_project.id), dir + "/link/deep")
+  for duplicate in [duplicate_here, duplicate_there] {
+    let expected = "repository \"" + linked_root +
+      "\" is already registered as repo " + from_link.id.to_string()
+    assert_true(
+      duplicate is Some(@protocol.Conflict(message)) && message == expected,
+    )
+  }
+  assert_eq(store.latest_activity_id(), cursor)
+  assert_eq(store.list_repos(Some(other_project.id)).length(), 0)
+  assert_eq(store.repo_by_id(from_link.id).project_ids, [project.id])
+
+  // A path with a `..` through a component that does not exist still cleans
+  // lexically before resolution.
+  let lexical_root = git_repo(dir, name="lexical")
+
   // A relative path resolves against the process working directory.
   let relative_root = git_repo(dir, name="relative")
   let cwd = @env.current_dir().unwrap()
@@ -180,10 +202,34 @@ async test "add_repo canonicalizes the path" {
   let blank = add_error(store, Some(project.id), "   ")
   assert_true(blank is Some(@protocol.Invalid("repository path is required")))
 
-  // Only the three canonical successes were registered, and no failed attempt
+  // Lexical cleaning happens before symlink resolution, as on main: a `..`
+  // through a component that does not exist still resolves to the cleaned
+  // path, while `link/..` cleans to the directory containing the link (which
+  // is not a work tree).
+  let dotted = store.add_repo(
+    "alice", Some(project.id), dir + "/missing/../lexical",
+  )
+  assert_eq(dotted.path, lexical_root)
+  let via_link_parent = add_error(store, Some(project.id), dir + "/link/..")
+  match via_link_parent {
+    Some(@protocol.Invalid(message)) =>
+      assert_true(message.contains("is not inside a Git work tree"))
+    other => fail("link/.. error = " + message_of(other))
+  }
+
+  // An embedded NUL is refused before it reaches the OS as a C string, so it
+  // cannot silently truncate to a real path.
+  let nul = add_error(store, Some(project.id), "nul\u{00}bad")
+  match nul {
+    Some(@protocol.Invalid(message)) =>
+      assert_true(message.contains("invalid argument"))
+    other => fail("NUL path error = " + message_of(other))
+  }
+
+  // Only the five canonical successes were registered, and no failed attempt
   // wrote a row.
   assert_eq(store.list_repos(None).map(fn(repo) { repo.path }), [
-    root, linked_root, relative_root,
+    root, linked_root, relative_root, lexical_root,
   ])
 }
 
@@ -216,6 +262,26 @@ async test "add_repo validates the project before writing" {
   assert_true(
     blank_actor is Some(@protocol.Invalid("actor must be non-empty")),
   )
+}
+
+///|
+/// A valid Unicode name ending in a supplementary character must be stored,
+/// not abort the process: `trim_unicode_space` walks UTF-16 units and cannot
+/// decode the trailing low surrogate.
+async test "unicode names survive trimming" {
+  let dir = @fs.tmpdir(prefix="gilir-repos-unicode-")
+  defer @fs.rmdir(dir, recursive=true)
+  let store = Store::open(dir + "/store.sqlite")
+  defer store.close()
+  let project = store.create_project("alice", "core\u{1FAB6}")
+  assert_eq(project.name, "core\u{1FAB6}")
+  let repo = store.add_repo(
+    "alice", Some(project.id), git_repo(dir, name="feather\u{1FAB6}"),
+  )
+  assert_eq(path_base(repo.path), "feather\u{1FAB6}")
+  // Leading and trailing ordinary white space still trims around it.
+  let trimmed = store.create_project("alice", "  care\u{1FAB6}  ")
+  assert_eq(trimmed.name, "care\u{1FAB6}")
 }
 
 ///|
@@ -353,13 +419,15 @@ async test "deleting a project keeps repositories linked elsewhere" {
     0L,
   )
 
-  // Deleting B would orphan the repository.
+  // Deleting B would orphan the repository, and a refusal writes nothing.
+  let refused_cursor = store.latest_activity_id()
   let orphan = try {
     store.delete_project("alice", project_b.id)
     None
   } catch {
     error => Some(error)
   }
+  assert_eq(store.latest_activity_id(), refused_cursor)
   let expected_orphan = "project " + project_b.id.to_string() +
     " owns the only link for 1 repositories"
   assert_true(
@@ -395,14 +463,18 @@ async test "deleting a project keeps repositories linked elsewhere" {
   assert_eq(kind_count(store, "repo.removed"), 1)
   store.delete_project("alice", project_c.id)
 
-  // Each deleted project recorded its id under the port's payload.
+  // Each deleted project recorded exactly its own id and project.
   let deleted = store.activity_after(0L, 100).filter(fn(item) {
     item.kind == "project.deleted"
   })
-  assert_eq(deleted.length(), 3)
+  assert_eq(
+    deleted.map(fn(item) { item.project_id.unwrap() }),
+    [project_a.id, project_b.id, project_c.id],
+  )
   for item in deleted {
+    let id = item.project_id.unwrap()
     assert_eq(item.data, @json.Json::object({
-      "id": @json.Json::number(item.project_id.unwrap().to_double()),
+      "id": @json.Json::number(id.to_double()),
     }))
   }
 }
@@ -617,11 +689,29 @@ test "path helpers follow filepath.Base and Dir" {
   assert_eq(path_base(""), ".")
   assert_eq(path_base("a"), "a")
   assert_eq(path_dir("/a/b"), "/a")
-  assert_eq(path_dir("/a/b/"), "/a")
+  // A trailing separator belongs to the last element, so Go keeps `b`.
+  assert_eq(path_dir("/a/b/"), "/a/b")
   assert_eq(path_dir("/a"), "/")
   assert_eq(path_dir("/"), "/")
   assert_eq(path_dir(""), ".")
   assert_eq(path_dir("a"), ".")
+  // Lexical cleaning matches `filepath.Clean`.
+  assert_eq(clean_path("/a//b"), "/a/b")
+  assert_eq(clean_path("a/./b"), "a/b")
+  assert_eq(clean_path("a/../b"), "b")
+  assert_eq(clean_path("/.."), "/")
+  assert_eq(clean_path("../a"), "../a")
+  assert_eq(clean_path(""), ".")
+  assert_eq(clean_path("/"), "/")
+  assert_eq(clean_path("/a/b/"), "/a/b")
+  // `filepath.Join` cleans, so `.` folds away instead of forming `p2/.`.
+  assert_eq(join_path("p2", "."), "p2")
+  assert_eq(join_path("p2", ".."), ".")
+  // Go's `%q` quoting, which the duplicate messages use.
+  assert_eq(quote_text("/tmp/repo"), "\"/tmp/repo\"")
+  assert_eq(quote_text("a\tb"), "\"a\\tb\"")
+  assert_eq(quote_text("bell\u{07}"), "\"bell\\a\"")
+  assert_eq(quote_text("del\u{7F}"), "\"del\\x7f\"")
 }
 
 ///|
@@ -659,4 +749,14 @@ async test "task listing follows creation order" {
     priority: None,
   })
   assert_eq(listed.map(fn(task) { task.id }), created)
+}
+
+///|
+test "absolute paths are cleaned like filepath.Abs" {
+  assert_eq(absolute_path("/a//b/./c") catch { _ => "err" }, "/a/b/c")
+  assert_eq(absolute_path("/a/b/../c") catch { _ => "err" }, "/a/c")
+  // A relative path is joined to the working directory and cleaned.
+  let cwd = @env.current_dir().unwrap()
+  assert_eq(absolute_path("a/../b") catch { _ => "err" }, cwd + "/b")
+  assert_eq(absolute_path(".") catch { _ => "err" }, cwd)
 }

@@ -21,7 +21,7 @@ pub fn Store::create_project(
   self.with_tx(fn() raise AppError {
     if self.project_name_taken(name) {
       raise @protocol.Conflict(
-        "project name \{name.escape()} is already in use",
+        "project name \{quote_text(name)} is already in use",
       )
     }
     project = self.insert_project(actor, name)
@@ -58,7 +58,7 @@ pub fn Store::rename_project(
     }
     if self.project_name_taken(name) {
       raise @protocol.Conflict(
-        "project name \{name.escape()} is already in use",
+        "project name \{quote_text(name)} is already in use",
       )
     }
     let stmt = self.prepare("UPDATE projects SET name = ? WHERE id = ?")
@@ -67,7 +67,7 @@ pub fn Store::rename_project(
     step_write(
       stmt,
       "project write",
-      duplicate="project name \{name.escape()} is already in use",
+      duplicate="project name \{quote_text(name)} is already in use",
     )
     let _ = self.append_event(
       actor,
@@ -192,7 +192,7 @@ fn Store::insert_project(
   step_write(
     stmt,
     "project create",
-    duplicate="project name \{name.escape()} is already in use",
+    duplicate="project name \{quote_text(name)} is already in use",
   )
   let id = self.last_insert_id()
   let project : Project = { id, name, }
@@ -231,7 +231,9 @@ fn Store::auto_project_name(
   }
   let parent = trim_unicode_space(path_base(path_dir(root)))
   if parent.length() > 0 && parent != "." && parent != "/" {
-    let candidate = parent + "/" + base
+    // `filepath.Join(parent, base)`: concatenate and clean, so a base of `.`
+    // or `..` folds against the parent instead of forming `p2/.`.
+    let candidate = join_path(parent, base)
     if !self.project_name_taken(candidate) {
       return candidate
     }

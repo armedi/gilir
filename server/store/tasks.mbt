@@ -948,7 +948,7 @@ pub fn Store::list_tasks(
   filter : TaskFilter,
 ) -> Array[Task] raise AppError {
   let stmt = self.prepare(
-    "SELECT seq, project_id, repo_id, title, body, status, status_detail, status_since, priority, worktree, created_at, updated_at FROM tasks",
+    "SELECT seq, project_id, repo_id, title, body, status, status_detail, status_since, priority, worktree, created_at, updated_at FROM tasks ORDER BY seq",
   )
   let items : Array[Task] = []
   let failure = try {

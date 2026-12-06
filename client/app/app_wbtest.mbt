@@ -405,8 +405,9 @@ test "edits typed during a save are kept, not discarded" {
 
 ///|
 /// The queue's display order inside a status group is main's: priority rank,
-/// then the most recently updated, then the newest id.
-test "task display order matches main's comparator" {
+/// then the most recently updated, then the newest id. Driving `group_tasks`
+/// rather than the comparator means removing the view's sort fails this test.
+test "the queue groups tasks in main's display order" {
   let task = fn(id : Int32, priority : @domain.Priority, updated : Int64) -> @domain.Task {
     {
       id: @domain.TaskId::new(id).unwrap(),
@@ -423,14 +424,16 @@ test "task display order matches main's comparator" {
       updated_at: updated,
     }
   }
-  let ordered : Array[@domain.Task] = [
+  let groups = group_tasks([
     task(1, @domain.Low, 500L),
     task(2, @domain.Urgent, 100L),
     task(3, @domain.Urgent, 400L),
     task(4, @domain.Urgent, 400L),
-  ]
-  ordered.sort_by(task_display_order)
+  ])
+  assert_eq(groups.length(), 1)
+  let (status, _, members) = groups[0]
+  assert_eq(status, "todo")
   // Urgent first; the newer update wins; equal timestamps fall back to the
   // larger id first, exactly as main's localeCompare(numeric) does.
-  assert_eq(ordered.map(fn(item) { item.id.value }), [4, 3, 2, 1])
+  assert_eq(members.map(fn(item) { item.id.value }), [4, 3, 2, 1])
 }

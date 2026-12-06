@@ -192,6 +192,15 @@ async test "repo add with an auto-created project records project.created" {
     "id": @json.Json::number(repo.project_ids[0].to_double()),
     "name": @json.Json::string("alpha"),
   }))
+  // The repo row records the canonical root and its one link.
+  assert_eq(repo.path, alpha)
+  assert_eq(events[1].data, @json.Json::object({
+    "id": @json.Json::number(repo.id.to_double()),
+    "path": @json.Json::string(alpha),
+    "project_ids": @json.Json::array([
+      @json.Json::number(repo.project_ids[0].to_double()),
+    ]),
+  }))
 
   // A repo added to an existing project records only its own event.
   let beta = git_repo(dir, name="beta")
