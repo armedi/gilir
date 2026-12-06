@@ -15,11 +15,32 @@ client/   JS dashboard built with Rabbita (Elm/TEA)
 ## Install
 
 GitHub Releases provides binaries for Linux (x86-64 and ARM64) and macOS
-(Apple Silicon).
+(Apple Silicon; there is no macOS x64 build).
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/armedi/gilir/main/install.sh | sh
 ```
+
+The installer takes the same options as main's:
+
+```sh
+# pin a release, and choose where the binary goes
+curl -fsSL .../install.sh | sh -s -- --version 0.6.0 --dir "$HOME/bin"
+
+sh install.sh --help
+```
+
+| Option | Environment | Meaning |
+|---|---|---|
+| `--version <v>` | `GILIR_VERSION` | Install a specific release (default: latest) |
+| `--dir <path>` | `GILIR_INSTALL`, `GILIR_INSTALL_DIR` | Install `<path>/gilir` (default: `$XDG_BIN_HOME` or `~/.local/bin`) |
+| `-h`, `--help` | | Show the usage block |
+
+The installer resolves `latest` from the release's `VERSION` artifact, verifies
+the download against `SHA256SUMS`, tests that the binary runs, and only then
+replaces `<dir>/gilir` atomically. A broken download never replaces a working
+install. `GILIR_RELEASE_BASE` points at a mirror; a plain-HTTP mirror also needs
+`GILIR_RELEASE_ALLOW_HTTP=1`, which never applies to the GitHub origin.
 
 Or build from source:
 
@@ -186,13 +207,27 @@ are delivered at least once and in order. Command hooks receive `GILIR_URL`.
 ## Updates
 
 ```sh
-gilir self-update --check
-gilir self-update
+gilir self-update --check        # report what is available, no writes
+gilir self-update                # update to the latest release
+gilir self-update 0.5.0          # pin a release, or roll back to one
+gilir self-update --json         # the result as JSON
 ```
 
-`self-update` downloads the platform asset from GitHub Releases, verifies it
+`self-update` replaces a binary that was installed from a release: it checks
+that the running binary names a release (a local `moon build` reports `dev` and
+is refused), downloads the platform asset from GitHub Releases, verifies it
 against `SHA256SUMS`, smoke-tests `--version`, and atomically replaces the
-binary.
+binary. A per-install lock serializes concurrent runs, and the version on disk
+is re-read under that lock so a second run cannot downgrade a newer install. It
+never downgrades implicitly; an explicit version may.
+
+A symlinked install replaces the file the link points at, leaving the link in
+place. If the managed service is running, the result says to run
+`gilir service restart`.
+
+The default origin is HTTPS-only, redirects included. `GILIR_RELEASE_BASE`
+points at a different release base; a plain-HTTP mirror needs
+`GILIR_RELEASE_ALLOW_HTTP=1`.
 
 ## Development
 

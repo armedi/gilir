@@ -326,13 +326,12 @@ async fn fetch_text(
 /// layout serves a `VERSION` artifact next to the assets, so no GitHub API call
 /// and no tag-URL parsing is needed, and a mirror works the same way.
 async fn resolve_latest(origin : Origin) -> String raise @protocol.AppError {
-  let text = @async.with_timeout(METADATA_TIMEOUT_MS, async fn() {
-    fetch_text(origin, origin.base + "/VERSION", "query the latest release")
-  }) catch {
-    _ =>
-      raise @protocol.Internal(
-        "query the latest release: could not read \{origin.base}/VERSION",
-      )
+  let text = fetch_text(
+    origin, origin.base + "/VERSION", "query the latest release",
+  ) catch {
+    // Keep the precise reason (a transport error, or the HTTP status the
+    // server returned) instead of replacing it with a generic one.
+    error => raise @protocol.Internal(@protocol.AppError::message(error))
   }
   // The artifact is written with a trailing newline; the version is the first
   // line. A body that is not a version is a broken release, not a version.

@@ -37,6 +37,18 @@ printed; `is_pseudo`/`is_dirty`/`equal` exist; the core is a full `UInt64`),
 and the `stamp_version.sh` half of N51 (it now accepts exactly what
 `SemVer::parse` accepts, including build metadata, and rejects `01.2.3`).
 
+GILIR-23 resolved the release, self-update and installer findings: V3
+(eligibility gate before any network access), V4 (pin and rollback with a
+`<version>` argument), V5 (installer options and environment variables), V12
+(JSON result, per-install lock, on-disk re-check, strict SHA256SUMS parsing,
+streamed 128 MiB-capped download, bounded smoke test, service-restart
+reminder), V15 (installer tag addressing, stage-test-rename, symlink and
+writability handling, `XDG_BIN_HOME`, Rosetta, shell-specific PATH hint), N49
+(the build-stamp/`dev` split), N50 (symlink-target replacement and the
+HTTPS-only default origin) and the `--proto`/`--retry`/`--connect-timeout` half
+of N51. V13 stays intentional: the port keeps its own release layout and asset
+names. See `docs/parity-audit/selfupdate.md`.
+
 ---
 
 ## 1. Dashboard (`client/`) — biggest gap
@@ -221,8 +233,8 @@ showed errors.
 |---|---|---|---|---|
 | V1 | H | `service start` not idempotent when settings match. | `cmd/gilir/service.go:319-336` | `server/cli/lifecycle.mbt:283-285` |
 | V2 | H | `serve` prints startup line to stdout and accepts `--json`. | `serve.go:279-280`, `commands.go:393-399` | `serve.mbt:47-49` |
-| V3 | H | Self-update has no eligibility gate (dev/dirty build, arch, symlink, non-regular, unwritable). | `selfupdate.go:141-253` | `updater.mbt:253-268` |
-| V4 | H | `self-update <version>` ignored (no pinning/rollback). | `internal/cli/selfupdate.go:30-50` | `cli.mbt:531` |
+| V3 | H ✔ | Self-update has no eligibility gate (dev/dirty build, arch, symlink, non-regular, unwritable). | `selfupdate.go:141-253` | `updater.mbt:253-268` |
+| V4 | H ✔ | `self-update <version>` ignored (no pinning/rollback). | `internal/cli/selfupdate.go:30-50` | `cli.mbt:531` |
 | V5 | H ✔ | `install.sh` ignores `--version`/`--dir`/`--help`, `GILIR_INSTALL_DIR`, `GILIR_RELEASES_URL`. | `MAIN/install.sh:6-18,247-330` | `install.sh:13-15` |
 | V6 | M | `service status/start` lack pid/host/port/url/db_path/started_at/log_path; `stop` doesn't report `stopped`. | `service.go:144-170,658-673` | `command.mbt:148-157`, `cli.mbt:637-644` |
 | V7 | M | Service identity via `ps` matching current exe path (misses after upgrade/symlink) instead of instance token + control endpoint. | `service.go:214-218,632-655,737-791` | `lifecycle.mbt:127-155` |
@@ -230,10 +242,10 @@ showed errors.
 | V9 | M | Stop: 5 s then SIGKILL vs 30 s handshake; service.json not atomic/0600/versioned; worker not `setsid`/stdin-detached. | `service.go:128-274,366-375,482-539` | `lifecycle.mbt:5-249` |
 | V10 | M | `service status` errors when `GILIR_URL` set and service stopped. | `service.go:604-627` | `cli.mbt:554-601` |
 | V11 | M | Signals installed after startup work; `--host localhost` and unbracketed IPv6 broken; DB dir 0755 / file default mode, no symlink resolution. | `serve.go:99-166`, `main.go:162-184`, `service.go:80-119` | `serve.mbt:4-58,127-139`, `paths.mbt:29-45` |
-| V12 | M | Self-update: no JSON result/hints/service-restart reminder; no lock; weak SHA256SUMS parsing (suffix match, no hex check); no 128 MiB cap/streaming; `--version` smoke test unbounded; replaces symlink not target. | `selfupdate.go`, `release.go:141-199` | `updater.mbt` |
+| V12 | M ✔ | Self-update: no JSON result/hints/service-restart reminder; no lock; weak SHA256SUMS parsing (suffix match, no hex check); no 128 MiB cap/streaming; `--version` smoke test unbounded; replaces symlink not target. | `selfupdate.go`, `release.go:141-199` | `updater.mbt` |
 | V13 | M | Release layout diverges: needs `VERSION` file, `GILIR_RELEASE_BASE` instead of `GILIR_RELEASES_URL`, `macos` vs `darwin` asset names. | `release.go:25-137` | `updater.mbt:5-84,241-260` |
 | V14 | M | SemVer accepts leading zeros, no build metadata, no dirty/pseudo detection. | `internal/semver/semver.go` | `shared/domain/model.mbt:398-464` |
-| V15 | M | `install.sh`: `GILIR_VERSION=0.4.0` builds `/download/0.4.0` (tags are `v…`); installs before smoke test, non-atomically; no XDG_BIN_HOME, Rosetta, digest fallback, shell-specific PATH hint. | `MAIN/install.sh` | `install.sh:36-75` |
+| V15 | M ✔ | `install.sh`: `GILIR_VERSION=0.4.0` builds `/download/0.4.0` (tags are `v…`); installs before smoke test, non-atomically; no XDG_BIN_HOME, Rosetta, digest fallback, shell-specific PATH hint. | `MAIN/install.sh` | `install.sh:36-75` |
 
 ## 7. Exhaustive source audit — new gaps
 
@@ -325,9 +337,9 @@ per-area reports also add detail to the IDs above. ✔ = re-checked by hand.
 | # | Sev | Finding |
 |---|---|---|
 | N48 | H ✔ | SemVer prerelease comparison is a plain string compare (`model.mbt:451`): `1.2.3-beta` sorts newer than `1.2.3-rc`. Numeric parts use Int32 subtraction (overflow), and Compare isn't normalised to -1/0/1. |
-| N49 | M | No build-stamp/`dev` resolution: a local build reports `0.5.0` and looks like a release. Unparsable VERSION falls back to `0.0.0`, so “update available”. |
-| N50 | M | Self-update renames over a symlink, with no regular-file/writability preflight (`--check` says “available”, then fails). Default GitHub origin isn't canonicalised to HTTPS-only. |
-| N51 | M | `install.sh`: no `--proto =https --proto-redir =https`, `--retry` or `--connect-timeout`. `stamp_version.sh` accepts `01.2.3` and rejects `+build`. |
+| N49 | M ✔ | No build-stamp/`dev` resolution: a local build reports `0.5.0` and looks like a release. Unparsable VERSION falls back to `0.0.0`, so “update available”. |
+| N50 | M ✔ | Self-update renames over a symlink, with no regular-file/writability preflight (`--check` says “available”, then fails). Default GitHub origin isn't canonicalised to HTTPS-only. |
+| N51 | M ✔ | `install.sh`: no `--proto =https --proto-redir =https`, `--retry` or `--connect-timeout`. `stamp_version.sh` accepts `01.2.3` and rejects `+build`. |
 
 ### Dashboard (beyond D/U items)
 | # | Sev | Finding |
