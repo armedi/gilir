@@ -231,6 +231,32 @@ fn route_link(
 }
 
 ///|
+/// Like `route_link`, but the link's content is trusted raw HTML. The icon and
+/// label are fixed strings and only integers are interpolated, so this is safe.
+fn route_link_html(
+  class : String,
+  href : String,
+  emit : @cmd.Emit[Msg],
+  html : String,
+) -> Html {
+  a(
+    class~,
+    href~,
+    attrs=icon_into(
+      @html.Attrs::build().on_click(fn(event) {
+        if event.get_meta_key() || event.get_ctrl_key() {
+          @rabbita.none
+        } else {
+          emit(Navigate(href))
+        }
+      }),
+      html,
+    ),
+    "",
+  )
+}
+
+///|
 /// The header call to action: main points it at the new-task composer when a
 /// repository exists and at the add-repository form when none does.
 fn primary_href(model : Model) -> String {
@@ -1350,7 +1376,14 @@ fn view_header(model : Model, emit : @cmd.Emit[Msg]) -> Html {
       div(class="header-left", [
         span(class="header-divider", attrs=@html.Attrs::build().attribute("aria-hidden", "true"), ""),
         div(class="brand", [
-          span(class="brand-mark", attrs=@html.Attrs::build().attribute("aria-hidden", "true"), ""),
+          span(
+            class="brand-mark",
+            attrs=icon_into(
+              @html.Attrs::build().attribute("aria-hidden", "true"),
+              brand_mark_svg,
+            ),
+            "",
+          ),
           h1(class="brand-name", "Gilir"),
         ]),
       ]),
@@ -1397,7 +1430,12 @@ fn view_header(model : Model, emit : @cmd.Emit[Msg]) -> Html {
               [
                 button(
                   class="stepper-btn",
-                  attrs=@html.Attrs::build().attribute("aria-label", "Decrease max concurrency"),
+                  attrs=icon_into(
+                    @html.Attrs::build()
+                      .attribute("aria-label", "Decrease max concurrency")
+                      .attribute("title", "Decrease max concurrency"),
+                    stepper_minus_svg,
+                  ),
                   on_click=emit(ConcurrencyRequested(
                     if model.max_concurrency > 1 {
                       model.max_concurrency - 1
@@ -1405,13 +1443,18 @@ fn view_header(model : Model, emit : @cmd.Emit[Msg]) -> Html {
                       1
                     },
                   )),
-                  "−",
+                  "",
                 ),
                 button(
                   class="stepper-btn",
-                  attrs=@html.Attrs::build().attribute("aria-label", "Increase max concurrency"),
+                  attrs=icon_into(
+                    @html.Attrs::build()
+                      .attribute("aria-label", "Increase max concurrency")
+                      .attribute("title", "Increase max concurrency"),
+                    stepper_plus_svg,
+                  ),
                   on_click=emit(ConcurrencyRequested(model.max_concurrency + 1)),
-                  "+",
+                  "",
                 ),
               ],
             ),
@@ -1505,22 +1548,20 @@ fn main_view(model : Model, emit : @cmd.Emit[Msg]) -> Html {
               ],
             ),
             footer(class="queue-panel-foot", [
-              route_link(
+              route_link_html(
                 match model.route {
                   Projects | AddRepo => "panel-foot-link active"
                   _ => "panel-foot-link"
                 },
                 footer_href(model.route),
                 emit,
-                [
-                  span("Projects & Repos"),
-                  span(
-                    class="panel-foot-meta",
-                    model.repos.length().to_string() +
-                    " · " +
-                    model.projects.length().to_string(),
-                  ),
-                ],
+                folder_icon_svg +
+                "<span>Projects &amp; Repos</span>" +
+                "<span class=\"panel-foot-meta\">" +
+                model.repos.length().to_string() +
+                " · " +
+                model.projects.length().to_string() +
+                "</span>",
               ),
             ]),
           ],
