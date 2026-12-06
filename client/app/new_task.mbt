@@ -43,9 +43,11 @@ pub fn CreatableStatus::label(self : CreatableStatus) -> String {
 }
 
 ///|
+/// Exact, like `CREATABLE_STATUSES.includes(value)`: a substate such as
+/// `todo.queued` is not one of the four the form offers.
 pub fn CreatableStatus::parse(text : String) -> CreatableStatus? {
   match text {
-    "todo" | "todo.queued" => Some(CreateTodo)
+    "todo" => Some(CreateTodo)
     "backlog" => Some(CreateBacklog)
     "in-review" => Some(CreateInReview)
     "done" => Some(CreateDone)
@@ -318,6 +320,10 @@ pub fn restore_new_task_form(
   projects : Array[Project],
   preferred_project : Int64?,
 ) -> NewTaskForm {
+  // Resolve the repository first, exactly like the original: it validates the
+  // draft's fields, then falls back to the first repository, and only after
+  // that do the project effects run. Resolving the project against the draft's
+  // repository would discard a project the fallback repository links.
   let scoped = match stored {
     None => defaults
     Some(draft) => {
@@ -350,17 +356,6 @@ pub fn restore_new_task_form(
         Some(value) => form = { ..form, repo_id: repo_from_value(repos, value) }
         None => ()
       }
-      match draft.project_id {
-        Some(value) =>
-          form = {
-            ..form,
-            project_id: project_from_value(
-              linked_projects(repos, projects, form.repo_id),
-              value,
-            ),
-          }
-        None => ()
-      }
       form
     }
   }
@@ -387,6 +382,24 @@ pub fn restore_new_task_form(
       match new_task_defaults(default_scope(), repos).repo_id {
         Some(id) => { ..scoped, repo_id: Some(id), project_id: None }
         None => scoped
+      }
+  }
+  // Now the stored project is meaningful: claim it only when the (possibly
+  // fallen-back) repository links it, then clear and auto-select as the
+  // original's effects do.
+  let form = match stored {
+    None => form
+    Some(draft) =>
+      match draft.project_id {
+        Some(value) =>
+          {
+            ..form,
+            project_id: project_from_value(
+              linked_projects(repos, projects, form.repo_id),
+              value,
+            ),
+          }
+        None => form
       }
   }
   let form = normalize_project(form, repos, projects)
@@ -478,6 +491,34 @@ pub fn encode_new_task_draft(form : NewTaskForm) -> NewTaskDraft {
 }
 
 ///|
+/// `String.prototype.trim` whitespace, which is what main tests a blank title
+/// and body against. MoonBit's `trim` follows Unicode `White_Space` and misses
+/// the BOM, so a title of only U+FEFF would look blank there but not here, and
+/// an NBSP-only title would look blank here but not there. Both sides now use
+/// the same set.
+fn js_trim(text : String) -> String {
+  let mut start = 0
+  let mut end = text.length()
+  while start < end && is_js_whitespace(text.get_char(start).unwrap()) {
+    start = start + 1
+  }
+  while end > start && is_js_whitespace(text.get_char(end - 1).unwrap()) {
+    end = end - 1
+  }
+  text[start:end].to_owned()
+}
+
+///|
+fn is_js_whitespace(ch : Char) -> Bool {
+  match ch {
+    ' ' | '\t' | '\n' | '\r' | '\u{000B}' | '\u{000C}' | '\u{00A0}'
+    | '\u{1680}' | '\u{2000}'..='\u{200A}' | '\u{2028}' | '\u{2029}'
+    | '\u{202F}' | '\u{205F}' | '\u{3000}' | '\u{FEFF}' => true
+    _ => false
+  }
+}
+
+///|
 /// The `task.create` arguments, or the validation message the original shows
 /// when the form cannot be submitted.
 pub fn NewTaskForm::submission(
@@ -485,7 +526,7 @@ pub fn NewTaskForm::submission(
   repos : Array[Repo],
   projects : Array[Project],
 ) -> Result[@json.Json, String] {
-  let title = self.title.trim().to_owned()
+  let title = js_trim(self.title)
   if title.length() == 0 {
     return Err("Enter a task title.")
   }
@@ -521,7 +562,7 @@ pub fn NewTaskForm::submission(
     }
   }
   // `if (form.body.trim()) args.body` — a blank body is simply omitted.
-  if self.body.trim().length() > 0 {
+  if js_trim(self.body).length() > 0 {
     fields["body"] = @json.Json::string(self.body)
   }
   Ok(@json.Json::object(fields))

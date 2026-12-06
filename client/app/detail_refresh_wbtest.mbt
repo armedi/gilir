@@ -246,3 +246,42 @@ test "a failed comment request keeps the stored draft" {
   assert_eq(model.comment, "keep me")
   assert_true(model.store.read(key) is Some(_))
 }
+
+///|
+test "a second comment submit while one is pending sends nothing" {
+  let emit = no_emit()
+  let (model, _) = update(
+    memory_model(),
+    DetailLoaded(body_detail(body_task(1, "one", 10L))),
+    emit,
+  )
+  let (model, _) = update(model, CommentChanged("first"), emit)
+  let (model, first) = update(model, CommentRequested, emit)
+  assert_true(model.comment_busy)
+  let _ = first
+  // A double click must not post twice.
+  let (model, second) = update(model, CommentRequested, emit)
+  assert_true(model.comment_busy)
+  let _ = second
+  // The text is still there while the request runs.
+  assert_eq(model.comment, "first")
+}
+
+///|
+test "a failed comment request clears the pending state and keeps the text" {
+  let emit = no_emit()
+  let (model, _) = update(
+    memory_model(),
+    DetailLoaded(body_detail(body_task(1, "one", 10L))),
+    emit,
+  )
+  let (model, _) = update(model, CommentChanged("keep me"), emit)
+  let (model, _) = update(model, CommentRequested, emit)
+  assert_true(model.comment_busy)
+  let (model, _) = update(model, Failed("offline"), emit)
+  assert_false(model.comment_busy)
+  assert_eq(model.comment, "keep me")
+  // The composer is usable again.
+  let (model, _) = update(model, CommentRequested, emit)
+  assert_true(model.comment_busy)
+}

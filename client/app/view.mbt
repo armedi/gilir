@@ -949,6 +949,9 @@ fn detail_pane(model : Model, emit : @cmd.Emit[Msg]) -> Html {
                           "Add a comment or instructions for the next agent run…"
                         },
                         value=model.comment,
+                        // Main disables the composer while a comment is in
+                        // flight, so a double click cannot post twice.
+                        disabled=model.comment_busy,
                         on_input=@cmd.Emit(fn(value) {
                           emit(CommentChanged(value))
                         }),
@@ -959,8 +962,12 @@ fn detail_pane(model : Model, emit : @cmd.Emit[Msg]) -> Html {
                         div(class="action-group", [
                           button(
                             class="btn btn-ghost btn-sm",
+                            attrs=@html.Attrs::build().disabled(
+                              model.comment_busy ||
+                              model.comment.trim().length() == 0,
+                            ),
                             on_click=emit(CommentRequested),
-                            "Comment",
+                            if model.comment_busy { "Sending…" } else { "Comment" },
                           ),
                           if can_block(task.status) {
                             button(
@@ -1047,29 +1054,12 @@ fn detail_pane(model : Model, emit : @cmd.Emit[Msg]) -> Html {
 /// The new-task composer, matching the original's `NewTaskPane`: the mobile
 /// back bar, the form-local error, the Write/Preview body mode, the repository
 /// select with the project hint or select, and the Status/Priority selects.
+///
+/// The original mounts the pane only once repositories exist (`NewTaskPage`),
+/// so a direct load shows a loading state first. That keeps a draft's
+/// repository from being overwritten by an empty select before the list
+/// arrives.
 fn new_task_pane(model : Model, emit : @cmd.Emit[Msg]) -> Html {
-  let composer = model.composer
-  let draft = composer.form
-  let busy = composer.busy
-  let repo_selected = match draft.repo_id {
-    Some(id) =>
-      match repo_of(model.repos, id) {
-        Some(repo) => Some(repo)
-        None => None
-      }
-    None => None
-  }
-  let linked = match draft.repo_id {
-    Some(id) => linked_projects(model.repos, model.projects, Some(id))
-    None => []
-  }
-  let ambiguous = linked.length() > 1
-  let inferred = inferred_project(model.repos, model.projects, draft.repo_id)
-  let error_attr = if composer.error.length() > 0 {
-    @html.Attrs::build().attribute("aria-describedby", "new-task-error")
-  } else {
-    @html.Attrs::build()
-  }
   section(
     class="center-panel",
     attrs=@html.Attrs::build().attribute("aria-label", "New task composer"),
@@ -1098,281 +1088,316 @@ fn new_task_pane(model : Model, emit : @cmd.Emit[Msg]) -> Html {
           ),
         ]),
       ]),
-      div(class="center-scroll", [
-        div(class="stream-column", [
-          form(
-            class="stack",
-            attrs=error_attr,
-            on_submit=emit(CreateRequested),
-            [
-              div(class="field", [
-                label(
-                  class="field-label",
-                  attrs=@html.Attrs::build().attribute("for", "new-task-title"),
-                  "Title",
-                ),
-                input(
-                  input_type=@html.Text,
-                  id="new-task-title",
-                  class="input",
-                  value=draft.title,
-                  placeholder="Implement retry handling",
-                  attrs=@html.Attrs::build()
-                    .attribute("autocomplete", "off")
-                    .attribute("aria-required", "true")
-                    .attribute("data-new-task-title", "")
-                    .attribute("disabled", if busy { "true" } else { "false" }),
-                  on_input=@cmd.Emit(fn(value) { emit(FormChanged(FormTitle(value))) }),
-                ),
-              ]),
-              div(class="field", [
-                div(class="field-label-row", [
-                  label(
-                    class="field-label",
-                    attrs=@html.Attrs::build().attribute("for", "new-task-body"),
-                    "Body",
-                  ),
-                  div(
-                    class="segmented segmented-compact",
-                    attrs=@html.Attrs::build()
-                      .attribute("role", "tablist")
-                      .attribute("aria-label", "Body mode"),
-                    [
-                      button(
-                        class=if composer.mode == Write {
-                          "segmented-item active"
-                        } else {
-                          "segmented-item"
-                        },
-                        attrs=@html.Attrs::build()
-                          .attribute("type", "button")
-                          .attribute("role", "tab")
-                          .attribute(
-                            "aria-selected",
-                            if composer.mode == Write { "true" } else { "false" },
-                          ),
-                        on_click=emit(ComposerModeChanged(Write)),
-                        "Write",
-                      ),
-                      button(
-                        class=if composer.mode == Preview {
-                          "segmented-item active"
-                        } else {
-                          "segmented-item"
-                        },
-                        attrs=@html.Attrs::build()
-                          .attribute("type", "button")
-                          .attribute("role", "tab")
-                          .attribute(
-                            "aria-selected",
-                            if composer.mode == Preview { "true" } else { "false" },
-                          ),
-                        on_click=emit(ComposerModeChanged(Preview)),
-                        "Preview",
-                      ),
-                    ],
-                  ),
-                ]),
-                if composer.mode == Write {
-                  div([
-                    textarea(
-                      id="new-task-body",
-                      class="textarea",
-                      value=draft.body,
-                      placeholder="Describe the goal, constraints, and acceptance criteria…",
-                      disabled=busy,
-                      rows=6,
-                      on_input=@cmd.Emit(fn(value) { emit(FormChanged(FormBody(value))) }),
-                      "",
-                    ),
-                    p(class="field-hint", "Markdown is supported."),
-                  ])
-                } else {
-                  div(class="markdown-preview-well", [
-                    if draft.body.trim().length() == 0 {
-                      p(class="muted-small", "Nothing to preview yet.")
-                    } else {
-                      markdown_html(draft.body, false)
-                    },
-                  ])
-                },
-              ]),
-              div(class="field", [
-                label(
-                  class="field-label",
-                  attrs=@html.Attrs::build().attribute("for", "new-task-repository"),
-                  "Repository",
-                ),
-                if model.repos.length() == 0 {
-                  p(
-                    class="field-hint",
-                    "Add a repository before creating a task.",
-                  )
-                } else {
-                  select(
-                    id="new-task-repository",
-                    class="select",
-                    disabled=busy,
-                    attrs=@html.Attrs::build()
-                      .attribute("aria-required", "true")
-                      .value_prop(match draft.repo_id {
-                        Some(id) => id.to_string()
-                        None => ""
-                      }),
-                    on_change=@cmd.Emit(fn(value) { emit(FormChanged(FormRepo(value))) }),
-                    model.repos.map(fn(repo) {
-                      option(
-                        value=repo.id.to_string(),
-                        title=repo.path,
-                        selected=draft.repo_id == Some(repo.id),
-                        match basename(repo.path) {
-                          "" => repo.path
-                          name => name
-                        },
-                      )
-                    }),
-                  )
-                },
-              ]),
-              match repo_selected {
-                None => text("")
-                Some(_) =>
-                  if ambiguous {
-                    div(class="field", [
-                      label(
-                        class="field-label",
-                        attrs=@html.Attrs::build().attribute(
-                          "for",
-                          "new-task-project",
-                        ),
-                        "Project",
-                      ),
-                      select(
-                        id="new-task-project",
-                        class="select",
-                        disabled=busy,
-                        attrs=@html.Attrs::build()
-                          .attribute("aria-required", "true")
-                          .value_prop(match draft.project_id {
-                            Some(id) => id.to_string()
-                            None => ""
-                          }),
-                        on_change=@cmd.Emit(fn(value) {
-                          emit(FormChanged(FormProject(value)))
-                        }),
-                        [
-                          option(
-                            value="",
-                            selected=draft.project_id is None,
-                            "Select a project",
-                          ),
-                          ..linked.map(fn(project) {
-                            option(
-                              value=project.id.to_string(),
-                              selected=draft.project_id == Some(project.id),
-                              project.name,
-                            )
-                          }),
-                        ],
-                      ),
-                      p(
-                        class="field-hint",
-                        "This repository is linked to multiple projects. Choose which one owns the task.",
-                      ),
-                    ])
-                  } else {
-                    p(class="field-hint", [
-                      match inferred {
-                        Some(project) => text("Project: " + project.name)
-                        None => text("This repository has no linked project yet.")
-                      },
-                    ])
-                  }
-              },
-              div(class="field-row", [
-                div(class="field", [
-                  label(
-                    class="field-label",
-                    attrs=@html.Attrs::build().attribute(
-                      "for",
-                      "new-task-status",
-                    ),
-                    "Status",
-                  ),
-                  select(
-                    id="new-task-status",
-                    class="select",
-                    disabled=busy,
-                    attrs=@html.Attrs::build().value_prop(draft.status.wire()),
-                    on_change=@cmd.Emit(fn(value) {
-                      emit(FormChanged(FormStatus(value)))
-                    }),
-                    creatable_statuses().map(fn(status) {
-                      option(
-                        value=status.wire(),
-                        selected=draft.status == status,
-                        status.label(),
-                      )
-                    }),
-                  ),
-                ]),
-                div(class="field", [
-                  label(
-                    class="field-label",
-                    attrs=@html.Attrs::build().attribute(
-                      "for",
-                      "new-task-priority",
-                    ),
-                    "Priority",
-                  ),
-                  select(
-                    id="new-task-priority",
-                    class="select",
-                    disabled=busy,
-                    attrs=@html.Attrs::build().value_prop(
-                      draft.priority.to_string(),
-                    ),
-                    on_change=@cmd.Emit(fn(value) {
-                      emit(FormChanged(FormPriority(value)))
-                    }),
-                    creatable_priorities().map(fn(priority) {
-                      option(
-                        value=priority.to_string(),
-                        selected=draft.priority == priority,
-                        priority_label(priority),
-                      )
-                    }),
-                  ),
-                ]),
-              ]),
-              if composer.error.length() > 0 {
-                p(
-                  id="new-task-error",
-                  class="field-error",
-                  attrs=@html.Attrs::build().attribute("role", "alert"),
-                  composer.error,
-                )
-              } else {
-                text("")
-              },
-              div(class="form-actions", [
-                button(
-                  class="btn btn-secondary",
-                  attrs=@html.Attrs::build().attribute("type", "button"),
-                  on_click=emit(SetView(Queue)),
-                  "Cancel",
-                ),
-                button(
-                  class="btn btn-primary",
-                  attrs=@html.Attrs::build().attribute("type", "submit"),
-                  disabled=busy || model.repos.length() == 0,
-                  if busy { "Creating…" } else { "Create task" },
-                ),
-              ]),
-            ],
+      if model.repos.length() == 0 {
+        div(class="pane-empty", [
+          div(
+            attrs=@html.Attrs::build().attribute("role", "status"),
+            [p("Loading repositories…")],
+          ),
+        ])
+      } else {
+        div(class="center-scroll", [div(class="stream-column", [form_part(model, emit)])])
+      },
+    ],
+  )
+}
+
+///|
+fn form_part(model : Model, emit : @cmd.Emit[Msg]) -> Html {
+  let composer = model.composer
+  let draft = composer.form
+  let busy = composer.busy
+  let repo_selected = match draft.repo_id {
+    Some(id) =>
+      match repo_of(model.repos, id) {
+        Some(repo) => Some(repo)
+        None => None
+      }
+    None => None
+  }
+  let linked = match draft.repo_id {
+    Some(id) => linked_projects(model.repos, model.projects, Some(id))
+    None => []
+  }
+  let ambiguous = linked.length() > 1
+  let inferred = inferred_project(model.repos, model.projects, draft.repo_id)
+  let error_attr = if composer.error.length() > 0 {
+    @html.Attrs::build().attribute("aria-describedby", "new-task-error")
+  } else {
+    @html.Attrs::build()
+  }
+  form(
+    class="stack",
+    attrs=error_attr,
+    on_submit=emit(CreateRequested),
+    [
+        div(class="field", [
+          label(
+            class="field-label",
+            attrs=@html.Attrs::build().attribute("for", "new-task-title"),
+            "Title",
+          ),
+          input(
+            input_type=@html.Text,
+            id="new-task-title",
+            class="input",
+            value=draft.title,
+            placeholder="Implement retry handling",
+            // `Attrs::disabled` writes the attribute only when true, so an
+            // idle input stays enabled; a plain `attribute("disabled",
+            // "false")` would disable it for good.
+            attrs=@html.Attrs::build()
+              .attribute("autocomplete", "off")
+              .attribute("aria-required", "true")
+              .attribute("data-new-task-title", "")
+              .disabled(busy),
+            on_input=@cmd.Emit(fn(value) { emit(FormChanged(FormTitle(value))) }),
           ),
         ]),
-      ]),
+        div(class="field", [
+          div(class="field-label-row", [
+            label(
+              class="field-label",
+              attrs=@html.Attrs::build().attribute("for", "new-task-body"),
+              "Body",
+            ),
+            div(
+              class="segmented segmented-compact",
+              attrs=@html.Attrs::build()
+                .attribute("role", "tablist")
+                .attribute("aria-label", "Body mode"),
+              [
+                button(
+                  class=if composer.mode == Write {
+                    "segmented-item active"
+                  } else {
+                    "segmented-item"
+                  },
+                  attrs=@html.Attrs::build()
+                    .attribute("type", "button")
+                    .attribute("role", "tab")
+                    .attribute(
+                      "aria-selected",
+                      if composer.mode == Write { "true" } else { "false" },
+                    ),
+                  on_click=emit(ComposerModeChanged(Write)),
+                  "Write",
+                ),
+                button(
+                  class=if composer.mode == Preview {
+                    "segmented-item active"
+                  } else {
+                    "segmented-item"
+                  },
+                  attrs=@html.Attrs::build()
+                    .attribute("type", "button")
+                    .attribute("role", "tab")
+                    .attribute(
+                      "aria-selected",
+                      if composer.mode == Preview { "true" } else { "false" },
+                    ),
+                  on_click=emit(ComposerModeChanged(Preview)),
+                  "Preview",
+                ),
+              ],
+            ),
+          ]),
+          if composer.mode == Write {
+            div([
+              textarea(
+                id="new-task-body",
+                class="textarea",
+                value=draft.body,
+                placeholder="Describe the goal, constraints, and acceptance criteria…",
+                disabled=busy,
+                rows=6,
+                on_input=@cmd.Emit(fn(value) { emit(FormChanged(FormBody(value))) }),
+                "",
+              ),
+              p(class="field-hint", "Markdown is supported."),
+            ])
+          } else {
+            div(class="markdown-preview-well", [
+              if draft.body.trim().length() == 0 {
+                p(class="muted-small", "Nothing to preview yet.")
+              } else {
+                markdown_html(draft.body, false)
+              },
+            ])
+          },
+        ]),
+        div(class="field", [
+          label(
+            class="field-label",
+            attrs=@html.Attrs::build().attribute("for", "new-task-repository"),
+            "Repository",
+          ),
+          if model.repos.length() == 0 {
+            p(
+              class="field-hint",
+              "Add a repository before creating a task.",
+            )
+          } else {
+            select(
+              id="new-task-repository",
+              class="select",
+              disabled=busy,
+              attrs=@html.Attrs::build()
+                .attribute("aria-required", "true")
+                .value_prop(match draft.repo_id {
+                  Some(id) => id.to_string()
+                  None => ""
+                }),
+              on_change=@cmd.Emit(fn(value) { emit(FormChanged(FormRepo(value))) }),
+              model.repos.map(fn(repo) {
+                option(
+                  value=repo.id.to_string(),
+                  title=repo.path,
+                  selected=draft.repo_id == Some(repo.id),
+                  match basename(repo.path) {
+                    "" => repo.path
+                    name => name
+                  },
+                )
+              }),
+            )
+          },
+        ]),
+        match repo_selected {
+          None => text("")
+          Some(_) =>
+            if ambiguous {
+              div(class="field", [
+                label(
+                  class="field-label",
+                  attrs=@html.Attrs::build().attribute(
+                    "for",
+                    "new-task-project",
+                  ),
+                  "Project",
+                ),
+                select(
+                  id="new-task-project",
+                  class="select",
+                  disabled=busy,
+                  attrs=@html.Attrs::build()
+                    .attribute("aria-required", "true")
+                    .value_prop(match draft.project_id {
+                      Some(id) => id.to_string()
+                      None => ""
+                    }),
+                  on_change=@cmd.Emit(fn(value) {
+                    emit(FormChanged(FormProject(value)))
+                  }),
+                  [
+                    option(
+                      value="",
+                      selected=draft.project_id is None,
+                      "Select a project",
+                    ),
+                    ..linked.map(fn(project) {
+                      option(
+                        value=project.id.to_string(),
+                        selected=draft.project_id == Some(project.id),
+                        project.name,
+                      )
+                    }),
+                  ],
+                ),
+                p(
+                  class="field-hint",
+                  "This repository is linked to multiple projects. Choose which one owns the task.",
+                ),
+              ])
+            } else {
+              p(class="field-hint", [
+                match inferred {
+                  Some(project) => text("Project: " + project.name)
+                  None => text("This repository has no linked project yet.")
+                },
+              ])
+            }
+        },
+        div(class="field-row", [
+          div(class="field", [
+            label(
+              class="field-label",
+              attrs=@html.Attrs::build().attribute(
+                "for",
+                "new-task-status",
+              ),
+              "Status",
+            ),
+            select(
+              id="new-task-status",
+              class="select",
+              disabled=busy,
+              attrs=@html.Attrs::build().value_prop(draft.status.wire()),
+              on_change=@cmd.Emit(fn(value) {
+                emit(FormChanged(FormStatus(value)))
+              }),
+              creatable_statuses().map(fn(status) {
+                option(
+                  value=status.wire(),
+                  selected=draft.status == status,
+                  status.label(),
+                )
+              }),
+            ),
+          ]),
+          div(class="field", [
+            label(
+              class="field-label",
+              attrs=@html.Attrs::build().attribute(
+                "for",
+                "new-task-priority",
+              ),
+              "Priority",
+            ),
+            select(
+              id="new-task-priority",
+              class="select",
+              disabled=busy,
+              attrs=@html.Attrs::build().value_prop(
+                draft.priority.to_string(),
+              ),
+              on_change=@cmd.Emit(fn(value) {
+                emit(FormChanged(FormPriority(value)))
+              }),
+              creatable_priorities().map(fn(priority) {
+                option(
+                  value=priority.to_string(),
+                  selected=draft.priority == priority,
+                  priority_label(priority),
+                )
+              }),
+            ),
+          ]),
+        ]),
+        if composer.error.length() > 0 {
+          p(
+            id="new-task-error",
+            class="field-error",
+            attrs=@html.Attrs::build().attribute("role", "alert"),
+            composer.error,
+          )
+        } else {
+          text("")
+        },
+        div(class="form-actions", [
+          button(
+            class="btn btn-secondary",
+            attrs=@html.Attrs::build().attribute("type", "button"),
+            on_click=emit(SetView(Queue)),
+            "Cancel",
+          ),
+          button(
+            class="btn btn-primary",
+            attrs=@html.Attrs::build().attribute("type", "submit"),
+            disabled=busy || model.repos.length() == 0,
+            if busy { "Creating…" } else { "Create task" },
+          ),
+        ]),
     ],
   )
 }
@@ -1570,7 +1595,13 @@ fn main_view(model : Model, emit : @cmd.Emit[Msg]) -> Html {
       ]),
     ]),
     main_(
-      class="workbench",
+      // Below 860px the stylesheet shows one pane at a time; the workbench must
+      // say which one, or the center pane (the composer here) stays hidden.
+      class=if model.mobile_center_open() {
+        "workbench mobile-center-open"
+      } else {
+        "workbench"
+      },
       attrs=@html.Attrs::build().attribute("id", "main"),
       [
         aside(

@@ -180,3 +180,48 @@ test "the composer submits main's arguments for the selected status and priority
     Err(message) => fail("the form must submit: " + message)
   }
 }
+
+///|
+test "the stored draft repository survives until the list arrives" {
+  let emit = no_emit()
+  let (model, _) = update(memory_model(), SetView(NewTask), emit)
+  assert_true(model.composer.awaiting_repos)
+  // The form is not mounted, so the view only shows the loading state and no
+  // field can send a change; the stored draft is still authoritative.
+  model.store.write(
+    new_task_draft_key(),
+    "{\"title\":\"kept\",\"repo_id\":\"2\"}",
+  )
+  let (model, _) = update(model, FormChanged(FormTitle("ignored")), emit)
+  // The draft on disk is untouched while waiting.
+  let stored = model.store.read(new_task_draft_key()).unwrap()
+  assert_eq(json_field(@json.parse(stored) catch { _ => fail("draft") }, "title"), Some("kept"))
+  let (model, _) = update(model, ReposLoaded([alpha_repo(), beta_repo()]), emit)
+  assert_eq(model.composer.form.repo_id, Some(2L))
+  assert_eq(model.composer.form.title, "kept")
+}
+
+///|
+test "a repository poll that adds a project link completes the selection" {
+  let emit = no_emit()
+  let repos = [alpha_repo(), beta_repo()]
+  let (model, _) = update(memory_model(), ReposLoaded(repos), emit)
+  let (model, _) = update(
+    model,
+    ProjectsLoaded([{ id: 1L, name: "alpha" }, { id: 2L, name: "beta" }]),
+    emit,
+  )
+  let (model, _) = update(model, SetView(NewTask), emit)
+  // Repository 1 now links only project 1.
+  assert_eq(model.composer.form.repo_id, Some(1L))
+  assert_eq(model.composer.form.project_id, None)
+  // A later poll adds a second project link. The project list is already known,
+  // so the picker is filled from the repository poll rather than staying blank
+  // until the next project response.
+  let shared : Array[Repo] = [
+    { id: 1L, path: "/srv/alpha", project_ids: [1L, 2L] },
+    beta_repo(),
+  ]
+  let (model, _) = update(model, ReposLoaded(shared), emit)
+  assert_eq(model.composer.form.project_id, Some(1L))
+}

@@ -133,6 +133,10 @@ pub struct Model {
   max_concurrency : Int32
   last_event : Int64
   comment : String
+  /// A comment request is in flight: the composer is disabled so a double
+  /// click cannot post twice and a second note cannot be typed and then
+  /// cleared by the answer to the first.
+  comment_busy : Bool
   blocker_text : String
   body_editor : BodyEditor
   /// Dispatch slots currently in use, from `service.status`. `None` while the
@@ -216,6 +220,7 @@ fn initial_with(store : DraftStore) -> Model {
     max_concurrency: 1,
     last_event: 0L,
     comment: "",
+    comment_busy: false,
     blocker_text: "",
     body_editor: empty_body_editor(),
     occupied: None,
@@ -241,6 +246,22 @@ pub fn Model::slots_used(self : Model) -> Int32 {
 /// repository and priority fields.
 pub fn Model::new_task_scope(self : Model) -> NewTaskScope {
   { project: None, repo: None, status: self.filter, priority: None }
+}
+
+///|
+/// True when the mobile layout should show the center pane instead of the
+/// sidebar. The composer and an open task are center panes; the queue and the
+/// projects view are not.
+pub fn Model::mobile_center_open(self : Model) -> Bool {
+  match self.view {
+    NewTask => true
+    Queue =>
+      match self.selected {
+        Some(_) => true
+        None => false
+      }
+    Projects => false
+  }
 }
 
 ///|
@@ -768,9 +789,21 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
     ReposLoaded(repos) => {
       // The original mounts the composer only once repositories exist, so the
       // first arrival re-runs the restore. Later arrivals are polls: re-running
-      // them would undo the user's choice.
+      // them would undo the user's choice. The restore also re-runs the project
+      // effects, so a new repository link can complete an auto-selection even
+      // when the project list polled first.
       let composer = if model.view == NewTask && model.composer.awaiting_repos && repos.length() > 0 {
         { ..open_composer({ ..model, repos }), }
+      } else if model.view == NewTask {
+        {
+          ..model.composer,
+          form: auto_select_project(
+            model.composer.form,
+            repos,
+            model.projects,
+            model.new_task_scope().project,
+          ),
+        }
       } else {
         model.composer
       }
@@ -859,6 +892,23 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
       } else if view == NewTask {
         focus_new_task_title()
         ({ ..model, view, composer: open_composer(model), }, @rabbita.none)
+      } else if view == Queue {
+        // Leaving the composer is main's `goToQueue`, which also drops the
+        // selected task so Cancel never restores a previously open pane.
+        (
+          {
+            ..model,
+            view,
+            selected: None,
+            detail: None,
+            comment: "",
+            body_editor: {
+              ..empty_body_editor(),
+              generation: model.body_editor.generation + 1,
+            },
+          },
+          @rabbita.none,
+        )
       } else {
         ({ ..model, view, }, @rabbita.none)
       }
@@ -897,15 +947,28 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
         None => ({ ..model, error: "select a task first" }, @rabbita.none)
       }
     FormChanged(field) => {
-      let form = apply_form_field(
-        model.composer.form,
-        field,
-        model.repos,
-        model.projects,
-        model.new_task_scope().project,
-      )
-      save_new_task_draft(model.store, form)
-      ({ ..model, composer: { ..model.composer, form, error: "" } }, @rabbita.none)
+      // An edit before the repositories arrive must not overwrite the stored
+      // draft's repository with the empty select value: the original cannot
+      // type into a composer it has not mounted yet.
+      if model.composer.awaiting_repos {
+        (
+          { ..model, composer: { ..model.composer, error: "" } },
+          @rabbita.none,
+        )
+      } else {
+        let form = apply_form_field(
+          model.composer.form,
+          field,
+          model.repos,
+          model.projects,
+          model.new_task_scope().project,
+        )
+        save_new_task_draft(model.store, form)
+        (
+          { ..model, composer: { ..model.composer, form, error: "" } },
+          @rabbita.none,
+        )
+      }
     }
     ComposerModeChanged(mode) =>
       ({ ..model, composer: { ..model.composer, mode } }, @rabbita.none)
@@ -1062,7 +1125,10 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
         ),
       )
     Failed(message) =>
-      ({ ..model, busy: false, error: message, }, @rabbita.none)
+      (
+        { ..model, busy: false, comment_busy: false, error: message },
+        @rabbita.none,
+      )
     // The SSE stream is the primary signal. If it is unavailable (a proxy that
     // buffers it), this fallback must still refresh real data; the previous
     // version scanned task-list rows for a numeric id they never carry.
@@ -1094,11 +1160,14 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
     DependencyChanged(value) =>
       ({ ..model, blocker_text: value, }, @rabbita.none)
     CommentRequested =>
-      match (model.selected, model.comment.trim().length()) {
+      if model.comment_busy {
+        (model, @rabbita.none)
+      } else {
+        match (model.selected, model.comment.trim().length()) {
         (Some(id), n) if n > 0 =>
           // The text stays until the request succeeds, so a failure keeps it.
           (
-            model,
+            { ..model, comment_busy: true },
             cmd_action(
               emit,
               "task.comment",
@@ -1115,6 +1184,7 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
             { ..model, error: "select a task and write a comment", },
             @rabbita.none,
           )
+        }
       }
     CommentConsumed(id) => {
       model.store.clear_draft(comment_draft_key(id))
@@ -1125,7 +1195,7 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
       } else {
         model.comment
       }
-      ({ ..model, comment }, emit(Refresh))
+      ({ ..model, comment, comment_busy: false }, emit(Refresh))
     }
     CommentRemoveRequested(comment_id) =>
       match model.selected {

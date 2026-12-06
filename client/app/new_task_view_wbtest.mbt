@@ -115,15 +115,16 @@ test "the composer previews Markdown and falls back to a placeholder" {
 }
 
 ///|
-test "the empty repository list disables creating and explains why" {
+test "the composer waits for repositories like the original's mount" {
   let emit = no_emit()
   let (model, _) = update(memory_model(), SetView(NewTask), emit)
   let html = render_composer(model)
-  assert_true(html.contains("Add a repository before creating a task."))
-  // The select itself is replaced by the hint.
+  // Main renders NewTaskPane only once repositories exist, so a direct load
+  // shows the loading state rather than a form with an empty repository select.
+  assert_true(html.contains("Loading repositories…"))
+  assert_true(html.contains("role=\"status\""))
   assert_false(html.contains("id=\"new-task-repository\""))
-  assert_true(html.contains("disabled"))
-  assert_true(html.contains("Create task"))
+  assert_false(html.contains("id=\"new-task-title\""))
 }
 
 ///|
@@ -150,4 +151,66 @@ test "the form error renders as an alert next to the form" {
   assert_true(html.contains("role=\"alert\""))
   assert_true(html.contains("aria-describedby=\"new-task-error\""))
   assert_true(html.contains("Enter a task title."))
+}
+
+///|
+test "the idle composer's title and body are editable" {
+  let (model, _) = update(composer_model(), SetView(NewTask), no_emit())
+  let html = render_composer(model)
+  // Main renders `disabled={busy()}`; the port must not ship an HTML
+  // `disabled` attribute for an idle form, which would disable it for good.
+  let title = html.find("<input autocomplete=\"off\"")
+  match title {
+    Some(index) => {
+      let rest = html[index:]
+      let tag = rest[:rest.find(">").unwrap() + 1]
+      assert_true(tag.contains("id=\"new-task-title\""))
+      assert_false(tag.contains("disabled"))
+    }
+    None => fail("the title input must render")
+  }
+}
+
+///|
+test "the title and body are disabled while a create is in flight" {
+  let (model, _) = update(composer_model(), SetView(NewTask), no_emit())
+  let busy = { ..model, composer: { ..model.composer, busy: true } }
+  let html = render_composer(busy)
+  assert_true(html.contains("disabled"))
+  assert_true(html.contains("aria-required=\"true\""))
+}
+
+///|
+test "the composer is a center pane on mobile" {
+  let (model, _) = update(composer_model(), SetView(NewTask), no_emit())
+  assert_true(model.mobile_center_open())
+  // The stylesheet hides the center pane below 860px unless the workbench says
+  // which one is open.
+  let html = main_view(model, no_emit()).render_to_string()
+  assert_true(html.contains("workbench mobile-center-open"))
+  // The queue and projects views keep the sidebar.
+  let (queue, _) = update(model, SetView(Queue), no_emit())
+  assert_false(queue.mobile_center_open())
+  let (projects, _) = update(queue, SetView(Projects), no_emit())
+  assert_false(projects.mobile_center_open())
+  let html = main_view(projects, no_emit()).render_to_string()
+  assert_true(html.contains("class=\"workbench\""))
+}
+
+///|
+test "the mobile back bar and Cancel return to the queue, not the old task" {
+  let emit = no_emit()
+  // Open a task, then the composer, then cancel.
+  let (model, _) = update(
+    memory_model(),
+    DetailLoaded(body_detail(body_task(1, "body", 10L))),
+    emit,
+  )
+  let (model, _) = update(model, SetView(NewTask), emit)
+  let (model, _) = update(model, SetView(Queue), emit)
+  // Main's `goToQueue` clears the selection, so the previous task does not come
+  // back behind the queue.
+  assert_eq(model.selected, None)
+  assert_true(model.detail is None)
+  assert_false(model.mobile_center_open())
 }

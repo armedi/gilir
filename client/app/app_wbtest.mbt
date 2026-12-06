@@ -25,7 +25,7 @@ test "filters and views update purely" {
 ///|
 test "form fields are applied immediately" {
   let emit = no_emit()
-  let (model, _) = update(memory_model(), SetView(NewTask), emit)
+  let (model, _) = update(composer_model(), SetView(NewTask), emit)
   let (model, _) = update(model, FormChanged(FormTitle("Ship it")), emit)
   assert_eq(model.composer.form.title, "Ship it")
   let (model, _) = update(model, FormChanged(FormBody("details")), emit)
@@ -33,12 +33,14 @@ test "form fields are applied immediately" {
 }
 
 ///|
-test "creating without a repository is rejected locally" {
+test "creating with an empty repository list is refused locally" {
   let emit = no_emit()
+  // The original cannot reach a mounted composer with no repositories; the port
+  // shows the loading state, and a submit that arrives anyway is refused.
   let (model, _) = update(memory_model(), SetView(NewTask), emit)
-  let (model, _) = update(model, FormChanged(FormTitle("Task")), emit)
+  assert_true(model.composer.awaiting_repos)
   let (model, _) = update(model, CreateRequested, emit)
-  assert_eq(model.composer.error, "Choose a repository.")
+  assert_eq(model.composer.error, "Enter a task title.")
   assert_false(model.composer.busy)
 }
 

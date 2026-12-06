@@ -409,3 +409,116 @@ test "the draft snapshot is the form with string ids" {
   assert_eq(json_field(payload, "repo_id"), Some("2"))
   assert_eq(json_field(payload, "project_id"), Some(""))
 }
+
+///|
+test "the repository fallback runs before the stored project is claimed" {
+  // The draft names a deleted repository and project 2. The fallback repository
+  // links projects 1 and 2, so project 2 must survive: main falls back to the
+  // first repository before it checks whether the stored project is linked.
+  let repos = multi_project_repos()
+  let projects = multi_project_projects()
+  let stored = NewTaskDraft::from_json(@json.parse(
+    "{\"repo_id\":\"99\",\"project_id\":\"2\"}",
+  ) catch {
+    _ => fail("the fixture must parse")
+  })
+  let form = restore_new_task_form(
+    stored,
+    new_task_defaults(default_scope(), repos),
+    repos,
+    projects,
+    None,
+  )
+  assert_eq(form.repo_id, Some(1L))
+  assert_eq(form.project_id, Some(2L))
+}
+
+///|
+test "a stored project the fallback repository does not link is cleared" {
+  let repos = [repo(1L, "/srv/alpha", [1L]), repo(2L, "/srv/beta", [3L])]
+  let projects = multi_project_projects()
+  let stored = NewTaskDraft::from_json(@json.parse(
+    "{\"repo_id\":\"99\",\"project_id\":\"2\"}",
+  ) catch {
+    _ => fail("the fixture must parse")
+  })
+  let form = restore_new_task_form(
+    stored,
+    new_task_defaults(default_scope(), repos),
+    repos,
+    projects,
+    None,
+  )
+  assert_eq(form.repo_id, Some(1L))
+  // Repository 1 links only project 1, so project 2 is dropped and inferred.
+  assert_eq(form.project_id, None)
+  assert_eq(
+    inferred_project(repos, projects, form.repo_id).unwrap().name,
+    "alpha",
+  )
+}
+
+///|
+test "the draft status must be one of the four exact values" {
+  let repos = single_project_repos()
+  let projects = single_project_projects()
+  let defaults = new_task_defaults(default_scope(), repos)
+  // `todo.queued` is a leaf but not a creatable option, so main's
+  // `includes(stored.status)` rejects it.
+  let stored = NewTaskDraft::from_json(@json.parse(
+    "{\"status\":\"todo.queued\"}",
+  ) catch {
+    _ => fail("the fixture must parse")
+  })
+  assert_eq(
+    restore_new_task_form(stored, defaults, repos, projects, None).status,
+    CreateTodo,
+  )
+  // The other three creatable values restore.
+  for status in creatable_statuses() {
+    let stored = NewTaskDraft::from_json(@json.parse(
+      "{\"status\":\"" + status.wire() + "\"}",
+    ) catch {
+      _ => fail("the fixture must parse")
+    })
+    assert_eq(
+      restore_new_task_form(stored, defaults, repos, projects, None).status,
+      status,
+    )
+  }
+}
+
+///|
+test "the submission trims exactly like JavaScript" {
+  let repos = single_project_repos()
+  let projects = single_project_projects()
+  // JavaScript's trim strips NBSP and the BOM; MoonBit's `trim` follows
+  // Unicode `White_Space`, which misses the BOM (and would keep NBSP in some
+  // implementations). A title of only those characters is blank in main.
+  let nbsp : NewTaskForm = {
+    ..empty_new_task_form(),
+    title: "\u{00A0}",
+    repo_id: Some(1L),
+  }
+  match nbsp.submission(repos, projects) {
+    Err(message) => assert_eq(message, "Enter a task title.")
+    Ok(_) => fail("an NBSP-only title is blank in JavaScript")
+  }
+  let bom : NewTaskForm = { ..nbsp, title: "\u{FEFF}" }
+  match bom.submission(repos, projects) {
+    Err(message) => assert_eq(message, "Enter a task title.")
+    Ok(_) => fail("a BOM-only title must be rejected")
+  }
+  // The same applies to the body: whitespace-only is omitted, while a real
+  // body is sent untrimmed.
+  let blank_body : NewTaskForm = { ..nbsp, title: "T", body: "\u{FEFF}  \u{00A0}" }
+  match blank_body.submission(repos, projects) {
+    Ok(args) => assert_false(json_has(args, "body"))
+    Err(message) => fail("the form must submit: " + message)
+  }
+  let body : NewTaskForm = { ..blank_body, body: "\u{00A0}real" }
+  match body.submission(repos, projects) {
+    Ok(args) => assert_eq(json_field(args, "body"), Some("\u{00A0}real"))
+    Err(message) => fail("the form must submit: " + message)
+  }
+}
