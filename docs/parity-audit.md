@@ -32,12 +32,18 @@ Test coverage: main has 304 Go test functions + 94 dashboard tests; the port has
 ## Documentation status (GILIR-38)
 
 `README.md`, `docs/architecture.md`, `AGENTS.md`, `skills/gilir/SKILL.md` and the
-embedded agent manual (`gilir skill`) now describe the port as it behaves after
-the restoration tasks landed, and every command in the manual was run against a
-port service in a scratch directory to confirm it. The documents match `main`
+embedded agent manual (`gilir skill`) now describe the port as it behaves once
+the restoration tasks land, and every command in the manual was run against a
+port service built from those tasks to confirm it. The documents match `main`
 wherever behavior matches `main`, and keep documenting the port's own design
 (the `/api/v1/rpc` + `/api/v1/events` API, the fresh schema with Go-era
 databases rejected, epoch-ms timestamps and the port's release asset names).
+
+These documents are reconciled against `main`'s README and each restoring
+task's own wording, and are intended to land after (or with) the blockers they
+describe: GILIR-7, GILIR-10, GILIR-16, GILIR-17, GILIR-19, GILIR-20, GILIR-23
+and GILIR-30. Until those are on `moonbit`, a statement below that depends on a
+blocker describes that blocker's behavior, not the current `moonbit` tip.
 
 Findings fixed by the documentation work:
 

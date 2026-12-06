@@ -26,24 +26,19 @@ client/   JS dashboard built with Rabbita (Elm/TEA)
 
 ## Install
 
-Prebuilt binaries are available for macOS (Apple Silicon) and Linux (x64 and
-arm64). Node.js is not required for this path:
+GitHub Releases provides binaries for Linux (x86-64 and ARM64) and macOS
+(Apple Silicon; there is no macOS x64 build).
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/armedi/gilir/main/install.sh | sh
 ```
 
-The script installs the matching release binary, verifies its SHA-256 against
-the release's `SHA256SUMS`, and replaces `<dir>/gilir` atomically. The default
-`<dir>` is `$XDG_BIN_HOME` or `~/.local/bin`; it needs no `sudo` and prints a
-`PATH` hint when the directory is not on `PATH`. Choose a different version or
-directory with flags or environment variables:
+The installer takes the same options as main's:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/armedi/gilir/main/install.sh |
-  sh -s -- --version 0.6.0 --dir "$HOME/bin"
+# pin a release, and choose where the binary goes
+curl -fsSL .../install.sh | sh -s -- --version 0.6.0 --dir "$HOME/bin"
 
-GILIR_VERSION=0.6.0 GILIR_INSTALL_DIR="$HOME/bin" sh install.sh
 sh install.sh --help
 ```
 
@@ -169,6 +164,12 @@ asks you to run `gilir service stop` first.
 Open <http://127.0.0.1:44547>. To reach the dashboard from another machine,
 bind a wildcard address and visit `http://<machine-ip>:44547` or
 `http://<hostname>:44547`.
+
+Gilir accepts any `Host` (LAN names, wildcard binds, and reverse proxies all
+work) and defends against cross-site requests with the `Origin` header: a
+request that carries an `Origin` must have it match the request's own scheme
+and host. Tailscale Serve forwards a matching loopback `Origin`, so it needs no
+extra setting.
 
 There is no authentication and the API can create, change, and delete tasks,
 and dispatched tasks run OpenCode agents on this machine. Treat an exposed port
