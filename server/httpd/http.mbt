@@ -79,17 +79,12 @@ async fn write_response(
       extra_headers=response_headers(response.headers),
     )
     if writes_body(request_method, response.status) {
-      conn.write_string(bytes_text(response.body))
+      conn.write(response.body)
     }
     conn.end_response()
   } catch {
     _ => ()
   }
-}
-
-///|
-fn bytes_text(bytes : Bytes) -> String {
-  @utf8.decode(bytes[:]) catch { _ => "" }
 }
 
 ///|

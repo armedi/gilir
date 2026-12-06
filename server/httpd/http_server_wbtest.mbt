@@ -340,3 +340,25 @@ async test "static response headers are present on every status" {
     }
   })
 }
+
+///|
+/// A static asset is served as raw bytes. Non-UTF-8 payloads (fonts, images,
+/// a favicon) must survive instead of being run through a text decoder.
+async test "binary static assets are served byte-for-byte" {
+  let raw : Array[Byte] = [b'\xff', b'\xfe', b'\x00', b'\x80']
+  let files : Map[String, Bytes] = Map([])
+  files["index.html"] = @utf8.encode("<html></html>")
+  files["font.woff2"] = Bytes::from_array(raw)
+  let web = Web::from_files(files)
+  with_server(Some(web), async fn(port) {
+    let (response, body) = @http.get("http://127.0.0.1:\{port}/font.woff2") catch {
+      _ => fail("get")
+    }
+    assert_eq(response.code, 200)
+    let bytes = body.binary()
+    assert_eq(bytes.length(), 4)
+    assert_eq(bytes[0].to_int(), 255)
+    assert_eq(bytes[1].to_int(), 254)
+    assert_eq(bytes[3].to_int(), 128)
+  })
+}
