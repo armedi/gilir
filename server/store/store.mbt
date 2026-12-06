@@ -19,6 +19,7 @@ using @domain {
   type DomainEvent,
   type TaskFilter,
   type TaskDetail,
+  type StatusFilter,
 }
 
 ///|

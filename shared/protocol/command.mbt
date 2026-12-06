@@ -101,7 +101,7 @@ pub(all) enum Command {
     body~ : String?,
     priority~ : Priority?,
     repo_id~ : Int64?,
-    status~ : TaskStatus?,
+    status~ : StatusFilter?,
     message~ : String?,
   )
   TaskBlock(id~ : TaskId, message~ : String)
@@ -256,25 +256,34 @@ pub fn Command::from_wire(
         status=optional_status(fields, "status"),
         priority=optional_priority(fields, "priority"),
       )
-    "task.create" =>
+    "task.create" => {
+      // Main's command layer trims the title and rejects a blank one before the
+      // store runs, with its own wording ("title is required").
+      let title = required_string(fields, "title")
+      if title.trim().length() == 0 {
+        raise Invalid("title is required")
+      }
       TaskCreate(
         project_id=optional_id(fields, "project_id"),
         repo_id=required_id(fields, "repo_id"),
-        title=required_string(fields, "title"),
+        title~,
         body=optional_string(fields, "body").unwrap_or(""),
-        status=optional_task_status(fields, "status"),
+        status=creation_status(fields, "status"),
         priority=optional_priority(fields, "priority"),
       )
+    }
     "task.show" => TaskShow(id=required_task_id(fields, "id"))
     "task.delete" => TaskDelete(id=required_task_id(fields, "id"))
     "task.update" =>
+      // Priority and status are decoded in main's store order, so a request
+      // that is invalid in both reports the priority first.
       TaskUpdate(
         id=required_task_id(fields, "id"),
         title=optional_string(fields, "title"),
         body=optional_string(fields, "body"),
-        priority=optional_priority(fields, "priority"),
+        priority=patch_priority(fields, "priority"),
         repo_id=optional_id(fields, "repo_id"),
-        status=optional_task_status(fields, "status"),
+        status=patch_status(fields, "status"),
         message=optional_string(fields, "message"),
       )
     "task.block" =>
@@ -669,19 +678,83 @@ pub fn required_task_id(
 }
 
 ///|
-/// Task creation and `update --status` accept a target status, which must be a
-/// concrete leaf (or a group name, resolved by the store's transition rules).
-pub fn optional_task_status(
+/// Format a value the way Go's `%q` does, because main echoes the offending
+/// value back inside its validation errors.
+pub fn quote(text : String) -> String {
+  let buf = StringBuilder()
+  buf.write_char('"')
+  for ch in text {
+    match ch {
+      '"' => buf.write_string("\\\"")
+      '\\' => buf.write_string("\\\\")
+      '\n' => buf.write_string("\\n")
+      '\r' => buf.write_string("\\r")
+      '\t' => buf.write_string("\\t")
+      _ => buf.write_char(ch)
+    }
+  }
+  buf.write_char('"')
+  buf.to_string()
+}
+
+///|
+/// The error main reports for a status a task cannot be created in. It names
+/// the value exactly as the caller typed it.
+pub fn uncreatable_status(text : String) -> AppError {
+  Invalid("a task cannot be created as \{quote(text)}; use backlog, todo, in-review or done")
+}
+
+///|
+/// `task.create` status: absent or empty defaults to backlog, and anything but
+/// the human entry states is refused with main's echoed-value message.
+pub fn creation_status(
   fields : Map[String, @json.Json],
   key : String,
 ) -> TaskStatus? raise AppError {
   match optional_string(fields, key) {
-    None => None
-    Some("") => None
+    None | Some("") => None
     Some(text) =>
       match TaskStatus::parse(text) {
+        Some(status) =>
+          match @domain.creatable_status(status) {
+            Some(leaf) => Some(leaf)
+            None => raise uncreatable_status(text)
+          }
+        None => raise uncreatable_status(text)
+      }
+  }
+}
+
+///|
+/// `task.update` status: a patch field, so an empty string is a value to
+/// validate rather than an absent field. A group name stays a `Group` so an
+/// already-held superstate is a no-op.
+pub fn patch_status(
+  fields : Map[String, @json.Json],
+  key : String,
+) -> StatusFilter? raise AppError {
+  match optional_string(fields, key) {
+    None => None
+    Some(text) =>
+      match StatusFilter::parse(text) {
         Some(status) => Some(status)
-        None => raise Invalid("unsupported task status \{text}")
+        None => raise Invalid("unsupported task status \{quote(text)}")
+      }
+  }
+}
+
+///|
+/// `task.update` priority: like status, `""` is rejected rather than ignored.
+pub fn patch_priority(
+  fields : Map[String, @json.Json],
+  key : String,
+) -> Priority? raise AppError {
+  match optional_string(fields, key) {
+    None => None
+    Some(text) =>
+      match Priority::parse(text) {
+        Some(priority) => Some(priority)
+        None => raise Invalid("unsupported task priority \{quote(text)}")
       }
   }
 }

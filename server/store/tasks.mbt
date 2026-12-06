@@ -16,7 +16,9 @@ pub(all) struct TaskPatch {
   body : String?
   priority : Priority?
   repo_id : Int64?
-  status : TaskStatus?
+  /// A group name stays a `StatusFilter` so an already-held superstate is a
+  /// silent no-op, as in main's `updateTrigger`.
+  status : StatusFilter?
   message : String?
 }
 
@@ -94,21 +96,22 @@ pub fn Store::create_task(
     Some(value) => value
     None => raise @protocol.Invalid("actor must be non-empty")
   }
+  // Main validates the repository id and the title before the status, and the
+  // title before it reads anything from storage.
+  if params.repo_id <= 0L {
+    raise @protocol.Invalid("repository must be a positive ID")
+  }
   let title = params.title.trim().to_owned()
   if title.length() == 0 {
-    raise @protocol.Invalid("title is required")
-  }
-  if params.repo_id <= 0L {
-    raise @protocol.Invalid("repo_id must be a positive ID")
+    raise @protocol.Invalid("task title is required")
   }
   let status = match params.status {
     Some(value) =>
       match @domain.creatable_status(value) {
         Some(leaf) => leaf
+        // A store caller that skips the protocol still gets main's message.
         None =>
-          raise @protocol.Invalid(
-            "tasks may only be created in backlog, todo, in-review or done",
-          )
+          raise @protocol.uncreatable_status(value.to_string())
       }
     None => Backlog
   }
@@ -116,21 +119,37 @@ pub fn Store::create_task(
     Some(value) => value
     None => Medium
   }
+  // Main validates an explicit project before it reads the repository, so an
+  // unknown project reports not_found even when the repository is also unknown.
+  match params.project_id {
+    Some(id) => {
+      let _ = self.project_by_id(id)
+    }
+    None => ()
+  }
   let repo = self.repo_by_id(params.repo_id)
   let project_id = match params.project_id {
     Some(id) => {
       if !self.repo_linked(id, params.repo_id) {
-        raise @protocol.Invalid("repository is not linked to project \{id}")
+        raise @protocol.Invalid(
+          "repository \{repo.id} does not belong to project \{id}",
+        )
       }
       id
     }
     None =>
-      if repo.project_ids.length() == 1 {
-        repo.project_ids[0]
-      } else {
-        raise @protocol.Invalid(
-          "repository is linked to several projects; project_id is required",
-        )
+      match repo.project_ids.length() {
+        1 => repo.project_ids[0]
+        0 =>
+          raise @protocol.Conflict(
+            "repository \{repo.id} is not linked to any project",
+          )
+        _ => {
+          let ids = repo.project_ids.map(fn(id) { id.to_string() }).join(" ")
+          raise @protocol.Invalid(
+            "project_id is required: repository \{repo.id} belongs to projects [\{ids}]",
+          )
+        }
       }
   }
   let now = Store::now()
@@ -332,69 +351,138 @@ pub fn Store::update_task(
     Some(value) => value
     None => raise @protocol.Invalid("actor must be non-empty")
   }
-  let mut result = self.task_by_id(id)
+  // Main validates the patch before it reads the task: a blank title, priority,
+  // status and a message are all reported even for a missing task.
+  let title = match patch.title {
+    Some(value) => {
+      let title = value.trim().to_owned()
+      if title.length() == 0 {
+        raise @protocol.Invalid("task title is required")
+      }
+      Some(title)
+    }
+    None => None
+  }
+  let message = match patch.message {
+    Some(value) => value.trim().to_owned()
+    None => ""
+  }
+  let mut result : Task? = None
   self.with_tx(fn() raise AppError {
     let task = self.task_by_id(id)
-    let mut next = task
-    match patch.title {
-      Some(value) => {
-        let title = value.trim().to_owned()
-        if title.length() == 0 {
-          raise @protocol.Invalid("title cannot be empty")
+    // Resolve the requested status to one trigger, exactly as main's
+    // updateTrigger: already-held states are a silent no-op, blocked statuses
+    // point at `gilir block`, and runtime states are scheduler-owned.
+    let trigger : Trigger? = match patch.status {
+      None => None
+      Some(requested) =>
+        match @domain.resolve_status_request(task.status, requested, message) {
+          @domain.AlreadyThere => None
+          @domain.Move(trigger) => Some(trigger)
+          @domain.NeedsBlock =>
+            raise @protocol.Invalid("use `gilir block` to block a task")
+          @domain.SchedulerManaged =>
+            raise @protocol.Invalid(
+              "status \{requested.to_string()} is managed by the scheduler and cannot be set directly",
+            )
         }
-        next = { ..next, title, }
-      }
-      None => ()
     }
-    match patch.body {
-      Some(value) => next = { ..next, body: value, }
-      None => ()
-    }
-    match patch.priority {
-      Some(value) => next = { ..next, priority: value, }
-      None => ()
-    }
-    match patch.repo_id {
-      Some(repo_id) => {
-        // An open attempt is bound to the checkout it bootstrapped, so a
-        // repository change mid-flight would dispatch into the wrong tree.
-        if self.has_open_attempt(id) {
-          raise @protocol.Conflict(
-            "cannot change the repository while an attempt is open",
-          )
+    // Main validates the message against the resolved trigger, not the raw
+    // request: only a real request-changes may carry one.
+    match trigger {
+      Some(@domain.RequestChanges(_)) =>
+        if message.length() == 0 {
+          raise @protocol.Invalid("a message is required when requesting changes")
         }
-        if !self.repo_linked(next.project_id, repo_id) {
+      _ =>
+        if message.length() > 0 {
           raise @protocol.Invalid(
-            "repository is not linked to this task's project",
+            "a message is only valid when requesting changes",
           )
         }
-        // A worktree belongs to the checkout it was created from, so a new
-        // repository invalidates it; the next dispatch reserves a fresh one.
-        if next.repo_id != repo_id {
-          next = { ..next, repo_id, worktree: None, }
-        } else {
-          next = { ..next, repo_id, }
+    }
+    let context : @domain.StepContext = {
+      has_open_attempt: self.has_open_attempt(id),
+    }
+    match trigger {
+      Some(trigger) =>
+        match patch.status {
+          Some(requested) =>
+            if !@domain.can_fire(context, task.status, trigger) {
+              raise self.refused_update(task, requested)
+            }
+          None => ()
         }
-      }
       None => ()
     }
-    if next.title != task.title ||
-      next.body != task.body ||
-      next.priority != task.priority ||
-      next.repo_id != task.repo_id {
-      let now = Store::now()
+    let next_title = title.unwrap_or(task.title)
+    let next_body = match patch.body {
+      Some(value) => value
+      None => task.body
+    }
+    let next_priority = match patch.priority {
+      Some(value) => value
+      None => task.priority
+    }
+    let next_repo = match patch.repo_id {
+      Some(value) => value
+      None => task.repo_id
+    }
+    let repo_changed = next_repo != task.repo_id
+    if repo_changed {
+      // Main pins the repository in this order: a recorded worktree first, then
+      // a live dispatch attempt, then project linkage.
+      match task.worktree {
+        Some(worktree) =>
+          raise @protocol.Conflict(
+            "task \{id.to_string()} already has worktree \{worktree}; its repository cannot change",
+          )
+        None => ()
+      }
+      if context.has_open_attempt {
+        raise @protocol.Conflict(
+          "task \{id.to_string()} has an outstanding dispatch attempt",
+        )
+      }
+      if !self.repo_linked(task.project_id, next_repo) {
+        raise @protocol.Invalid(
+          "repository \{next_repo} does not belong to project \{task.project_id}",
+        )
+      }
+    }
+    let fields_changed = next_title != task.title ||
+      next_body != task.body ||
+      next_priority != task.priority ||
+      repo_changed
+    if trigger is None && !fields_changed {
+      // Nothing to do: no event and no clock bump, matching main.
+      result = Some(task)
+      return
+    }
+    let now = Store::now()
+    let mut next = task
+    if fields_changed {
       let stmt = self.prepare(
         "UPDATE tasks SET title = ?, body = ?, priority = ?, repo_id = ?, worktree = ?, updated_at = ? WHERE seq = ?",
       )
-      bind_text(stmt, 1, next.title)
-      bind_text(stmt, 2, next.body)
-      bind_text(stmt, 3, next.priority.to_string())
-      bind_int(stmt, 4, next.repo_id)
-      bind_opt_text(stmt, 5, next.worktree)
+      bind_text(stmt, 1, next_title)
+      bind_text(stmt, 2, next_body)
+      bind_text(stmt, 3, next_priority.to_string())
+      bind_int(stmt, 4, next_repo)
+      // A repository change requires no recorded worktree, so the column is
+      // written back unchanged.
+      bind_opt_text(stmt, 5, task.worktree)
       bind_int(stmt, 6, now)
       bind_int(stmt, 7, id.value.to_int64())
       step_write(stmt, "task update")
-      next = { ..next, updated_at: now, }
+      next = {
+        ..next,
+        title: next_title,
+        body: next_body,
+        priority: next_priority,
+        repo_id: next_repo,
+        updated_at: now,
+      }
       let _ = self.append_event(
         actor,
         TaskUpdated(task=next),
@@ -403,55 +491,86 @@ pub fn Store::update_task(
         now,
       )
     }
-    match patch.status {
-      Some(requested) => {
-        let now = Store::now()
-        if requested == next.status {
-          result = next
-          return
-        }
-        match requested {
-          Todo(ChangesRequested) | Todo(Unblocked) =>
-            raise @protocol.Invalid("use task review to request changes")
-          _ => ()
-        }
-        let trigger = match
-          @domain.trigger_for_requested_status(next.status, requested) {
-          Some(value) => value
-          None =>
-            raise @protocol.Invalid(
-              "status \{requested.to_string()} is owned by the scheduler",
-            )
-        }
-        if next.status == InReview &&
-          (requested == Backlog || requested == Todo(Queued)) {
-          let message = match patch.message {
-            Some(value) =>
-              if value.trim().length() > 0 {
-                value.trim().to_owned()
-              } else {
-                raise @protocol.Invalid(
-                  "message is required when requesting changes",
-                )
-              }
-            None =>
-              raise @protocol.Invalid(
-                "message is required when requesting changes",
-              )
-          }
-          let _ = self.insert_comment(
-            actor, next, message, "review_comment", now,
-          )
-          next = self.apply_trigger(actor, next, RequestChanges(message), now)
-        } else {
-          next = self.apply_trigger(actor, next, trigger, now)
-        }
-        result = next
+    match trigger {
+      Some(@domain.RequestChanges(text)) => {
+        // Main records the request-changes comment before the status change.
+        let _ = self.insert_comment(actor, next, text, "review_comment", now)
+        next = self.apply_trigger(
+          actor,
+          next,
+          @domain.RequestChanges(text),
+          now,
+        )
       }
-      None => result = next
+      Some(trigger) => next = self.apply_trigger(actor, next, trigger, now)
+      None => ()
     }
+    result = Some(next)
   })
-  result
+  result.unwrap()
+}
+
+///|
+/// A refused status change, phrased as the hint main's `explainRefusedUpdate`
+/// gives so the caller knows what to do instead.
+fn Store::refused_update(
+  self : Store,
+  task : Task,
+  requested : StatusFilter,
+) -> AppError raise AppError {
+  let id = task.id.to_string()
+  let target = requested.to_string()
+  match task.status {
+    Blocked(Timeout(Input)) =>
+      @protocol.Conflict(
+        "task \{id} cannot move to \{target}: \{self.waiting_for_input_hint(task.id)}",
+      )
+    Blocked(Manual) =>
+      @protocol.Conflict(
+        "task \{id} is blocked; unblock it before moving it to \{target}",
+      )
+    InProgress(_) | Waiting(_) | Blocked(Timeout(_)) =>
+      @protocol.Conflict(
+        "task \{id} is \{task.status.to_string()}; the scheduler owns it until its OpenCode session settles (block it to take it back)",
+      )
+    _ =>
+      @protocol.Conflict(
+        "task \{id} cannot move from \{task.status.to_string()} to \{target}",
+      )
+  }
+}
+
+///|
+/// Main's `waitingForInputHint`: name the OpenCode session a timed-out task
+/// still waits on and where to answer it.
+fn Store::waiting_for_input_hint(
+  self : Store,
+  id : TaskId,
+) -> String raise AppError {
+  let mut session_id = ""
+  let mut session_url = ""
+  match self.open_attempt_for_task(id) {
+    Some(open) =>
+      // The first linked session of the open attempt is main's `min(seq)`.
+      for item in self.sessions_for_task(id) {
+        if item.attempt_id == open.id {
+          session_id = item.id
+          session_url = item.url
+          break
+        }
+      }
+    None => ()
+  }
+  if session_id.length() == 0 {
+    "its OpenCode session is still waiting for input; answer it in OpenCode or stop that session first"
+  } else {
+    let link = if session_url.length() > 0 {
+      " (\{session_url})"
+    } else {
+      ""
+    }
+    "session \{session_id} is still waiting for input; answer it in OpenCode\{link} or stop that session first"
+  }
 }
 
 ///|
@@ -472,6 +591,22 @@ pub fn Store::block(
   let mut result = self.task_by_id(id)
   self.with_tx(fn() raise AppError {
     let task = self.task_by_id(id)
+    let context : @domain.StepContext = {
+      has_open_attempt: self.has_open_attempt(id),
+    }
+    // Main refuses a block the machine cannot accept, with an actionable
+    // message, before it records anything. Both blocked timeouts land here
+    // because a blockable state is exactly todo*, in-progress.* and waiting.*.
+    if !@domain.can_fire(context, task.status, Block(message)) {
+      if task.status.is_within(Blocked(Manual)) {
+        raise @protocol.Conflict(
+          "task \{id.to_string()} is already blocked; add an ordinary comment instead",
+        )
+      }
+      raise @protocol.Conflict(
+        "task \{id.to_string()} is \{task.status.to_string()}; only todo, in-progress and waiting tasks can be blocked",
+      )
+    }
     let now = Store::now()
     // Main records the block message as a comment before the status change, so
     // the reason is visible in the activity feed and can be edited or removed
@@ -496,6 +631,21 @@ pub fn Store::unblock(
   let mut result = self.task_by_id(id)
   self.with_tx(fn() raise AppError {
     let task = self.task_by_id(id)
+    let context : @domain.StepContext = {
+      has_open_attempt: self.has_open_attempt(id),
+    }
+    // Main refuses an unblock the machine cannot accept: a timed-out input
+    // still waits on its session, and anything else is simply not blocked.
+    if !@domain.can_fire(context, task.status, Unblock(message)) {
+      match task.status {
+        Blocked(Timeout(Input)) =>
+          raise @protocol.Conflict(
+            "task \{id.to_string()} cannot be unblocked: \{self.waiting_for_input_hint(id)}",
+          )
+        _ =>
+          raise @protocol.Conflict("task \{id.to_string()} is not blocked")
+      }
+    }
     let now = Store::now()
     // Main writes the unblock note before the transition, tagged
     // `purpose: "unblock"` so the dispatch prompt can find it.
@@ -560,8 +710,10 @@ fn Store::insert_comment(
 }
 
 ///|
-/// Look up a live comment and verify it belongs to the task. Returns the row
-/// so callers can reject unknown, foreign or already-removed comments before
+/// Look up a live comment of this task that `actor` wrote. Ownership is part of
+/// the lookup, as in main's `commentProjectID`, so another actor's comment is
+/// reported as not found rather than leaking its author. Returns the row so
+/// callers can reject unknown, foreign or already-removed comments before
 /// appending an audit event.
 fn Store::require_comment(
   self : Store,
@@ -570,10 +722,11 @@ fn Store::require_comment(
   actor : String,
 ) -> Comment raise AppError {
   let stmt = self.prepare(
-    "SELECT id, actor, message, created_at, edited_at, removed_at FROM comments WHERE id = ? AND task_id = ?",
+    "SELECT id, actor, message, created_at, edited_at, removed_at FROM comments WHERE id = ? AND task_id = ? AND actor = ?",
   )
   bind_int(stmt, 1, comment_id)
   bind_int(stmt, 2, task.id.value.to_int64())
+  bind_text(stmt, 3, actor)
   let result : (Comment, Bool)? = try {
     if stmt.step() {
       Some(
@@ -602,30 +755,10 @@ fn Store::require_comment(
   }
   Store::finalize(stmt)
   match result {
-    Some((comment, true)) =>
-      // Ownership is checked before existence so a non-author learns nothing
-      // about another actor's removed comment.
-      if comment.actor != actor {
-        raise @protocol.Conflict(
-          "comment \{comment_id} was written by \{comment.actor}",
-        )
-      } else {
-        raise @protocol.NotFound(
-          "comment \{comment_id} on \{task.id.to_string()}",
-        )
-      }
-    Some((comment, false)) =>
-      if comment.actor != actor {
-        raise @protocol.Conflict(
-          "comment \{comment_id} was written by \{comment.actor}",
-        )
-      } else {
-        comment
-      }
-    None =>
-      raise @protocol.NotFound(
-        "comment \{comment_id} on \{task.id.to_string()}",
-      )
+    Some((_, true)) =>
+      raise @protocol.Conflict("comment \{comment_id} has been removed")
+    Some((comment, false)) => comment
+    None => raise @protocol.NotFound("comment \{comment_id}")
   }
 }
 
@@ -782,19 +915,40 @@ pub fn Store::review(
     Some(value) => value
     None => raise @protocol.Invalid("actor must be non-empty")
   }
+  let text = match message {
+    Some(value) =>
+      if value.trim().length() > 0 {
+        Some(value.trim().to_owned())
+      } else {
+        None
+      }
+    None => None
+  }
+  // Main resolves the decision and validates a request-changes message before
+  // it reads the task, so a blank message is invalid even for a missing id.
+  let trigger = if approve {
+    @domain.Approve
+  } else {
+    match text {
+      Some(value) => @domain.RequestChanges(value)
+      None =>
+        raise @protocol.Invalid("message is required when requesting changes")
+    }
+  }
   let mut result = self.task_by_id(id)
   self.with_tx(fn() raise AppError {
     let task = self.task_by_id(id)
-    let now = Store::now()
-    let text = match message {
-      Some(value) =>
-        if value.trim().length() > 0 {
-          Some(value.trim().to_owned())
-        } else {
-          None
-        }
-      None => None
+    // Only a task in review can be reviewed; main reports that as a conflict
+    // before it records the decision comment.
+    let context : @domain.StepContext = {
+      has_open_attempt: self.has_open_attempt(id),
     }
+    if !@domain.can_fire(context, task.status, trigger) {
+      raise @protocol.Conflict(
+        "task \{id.to_string()} is not in review",
+      )
+    }
+    let now = Store::now()
     if approve {
       // An approval note is optional but, when given, is recorded as a comment
       // exactly like a request-changes message.
@@ -804,16 +958,17 @@ pub fn Store::review(
         }
         None => ()
       }
-      result = self.apply_trigger(actor, task, Approve, now)
     } else {
-      let text = match text {
-        Some(value) => value
-        None =>
-          raise @protocol.Invalid("message is required when requesting changes")
+      match trigger {
+        @domain.RequestChanges(value) => {
+          let _ = self.insert_comment(
+            actor, task, value, "review_comment", now,
+          )
+        }
+        _ => ()
       }
-      let _ = self.insert_comment(actor, task, text, "review_comment", now)
-      result = self.apply_trigger(actor, task, RequestChanges(text), now)
     }
+    result = self.apply_trigger(actor, task, trigger, now)
   })
   result
 }

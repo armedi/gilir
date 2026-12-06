@@ -137,7 +137,7 @@ async test "block, unblock and approval messages are recorded as comments" {
     body: None,
     priority: None,
     repo_id: None,
-    status: Some(InReview),
+    status: Some(Leaf(InReview)),
     message: None,
   })
   assert_eq(review.status, InReview)

@@ -738,7 +738,6 @@ test "the proof model's successors match the runtime's successors" {
   let pairs : Array[(TaskStatus, TaskStatus, Trigger)] = [
     (Blocked(Manual), Todo(Unblocked), Unblock(None)),
     (Blocked(Manual), InProgress(Running), Unblock(None)),
-    (InProgress(Starting), InProgress(Running), TreeActive),
     (InProgress(Starting), InProgress(Running), PromptAccepted),
     (InProgress(Running), InProgress(Settling), TreeQuiet),
     (InProgress(Settling), Waiting(Idle), SettleElapsed),
@@ -1114,14 +1113,14 @@ test "tree active lifts a timeout block with the auto_unblocked reason" {
 }
 
 ///|
-/// A manual block with no message falls back to the `Blocked` detail main's CLI
-/// renders for the state; every block message a person gives is kept verbatim.
-test "manual block defaults its detail to Blocked" {
+/// Main's state machine has no default detail for a manual block, so a blank
+/// block message leaves the detail empty; a real message is kept verbatim.
+test "a blank manual block has no detail" {
   let ctx : StepContext = { has_open_attempt: false, }
   match step(ctx, Todo(Queued), "", Block("")) {
     Changed(transition) => {
       assert_eq(transition.status, Blocked(Manual))
-      assert_eq(transition.detail, "Blocked")
+      assert_eq(transition.detail, "")
       assert_eq(transition.reason, "blocked")
     }
     _ => fail("a todo task must be blockable")

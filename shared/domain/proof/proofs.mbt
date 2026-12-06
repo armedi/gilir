@@ -103,13 +103,10 @@ fn target(current : Status, trigger : Trig) -> Status? {
     (TodoChanges, Block) => Some(BlockedManual)
     (TodoUnblocked, Block) => Some(BlockedManual)
     (Starting, Block) => Some(BlockedManual)
-    (Starting, TreeActive) => Some(Running)
     (Running, Block) => Some(BlockedManual)
     (Settling, Block) => Some(BlockedManual)
     (WaitingInput, Block) => Some(BlockedManual)
     (WaitingIdle, Block) => Some(BlockedManual)
-    (BlockedTimeoutInput, Block) => Some(BlockedManual)
-    (BlockedTimeoutIdle, Block) => Some(BlockedManual)
     (Backlog, Queue) => Some(TodoQueued)
     (Backlog, MarkInReview) => Some(InReview)
     (Backlog, MarkDone) => Some(Done)
@@ -211,7 +208,7 @@ pub fn scheduler_never_reviews(
 
 ///|
 /// Invariant 2: a manual block is immune to every scheduler trigger. Only an
-/// explicit human Unblock, or Block overwriting the reason, can move it.
+/// explicit human Unblock can move it.
 pub fn manual_block_is_immune(
   trigger : Trig,
 ) -> Unit where {
@@ -220,6 +217,27 @@ pub fn manual_block_is_immune(
     None => true
     Some(_) => false
   },
+} {
+
+}
+
+///|
+#proof_pure
+fn blockable(status : Status) -> Bool {
+  match target(status, Block) {
+    Some(_) => true
+    None => false
+  }
+}
+
+///|
+/// Invariant 2b: a task that is already blocked is never blocked again, from
+/// any blocked leaf. A further reason is an ordinary comment, exactly as main's
+/// `Block` reports ("already blocked; add an ordinary comment instead").
+pub fn blocked_is_never_reblocked() -> Unit where {
+  proof_ensure: !blockable(BlockedManual) &&
+  !blockable(BlockedTimeoutInput) &&
+  !blockable(BlockedTimeoutIdle),
 } {
 
 }
