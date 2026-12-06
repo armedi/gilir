@@ -16,12 +16,12 @@ unset GILIR_URL
 trap '"$bin" service stop >/dev/null 2>&1 || true; rm -rf "$XDG_DATA_HOME"' EXIT
 
 "$bin" service start >/dev/null
-"$bin" service status | grep -q '"running": true'
+"$bin" service status --json | grep -q '"running": true'
 "$bin" service pause >/dev/null
-"$bin" service status | grep -q '"paused": true'
+"$bin" service status --json | grep -q '"paused": true'
 "$bin" service resume >/dev/null
 "$bin" service concurrency 3 >/dev/null
-"$bin" service status | grep -q '"max_concurrency": 3'
+"$bin" service status --json | grep -q '"max_concurrency": 3'
 
 # A second start must be refused while the singleton is alive.
 if "$bin" service start >/dev/null 2>&1; then
@@ -30,7 +30,7 @@ if "$bin" service start >/dev/null 2>&1; then
 fi
 
 "$bin" service stop >/dev/null
-"$bin" service status | grep -q '"running": false'
+"$bin" service status --json | grep -q '"running": false'
 
 # Explicit bind and database flags override the managed defaults. A restart
 # with only a port override keeps the listener host and database.
@@ -44,10 +44,10 @@ fi
 GILIR_URL="http://127.0.0.1:$GILIR_E2E_FOREGROUND" "$bin" project create Remote >/dev/null
 "$bin" service restart --port "$GILIR_SERVICE_PORT" >/dev/null
 grep -q '"host":"0.0.0.0"' "$XDG_DATA_HOME/gilir/service.json"
-GILIR_URL="http://127.0.0.1:$GILIR_SERVICE_PORT" "$bin" project list | grep -q Remote
+GILIR_URL="http://127.0.0.1:$GILIR_SERVICE_PORT" "$bin" project list --json | grep -q Remote
 "$bin" service restart --host 127.0.0.1 >/dev/null
 grep -q '"host":"127.0.0.1"' "$XDG_DATA_HOME/gilir/service.json"
-GILIR_URL="http://127.0.0.1:$GILIR_SERVICE_PORT" "$bin" project list | grep -q Remote
+GILIR_URL="http://127.0.0.1:$GILIR_SERVICE_PORT" "$bin" project list --json | grep -q Remote
 "$bin" service stop >/dev/null
 
 # The Go schema must be refused before initialization changes the database.

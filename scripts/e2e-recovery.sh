@@ -75,7 +75,7 @@ PY
 serve
 status=""
 for _ in $(seq 1 100); do
-  status="$("$bin" show GILIR-1 | sed -n 's/.*"status": "\([^"]*\)".*/\1/p' | head -1)"
+  status="$("$bin" show GILIR-1 --json | sed -n 's/.*"status": "\([^"]*\)".*/\1/p' | head -1)"
   [ "$status" = "in-progress.running" ] && break
   sleep 0.1
 done

@@ -1,4 +1,5 @@
 import {
+  "gilir/shared/domain",
   "gilir/shared/protocol",
   "gilir/server/store",
   "gilir/server/httpd",

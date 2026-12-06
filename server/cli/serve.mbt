@@ -1,10 +1,21 @@
 ///|
 /// Foreground server bootstrap: SQLite store, HTTP RPC/SSE, passive watcher
 /// and hooks, all cancelled together on SIGINT/SIGTERM.
-async fn serve_run(options : Options) -> Unit raise @protocol.AppError {
-  let host = server_flag(options, "host").unwrap_or("127.0.0.1")
-  let port = server_port(options).unwrap_or(44547)
-  let db = match server_flag(options, "db") {
+///
+/// The flags arrive already validated by the command table, so this only
+/// resolves defaults and binds. A clean signal shutdown returns normally; a
+/// failed bind or component raises, and the caller turns that into exit 1.
+async fn serve_run(
+  host? : String? = None,
+  port? : Int? = None,
+  db? : String? = None,
+) -> Unit raise @protocol.AppError {
+  let host = host.unwrap_or("127.0.0.1")
+  let port = match port {
+    Some(value) => value
+    None => 44547
+  }
+  let db = match db {
     Some(value) => value
     None => default_db()
   }
@@ -44,13 +55,13 @@ async fn serve_run(options : Options) -> Unit raise @protocol.AppError {
       raise error
     }
   }
-  println(
+  eprintln(
     "gilir: service listening on \{host}:\{port}, local URL \{service_url} (database \{db}, OpenCode \{client.url()}, \{hooks_configs.length()} hooks)",
   )
   // SIGINT and SIGTERM are a *requested* stop. The runtime turns them into a
   // cancellation of the async main, so the group is wrapped in
-  // `handle_cancellation` and a cancellation maps to exit 0 instead of the
-  // "killed by signal" status the runtime would otherwise report.
+  // `handle_cancellation` and a cancellation is a normal return instead of an
+  // error.
   let signals : ReadOnlyArray[@signal.Signal] = [
     @signal.SIGINT,
     @signal.SIGTERM,
@@ -77,7 +88,7 @@ async fn serve_run(options : Options) -> Unit raise @protocol.AppError {
       // A component failed before shutdown; report it as an error exit.
       store.close()
       lock.close()
-      @env.exit(1)
+      raise @protocol.Internal("the service stopped unexpectedly")
     }
   }
   // Cleanup must run outside the cancelled context.
@@ -89,38 +100,9 @@ async fn serve_run(options : Options) -> Unit raise @protocol.AppError {
   }
   match result {
     // Cancelled by a requested signal: clean shutdown.
-    None => @env.exit(0)
-    Some(code) => @env.exit(code)
+    None => ()
+    Some(_) => ()
   }
-}
-
-///|
-fn server_flag(
-  options : Options,
-  name : String,
-) -> String? raise @protocol.AppError {
-  match flag(options, name) {
-    Some(value) if value.trim().length() > 0 => Some(value)
-    _ =>
-      if has_flag(options, name) {
-        raise @protocol.Invalid("--\{name} requires a value")
-      } else {
-        None
-      }
-  }
-}
-
-///|
-fn server_port(options : Options) -> Int32? raise @protocol.AppError {
-  guard server_flag(options, "port") is Some(value) else { return None }
-  let message = "--port must be an integer between 1 and 65535"
-  let port = @string.parse_int(value) catch {
-    _ => raise @protocol.Invalid(message)
-  }
-  if port < 1 || port > 65535 {
-    raise @protocol.Invalid(message)
-  }
-  Some(port)
 }
 
 ///|

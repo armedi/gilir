@@ -1,0 +1,1038 @@
+///|
+/// The command table: one entry per CLI command, mirroring main's
+/// `commandSpecs`.
+///
+/// A spec knows its usage line, summary and help text, which positionals and
+/// flags it accepts, how to turn parsed arguments into the wire payload, and
+/// how to render its result for a human. Nothing here talks to the service; it
+/// is pure description plus validation and builders.
+
+///|
+pub(all) suberror Usage {
+  /// A usage error: reported on stderr with exit 2, before any command runs.
+  UsageError(String)
+}
+
+///|
+pub(all) enum CommandKind {
+  /// Sent to the service over the command API.
+  Execute
+  /// `gilir skill`: the embedded manual.
+  Skill
+  /// `gilir version`: the binary's version.
+  Version
+  /// `gilir self-update`: local update, listed with the other local commands.
+  SelfUpdate
+}
+
+///|
+/// One command. `build` turns validated positionals and flags into the wire
+/// args; `human` renders a non-JSON result when the generic dump would bury
+/// the important sections.
+pub(all) struct Spec {
+  path : String
+  kind : CommandKind
+  wire : String
+  usage : String
+  summary : String
+  positionals : Array[String]
+  /// Positionals accepted after the required ones. Every command defaults to
+  /// none, so positional counts stay strict unless a command opts in.
+  optional : Int
+  flags : Array[String]
+  /// Presence-only flags such as `--check`; they take no value.
+  bool_flags : Array[String]
+  required : Array[String]
+  /// Reject the global `--json` flag, for a command whose result is not a
+  /// value (the foreground server, for example).
+  no_json : Bool
+  /// Suppress the result on stdout: the foreground server exits 0 silently.
+  silent : Bool
+  build : ((Array[String], Map[String, String]) -> @json.Json raise Usage)?
+  human : ((@json.Json) -> String)?
+}
+
+///|
+fn spec(
+  path : String,
+  kind? : CommandKind = Execute,
+  wire? : String = "",
+  usage? : String = "",
+  summary? : String = "",
+  positionals? : Array[String] = [],
+  optional? : Int = 0,
+  flags? : Array[String] = [],
+  bool_flags? : Array[String] = [],
+  required? : Array[String] = [],
+  no_json? : Bool = false,
+  silent? : Bool = false,
+  build? : ((Array[String], Map[String, String]) -> @json.Json raise Usage)? = None,
+  human? : ((@json.Json) -> String)? = None,
+) -> Spec {
+  {
+    path,
+    kind,
+    wire,
+    usage,
+    summary,
+    positionals,
+    optional,
+    flags,
+    bool_flags,
+    required,
+    no_json,
+    silent,
+    build,
+    human,
+  }
+}
+
+///|
+/// Every command, in the order main lists them. The order decides the sections
+/// of the general help and the rows of each group help.
+pub fn command_specs() -> Array[Spec] {
+  [
+    spec(
+      "project list",
+      wire="project.list",
+      usage="gilir project list",
+      summary="List projects.",
+      build=Some(fn(_positionals, _flags) { @json.Json::object(Map([])) }),
+    ),
+    spec(
+      "project create",
+      wire="project.create",
+      usage="gilir project create <name>",
+      summary="Create a project.",
+      positionals=["<name>"],
+      build=Some(fn(positionals, _flags) {
+        @json.Json::object({
+          "name": @json.Json::string(positionals[0]),
+        })
+      }),
+    ),
+    spec(
+      "project rename",
+      wire="project.rename",
+      usage="gilir project rename <id> <name>",
+      summary="Rename a project.",
+      positionals=["<id>", "<name>"],
+      build=Some(fn(positionals, _flags) raise Usage {
+        @json.Json::object({
+          "id": id_json(parse_id("project id", positionals[0])),
+          "name": @json.Json::string(positionals[1]),
+        })
+      }),
+    ),
+    spec(
+      "project remove",
+      wire="project.remove",
+      usage="gilir project remove <id>",
+      summary="Remove a project.",
+      positionals=["<id>"],
+      build=Some(fn(positionals, _flags) raise Usage {
+        @json.Json::object({
+          "id": id_json(parse_id("project id", positionals[0])),
+        })
+      }),
+    ),
+    spec(
+      "repo list",
+      wire="repo.list",
+      usage="gilir repo list [--project <id>]",
+      summary="List repositories, optionally restricted to one project.",
+      flags=["project"],
+      build=Some(fn(_positionals, flags) raise Usage {
+        let args : Map[String, @json.Json] = Map([])
+        add_id_flag(args, flags, "project", "project_id", "project id")
+        @json.Json::object(args)
+      }),
+    ),
+    spec(
+      "repo add",
+      wire="repo.add",
+      usage="gilir repo add <path> [--project <id>]",
+      summary="Add a repository, creating a project from its basename when --project is omitted.",
+      positionals=["<path>"],
+      flags=["project"],
+      build=Some(fn(positionals, flags) raise Usage {
+        let args : Map[String, @json.Json] = Map([
+          ("path", @json.Json::string(positionals[0])),
+        ])
+        add_id_flag(args, flags, "project", "project_id", "project id")
+        @json.Json::object(args)
+      }),
+    ),
+    spec(
+      "repo link",
+      wire="repo.link",
+      usage="gilir repo link <repo-id> <project-id>",
+      summary="Link a repository to another project.",
+      positionals=["<repo-id>", "<project-id>"],
+      build=Some(fn(positionals, _flags) raise Usage {
+        @json.Json::object({
+          "repo_id": id_json(parse_id("repo id", positionals[0])),
+          "project_id": id_json(parse_id("project id", positionals[1])),
+        })
+      }),
+    ),
+    spec(
+      "repo unlink",
+      wire="repo.unlink",
+      usage="gilir repo unlink <repo-id> <project-id>",
+      summary="Unlink a repository from a project.",
+      positionals=["<repo-id>", "<project-id>"],
+      build=Some(fn(positionals, _flags) raise Usage {
+        @json.Json::object({
+          "repo_id": id_json(parse_id("repo id", positionals[0])),
+          "project_id": id_json(parse_id("project id", positionals[1])),
+        })
+      }),
+    ),
+    spec(
+      "repo remove",
+      wire="repo.remove",
+      usage="gilir repo remove <id>",
+      summary="Remove a repository.",
+      positionals=["<id>"],
+      build=Some(fn(positionals, _flags) raise Usage {
+        @json.Json::object({
+          "id": id_json(parse_id("repo id", positionals[0])),
+        })
+      }),
+    ),
+    spec(
+      "list",
+      wire="task.list",
+      usage="gilir list [--project <id>] [--repo <id>] [--status <status>] [--priority <priority>]",
+      summary="List tasks.",
+      flags=["project", "repo", "status", "priority"],
+      build=Some(fn(_positionals, flags) raise Usage {
+        let args : Map[String, @json.Json] = Map([])
+        add_id_flag(args, flags, "project", "project_id", "project id")
+        add_id_flag(args, flags, "repo", "repo_id", "repo id")
+        add_string_flag(args, flags, "status", "status")
+        add_string_flag(args, flags, "priority", "priority")
+        @json.Json::object(args)
+      }),
+    ),
+    spec(
+      "create",
+      wire="task.create",
+      usage="gilir create <title> --repo <id> [--project <id>] [--body <markdown>] [--status <status>] [--priority <priority>]",
+      summary="Create a task.",
+      positionals=["<title>"],
+      flags=["project", "repo", "body", "status", "priority"],
+      required=["repo"],
+      build=Some(fn(positionals, flags) raise Usage {
+        let args : Map[String, @json.Json] = Map([
+          ("repo_id", id_json(parse_id("repo id", require_flag(flags, "repo")))),
+          ("title", @json.Json::string(positionals[0])),
+        ])
+        add_id_flag(args, flags, "project", "project_id", "project id")
+        add_string_flag(args, flags, "body", "body")
+        add_string_flag(args, flags, "status", "status")
+        add_string_flag(args, flags, "priority", "priority")
+        @json.Json::object(args)
+      }),
+    ),
+    spec(
+      "show",
+      wire="task.show",
+      usage="gilir show <task-id>",
+      summary="Show a task by its GILIR- prefixed ID.",
+      positionals=["<task-id>"],
+      build=Some(fn(positionals, _flags) raise Usage {
+        @json.Json::object({
+          "id": @json.Json::string(parse_task_id(positionals[0])),
+        })
+      }),
+      human=Some(fn(value) { render_task_detail(value) }),
+    ),
+    spec(
+      "delete",
+      wire="task.delete",
+      usage="gilir delete <task-id>",
+      summary="Delete a task and its terminal dispatch history.",
+      positionals=["<task-id>"],
+      build=Some(fn(positionals, _flags) raise Usage {
+        @json.Json::object({
+          "id": @json.Json::string(parse_task_id(positionals[0])),
+        })
+      }),
+    ),
+    spec(
+      "update",
+      wire="task.update",
+      usage="gilir update <task-id> [--title <title>] [--body <markdown>] [--repo <id>] [--status <status>] [--priority <priority>] [--message <markdown>]",
+      summary="Update task fields. Moving in-review back to todo requires --message.",
+      positionals=["<task-id>"],
+      flags=["title", "body", "repo", "status", "priority", "message"],
+      build=Some(fn(positionals, flags) raise Usage {
+        let args : Map[String, @json.Json] = Map([
+          ("id", @json.Json::string(parse_task_id(positionals[0]))),
+        ])
+        add_string_flag(args, flags, "title", "title")
+        add_string_flag(args, flags, "body", "body")
+        add_id_flag(args, flags, "repo", "repo_id", "repo id")
+        add_string_flag(args, flags, "status", "status")
+        add_string_flag(args, flags, "priority", "priority")
+        add_string_flag(args, flags, "message", "message")
+        @json.Json::object(args)
+      }),
+    ),
+    spec(
+      "block",
+      wire="task.block",
+      usage="gilir block <task-id> --message <markdown>",
+      summary="Block a todo, in-progress or waiting task with a required message so it is not dispatched.",
+      positionals=["<task-id>"],
+      flags=["message"],
+      required=["message"],
+      build=Some(fn(positionals, flags) raise Usage {
+        build_block(positionals, flags, false)
+      }),
+    ),
+    spec(
+      "unblock",
+      wire="task.unblock",
+      usage="gilir unblock <task-id> [--message <markdown>]",
+      summary="Clear a manual or idle timeout block, optionally with a message: resume the open session or re-queue the task.",
+      positionals=["<task-id>"],
+      flags=["message"],
+      build=Some(fn(positionals, flags) raise Usage {
+        build_block(positionals, flags, true)
+      }),
+    ),
+    spec(
+      "depend",
+      wire="task.depend",
+      usage="gilir depend <task-id> <blocker-task-id>",
+      summary="Record that a task is blocked by another task.",
+      positionals=["<task-id>", "<blocker-task-id>"],
+      build=Some(fn(positionals, _flags) raise Usage {
+        build_dependency(positionals, true)
+      }),
+    ),
+    spec(
+      "undepend",
+      wire="task.depend",
+      usage="gilir undepend <task-id> <blocker-task-id>",
+      summary="Remove a task dependency.",
+      positionals=["<task-id>", "<blocker-task-id>"],
+      build=Some(fn(positionals, _flags) raise Usage {
+        build_dependency(positionals, false)
+      }),
+    ),
+    spec(
+      "comment",
+      wire="task.comment",
+      usage="gilir comment <task-id> <markdown>",
+      summary="Add a comment to a task.",
+      positionals=["<task-id>", "<markdown>"],
+      build=Some(fn(positionals, _flags) raise Usage {
+        @json.Json::object({
+          "id": @json.Json::string(parse_task_id(positionals[0])),
+          "message": @json.Json::string(positionals[1]),
+        })
+      }),
+    ),
+    spec(
+      "edit-comment",
+      wire="task.comment.edit",
+      usage="gilir edit-comment <task-id> <comment-id> <markdown>",
+      summary="Edit one of your task comments.",
+      positionals=["<task-id>", "<comment-id>", "<markdown>"],
+      build=Some(fn(positionals, _flags) raise Usage {
+        @json.Json::object({
+          "id": @json.Json::string(parse_task_id(positionals[0])),
+          "comment_id": id_json(parse_id("comment id", positionals[1])),
+          "message": @json.Json::string(positionals[2]),
+        })
+      }),
+    ),
+    spec(
+      "remove-comment",
+      wire="task.comment.remove",
+      usage="gilir remove-comment <task-id> <comment-id>",
+      summary="Remove one of your task comments.",
+      positionals=["<task-id>", "<comment-id>"],
+      build=Some(fn(positionals, _flags) raise Usage {
+        @json.Json::object({
+          "id": @json.Json::string(parse_task_id(positionals[0])),
+          "comment_id": id_json(parse_id("comment id", positionals[1])),
+        })
+      }),
+    ),
+    spec(
+      "approve",
+      wire="task.review",
+      usage="gilir approve <task-id> [--message <markdown>]",
+      summary="Approve a task, optionally with a message.",
+      positionals=["<task-id>"],
+      flags=["message"],
+      build=Some(fn(positionals, flags) raise Usage {
+        build_review(positionals, flags, true)
+      }),
+    ),
+    spec(
+      "request-changes",
+      wire="task.review",
+      usage="gilir request-changes <task-id> --message <markdown>",
+      summary="Request changes on a task with a required message.",
+      positionals=["<task-id>"],
+      flags=["message"],
+      required=["message"],
+      build=Some(fn(positionals, flags) raise Usage {
+        build_review(positionals, flags, false)
+      }),
+    ),
+    spec(
+      "serve",
+      wire="serve",
+      usage="gilir serve [--host <host>] [--port <port>] [--db <path>]",
+      summary="Run the service in the foreground.",
+      flags=["host", "port", "db"],
+      no_json=true,
+      silent=true,
+      build=Some(fn(_positionals, flags) raise Usage { build_serve_args(flags) }),
+    ),
+    spec(
+      "service start",
+      wire="service.start",
+      usage="gilir service start [--host <host>] [--port <port>] [--db <path>]",
+      summary="Start the managed background service.",
+      flags=["host", "port", "db"],
+      build=Some(fn(_positionals, flags) raise Usage { build_serve_args(flags) }),
+    ),
+    spec(
+      "service stop",
+      wire="service.stop",
+      usage="gilir service stop",
+      summary="Stop the managed background service.",
+      build=Some(fn(_positionals, _flags) { @json.Json::object(Map([])) }),
+    ),
+    spec(
+      "service restart",
+      wire="service.restart",
+      usage="gilir service restart [--host <host>] [--port <port>] [--db <path>]",
+      summary="Restart the managed background service.",
+      flags=["host", "port", "db"],
+      build=Some(fn(_positionals, flags) raise Usage { build_serve_args(flags) }),
+    ),
+    spec(
+      "service status",
+      wire="service.status",
+      usage="gilir service status",
+      summary="Show managed background service status.",
+      build=Some(fn(_positionals, _flags) { @json.Json::object(Map([])) }),
+    ),
+    spec(
+      "service pause",
+      wire="service.pause",
+      usage="gilir service pause",
+      summary="Pause task dispatch.",
+      build=Some(fn(_positionals, _flags) { @json.Json::object(Map([])) }),
+    ),
+    spec(
+      "service resume",
+      wire="service.resume",
+      usage="gilir service resume",
+      summary="Resume task dispatch.",
+      build=Some(fn(_positionals, _flags) { @json.Json::object(Map([])) }),
+    ),
+    spec(
+      "service concurrency",
+      wire="service.concurrency",
+      usage="gilir service concurrency <positive-integer>",
+      summary="Set the maximum number of concurrent tasks.",
+      positionals=["<positive-integer>"],
+      build=Some(fn(positionals, _flags) raise Usage {
+        @json.Json::object({
+          "max_concurrency": @json.Json::number(
+            parse_positive_int("concurrency", positionals[0]).to_double(),
+          ),
+        })
+      }),
+    ),
+    spec(
+      "skill",
+      kind=Skill,
+      usage="gilir skill",
+      summary="Print the agent manual: workflows and invariants --help omits.",
+    ),
+    spec(
+      "self-update",
+      kind=SelfUpdate,
+      wire="self.update",
+      usage="gilir self-update [<version>] [--check]",
+      summary="Update a standalone install.sh binary from GitHub Releases (macOS and Linux).",
+      optional=1,
+      bool_flags=["check"],
+      build=Some(fn(positionals, flags) raise Usage {
+        build_self_update(positionals, flags)
+      }),
+      human=Some(fn(value) { render_self_update(value) }),
+    ),
+    spec(
+      "version",
+      kind=Version,
+      usage="gilir version",
+      summary="Print the gilir version. `gilir -v` and `gilir --version` are aliases.",
+    ),
+  ]
+}
+
+///|
+/// The lookup table keyed by command path.
+fn command_by_path() -> Map[String, Spec] {
+  let commands : Map[String, Spec] = Map([])
+  for spec in command_specs() {
+    commands[spec.path] = spec
+  }
+  commands
+}
+
+///|
+/// Command groups: a group name plus a sub-command name is one command path.
+pub fn group_names() -> Array[String] {
+  ["project", "repo", "service"]
+}
+
+///|
+/// Aliases that only take effect in the command position (the first
+/// positional), so a value such as `gilir comment GILIR-1 -v` still reaches the
+/// command as written.
+fn command_aliases() -> Map[String, String] {
+  Map([("-v", "version"), ("-h", "help")])
+}
+
+///|
+/// Resolve a leading alias. Any other token, including one after `--`, comes
+/// back unchanged.
+pub fn canonical_command_name(token : String) -> String {
+  match command_aliases().get(token) {
+    Some(command) => command
+    None => token
+  }
+}
+
+///|
+/// Every value flag any command accepts, for the parser's unknown-flag check.
+pub fn known_flags() -> Map[String, Bool] {
+  let flags : Map[String, Bool] = Map([])
+  for spec in command_specs() {
+    for flag in spec.flags {
+      flags[flag] = true
+    }
+  }
+  flags
+}
+
+///|
+/// Every presence-only flag any command accepts.
+pub fn known_bool_flags() -> Map[String, Bool] {
+  let flags : Map[String, Bool] = Map([])
+  for spec in command_specs() {
+    for flag in spec.bool_flags {
+      flags[flag] = true
+    }
+  }
+  flags
+}
+
+///|
+/// Resolve the command from the positionals, plus the positionals left for it.
+/// A group with no sub-command and an unknown path are both usage errors.
+pub fn resolve_command(
+  positionals : Array[String],
+) -> (Spec, Array[String]) raise Usage {
+  if positionals.length() == 0 {
+    raise UsageError("missing command")
+  }
+  let first = canonical_command_name(positionals[0])
+  let groups = group_names()
+  let commands = command_by_path()
+  if groups.contains(first) {
+    if positionals.length() < 2 {
+      raise UsageError("missing \{first} command")
+    }
+    let path = first + " " + positionals[1]
+    match commands.get(path) {
+      Some(spec) => (spec, positionals[2:].to_owned())
+      None => raise UsageError("unknown command \{go_quote(path)}")
+    }
+  } else {
+    match commands.get(first) {
+      Some(spec) => (spec, positionals[1:].to_owned())
+      None => raise UsageError("unknown command \{go_quote(first)}")
+    }
+  }
+}
+
+///|
+/// Validate one command's positionals and flags, in main's order: the JSON
+/// ban, then positional count, then flag acceptance, then required flags.
+pub fn Spec::validate(
+  self : Spec,
+  positionals : Array[String],
+  args : Arguments,
+) -> Unit raise Usage {
+  if self.no_json && args.json {
+    raise UsageError("\{self.path}: flag --json is not valid")
+  }
+  if positionals.length() < self.positionals.length() {
+    raise UsageError(
+      "\{self.path}: missing \{self.positionals[positionals.length()]}",
+    )
+  }
+  let max = self.positionals.length() + self.optional
+  if positionals.length() > max {
+    raise UsageError(
+      "\{self.path}: unexpected argument \{go_quote(positionals[max])}",
+    )
+  }
+  for flag in args.flag_order {
+    if !self.flags.contains(flag) && !self.bool_flags.contains(flag) {
+      raise UsageError("\{self.path}: flag --\{flag} is not valid")
+    }
+  }
+  for flag in self.required {
+    if !args.flags.contains(flag) {
+      raise UsageError("\{self.path}: missing required flag --\{flag}")
+    }
+  }
+}
+
+///|
+fn require_flag(flags : Map[String, String], name : String) -> String raise Usage {
+  match flags.get(name) {
+    Some(value) => value
+    None => raise UsageError("--\{name} is required")
+  }
+}
+
+///|
+/// A dependency command: `present` records whether to add or remove the edge.
+fn build_dependency(
+  positionals : Array[String],
+  present : Bool,
+) -> @json.Json raise Usage {
+  @json.Json::object({
+    "id": @json.Json::string(parse_task_id(positionals[0])),
+    "blocker_id": @json.Json::string(parse_task_id(positionals[1])),
+    "present": @json.Json::boolean(present),
+  })
+}
+
+///|
+/// An approve or request-changes command. A blank message is omitted, so the
+/// server sees the same key main sends; request-changes requires one.
+fn build_review(
+  positionals : Array[String],
+  flags : Map[String, String],
+  approve : Bool,
+) -> @json.Json raise Usage {
+  let id = parse_task_id(positionals[0])
+  let message = go_trim_space(flags.get("message").unwrap_or(""))
+  if !approve && message.length() == 0 {
+    raise UsageError("a message is required when requesting changes")
+  }
+  let args : Map[String, @json.Json] = Map([
+    ("id", @json.Json::string(id)),
+    ("approve", @json.Json::boolean(approve)),
+  ])
+  if message.length() > 0 {
+    args["message"] = @json.Json::string(message)
+  }
+  @json.Json::object(args)
+}
+
+///|
+/// A block (whose message is required) or an unblock (whose message is
+/// optional). A blank message is omitted from both.
+fn build_block(
+  positionals : Array[String],
+  flags : Map[String, String],
+  optional : Bool,
+) -> @json.Json raise Usage {
+  let id = parse_task_id(positionals[0])
+  let message = go_trim_space(flags.get("message").unwrap_or(""))
+  if !optional && message.length() == 0 {
+    raise UsageError("a message is required when blocking a task")
+  }
+  let args : Map[String, @json.Json] = Map([("id", @json.Json::string(id))])
+  if message.length() > 0 {
+    args["message"] = @json.Json::string(message)
+  }
+  @json.Json::object(args)
+}
+
+///|
+fn add_string_flag(
+  args : Map[String, @json.Json],
+  flags : Map[String, String],
+  flag : String,
+  key : String,
+) -> Unit {
+  match flags.get(flag) {
+    Some(value) => args[key] = @json.Json::string(value)
+    None => ()
+  }
+}
+
+///|
+fn add_id_flag(
+  args : Map[String, @json.Json],
+  flags : Map[String, String],
+  flag : String,
+  key : String,
+  kind : String,
+) -> Unit raise Usage {
+  match flags.get(flag) {
+    Some(value) => args[key] = id_json(parse_id(kind, value))
+    None => ()
+  }
+}
+
+///|
+fn build_serve_args(flags : Map[String, String]) -> @json.Json raise Usage {
+  let args : Map[String, @json.Json] = Map([])
+  add_host_flag(args, flags)
+  add_port_flag(args, flags)
+  add_db_flag(args, flags)
+  @json.Json::object(args)
+}
+
+///|
+fn add_host_flag(
+  args : Map[String, @json.Json],
+  flags : Map[String, String],
+) -> Unit raise Usage {
+  match flags.get("host") {
+    None => ()
+    Some(value) => {
+      let host = normalize_host(value)
+      if !valid_host_value(host) {
+        raise UsageError(
+          "invalid host \{go_quote(value)}: must be an IP address or localhost",
+        )
+      }
+      args["host"] = @json.Json::string(host)
+    }
+  }
+}
+
+///|
+/// Trim a host and drop one pair of surrounding brackets, so `[::1]` and `::1`
+/// name the same address.
+pub fn normalize_host(value : String) -> String {
+  let host = go_trim_space(value)
+  if host.has_prefix("[") && host.has_suffix("]") {
+    host[1:host.length() - 1].to_owned()
+  } else {
+    host
+  }
+}
+
+///|
+/// A host may be `localhost` in any case or an IP literal.
+pub fn valid_host_value(host : String) -> Bool {
+  if host.to_lower() == "localhost" {
+    return true
+  }
+  parse_ip(host)
+}
+
+///|
+/// A pure IP-literal validator: dotted-quad IPv4 or IPv6 with `::`
+/// compression and an optional IPv4 tail. Zones (`%eth0`) are rejected, since
+/// a listen address cannot carry one.
+pub fn parse_ip(text : String) -> Bool {
+  if text.length() == 0 {
+    return false
+  }
+  if text.contains_char(':') {
+    parse_ipv6(text)
+  } else {
+    parse_ipv4(text)
+  }
+}
+
+///|
+fn parse_ipv4(text : String) -> Bool {
+  let parts = text.split(".").to_array()
+  if parts.length() != 4 {
+    return false
+  }
+  for part in parts {
+    let digits = part.to_owned()
+    if digits.length() == 0 || digits.length() > 3 {
+      return false
+    }
+    if digits.length() > 1 && digits.get_char(0).unwrap() == '0' {
+      return false
+    }
+    let mut value = 0
+    for i = 0; i < digits.length(); i = i + 1 {
+      let ch = digits.get_char(i).unwrap()
+      if ch < '0' || ch > '9' {
+        return false
+      }
+      value = value * 10 + (ch.to_int() - '0'.to_int())
+    }
+    if value > 255 {
+      return false
+    }
+  }
+  true
+}
+
+///|
+fn parse_ipv6(text : String) -> Bool {
+  if text.contains_char('%') {
+    return false
+  }
+  // At most one `::` may appear.
+  let (head, tail) = match text.split_once("::") {
+    Some((head, tail)) => (head.to_owned(), tail.to_owned())
+    None => (text, "")
+  }
+  if tail.contains("::") {
+    return false
+  }
+  let has_compression = text.contains("::")
+  let head_groups = if head.length() == 0 {
+    []
+  } else {
+    head.split(":").to_array()
+  }
+  let tail_groups = if tail.length() == 0 {
+    []
+  } else {
+    tail.split(":").to_array()
+  }
+  let mut groups = 0
+  let total = head_groups.length() + tail_groups.length()
+  for i, group in head_groups {
+    if i == head_groups.length() - 1 && group.contains(".") {
+      if !parse_ipv4(group.to_owned()) {
+        return false
+      }
+      groups = groups + 2
+    } else if !valid_hex_group(group) {
+      return false
+    } else {
+      groups = groups + 1
+    }
+  }
+  for i, group in tail_groups {
+    if i == tail_groups.length() - 1 && group.contains(".") {
+      if !parse_ipv4(group.to_owned()) {
+        return false
+      }
+      groups = groups + 2
+    } else if !valid_hex_group(group) {
+      return false
+    } else {
+      groups = groups + 1
+    }
+  }
+  if total == 0 && !has_compression {
+    return false
+  }
+  if has_compression {
+    // `::` stands for at least one zero group, so the literal must not already
+    // hold all eight.
+    groups >= 1 && groups <= 7
+  } else {
+    groups == 8
+  }
+}
+
+///|
+fn valid_hex_group(group : StringView) -> Bool {
+  if group.length() == 0 || group.length() > 4 {
+    return false
+  }
+  for i = 0; i < group.length(); i = i + 1 {
+    let ch = group.get_char(i).unwrap()
+    let hex = (ch >= '0' && ch <= '9') ||
+      (ch >= 'a' && ch <= 'f') ||
+      (ch >= 'A' && ch <= 'F')
+    if !hex {
+      return false
+    }
+  }
+  true
+}
+
+///|
+fn add_port_flag(
+  args : Map[String, @json.Json],
+  flags : Map[String, String],
+) -> Unit raise Usage {
+  match flags.get("port") {
+    None => ()
+    Some(value) => {
+      let port = parse_port(value)
+      args["port"] = @json.Json::number(port.to_double())
+    }
+  }
+}
+
+///|
+/// A port is a positive integer from 1 to 65535, reported as main words it.
+fn parse_port(value : String) -> Int32 raise Usage {
+  let message = "invalid port \{go_quote(value)}: must be a number from 1 to 65535"
+  if !is_positive_integer(value) {
+    raise UsageError(message)
+  }
+  let port = @string.parse_int(value) catch { _ => raise UsageError(message) }
+  if port < 1 || port > 65535 {
+    raise UsageError(message)
+  }
+  port
+}
+
+///|
+/// Forward an explicit `--db` path from the CLI. A blank value is rejected
+/// before it can silently fall back to the default database.
+fn add_db_flag(
+  args : Map[String, @json.Json],
+  flags : Map[String, String],
+) -> Unit raise Usage {
+  match flags.get("db") {
+    None => ()
+    Some(value) => {
+      let path = go_trim_space(value)
+      if path.length() == 0 {
+        raise UsageError("flag --db requires a non-empty value")
+      }
+      args["db"] = @json.Json::string(path)
+    }
+  }
+}
+
+///|
+/// Validate a task ID positional and return its canonical spelling, for
+/// example "GILIR-42". Bare numbers are rejected so every task reference names
+/// the tool that owns it. The message quotes the raw input.
+pub fn parse_task_id(value : String) -> String raise Usage {
+  match @domain.TaskId::parse(value) {
+    Some(id) => id.to_string()
+    None =>
+      raise UsageError(
+        "invalid task id \{go_quote(value)}: expected GILIR-<positive integer>",
+      )
+  }
+}
+
+///|
+/// Parse a project, repository or comment ID: positive decimal digits only.
+fn parse_id(kind : String, value : String) -> Int64 raise Usage {
+  let message = "invalid \{kind} \{go_quote(value)}: must be a positive integer"
+  if !is_positive_integer(value) {
+    raise UsageError(message)
+  }
+  let id = @string.parse_int64(value) catch { _ => raise UsageError(message) }
+  if id <= 0L {
+    raise UsageError(message)
+  }
+  id
+}
+
+///|
+/// Parse a positive integer argument such as the concurrency limit.
+fn parse_positive_int(kind : String, value : String) -> Int raise Usage {
+  let message = "invalid \{kind} \{go_quote(value)}: must be a positive integer"
+  if !is_positive_integer(value) {
+    raise UsageError(message)
+  }
+  let number = @string.parse_int(value) catch { _ => raise UsageError(message) }
+  if number <= 0 {
+    raise UsageError(message)
+  }
+  number
+}
+
+///|
+/// Positive decimal digits: no sign, no spaces, no radix prefix. The value may
+/// still be zero or overflow; the callers check the range.
+pub fn is_positive_integer(value : String) -> Bool {
+  if value.length() == 0 {
+    return false
+  }
+  for i = 0; i < value.length(); i = i + 1 {
+    let ch = value.get_char(i).unwrap()
+    if ch < '0' || ch > '9' {
+      return false
+    }
+  }
+  true
+}
+
+///|
+/// An int64 as a JSON number with its exact decimal spelling, so an ID beyond
+/// the exact-integer range of a Double is not rounded on the wire.
+pub fn id_json(value : Int64) -> @json.Json {
+  @json.Json::number(value.to_double(), repr=value.to_string())
+}
+
+///|
+/// The `self-update` command's args: an optional target version and `--check`.
+fn build_self_update(
+  positionals : Array[String],
+  flags : Map[String, String],
+) -> @json.Json raise Usage {
+  let check = flags.get("check").unwrap_or("") == "true"
+  let has_target = positionals.length() > 0
+  let args : Map[String, @json.Json] = Map([
+    ("check", @json.Json::boolean(check)),
+  ])
+  if check && has_target {
+    raise UsageError("--check cannot be combined with a target version")
+  }
+  if has_target {
+    let raw = positionals[0]
+    // Strip one leading "v" before validation so "vv1.2.3" fails instead of
+    // becoming a tag that does not exist.
+    let target = if raw.has_prefix("v") {
+      raw[1:].to_owned()
+    } else {
+      raw
+    }
+    validate_version(raw, target)
+    args["version"] = @json.Json::string(target)
+  }
+  @json.Json::object(args)
+}
+
+///|
+/// Accept a release version: non-empty, printable in the character set
+/// install.sh allows, and a valid semantic version once the single leading "v"
+/// is gone.
+pub fn validate_version(input : String, value : String) -> Unit raise Usage {
+  if value.length() == 0 {
+    raise UsageError("invalid version \{go_quote(input)}: must not be empty")
+  }
+  for i = 0; i < value.length(); i = i + 1 {
+    let ch = value.get_char(i).unwrap()
+    let allowed = (ch >= '0' && ch <= '9') ||
+      (ch >= 'A' && ch <= 'Z') ||
+      (ch >= 'a' && ch <= 'z') ||
+      ch == '.' ||
+      ch == '+' ||
+      ch == '-'
+    if !allowed {
+      raise UsageError(
+        "invalid version \{go_quote(input)}: only letters, digits, '.', '+' and '-' are allowed",
+      )
+    }
+  }
+  if @domain.SemVer::parse(value) is None {
+    raise UsageError(
+      "invalid version \{go_quote(input)}: expected a release such as 0.3.5",
+    )
+  }
+}

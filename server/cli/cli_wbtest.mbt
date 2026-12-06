@@ -1,31 +1,898 @@
 ///|
-fn review_decision(args : Array[String]) -> String {
-  let options = parse_options(args)
-  try review_approves(options.positionals[0], options) catch {
-    _ => "error"
-  } noraise {
-    true => "approve"
-    false => "changes"
+/// The CLI contract tests: main's `cli_test.go`, `show_test.go` and
+/// `selfupdate_test.go` scenarios as observable port behaviour.
+///
+/// Each test drives `run` with a recording executor, so it checks the same
+/// things a script sees: the command and actor sent, the args, and the exact
+/// stdout, stderr and exit code.
+
+///|
+/// One recorded command.
+struct Call {
+  command : String
+  actor : String
+  args : @json.Json
+}
+
+///|
+/// An executor that records its calls and returns canned results per command.
+struct Recorder {
+  calls : Array[Call]
+  results : Map[String, @json.Json]
+  mut error : Error?
+}
+
+///|
+fn recorder(results? : Array[(String, @json.Json)] = []) -> Recorder {
+  let map : Map[String, @json.Json] = Map([])
+  for entry in results {
+    map[entry.0] = entry.1
+  }
+  { calls: [], results: map, error: None }
+}
+
+///|
+fn Recorder::execute(
+  self : Recorder,
+  command : String,
+  actor : String,
+  args : @json.Json,
+) -> @json.Json raise {
+  self.calls.push({ command, actor, args })
+  match self.error {
+    Some(error) => raise error
+    None => ()
+  }
+  self.results.get(command).unwrap_or(@json.Json::null())
+}
+
+///|
+/// Run argv with an empty default actor, exactly as the executable does when
+/// `GILIR_ACTOR` is unset.
+async fn run_cli(executor : Recorder, argv : Array[String]) -> Outcome {
+  run(
+    argv,
+    default_actor="",
+    execute=fn(command, actor, args) raise {
+      executor.execute(command, actor, args)
+    },
+  )
+}
+
+///|
+fn obj(entries : Array[(String, @json.Json)]) -> @json.Json {
+  let fields : Map[String, @json.Json] = Map([])
+  for entry in entries {
+    fields[entry.0] = entry.1
+  }
+  @json.Json::object(fields)
+}
+
+///|
+fn str(value : String) -> @json.Json {
+  @json.Json::string(value)
+}
+
+///|
+fn id(value : Int64) -> @json.Json {
+  id_json(value)
+}
+
+///|
+/// A canonical rendering of a JSON object for comparison: keys sorted, so two
+/// payloads that differ only in insertion order are equal.
+fn sort_json(value : @json.Json) -> String {
+  human_text(value)
+}
+
+///|
+/// Assert one successful call: exit 0, no stderr, exactly one call.
+fn assert_call(
+  executor : Recorder,
+  command : String,
+  actor : String,
+  args : @json.Json,
+) -> Unit raise {
+  assert_eq(executor.calls.length(), 1)
+  let call = executor.calls[0]
+  assert_eq(call.command, command)
+  assert_eq(call.actor, actor)
+  assert_eq(sort_json(call.args), sort_json(args))
+}
+
+///|
+async test "flag placement and actor precedence" {
+  let cases : Array[(Array[String], String, String, @json.Json)] = [
+    (
+      ["--actor", "agent:before", "--json", "show", "GILIR-7"],
+      "agent:before",
+      "task.show",
+      obj([("id", str("GILIR-7"))]),
+    ),
+    (
+      ["show", "GILIR-7", "--json", "--actor=agent:after"],
+      "agent:after",
+      "task.show",
+      obj([("id", str("GILIR-7"))]),
+    ),
+    (
+      ["show", "GILIR-7"],
+      "user",
+      "task.show",
+      obj([("id", str("GILIR-7"))]),
+    ),
+    (
+      ["comment", "GILIR-7", "--", "--json"],
+      "user",
+      "task.comment",
+      obj([("id", str("GILIR-7")), ("message", str("--json"))]),
+    ),
+    (
+      ["comment", "GILIR-7", "-v"],
+      "user",
+      "task.comment",
+      obj([("id", str("GILIR-7")), ("message", str("-v"))]),
+    ),
+    (
+      ["create", "-v", "--repo", "1"],
+      "user",
+      "task.create",
+      obj([("title", str("-v")), ("repo_id", id(1))]),
+    ),
+    (
+      ["edit-comment", "GILIR-7", "9", "new body"],
+      "user",
+      "task.comment.edit",
+      obj([
+        ("id", str("GILIR-7")),
+        ("comment_id", id(9)),
+        ("message", str("new body")),
+      ]),
+    ),
+    (
+      ["remove-comment", "GILIR-7", "9"],
+      "user",
+      "task.comment.remove",
+      obj([("id", str("GILIR-7")), ("comment_id", id(9))]),
+    ),
+    (
+      ["delete", "GILIR-7"],
+      "user",
+      "task.delete",
+      obj([("id", str("GILIR-7"))]),
+    ),
+    (
+      ["approve", "GILIR-7"],
+      "user",
+      "task.review",
+      obj([("id", str("GILIR-7")), ("approve", @json.Json::boolean(true))]),
+    ),
+    (
+      ["approve", "GILIR-7", "--message", "looks good"],
+      "user",
+      "task.review",
+      obj([
+        ("id", str("GILIR-7")),
+        ("approve", @json.Json::boolean(true)),
+        ("message", str("looks good")),
+      ]),
+    ),
+    (
+      ["request-changes", "GILIR-7", "--message", "add tests"],
+      "user",
+      "task.review",
+      obj([
+        ("id", str("GILIR-7")),
+        ("approve", @json.Json::boolean(false)),
+        ("message", str("add tests")),
+      ]),
+    ),
+    (
+      ["block", "GILIR-7", "--message", "Waiting on **ledger**"],
+      "user",
+      "task.block",
+      obj([("id", str("GILIR-7")), ("message", str("Waiting on **ledger**"))]),
+    ),
+    (
+      ["unblock", "GILIR-7"],
+      "user",
+      "task.unblock",
+      obj([("id", str("GILIR-7"))]),
+    ),
+    (
+      ["unblock", "GILIR-7", "--message", "Migration landed"],
+      "user",
+      "task.unblock",
+      obj([("id", str("GILIR-7")), ("message", str("Migration landed"))]),
+    ),
+    (
+      ["serve"],
+      "user",
+      "serve",
+      obj([]),
+    ),
+    (
+      [
+        "serve",
+        "--host",
+        "0.0.0.0",
+        "--port",
+        "9000",
+        "--db",
+        "/tmp/dev.sqlite",
+      ],
+      "user",
+      "serve",
+      obj([
+        ("host", str("0.0.0.0")),
+        ("port", @json.Json::number(9000.0)),
+        ("db", str("/tmp/dev.sqlite")),
+      ]),
+    ),
+    (
+      ["service", "start"],
+      "user",
+      "service.start",
+      obj([]),
+    ),
+    (
+      ["service", "start", "--host", "0.0.0.0", "--port", "9000"],
+      "user",
+      "service.start",
+      obj([("host", str("0.0.0.0")), ("port", @json.Json::number(9000.0))]),
+    ),
+    (
+      ["service", "start", "--host=127.0.0.1", "--port=9000"],
+      "user",
+      "service.start",
+      obj([("host", str("127.0.0.1")), ("port", @json.Json::number(9000.0))]),
+    ),
+    (
+      ["service", "start", "--db", "/tmp/dev.sqlite"],
+      "user",
+      "service.start",
+      obj([("db", str("/tmp/dev.sqlite"))]),
+    ),
+    (
+      ["service", "restart", "--port", "9000"],
+      "user",
+      "service.restart",
+      obj([("port", @json.Json::number(9000.0))]),
+    ),
+    (
+      ["service", "stop"],
+      "user",
+      "service.stop",
+      obj([]),
+    ),
+    (
+      ["service", "status"],
+      "user",
+      "service.status",
+      obj([]),
+    ),
+    (
+      ["service", "pause"],
+      "user",
+      "service.pause",
+      obj([]),
+    ),
+    (
+      ["service", "resume"],
+      "user",
+      "service.resume",
+      obj([]),
+    ),
+    (
+      ["service", "concurrency", "3"],
+      "user",
+      "service.concurrency",
+      obj([("max_concurrency", @json.Json::number(3.0))]),
+    ),
+  ]
+  for entry in cases {
+    let executor = recorder()
+    let outcome = run_cli(executor, entry.0)
+    assert_eq(outcome.code, 0)
+    assert_eq(outcome.stderr, "")
+    assert_call(executor, entry.2, entry.1, entry.3)
+    if entry.2 == "serve" {
+      assert_eq(outcome.stdout, "")
+    } else {
+      // A nil result is `ok` for a human and JSON `null` under --json.
+      let trimmed = outcome.stdout.trim().to_owned()
+      assert_true(trimmed == "ok" || trimmed == "null")
+    }
   }
 }
 
 ///|
-test "review approves only on an explicit --approve" {
-  inspect(review_decision(["review", "1", "--approve"]), content="approve")
-  inspect(
-    review_decision(["review", "1", "--approve", "--message", "looks good"]),
-    content="approve",
+async test "an explicit actor overrides the default and a blank default falls back" {
+  let executor = recorder()
+  let outcome = run(
+    ["show", "GILIR-7", "--actor", "agent:explicit"],
+    default_actor="agent:environment",
+    execute=fn(command, actor, args) raise {
+      executor.execute(command, actor, args)
+    },
   )
-  inspect(
-    review_decision(["review", "1", "--message", "needs tests"]),
-    content="changes",
+  assert_eq(outcome.code, 0)
+  assert_eq(executor.calls[0].actor, "agent:explicit")
+
+  let spaced = recorder()
+  let outcome = run(
+    ["show", "GILIR-7"],
+    default_actor="   ",
+    execute=fn(command, actor, args) raise {
+      spaced.execute(command, actor, args)
+    },
   )
-  inspect(review_decision(["review", "1", "--changes"]), content="changes")
-  inspect(review_decision(["review", "1"]), content="error")
-  inspect(
-    review_decision(["review", "1", "--approve", "--changes"]),
-    content="error",
+  assert_eq(outcome.code, 0)
+  assert_eq(spaced.calls[0].actor, "user")
+
+  let trimmed = recorder()
+  let outcome = run(
+    ["show", "GILIR-7"],
+    default_actor="  agent:env  ",
+    execute=fn(command, actor, args) raise {
+      trimmed.execute(command, actor, args)
+    },
   )
-  inspect(review_decision(["approve", "1"]), content="approve")
-  inspect(review_decision(["changes", "1", "needs tests"]), content="changes")
+  assert_eq(outcome.code, 0)
+  assert_eq(trimmed.calls[0].actor, "agent:env")
+
+  // An explicit actor is used verbatim, as main does.
+  let verbatim = recorder()
+  let outcome = run_cli(verbatim, ["show", "GILIR-7", "--actor", " x "])
+  assert_eq(outcome.code, 0)
+  assert_eq(verbatim.calls[0].actor, " x ")
+}
+
+///|
+async test "repo and task project optionality" {
+  let cases : Array[(Array[String], String, @json.Json)] = [
+    (["repo", "list"], "repo.list", obj([])),
+    (
+      ["repo", "list", "--project", "3"],
+      "repo.list",
+      obj([("project_id", id(3))]),
+    ),
+    (
+      ["repo", "add", "/src/app"],
+      "repo.add",
+      obj([("path", str("/src/app"))]),
+    ),
+    (
+      ["repo", "link", "2", "3"],
+      "repo.link",
+      obj([("repo_id", id(2)), ("project_id", id(3))]),
+    ),
+    (
+      ["repo", "unlink", "2", "3"],
+      "repo.unlink",
+      obj([("repo_id", id(2)), ("project_id", id(3))]),
+    ),
+    (["list"], "task.list", obj([])),
+    (
+      [
+        "list",
+        "--project",
+        "3",
+        "--repo",
+        "2",
+        "--status",
+        "blocked",
+        "--priority",
+        "high",
+      ],
+      "task.list",
+      obj([
+        ("project_id", id(3)),
+        ("repo_id", id(2)),
+        ("status", str("blocked")),
+        ("priority", str("high")),
+      ]),
+    ),
+    (
+      ["create", "Fix rounding", "--repo", "2"],
+      "task.create",
+      obj([("repo_id", id(2)), ("title", str("Fix rounding"))]),
+    ),
+    (
+      [
+        "create",
+        "Fix rounding",
+        "--repo",
+        "2",
+        "--project",
+        "3",
+        "--body",
+        "body",
+        "--status",
+        "todo",
+        "--priority",
+        "high",
+      ],
+      "task.create",
+      obj([
+        ("repo_id", id(2)),
+        ("project_id", id(3)),
+        ("title", str("Fix rounding")),
+        ("body", str("body")),
+        ("status", str("todo")),
+        ("priority", str("high")),
+      ]),
+    ),
+  ]
+  for entry in cases {
+    let executor = recorder()
+    let outcome = run_cli(executor, entry.0)
+    assert_eq(outcome.code, 0)
+    assert_eq(outcome.stderr, "")
+    assert_call(executor, entry.1, "user", entry.2)
+    assert_eq(outcome.stdout, "ok\n")
+  }
+}
+
+///|
+/// Assert one usage error: exit 2, empty stdout, the message on stderr, no
+/// command sent.
+async fn assert_usage_error(argv : Array[String], want : String) -> Unit {
+  let executor = recorder()
+  let outcome = run_cli(executor, argv)
+  assert_eq(outcome.code, 2)
+  assert_eq(outcome.stdout, "")
+  assert_true(outcome.stderr.contains(want), msg="stderr=\{outcome.stderr} want=\{want}")
+  assert_eq(executor.calls.length(), 0)
+}
+
+///|
+async test "link and optional id arguments are rejected" {
+  assert_usage_error(
+    ["repo", "link", "2"],
+    "missing <project-id>",
+  )
+  assert_usage_error(["repo", "link", "nope", "3"], "invalid repo id")
+  assert_usage_error(["repo", "link", "2", "nope"], "invalid project id")
+  assert_usage_error(["repo", "unlink", "0", "3"], "invalid repo id")
+  assert_usage_error(["repo", "unlink", "2", "-1"], "invalid project id")
+  assert_usage_error(["repo", "list", "--project", "0"], "invalid project id")
+  assert_usage_error(["list", "--project", "nope"], "invalid project id")
+  assert_usage_error(
+    ["create", "Title", "--repo", "1", "--project", "0"],
+    "invalid project id",
+  )
+  assert_usage_error(
+    ["repo", "add", "/src", "--status", "todo"],
+    "flag --status is not valid",
+  )
+  assert_usage_error(
+    ["list", "--marking", "error"],
+    "unknown flag --marking",
+  )
+}
+
+///|
+async test "required and invalid arguments are rejected" {
+  let cases : Array[(Array[String], String)] = [
+    (["create", "Title", "--project", "1"], "missing required flag --repo"),
+    (["show", "nope"], "invalid task id"),
+    (["show", "7"], "invalid task id"),
+    (["delete", "nope"], "invalid task id"),
+    (["delete", "gilir-"], "invalid task id"),
+    (["list", "--project", "1", "--repo", "nope"], "invalid repo id"),
+    (["service", "concurrency", "0"], "invalid concurrency"),
+    (["service", "start", "--port", "0"], "invalid port"),
+    (["service", "start", "--port", "65536"], "invalid port"),
+    (["service", "start", "--port", "nope"], "invalid port"),
+    (["service", "status", "--port", "9000"], "flag --port is not valid"),
+    (["service", "start", "--host", "example.com"], "invalid host"),
+    (["service", "restart", "--host", "  "], "invalid host"),
+    (["daemon", "status"], "unknown command"),
+    (["mark", "GILIR-1", "triage"], "unknown command"),
+    (["unmark", "GILIR-1", "triage"], "unknown command"),
+    (["serve", "--db", "   "], "flag --db requires a non-empty value"),
+    (
+      ["service", "start", "--db", "   "],
+      "flag --db requires a non-empty value",
+    ),
+    (
+      ["service", "restart", "--db", ""],
+      "flag --db requires a non-empty value",
+    ),
+    (["list", "--db", "/tmp/x.sqlite"], "flag --db is not valid"),
+    (["service", "stop", "--db", "/tmp/x.sqlite"], "flag --db is not valid"),
+    (["service", "status", "--db", "/tmp/x.sqlite"], "flag --db is not valid"),
+    (["service", "pause", "--db", "/tmp/x.sqlite"], "flag --db is not valid"),
+    (["serve", "--json"], "serve: flag --json is not valid"),
+    (["show", "GILIR-1", "--actor", "   "], "non-empty value"),
+    (["show", "GILIR-1", "--bogus"], "unknown flag"),
+    (["show", "GILIR-1", "--json", "--json"], "duplicate flag --json"),
+    (["show", "GILIR-1", "extra"], "unexpected argument"),
+    (
+      ["request-changes", "GILIR-1"],
+      "missing required flag --message",
+    ),
+    (
+      ["request-changes", "GILIR-1", "--message", "   "],
+      "a message is required",
+    ),
+    (["block", "GILIR-1"], "missing required flag --message"),
+    (
+      ["block", "GILIR-1", "--message", "   "],
+      "a message is required when blocking a task",
+    ),
+    (["block", "1", "--message", "x"], "GILIR-"),
+    (
+      ["edit-comment", "GILIR-1", "nope", "body"],
+      "invalid comment id",
+    ),
+    (["remove-comment", "GILIR-1"], "missing <comment-id>"),
+    (["version", "extra"], "version: unexpected argument \"extra\""),
+    (["-v", "extra"], "version: unexpected argument \"extra\""),
+    (["--version", "list"], "version: unexpected argument \"list\""),
+    (["serve", "--version"], "version: unexpected argument \"serve\""),
+    (["version", "--repo", "1"], "version: flag --repo is not valid"),
+    (["--version", "--version"], "duplicate flag --version"),
+    (["--version=1"], "flag --version does not take a value"),
+    (["--", "--version"], "unknown command \"--version\""),
+  ]
+  for entry in cases {
+    assert_usage_error(entry.0, entry.1)
+  }
+}
+
+///|
+async test "a usage error under json is an error envelope" {
+  let executor = recorder()
+  let outcome = run_cli(executor, ["frobnicate", "--json"])
+  assert_eq(outcome.code, 2)
+  assert_eq(outcome.stdout, "")
+  let envelope = @json.parse(outcome.stderr) catch { _ => panic() }
+  let fields = match envelope {
+    @json.Json::Object(fields) => fields
+    _ => panic()
+  }
+  let message = match fields.get("error") {
+    Some(@json.Json::String(text)) => text
+    _ => panic()
+  }
+  assert_true(message.contains("unknown command"))
+  assert_eq(executor.calls.length(), 0)
+}
+
+///|
+async test "no arguments is a missing command" {
+  let executor = recorder()
+  let outcome = run_cli(executor, [])
+  assert_eq(outcome.code, 2)
+  assert_eq(outcome.stdout, "")
+  assert_eq(outcome.stderr, "gilir: missing command\n")
+}
+
+///|
+async test "skill prints the manual and its json payload" {
+  let executor = recorder()
+  let plain = run_cli(executor, ["skill"])
+  assert_eq(plain.code, 0)
+  assert_eq(plain.stderr, "")
+  assert_false(plain.stdout.has_prefix("---"))
+  for want in [
+    "gilir show <task_id>",
+    "gilir comment \"$task_id\"",
+    "--actor \"agent:$session_id\"",
+    "gilir update \"$task_id\" --status in-review",
+    "gilir --help",
+    "gilir repo add /srv/payments",
+    "### Writing task bodies",
+    "gilir block \"$task_id\" --message",
+    "gilir request-changes '<task_id>' --message",
+  ] {
+    assert_true(plain.stdout.contains(want), msg="skill missing \{want}")
+  }
+  let json = run_cli(executor, ["skill", "--json"])
+  assert_eq(json.code, 0)
+  assert_eq(json.stderr, "")
+  let payload = @json.parse(json.stdout) catch { _ => panic() }
+  let text = match payload {
+    @json.Json::Object(fields) =>
+      match fields.get("skill") {
+        Some(@json.Json::String(value)) => value
+        _ => panic()
+      }
+    _ => panic()
+  }
+  // The plain manual already ends with its one newline.
+  assert_eq(text, plain.stdout)
+  assert_eq(executor.calls.length(), 0)
+}
+
+///|
+async test "version has four spellings and a json form" {
+  let wants : Array[Array[String]] = [
+    ["version"],
+    ["-v"],
+    ["--version"],
+    ["--json", "-v"],
+    ["--version", "--json"],
+    ["version", "--json"],
+  ]
+  for argv in wants {
+    let executor = recorder()
+    let outcome = run_cli(executor, argv)
+    assert_eq(outcome.code, 0)
+    assert_eq(outcome.stderr, "")
+    if outcome.stdout.contains("\"version\"") {
+      let payload = @json.parse(outcome.stdout) catch { _ => panic() }
+      let version = match payload {
+        @json.Json::Object(fields) =>
+          match fields.get("version") {
+            Some(@json.Json::String(value)) => value
+            _ => panic()
+          }
+        _ => panic()
+      }
+      assert_eq(version, VERSION)
+    } else {
+      assert_eq(outcome.stdout, "gilir \{VERSION}\n")
+    }
+    assert_eq(executor.calls.length(), 0)
+  }
+}
+
+///|
+async test "self-update arguments" {
+  let cases : Array[(Array[String], @json.Json)] = [
+    (["self-update"], obj([("check", @json.Json::boolean(false))])),
+    (["self-update", "--check"], obj([("check", @json.Json::boolean(true))])),
+    (["--check", "self-update"], obj([("check", @json.Json::boolean(true))])),
+    (
+      ["self-update", "1.2.3"],
+      obj([("check", @json.Json::boolean(false)), ("version", str("1.2.3"))]),
+    ),
+    (
+      ["self-update", "1.2.3-rc.1"],
+      obj([
+        ("check", @json.Json::boolean(false)),
+        ("version", str("1.2.3-rc.1")),
+      ]),
+    ),
+    (
+      ["self-update", "v0.3.5"],
+      obj([("check", @json.Json::boolean(false)), ("version", str("0.3.5"))]),
+    ),
+    (
+      ["self-update", "--json", "--check"],
+      obj([("check", @json.Json::boolean(true))]),
+    ),
+  ]
+  for entry in cases {
+    let executor = recorder()
+    let outcome = run_cli(executor, entry.0)
+    assert_eq(outcome.code, 0)
+    assert_eq(outcome.stderr, "")
+    assert_call(executor, "self.update", "user", entry.1)
+  }
+
+  for entry in [
+    (
+      ["self-update", "--check", "1.2.3"],
+      "--check cannot be combined with a target version",
+    ),
+    (
+      ["self-update", "1.2.3", "--check"],
+      "--check cannot be combined with a target version",
+    ),
+    (["self-update", "--check=true"], "flag --check does not take a value"),
+    (["self-update", "--check", "--check"], "duplicate flag --check"),
+    (["self-update", "1.2.3", "2.0.0"], "unexpected argument"),
+    (["self-update", "v"], "invalid version"),
+    (["self-update", "1.2"], "invalid version"),
+    (["self-update", "1.2.x"], "invalid version"),
+    (["self-update", "1.2.3/../evil"], "invalid version"),
+    (["list", "--check"], "flag --check is not valid"),
+    (["self-update", "--version"], "version: unexpected argument"),
+  ] {
+    assert_usage_error(entry.0, entry.1)
+  }
+}
+
+///|
+async test "a self-update refusal keeps its json result" {
+  let executor = recorder()
+  let refusal = obj([
+    ("current", str("0.5.0")),
+    ("target", str("")),
+    ("can_self_update", @json.Json::boolean(false)),
+    ("hint", str("install with install.sh")),
+  ])
+  executor.error = Some(
+    @protocol.Refused(result=refusal, message="install with install.sh"),
+  )
+  let outcome = run_cli(executor, ["self-update", "--json"])
+  assert_eq(outcome.code, 1)
+  let payload = @json.parse(outcome.stdout) catch { _ => panic() }
+  assert_eq(payload.stringify(), refusal.stringify())
+  let envelope = @json.parse(outcome.stderr) catch { _ => panic() }
+  assert_true(envelope.stringify().contains("install with install.sh"))
+
+  // A human caller sees the reason on stderr and nothing on stdout.
+  let human = recorder()
+  human.error = Some(
+    @protocol.Refused(result=refusal, message="install with install.sh"),
+  )
+  let outcome = run_cli(human, ["self-update"])
+  assert_eq(outcome.code, 1)
+  assert_eq(outcome.stdout, "")
+  assert_eq(outcome.stderr, "gilir: install with install.sh\n")
+}
+
+///|
+async test "a runtime error exits 1 on stderr" {
+  let executor = recorder()
+  executor.error = Some(@protocol.NotFound("task GILIR-9"))
+  let outcome = run_cli(executor, ["show", "GILIR-9"])
+  assert_eq(outcome.code, 1)
+  assert_eq(outcome.stdout, "")
+  assert_eq(outcome.stderr, "gilir: task GILIR-9\n")
+
+  let json = recorder()
+  json.error = Some(@protocol.Invalid("bad status"))
+  let outcome = run_cli(json, ["update", "GILIR-9", "--status", "bogus", "--json"])
+  assert_eq(outcome.code, 1)
+  assert_eq(outcome.stdout, "")
+  let envelope = @json.parse(outcome.stderr) catch { _ => panic() }
+  assert_true(envelope.stringify().contains("bad status"))
+}
+
+///|
+async test "help dispatches per command and group" {
+  let cases : Array[(Array[String], Array[String])] = [
+    (
+      ["--help"],
+      [
+        "Usage:",
+        "repo list [--project <id>]",
+        "repo add <path> [--project <id>]",
+        "repo link <repo-id> <project-id>",
+        "repo unlink <repo-id> <project-id>",
+        "list [--project <id>] [--repo <id>]",
+        "create <title> --repo <id> [--project <id>]",
+        "delete <task-id>",
+        "edit-comment <task-id> <comment-id> <markdown>",
+        "remove-comment <task-id> <comment-id>",
+        "approve <task-id> [--message <markdown>]",
+        "request-changes <task-id> --message <markdown>",
+        "serve [--host <host>] [--port <port>] [--db <path>]",
+        "service start [--host <host>] [--port <port>] [--db <path>]",
+        "service status",
+        "Local commands:",
+        "skill",
+        "version",
+        "--version, -v    Print the version",
+      ],
+    ),
+    (
+      ["service", "--help"],
+      [
+        "start [--host <host>] [--port <port>] [--db <path>]",
+        "stop",
+        "restart [--host <host>] [--port <port>] [--db <path>]",
+        "status",
+        "pause",
+        "resume",
+        "concurrency <positive-integer>",
+      ],
+    ),
+    (
+      ["service", "start", "--help"],
+      [
+        "gilir service start [--host <host>] [--port <port>] [--db <path>]",
+        "--host <host>               HTTP host to bind (default: 127.0.0.1)",
+        "--port <port>               HTTP port to bind (default: 44547)",
+        "--db <path>                 SQLite database path",
+      ],
+    ),
+    (
+      ["serve", "--help"],
+      [
+        "gilir serve [--host <host>] [--port <port>] [--db <path>]",
+        "Run the service in the foreground.",
+        "--db <path>                 SQLite database path",
+      ],
+    ),
+    (
+      ["repo", "--help"],
+      [
+        "link <repo-id> <project-id>",
+        "unlink <repo-id> <project-id>",
+        "add <path> [--project <id>]",
+      ],
+    ),
+    (
+      ["repo", "add", "--help"],
+      [
+        "gilir repo add <path> [--project <id>]",
+        "creating a project from its basename when --project is omitted",
+      ],
+    ),
+    (
+      ["create", "--help"],
+      [
+        "gilir create <title> --repo <id> [--project <id>]",
+        "--repo <id>                 Repository ID (required)",
+        "--project <id>              Project ID",
+      ],
+    ),
+    (
+      ["version", "--help"],
+      [
+        "gilir version",
+        "`gilir -v` and `gilir --version` are aliases",
+      ],
+    ),
+    (
+      ["--version", "--help"],
+      ["gilir version", "are aliases"],
+    ),
+    (
+      ["-v", "--help"],
+      ["gilir version", "are aliases"],
+    ),
+    (
+      ["project", "--help"],
+      ["gilir project <command> [arguments]", "Manage projects.", "Commands:"],
+    ),
+  ]
+  for entry in cases {
+    let executor = recorder()
+    let outcome = run_cli(executor, entry.0)
+    assert_eq(outcome.code, 0)
+    assert_eq(outcome.stderr, "")
+    for want in entry.1 {
+      assert_true(outcome.stdout.contains(want), msg="help missing \{want}:\n\{outcome.stdout}")
+    }
+    assert_eq(executor.calls.length(), 0)
+  }
+}
+
+///|
+async test "help under json is a help payload" {
+  let executor = recorder()
+  let outcome = run_cli(executor, ["--json", "--help"])
+  assert_eq(outcome.code, 0)
+  assert_eq(outcome.stderr, "")
+  let payload = @json.parse(outcome.stdout) catch { _ => panic() }
+  let text = match payload {
+    @json.Json::Object(fields) =>
+      match fields.get("help") {
+        Some(@json.Json::String(value)) => value
+        _ => panic()
+      }
+    _ => panic()
+  }
+  assert_true(text.contains("Usage:"))
+  assert_eq(executor.calls.length(), 0)
+}
+
+///|
+test "every command flag has help metadata" {
+  let descriptions = flag_descriptions()
+  let placeholders = flag_placeholders()
+  let value_flags = known_flags()
+  let switches = known_bool_flags()
+  for spec in command_specs() {
+    for flag in spec.flags {
+      assert_true(descriptions.contains(flag), msg="\{spec.path}: flag --\{flag} has no description")
+      assert_true(placeholders.contains(flag), msg="\{spec.path}: flag --\{flag} has no placeholder")
+      assert_false(switches.contains(flag), msg="\{spec.path}: flag --\{flag} is both")
+    }
+    for flag in spec.bool_flags {
+      assert_true(descriptions.contains(flag), msg="\{spec.path}: switch --\{flag} has no description")
+      assert_false(value_flags.contains(flag), msg="\{spec.path}: switch --\{flag} is also a value flag")
+    }
+    for flag in spec.required {
+      assert_true(spec.flags.contains(flag), msg="\{spec.path}: required --\{flag} is not in its flag list")
+    }
+  }
 }

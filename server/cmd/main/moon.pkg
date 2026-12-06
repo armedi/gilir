@@ -1,6 +1,6 @@
 import {
   "gilir/server/cli",
-  "gilir/shared/protocol",
+  "moonbitlang/async/stdio",
   "moonbitlang/core/env",
 }
 

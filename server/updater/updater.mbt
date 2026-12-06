@@ -250,31 +250,52 @@ fn release_base_for(configured : String, version : @domain.SemVer) -> String {
 }
 
 ///|
-pub async fn self_update(check_only : Bool) -> Unit raise @protocol.AppError {
+/// Run the self-update command and return its result shape, following main's
+/// `SelfUpdateResult`: what this binary is, what it could become, and what it
+/// did. A build that cannot replace itself still returns a result and raises
+/// `Refused` with the hint, so a caller can show the outcome and fail.
+pub async fn self_update(
+  check_only : Bool,
+) -> @json.Json raise @protocol.AppError {
+  let current_display = @version.VERSION
+  let state = classify_install()
+  let args : Map[String, @json.Json] = Map([
+    ("current", @json.Json::string(current_display)),
+    ("target", @json.Json::string("")),
+    ("update_available", @json.Json::boolean(false)),
+    ("updated", @json.Json::boolean(false)),
+    ("can_self_update", @json.Json::boolean(state.can_self_update)),
+  ])
+  if !state.can_self_update {
+    args["hint"] = @json.Json::string(state.hint)
+  }
   let configured = @env.get_env_var("GILIR_RELEASE_BASE").unwrap_or(
     DEFAULT_RELEASE_BASE,
   )
-  // Pin every artifact to one release. `latest/download` resolves independently
-  // per request, so VERSION, SHA256SUMS and the asset could come from different
-  // releases if one is published mid-update.
-  let (_, remote_text) = fetch(configured + "/VERSION")
-  let remote = match @domain.SemVer::parse(remote_text) {
-    Some(value) => value
-    None => raise @protocol.Internal("release VERSION is not valid semver")
-  }
-  let current = match @domain.SemVer::parse(cli_version()) {
-    Some(value) => value
-    None => @domain.SemVer::{ major: 0, minor: 0, patch: 0, prerelease: "", }
-  }
-  if !remote.is_newer(current) {
-    println("gilir \{current.to_string()} is up to date")
-    return
-  }
-  println(
-    "gilir \{remote.to_string()} is available (current \{current.to_string()})",
-  )
+  let mut result = @json.Json::object(args)
   if check_only {
-    return
+    // `--check` is read-only: it resolves the latest release and reports
+    // whether this build could take it, without downloading anything.
+    let remote = latest_release(configured)
+    result = with_fields(result, [
+      ("target", @json.Json::string(remote.to_string())),
+      ("update_available", @json.Json::boolean(remote.is_newer(state.current))),
+    ])
+    return result
+  }
+  // A build that cannot replace itself stops before any network access and
+  // returns the hint; the caller reports it as a refusal so the result shape
+  // survives while the command still exits non-zero.
+  if !state.can_self_update {
+    return result
+  }
+  let remote = latest_release(configured)
+  result = with_fields(result, [
+    ("target", @json.Json::string(remote.to_string())),
+    ("update_available", @json.Json::boolean(remote.is_newer(state.current))),
+  ])
+  if !remote.is_newer(state.current) {
+    return result
   }
   let asset = platform_asset()
   // After VERSION is known, address the explicit tag so the remaining
@@ -347,13 +368,13 @@ pub async fn self_update(check_only : Bool) -> Unit raise @protocol.AppError {
   // The asset must be the release VERSION claims, not a stale or mismatched
   // build that happens to start.
   let reported = (stdout.text() catch { _ => "" }).trim().to_owned()
-  let expected = "gilir " + remote.to_string()
-  if reported != expected {
+  let expected_display = "gilir " + remote.to_string()
+  if reported != expected_display {
     @fs.remove(temp, allow_missing=true) catch {
       _ => ()
     }
     raise @protocol.Internal(
-      "downloaded binary reports \{reported}, expected \{expected}",
+      "downloaded binary reports \{reported}, expected \{expected_display}",
     )
   }
   try {
@@ -367,12 +388,76 @@ pub async fn self_update(check_only : Bool) -> Unit raise @protocol.AppError {
       raise @protocol.Internal("cannot replace \{exe}")
     }
   }
-  println("updated gilir to \{remote.to_string()}")
+  with_fields(result, [
+    ("updated", @json.Json::boolean(true)),
+    ("path", @json.Json::string(exe)),
+  ])
 }
 
 ///|
-fn cli_version() -> String {
-  @version.VERSION
+/// Overlay fields on a JSON object, keeping the order the map already has.
+fn with_fields(
+  value : @json.Json,
+  entries : Array[(String, @json.Json)],
+) -> @json.Json {
+  let fields = match value {
+    @json.Json::Object(fields) => fields
+    _ => Map([])
+  }
+  for entry in entries {
+    fields[entry.0] = entry.1
+  }
+  @json.Json::object(fields)
+}
+
+///|
+/// Whether this install can replace itself, and why not when it cannot.
+/// Mirrors main's `classifyInstall`.
+pub(all) struct InstallState {
+  can_self_update : Bool
+  hint : String
+  current : @domain.SemVer
+}
+
+///|
+/// A release binary is a stamped version installed as a regular file with a
+/// writeable directory, on a supported platform. Anything else reports a hint
+/// instead of attempting a download it cannot finish.
+fn classify_install() -> InstallState {
+  let fallback = @domain.SemVer::{ major: 0, minor: 0, patch: 0, prerelease: "", }
+  let current = match @domain.SemVer::parse(@version.VERSION) {
+    Some(value) => value
+    None => fallback
+  }
+  let display = @version.VERSION
+  // A version with a prerelease suffix or a build marker is a local build, not
+  // a release install.sh placed.
+  if current.prerelease.length() > 0 || display.contains("+") {
+    return {
+      can_self_update: false,
+      hint: "self-update only applies to release binaries installed with install.sh; this binary reports \"" +
+        display +
+        "\". Reinstall with install.sh, or run \"npm install -g @armedi/gilir@latest\".",
+      current,
+    }
+  }
+  {
+    can_self_update: true,
+    hint: "",
+    current,
+  }
+}
+
+///|
+/// Resolve the latest release's version from the configured base.
+async fn latest_release(
+  configured : String,
+) -> @domain.SemVer raise @protocol.AppError {
+  let (_, remote_text) = fetch(configured + "/VERSION")
+  match @domain.SemVer::parse(remote_text) {
+    Some(value) => value
+    None => raise @protocol.Internal("release VERSION is not valid semver")
+  }
 }
 
 ///|

@@ -39,7 +39,7 @@ export GILIR_URL="http://127.0.0.1:$gilir_port"
 
 status=""
 for _ in $(seq 1 100); do
-  status="$("$bin" show GILIR-1 | sed -n 's/.*"status": "\([^"]*\)".*/\1/p' | head -1)"
+  status="$("$bin" show GILIR-1 --json | sed -n 's/.*"status": "\([^"]*\)".*/\1/p' | head -1)"
   [ "$status" = "in-progress.running" ] && break
   sleep 0.1
 done
@@ -86,18 +86,18 @@ PYQ
 # The departed attempt closes once its tree is quiet; `attempt` is only present
 # while one is open.
 for _ in $(seq 1 100); do
-  if ! "$bin" show GILIR-1 | grep -q '"attempt":'; then break; fi
+  if ! "$bin" show GILIR-1 --json | grep -q '"attempt":'; then break; fi
   sleep 0.1
 done
-if "$bin" show GILIR-1 | grep -q '"attempt":'; then
+if "$bin" show GILIR-1 --json | grep -q '"attempt":'; then
   echo "opencode: the in-review attempt did not close after its session settled" >&2
   cat "$work/serve.log" >&2
   exit 1
 fi
-"$bin" changes GILIR-1 --message "please add the rounding test" >/dev/null
+"$bin" request-changes GILIR-1 --message "please add the rounding test" >/dev/null
 status=""
 for _ in $(seq 1 100); do
-  status="$("$bin" show GILIR-1 | sed -n 's/.*"status": "\([^"]*\)".*/\1/p' | head -1)"
+  status="$("$bin" show GILIR-1 --json | sed -n 's/.*"status": "\([^"]*\)".*/\1/p' | head -1)"
   [ "$status" = "in-progress.running" ] && break
   sleep 0.1
 done

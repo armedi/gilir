@@ -61,6 +61,15 @@ pub fn AppError::http_status(self : AppError) -> Int32 {
 }
 
 ///|
+/// A failed command that still has a result to show. A self-update refusal is
+/// the reason it exists: the outcome (and its hint) is meaningful, but the
+/// command did not do what was asked, so it exits non-zero while the result
+/// keeps its documented shape.
+pub(all) suberror Refused {
+  Refused(result~ : @json.Json, message~ : String)
+}
+
+///|
 pub fn AppError::to_json(self : AppError) -> @json.Json {
   @json.Json::object({
     "code": @json.Json::string(self.code()),

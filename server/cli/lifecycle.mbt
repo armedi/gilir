@@ -164,7 +164,7 @@ async fn start_service(
   host : String,
   port : Int32,
   db : String,
-) -> Unit raise @protocol.AppError {
+) -> ServiceRecord raise @protocol.AppError {
   let (path, log, _) = service_paths()
   let exe = current_executable_path()
   let command = "nohup " +
@@ -225,6 +225,7 @@ async fn start_service(
   if !ready {
     raise @protocol.Internal("service did not become ready; see \{log}")
   }
+  record
 }
 
 ///|
@@ -257,10 +258,16 @@ fn configured_port() -> Int32 {
 }
 
 ///|
+/// Run one managed-service action. The flags were validated by the command
+/// table, so this resolves defaults from the running instance and the port/db
+/// environment overrides. A `stop` returns the record it stopped, and `start`
+/// and `restart` return the record they wrote.
 async fn lifecycle_run(
-  options : Options,
   action : String,
-) -> Unit raise @protocol.AppError {
+  host? : String? = None,
+  port? : Int? = None,
+  db? : String? = None,
+) -> ServiceRecord? raise @protocol.AppError {
   let _ = ensure_data_dir()
   let (_, _, lock_path) = service_paths()
   let lock = acquire_lock(lock_path)
@@ -270,27 +277,19 @@ async fn lifecycle_run(
     None => None
   }
   if action == "stop" {
-    if has_flag(options, "host") ||
-      has_flag(options, "port") ||
-      has_flag(options, "db") {
-      raise @protocol.Invalid(
-        "--host, --port, and --db apply to service start and restart",
-      )
-    }
     stop_service(running)
-    return
+    return None
   }
   if action == "start" && running is Some(record) {
     raise @protocol.Conflict("service is already running (pid \{record.pid})")
   }
-  let host = server_flag(options, "host").unwrap_or(
+  let host = host.unwrap_or(
     running.map(fn(record) { record.host }).unwrap_or("127.0.0.1"),
   )
-  let port = server_port(options).unwrap_or(
+  let port = port.unwrap_or(
     running.map(fn(record) { record.port }).unwrap_or(configured_port()),
   )
-  let db = match
-    (server_flag(options, "db"), running, @env.get_env_var("GILIR_SERVICE_DB")) {
+  let db = match (db, running, @env.get_env_var("GILIR_SERVICE_DB")) {
     (Some(path), _, _) => path
     (None, Some(record), _) => record.db
     (None, None, Some(path)) if path.length() > 0 => path
@@ -308,17 +307,6 @@ async fn lifecycle_run(
   if action == "restart" {
     stop_service(running)
   }
-  start_service(host, port, db)
-}
-
-///|
-fn print_skill(json : Bool) -> Unit {
-  let text = @skill_text.skill_markdown()
-  if json {
-    println(
-      @json.Json::object({ "skill": @json.Json::string(text) }).stringify(),
-    )
-  } else {
-    println(text)
-  }
+  let record = start_service(host, port, db)
+  Some(record)
 }

@@ -38,10 +38,10 @@ export GILIR_URL="http://127.0.0.1:$gilir_port"
 "$bin" create "Resume me" --repo 1 --status todo >/dev/null
 
 status() {
-  "$bin" show "$1" | sed -n 's/.*"status": "\([^"]*\)".*/\1/p' | head -1
+  "$bin" show "$1" --json | sed -n 's/.*"status": "\([^"]*\)".*/\1/p' | head -1
 }
 attempt_id() {
-  "$bin" show "$1" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["attempt"]["id"] if d.get("attempt") else "")'
+  "$bin" show "$1" --json | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["attempt"]["id"] if d.get("attempt") else "")'
 }
 settle() {
   # settle <outcome|-> <running: true|false> <session index>
@@ -84,10 +84,10 @@ first_attempt="$(attempt_id GILIR-1)"
 "$bin" update GILIR-1 --status in-review >/dev/null
 settle succeeded false 0
 for _ in $(seq 1 100); do
-  if ! "$bin" show GILIR-1 | grep -q '"attempt":'; then break; fi
+  if ! "$bin" show GILIR-1 --json | grep -q '"attempt":'; then break; fi
   sleep 0.1
 done
-if "$bin" show GILIR-1 | grep -q '"attempt":'; then
+if "$bin" show GILIR-1 --json | grep -q '"attempt":'; then
   echo "resume: in-review attempt did not close" >&2
   cat "$work/serve.log" >&2
   exit 1
@@ -110,9 +110,9 @@ state = json.load(open(sys.argv[1]))
 assert len(state["sessions"]) == 1, state["sessions"]
 assert len(state["prompts"]) == 1, state["prompts"]
 PYQ
-"$bin" show GILIR-1 | grep -q '"reason": "session_resumed"' || {
+"$bin" show GILIR-1 --json | grep -q '"reason": "session_resumed"' || {
   echo "resume: no session_resumed event" >&2
-  "$bin" show GILIR-1 >&2
+  "$bin" show GILIR-1 --json >&2
   exit 1
 }
 

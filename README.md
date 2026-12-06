@@ -115,7 +115,7 @@ gilir update GILIR-1 --status todo
 gilir show GILIR-1
 gilir block GILIR-1 --message "needs product input"
 gilir unblock GILIR-1
-gilir review GILIR-1 --approve
+gilir approve GILIR-1
 ```
 
 `--actor` sets the audit identity, `--json` emits machine-readable output, and
