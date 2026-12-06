@@ -1084,3 +1084,50 @@ test "reattach selection skips owned, blocked and runtime tasks" {
   let ids = selected.map(fn(item) { item.session_id })
   assert_eq(ids, ["ses_newer", "ses_second"])
 }
+
+///|
+/// A TREE_ACTIVE that lifts a timeout block means OpenCode came back, so the
+/// recorded reason is `auto_unblocked`, not `tree_active`, exactly as main's
+/// entry action keyed on the source state. A quiet tree that moves inside the
+/// timeout superstate keeps the ordinary reason.
+test "tree active lifts a timeout block with the auto_unblocked reason" {
+  let ctx : StepContext = { has_open_attempt: true, }
+  for status in [Blocked(Timeout(Input)), Blocked(Timeout(Idle))] {
+    match step(ctx, status, "was waiting", TreeActive) {
+      Changed(transition) => {
+        assert_eq(transition.status, InProgress(Running))
+        assert_eq(transition.reason, "auto_unblocked")
+      }
+      _ => fail("timeout block \{status.to_string()} did not resume")
+    }
+    // A fresh runtime entry still reports its own trigger.
+    match step(ctx, Blocked(Timeout(Input)), "was waiting", TreeQuiet) {
+      Changed(transition) => assert_eq(transition.reason, "tree_quiet")
+      _ => fail("timeout input must move to timeout idle")
+    }
+  }
+  // The ordinary active-tree observation keeps `tree_active`.
+  match step(ctx, Waiting(Input), "waiting", TreeActive) {
+    Changed(transition) => assert_eq(transition.reason, "tree_active")
+    _ => fail("a live waiting task must resume on tree activity")
+  }
+}
+
+///|
+/// A manual block with no message falls back to the `Blocked` detail main's CLI
+/// renders for the state; every block message a person gives is kept verbatim.
+test "manual block defaults its detail to Blocked" {
+  let ctx : StepContext = { has_open_attempt: false, }
+  match step(ctx, Todo(Queued), "", Block("")) {
+    Changed(transition) => {
+      assert_eq(transition.status, Blocked(Manual))
+      assert_eq(transition.detail, "Blocked")
+      assert_eq(transition.reason, "blocked")
+    }
+    _ => fail("a todo task must be blockable")
+  }
+  match step(ctx, Todo(Queued), "", Block("  why  ")) {
+    Changed(transition) => assert_eq(transition.detail, "why")
+    _ => fail("a todo task must be blockable")
+  }
+}

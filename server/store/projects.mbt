@@ -16,15 +16,11 @@ pub fn Store::create_project(
   self.with_tx(fn() raise AppError {
     let stmt = self.prepare("INSERT INTO projects (name) VALUES (?)")
     bind_text(stmt, 1, name)
-    try {
-      let _ = stmt.step()
-    } catch {
-      _ => {
-        Store::finalize(stmt)
-        raise @protocol.Conflict("project \{name} already exists")
-      }
-    }
-    Store::finalize(stmt)
+    step_write(
+      stmt,
+      "project write",
+      duplicate="project \{name} already exists",
+    )
     let id = self.last_insert_id()
     let now = Store::now()
     project = { id, name, }
@@ -60,29 +56,26 @@ pub fn Store::rename_project(
   let mut project : Project = { id: 0L, name, }
   self.with_tx(fn() raise AppError {
     let existing = self.project_by_id(id)
-    let stmt = self.prepare("UPDATE projects SET name = ? WHERE id = ?")
-    bind_text(stmt, 1, name)
-    bind_int(stmt, 2, id)
-    try {
-      let _ = stmt.step()
-    } catch {
-      _ => {
-        Store::finalize(stmt)
-        raise @protocol.Conflict("project \{name} already exists")
-      }
+    // Main treats renaming to the current name as a no-op without an audit
+    // event.
+    if existing.name != name {
+      let stmt = self.prepare("UPDATE projects SET name = ? WHERE id = ?")
+      bind_text(stmt, 1, name)
+      bind_int(stmt, 2, id)
+      step_write(
+        stmt,
+        "project write",
+        duplicate="project \{name} already exists",
+      )
+      let _ = self.append_event(
+        actor,
+        ProjectRenamed(id~, old_name=existing.name, name~),
+        None,
+        Some(id),
+        Store::now(),
+      )
     }
-    Store::finalize(stmt)
     project = { id, name, }
-    let _ = self.append_event(
-      actor,
-      ProjectRenamed(id~, name~),
-      None,
-      Some(id),
-      Store::now(),
-    )
-    if existing.id == 0L {
-      raise @protocol.NotFound("project \{id}")
-    }
   })
   project
 }
@@ -104,17 +97,11 @@ pub fn Store::delete_project(
     let _ = self.project_by_id(id)
     let stmt = self.prepare("DELETE FROM projects WHERE id = ?")
     bind_int(stmt, 1, id)
-    try {
-      let _ = stmt.step()
-    } catch {
-      _ => {
-        Store::finalize(stmt)
-        raise @protocol.Conflict(
-          "project \{id} still has repositories or tasks",
-        )
-      }
-    }
-    Store::finalize(stmt)
+    step_restricted_delete(
+      stmt,
+      "project delete",
+      "project \{id} still has repositories or tasks",
+    )
     let _ = self.append_event(
       actor,
       ProjectDeleted(id~),
@@ -135,7 +122,7 @@ pub fn Store::list_projects(self : Store) -> Array[Project] raise AppError {
     }
     None
   } catch {
-    _ => Some("sqlite: project read failed")
+    error => Some(read_failure(error, "sqlite: project read failed"))
   }
   Store::finalize(stmt)
   match failure {
@@ -155,9 +142,11 @@ pub fn Store::project_by_id(self : Store, id : Int64) -> Project raise AppError 
       None
     }
   } catch {
-    _ => {
+    error => {
       Store::finalize(stmt)
-      raise @protocol.Internal("sqlite: project read failed")
+      raise @protocol.Internal(
+        read_failure(error, "sqlite: project read failed"),
+      )
     }
   }
   Store::finalize(stmt)

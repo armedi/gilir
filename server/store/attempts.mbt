@@ -15,17 +15,21 @@ fn attempt_from_row(
       "reserved" => AttemptState::Reserved
       "success" => AttemptState::Success
       "failure" => AttemptState::Failure
-      _ => AttemptState::Abandoned
+      "abandoned" => AttemptState::Abandoned
+      other =>
+        raise @protocol.Internal(
+          "database contains unknown attempt state \{other}",
+        )
     },
     outcome,
     detail: column_text(stmt, 8),
-    created_at: column_int64(stmt, 9),
-    finished_at: column_opt_int64(stmt, 10),
-    prompt_claimed: column_opt_int64(stmt, 11) != None,
+    created_at: column_timestamp(stmt, 9),
+    finished_at: column_opt_timestamp(stmt, 10),
+    prompt_claimed: column_opt_timestamp(stmt, 11) != None,
     session_id: column_opt_text(stmt, 12),
     task_status: column_status(stmt, 13),
     task_status_detail: column_text(stmt, 14),
-    task_status_since: column_int64(stmt, 15),
+    task_status_since: column_timestamp(stmt, 15),
   }
 }
 
@@ -43,7 +47,7 @@ pub fn Store::list_open_attempts(
     }
     None
   } catch {
-    _ => Some("sqlite: attempt read failed")
+    error => Some(read_failure(error, "sqlite: attempt read failed"))
   }
   Store::finalize(stmt)
   match failure {
@@ -111,11 +115,7 @@ pub fn Store::resume_sessions(
   if ids.length() == 0 {
     return []
   }
-  let now = if observed_at > 0L {
-    observed_at
-  } else {
-    Store::now()
-  }
+  let now = if observed_at > 0L { observed_at } else { Store::now() }
   let resumed : Array[DispatchAttempt] = []
   self.with_tx(fn() raise AppError {
     let rows = self.resume_rows(ids)
@@ -145,44 +145,20 @@ pub fn Store::resume_sessions(
         None => ()
         Some(item) => {
           let repo = self.repo_by_id(item.task.repo_id)
-          let attempt_id = self.allocate_attempt_id(item.task.id, now)
-          let insert = self.prepare(
-            "INSERT INTO dispatch_attempts (id, task_id, repo_path, server_url, server_pid, state, detail, created_at, prompt_claimed_at) VALUES (?, ?, ?, ?, ?, 'reserved', '', ?, ?)",
+          let attempt_id = self.insert_attempt(
+            item.task.id,
+            repo.path,
+            server_url,
+            server_pid,
+            now,
+            prompt_claimed=true,
           )
-          bind_text(insert, 1, attempt_id)
-          bind_int(insert, 2, item.task.id.value.to_int64())
-          bind_text(insert, 3, repo.path)
-          bind_text(insert, 4, server_url)
-          bind_int(insert, 5, server_pid)
-          bind_int(insert, 6, now)
-          bind_int(insert, 7, now)
-          let inserted = try {
-            let _ = insert.step()
-            None
-          } catch {
-            _ => Some("sqlite: resume attempt insert failed")
-          }
-          Store::finalize(insert)
-          match inserted {
-            Some(message) => raise @protocol.Internal(message)
-            None => ()
-          }
           let relink = self.prepare(
             "UPDATE sessions SET attempt_id = ?, state = 'active' WHERE id = ?",
           )
           bind_text(relink, 1, attempt_id)
           bind_text(relink, 2, item.session_id)
-          let relinked = try {
-            let _ = relink.step()
-            None
-          } catch {
-            _ => Some("sqlite: session re-link failed")
-          }
-          Store::finalize(relink)
-          match relinked {
-            Some(message) => raise @protocol.Internal(message)
-            None => ()
-          }
+          step_write(relink, "session re-link")
           // The same session now belongs to the new attempt; a linked event
           // records that without pretending the session was created again.
           let _ = self.append_event(
@@ -257,7 +233,9 @@ fn Store::resume_rows(
       }
       placeholders.write_char('?')
     }
-    let sql = "SELECT s.id, s.seq, s.url, s.attempt_id, a.task_id, a.repo_path, t.seq, t.project_id, t.repo_id, t.title, t.body, t.status, t.status_detail, t.status_since, t.priority, t.worktree, t.created_at, t.updated_at FROM sessions s JOIN dispatch_attempts a ON a.id = s.attempt_id JOIN tasks t ON t.seq = a.task_id WHERE s.id IN (" + placeholders.to_string() + ")"
+    let sql = "SELECT s.id, s.seq, s.url, s.attempt_id, a.task_id, a.repo_path, t.seq, t.project_id, t.repo_id, t.title, t.body, t.status, t.status_detail, t.status_since, t.priority, t.worktree, t.created_at, t.updated_at FROM sessions s JOIN dispatch_attempts a ON a.id = s.attempt_id JOIN tasks t ON t.seq = a.task_id WHERE s.id IN (" +
+      placeholders.to_string() +
+      ")"
     let stmt = self.prepare(sql)
     for i = start; i < end; i = i + 1 {
       bind_text(stmt, i - start + 1, ids[i])
@@ -275,17 +253,17 @@ fn Store::resume_rows(
           body: column_text(stmt, 10),
           status: column_status(stmt, 11),
           status_detail: column_text(stmt, 12),
-          status_since: column_int64(stmt, 13),
+          status_since: column_timestamp(stmt, 13),
           priority: column_priority(stmt, 14),
           worktree: column_opt_text(stmt, 15),
-          created_at: column_int64(stmt, 16),
-          updated_at: column_int64(stmt, 17),
+          created_at: column_timestamp(stmt, 16),
+          updated_at: column_timestamp(stmt, 17),
         }
         rows.push({ session_id, session_seq, session_url, task, })
       }
       None
     } catch {
-      _ => Some("sqlite: resume session read failed")
+      error => Some(read_failure(error, "sqlite: resume session read failed"))
     }
     Store::finalize(stmt)
     match failure {
@@ -298,21 +276,61 @@ fn Store::resume_rows(
 }
 
 ///|
-/// A fresh attempt id. The store's own counter keeps ids unique within the
-/// process; the task id keeps them readable. The unique primary key is the real
-/// guard, and `resume_sessions` runs inside one transaction.
-fn Store::allocate_attempt_id(
+/// Attempts to find an unused random attempt id before giving up.
+let attempt_id_retries : Int32 = 3
+
+///|
+/// Insert a reserved attempt under a fresh random id and return the id.
+///
+/// Ids are 32 random hex digits, safe in URLs and session ids and effectively
+/// unique across restarts and databases. The unique key is still the guard: an
+/// id collision retries with a new id; any other failure (such as a second open
+/// attempt for the task) is reported at once.
+fn Store::insert_attempt(
   self : Store,
   task_id : TaskId,
+  repo_path : String,
+  server_url : String,
+  server_pid : Int64,
   now : Int64,
-) -> String {
-  self.attempt_counter = self.attempt_counter + 1
-  "att-" +
-  now.to_string() +
-  "-" +
-  self.attempt_counter.to_string() +
-  "-" +
-  task_id.value.to_string()
+  prompt_claimed~ : Bool,
+) -> String raise AppError {
+  for _ in 0..<attempt_id_retries {
+    let attempt_id = random_hex(16)
+    let insert = self.prepare(
+      "INSERT INTO dispatch_attempts (id, task_id, repo_path, server_url, server_pid, state, detail, created_at, prompt_claimed_at) VALUES (?, ?, ?, ?, ?, 'reserved', '', ?, ?)",
+    )
+    bind_text(insert, 1, attempt_id)
+    bind_int(insert, 2, task_id.value.to_int64())
+    bind_text(insert, 3, repo_path)
+    bind_text(insert, 4, server_url)
+    bind_int(insert, 5, server_pid)
+    bind_int(insert, 6, now)
+    bind_opt_int(insert, 7, if prompt_claimed { Some(now) } else { None })
+    let failure = try {
+      let _ = insert.step()
+      None
+    } catch {
+      error => Some(error)
+    }
+    Store::finalize(insert)
+    match failure {
+      None => return attempt_id
+      Some(error) =>
+        match constraint_kind(error) {
+          Some((Duplicate, message)) if message.has_suffix(
+              "dispatch_attempts.id",
+            ) => continue
+          _ =>
+            raise map_constraint_error(
+              error,
+              "attempt insert",
+              duplicate="task already has an open attempt",
+            )
+        }
+    }
+  }
+  raise @protocol.Internal("could not allocate a unique dispatch attempt ID")
 }
 
 ///|
@@ -331,9 +349,9 @@ pub fn Store::open_attempt_for_task(
       None
     }
   } catch {
-    _ => {
+    error => {
       Store::finalize(stmt)
-      raise @protocol.Internal("sqlite: attempt read failed")
+      raise @protocol.Internal(read_failure(error, "sqlite: attempt read failed"))
     }
   }
   Store::finalize(stmt)
@@ -358,12 +376,12 @@ pub fn Store::sessions_for_task(
         state: column_text(stmt, 2),
         attempt_id: column_text(stmt, 3),
         worktree: column_opt_text(stmt, 4),
-        created_at: column_int64(stmt, 5),
+        created_at: column_timestamp(stmt, 5),
       })
     }
     None
   } catch {
-    _ => Some("sqlite: session read failed")
+    error => Some(read_failure(error, "sqlite: session read failed"))
   }
   Store::finalize(stmt)
   match failure {
@@ -423,26 +441,17 @@ pub fn Store::reserve(
     None => None
     Some(task) => {
       let now = Store::now()
-      let attempt_id = self.allocate_attempt_id(task.id, now)
       let repo = self.repo_by_id(task.repo_id)
       let mut attempt : DispatchAttempt? = None
       self.with_tx(fn() raise AppError {
-        let insert = self.prepare(
-          "INSERT INTO dispatch_attempts (id, task_id, repo_path, server_url, server_pid, state, detail, created_at) VALUES (?, ?, ?, ?, ?, 'reserved', '', ?)",
+        let attempt_id = self.insert_attempt(
+          task.id,
+          repo.path,
+          server_url,
+          server_pid,
+          now,
+          prompt_claimed=false,
         )
-        bind_text(insert, 1, attempt_id)
-        bind_int(insert, 2, task.id.value.to_int64())
-        bind_text(insert, 3, repo.path)
-        bind_text(insert, 4, server_url)
-        bind_int(insert, 5, server_pid)
-        bind_int(insert, 6, now)
-        let _ = insert.step() catch {
-          _ => {
-            Store::finalize(insert)
-            raise @protocol.Conflict("task already has an open attempt")
-          }
-        }
-        Store::finalize(insert)
         let _ = self.append_event(
           "system",
           TaskClaimed(task_id=task.id, attempt_id~, repo_path=repo.path),
@@ -492,7 +501,7 @@ fn Store::load_all_dependencies(
     }
     None
   } catch {
-    _ => Some("sqlite: dependency read failed")
+    error => Some(read_failure(error, "sqlite: dependency read failed"))
   }
   Store::finalize(stmt)
   match failure {
@@ -541,25 +550,24 @@ pub fn Store::set_task_worktree(
               recorded = current
             }
           None => {
+            let now = Store::now()
             let update = self.prepare(
-              "UPDATE tasks SET worktree = ? WHERE seq = ?",
+              "UPDATE tasks SET worktree = ?, updated_at = ? WHERE seq = ?",
             )
             bind_text(update, 1, directory)
-            bind_int(update, 2, task_seq)
-            let _ = update.step() catch {
-              _ => {
-                Store::finalize(update)
-                raise @protocol.Internal("sqlite: worktree update failed")
-              }
-            }
-            Store::finalize(update)
+            bind_int(update, 2, now)
+            bind_int(update, 3, task_seq)
+            step_write(update, "worktree update")
             let task_id = @domain.TaskId::new(task_seq.to_int()).unwrap()
+            // Main records the task's project on this activity row so hooks and
+            // the feed can associate it.
+            let project_id = self.task_by_id(task_id).project_id
             let _ = self.append_event(
               "system",
               TaskWorktreeRecorded(task_id~, worktree=directory),
               Some(task_id),
-              None,
-              Store::now(),
+              Some(project_id),
+              now,
             )
           }
         }
@@ -578,13 +586,7 @@ pub fn Store::mark_prompt_claimed(
   )
   bind_int(stmt, 1, Store::now())
   bind_text(stmt, 2, attempt_id)
-  let _ = stmt.step() catch {
-    _ => {
-      Store::finalize(stmt)
-      raise @protocol.Internal("sqlite: attempt update failed")
-    }
-  }
-  Store::finalize(stmt)
+  step_write(stmt, "attempt update")
 }
 
 ///|
@@ -595,9 +597,17 @@ pub fn Store::link_session(
   url : String,
   state : String,
 ) -> Unit raise AppError {
+  let attempt_id = require_nonblank(attempt_id, "attempt ID")
+  let session_id = require_nonblank(session_id, "session ID")
+  let url = require_nonblank(url, "session URL")
+  let state = require_nonblank(state, "session state")
+  // `ON CONFLICT(id)` keeps a repeated insert from failing with a unique
+  // violation without `OR IGNORE`, which would also swallow the CHECKs on a
+  // blank id or URL. Whether a repeated link should also suppress the audit
+  // event is the queue area's call.
   self.with_tx(fn() raise AppError {
     let stmt = self.prepare(
-      "INSERT OR IGNORE INTO sessions (id, url, state, attempt_id, worktree, created_at) SELECT ?, ?, ?, ?, t.worktree, ? FROM dispatch_attempts a JOIN tasks t ON t.seq = a.task_id WHERE a.id = ?",
+      "INSERT INTO sessions (id, url, state, attempt_id, worktree, created_at) SELECT ?, ?, ?, ?, t.worktree, ? FROM dispatch_attempts a JOIN tasks t ON t.seq = a.task_id WHERE a.id = ? ON CONFLICT(id) DO NOTHING",
     )
     bind_text(stmt, 1, session_id)
     bind_text(stmt, 2, url)
@@ -605,13 +615,7 @@ pub fn Store::link_session(
     bind_text(stmt, 4, attempt_id)
     bind_int(stmt, 5, Store::now())
     bind_text(stmt, 6, attempt_id)
-    let _ = stmt.step() catch {
-      _ => {
-        Store::finalize(stmt)
-        raise @protocol.Internal("sqlite: session link failed")
-      }
-    }
-    Store::finalize(stmt)
+    step_write(stmt, "session link")
     let lookup = self.prepare(
       "SELECT a.task_id, t.project_id FROM dispatch_attempts a JOIN tasks t ON t.seq = a.task_id WHERE a.id = ?",
     )
@@ -644,7 +648,7 @@ pub fn Store::link_session(
           Store::now(),
         )
       }
-      None => ()
+      None => raise @protocol.NotFound("dispatch attempt \{attempt_id}")
     }
   })
 }
@@ -718,25 +722,19 @@ fn Store::finish_attempt_tx(
   let stmt = self.prepare(
     "UPDATE dispatch_attempts SET state = ?, outcome = ?, detail = ?, finished_at = ? WHERE id = ? AND state = 'reserved'",
   )
-  defer Store::finalize(stmt)
   bind_text(stmt, 1, state)
   bind_text(stmt, 2, state)
   bind_text(stmt, 3, detail)
   bind_int(stmt, 4, now)
   bind_text(stmt, 5, attempt.id)
-  let _ = stmt.step() catch {
-    _ => raise @protocol.Internal("sqlite: attempt finish failed")
-  }
+  step_write(stmt, "attempt finish")
 
   let update = self.prepare(
     "UPDATE sessions SET state = ? WHERE attempt_id = ?",
   )
-  defer Store::finalize(update)
   bind_text(update, 1, state)
   bind_text(update, 2, attempt.id)
-  let _ = update.step() catch {
-    _ => raise @protocol.Internal("sqlite: session state update failed")
-  }
+  step_write(update, "session state update")
 
   let sessions = self.prepare(
     "SELECT id FROM sessions WHERE attempt_id = ? ORDER BY seq",
@@ -787,9 +785,9 @@ pub fn Store::open_attempt_by_id(
       None
     }
   } catch {
-    _ => {
+    error => {
       Store::finalize(stmt)
-      raise @protocol.Internal("sqlite: attempt read failed")
+      raise @protocol.Internal(read_failure(error, "sqlite: attempt read failed"))
     }
   }
   Store::finalize(stmt)

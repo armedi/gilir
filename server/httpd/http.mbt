@@ -356,7 +356,14 @@ async fn handle_events(
           return
         }
       }
-    None => store.latest_event_id() catch { _ => 0L }
+    None => store.latest_activity_id() catch { _ => 0L }
+  }
+  // The store rejects a negative cursor, so it is malformed here too.
+  if cursor < 0L {
+    send_text(
+      conn, 400, "Bad Request", "text/plain", "invalid Last-Event-ID\n", false,
+    )
+    return
   }
   let headers : Map[String, String] = Map([])
   headers["content-type"] = "text/event-stream; charset=utf-8"

@@ -75,6 +75,9 @@ pub async fn load_configs(
                 "hook \{name}: exactly one of command or url is required",
               )
             }
+            // The cursor key is the trimmed name, so `" deploy "` and
+            // `"deploy"` must be the same hook for the duplicate check too.
+            let name = @store.trim_unicode_space(name)
             if name.length() == 0 || name.length() > 64 {
               raise @protocol.Invalid("hook name must be 1-64 characters")
             }
@@ -148,7 +151,7 @@ fn event_selected(config : HookConfig, kind : String) -> Bool {
 }
 
 ///|
-/// Initialize a missing cursor to the latest event so a freshly added hook
+/// Initialize a missing cursor to the latest activity id so a freshly added hook
 /// does not replay history.
 pub fn initialize_cursor(
   store : @store.Store,
@@ -156,7 +159,7 @@ pub fn initialize_cursor(
 ) -> Unit raise @protocol.AppError {
   let (_, initialized) = store.hook_cursor(config.name)
   if !initialized {
-    store.save_hook_cursor(config.name, store.latest_event_id())
+    store.save_hook_cursor(config.name, store.latest_activity_id())
   }
 }
 

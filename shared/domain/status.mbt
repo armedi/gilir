@@ -550,6 +550,26 @@ fn detail_for(
 }
 
 ///|
+/// The reason recorded on a status change. Main keys one entry action on the
+/// source state: a `TREE_ACTIVE` that lifts a timeout block means OpenCode
+/// came back, not that a tree merely became active, so it is recorded as
+/// `auto_unblocked`.
+fn reason_for(
+  current : TaskStatus,
+  trigger : Trigger,
+  next : TaskStatus,
+) -> String {
+  match next {
+    InProgress(Running) =>
+      match current {
+        Blocked(Timeout(_)) => "auto_unblocked"
+        _ => trigger.reason()
+      }
+    _ => trigger.reason()
+  }
+}
+
+///|
 fn transition(
   _ctx : StepContext,
   current : TaskStatus,
@@ -561,7 +581,7 @@ fn transition(
   Changed({
     status: next,
     detail,
-    reason: trigger.reason(),
+    reason: reason_for(current, trigger, next),
     clock: clock_for(current, next),
   })
 }

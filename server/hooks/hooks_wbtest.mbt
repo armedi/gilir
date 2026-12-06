@@ -14,7 +14,7 @@ async test "hook cursors follow the shared event feed" {
     status: None,
     priority: None,
   })
-  let latest = store.latest_event_id()
+  let latest = store.latest_activity_id()
   assert_true(latest > 0L)
   let events = store.activity_after(0L, 100)
   assert_true(events.length() > 0)
@@ -87,4 +87,22 @@ async test "duplicate hook names are rejected" {
     _ => false
   }
   assert_true(refused)
+  // Names are cursor keys, so they are compared after trimming: these two
+  // would otherwise pass config loading and then share one cursor.
+  @fs.write_file(
+    path, "[{\"name\":\"deploy\",\"url\":\"https://example.test/a\"},{\"name\":\" deploy \",\"url\":\"https://example.test/b\"}]",
+  )
+  let trimmed_duplicate = try {
+    let _ = load_configs(path)
+    false
+  } catch {
+    @protocol.Invalid(_) => true
+    _ => false
+  }
+  assert_true(trimmed_duplicate)
+  @fs.write_file(
+    path, "[{\"name\":\" deploy \",\"url\":\"https://example.test/a\"}]",
+  )
+  let configs = load_configs(path)
+  assert_eq(configs[0].name, "deploy")
 }
