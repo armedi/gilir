@@ -49,3 +49,15 @@ test "forwarded HTTPS is trusted only from loopback" {
   headers[@http.CaseInsensitiveString("x-forwarded-proto")] = "https,https"
   assert_false(valid_origin(req, @socket.Addr::parse("127.0.0.1:1234")))
 }
+
+///|
+/// The static policy allows the vendored fonts and a WOFF2 body gets the right
+/// content type, so the browser fetches and applies them.
+test "static responses allow same-origin fonts" {
+  let headers = security_headers(true)
+  match headers.get("content-security-policy") {
+    Some(policy) => assert_true(policy.contains("font-src 'self'"))
+    None => fail("static responses must carry a CSP")
+  }
+  assert_eq(content_type_for("/assets/instrument-sans-latin-wght-normal.woff2"), "font/woff2")
+}

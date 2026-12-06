@@ -46,4 +46,39 @@ dev_build(
   output: "favicon_svg.mbt",
 )
 
+// The vendored font stylesheet. Concatenated ahead of `client/styles.css` in
+// `styles_css()` so the byte-identical stylesheet keeps its single response.
+rule(
+  name: "embed-fonts-css",
+  command: ":embed --text --name embedded_fonts_css -i $input -o $output",
+)
+
+dev_build(
+  rule: "embed-fonts-css",
+  input: "../../client/assets/fonts/fonts.css",
+  output: "fonts_css.mbt",
+)
+
+// The font bodies, one `Bytes` constant per file, embedded by the script so the
+// static handler can serve them without a UTF-8 round trip.
+rule(
+  name: "embed-fonts",
+  command: "sh ../scripts/embed_fonts.sh $output",
+)
+
+dev_build(
+  rule: "embed-fonts",
+  input: [
+    "../../client/assets/fonts/instrument-sans-latin-ext-wght-normal.woff2",
+    "../../client/assets/fonts/instrument-sans-latin-wght-normal.woff2",
+    "../../client/assets/fonts/jetbrains-mono-cyrillic-ext-wght-normal.woff2",
+    "../../client/assets/fonts/jetbrains-mono-cyrillic-wght-normal.woff2",
+    "../../client/assets/fonts/jetbrains-mono-greek-wght-normal.woff2",
+    "../../client/assets/fonts/jetbrains-mono-latin-ext-wght-normal.woff2",
+    "../../client/assets/fonts/jetbrains-mono-latin-wght-normal.woff2",
+    "../../client/assets/fonts/jetbrains-mono-vietnamese-wght-normal.woff2",
+  ],
+  output: "fonts_woff2.mbt",
+)
+
 supported_targets = "native"
