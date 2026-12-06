@@ -43,7 +43,34 @@ pub async fn execute(
         Some(@json.Json::True) => true
         _ => false
       }
-      @updater.self_update(check)
+      let requested = match fields.get("version") {
+        Some(@json.Json::String(value)) => Some(value)
+        _ => None
+      }
+      // The gate and the service probe both live here: the updater decides on
+      // install state alone, and the CLI knows whether this machine's managed
+      // singleton is up.
+      let deps : @updater.Deps = {
+        env: @updater.current_install_env(),
+        origin: @updater.origin_from(
+          @env.get_env_var("GILIR_RELEASE_BASE"),
+          @env.get_env_var("GILIR_RELEASE_ALLOW_HTTP"),
+        ),
+        asset_override: match @env.get_env_var("GILIR_ASSET") {
+          Some(value) if value.trim().length() > 0 => Some(value.trim().to_owned())
+          _ => None
+        },
+        lock_dir: @updater.lock_directory(),
+        smoke_test: async fn(path) { @updater.run_version(path, @updater.SMOKE_TIMEOUT_MS) },
+        dir_writable: async fn(dir) { @fs.can_write(dir) catch { _ => false } },
+        probe_service: async fn() {
+          match managed_service_url() {
+            Some(_) => true
+            None => false
+          }
+        },
+      }
+      @updater.self_update(check, requested, deps)
     }
     _ => rpc(actor, command, args)
   }

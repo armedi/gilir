@@ -675,9 +675,9 @@ async test "version has four spellings and a json form" {
           }
         _ => panic()
       }
-      assert_eq(version, VERSION)
+      assert_eq(version, display_version())
     } else {
-      assert_eq(outcome.stdout, "gilir \{VERSION}\n")
+      assert_eq(outcome.stdout, "gilir \{display_version()}\n")
     }
     assert_eq(executor.calls.length(), 0)
   }

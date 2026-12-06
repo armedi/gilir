@@ -1,7 +1,14 @@
 ///|
 /// Command-line surface. Mutating commands speak the same typed JSON RPC as
 /// the web client, so the CLI needs no database access of its own.
-pub const VERSION : String = @version.VERSION
+
+///|
+/// The version this binary reports. A build that did not run
+/// `scripts/stamp_version.sh` reports `dev`, so a local binary never looks
+/// like a published release.
+pub fn display_version() -> String {
+  @version.build_version().0
+}
 
 ///|
 /// The service URL an ordinary command posts to. `GILIR_URL` names the

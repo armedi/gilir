@@ -51,10 +51,17 @@ fi
 mode="$(stat -c '%a' "$target" 2>/dev/null || stat -f '%Lp' "$target")"
 temp="$(mktemp "${target}.XXXXXX")"
 trap 'rm -f "$temp"' EXIT
-sed -E "s/^pub const VERSION : String = \".*\"\$/pub const VERSION : String = \"${version}\"/" \
+sed -E "s/^pub const STAMP : String = \".*\"\$/pub const STAMP : String = \"${version}\"/" \
   "$target" >"$temp"
 chmod "$mode" "$temp"
 mv "$temp" "$target"
 trap - EXIT
 
-grep -n '^pub const VERSION' "$target"
+# The build-stamp split only works if the rewrite hit the one stamp line; a
+# rename or a second declaration must fail here rather than ship an unstamped
+# release binary that refuses to self-update.
+if [[ "$(grep -c '^pub const STAMP : String = ' "$target")" != 1 ]]; then
+  echo "$0: expected exactly one STAMP declaration in $target" >&2
+  exit 1
+fi
+grep -n '^pub const STAMP' "$target"
