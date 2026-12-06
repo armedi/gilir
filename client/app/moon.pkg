@@ -6,7 +6,6 @@ import {
   "moonbit-community/rabbita/html",
   "moonbit-community/rabbita/cmd",
   "moonbit-community/rabbita/sub",
-  "moonbitlang/async/http",
   "moonbitlang/core/json",
   "moonbitlang/core/string",
   "moonbitlang/core/debug",
