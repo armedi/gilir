@@ -460,15 +460,51 @@ fn content_type_for(path : String) -> String {
 ///|
 async fn handle_static(conn : @http.ServerConnection, path : String) -> Unit {
   match path {
-    "/" => send_text(conn, 200, "OK", "text/html; charset=utf-8", @embedded.index_html(), true)
+    "/" =>
+      send_text(
+        conn,
+        200,
+        "OK",
+        "text/html; charset=utf-8",
+        @embedded.index_html(),
+        true,
+      )
     "/index.html" =>
-      send_text(conn, 200, "OK", "text/html; charset=utf-8", @embedded.index_html(), true)
+      send_text(
+        conn,
+        200,
+        "OK",
+        "text/html; charset=utf-8",
+        @embedded.index_html(),
+        true,
+      )
     "/assets/styles.css" =>
-      send_text(conn, 200, "OK", content_type_for(path), @embedded.styles_css(), true)
+      send_text(
+        conn,
+        200,
+        "OK",
+        content_type_for(path),
+        @embedded.styles_css(),
+        true,
+      )
     "/assets/app.js" =>
-      send_text(conn, 200, "OK", content_type_for(path), @embedded.app_js(), true)
+      send_text(
+        conn,
+        200,
+        "OK",
+        content_type_for(path),
+        @embedded.app_js(),
+        true,
+      )
     "/assets/favicon.svg" =>
-      send_text(conn, 200, "OK", content_type_for(path), @embedded.favicon_svg(), true)
+      send_text(
+        conn,
+        200,
+        "OK",
+        content_type_for(path),
+        @embedded.favicon_svg(),
+        true,
+      )
     _ =>
       // A vendored font is served as bytes under its own path.
       match @embedded.font(path) {
@@ -477,7 +513,9 @@ async fn handle_static(conn : @http.ServerConnection, path : String) -> Unit {
         // still 404s so a typo cannot turn into an HTML response.
         None =>
           if path.contains(".") {
-            send_text(conn, 404, "Not Found", "text/plain", "not found\n", false)
+            send_text(
+              conn, 404, "Not Found", "text/plain", "not found\n", false,
+            )
           } else {
             send_text(
               conn,

@@ -59,5 +59,8 @@ test "static responses allow same-origin fonts" {
     Some(policy) => assert_true(policy.contains("font-src 'self'"))
     None => fail("static responses must carry a CSP")
   }
-  assert_eq(content_type_for("/assets/instrument-sans-latin-wght-normal.woff2"), "font/woff2")
+  assert_eq(
+    content_type_for("/assets/instrument-sans-latin-wght-normal.woff2"),
+    "font/woff2",
+  )
 }

@@ -8,7 +8,9 @@ test "the shell is main's index.html with a root mount point" {
   assert_true(html.contains("name=\"color-scheme\" content=\"light\""))
   assert_true(html.contains("name=\"theme-color\" content=\"#f2f3f0\""))
   assert_true(
-    html.contains("rel=\"icon\" type=\"image/svg+xml\" href=\"/assets/favicon.svg\""),
+    html.contains(
+      "rel=\"icon\" type=\"image/svg+xml\" href=\"/assets/favicon.svg\"",
+    ),
   )
   assert_true(html.contains("<title>Gilir</title>"))
   // The port used to mount on `#app` and carry a `<noscript>` block main does

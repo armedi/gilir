@@ -33,13 +33,26 @@ test -f "$db"
 "$bin" show GILIR-1 | grep -q '"status": "in-review"'
 
 curl -fsS "$base/" | grep -q 'assets/app.js'
+curl -fsS -D "$data/index.headers" -o "$data/index.html" "$base/"
+grep -q 'id="root"' "$data/index.html"
+grep -q 'name="theme-color" content="#f2f3f0"' "$data/index.html"
+# The document's own CSP governs the browser's font load.
+grep -qi "font-src 'self'" "$data/index.headers"
 curl -fsS -o "$data/styles.css" "$base/assets/styles.css"
 grep -q ':root' "$data/styles.css"
+grep -q 'Instrument Sans Variable' "$data/styles.css"
 curl -fsS -o "$data/app.js" "$base/assets/app.js"
 if grep -q 'dashboard assets were not built' "$data/app.js"; then
   echo "e2e: served placeholder app.js instead of compiled dashboard" >&2
   exit 1
 fi
+
+# A vendored font serves as WOFF2 with the static CSP that allows it.
+curl -fsS -D "$data/font.headers" -o "$data/font.woff2" \
+  "$base/assets/instrument-sans-latin-wght-normal.woff2"
+grep -qi '^content-type: font/woff2' "$data/font.headers"
+grep -qi "font-src 'self'" "$data/font.headers"
+head -c 4 "$data/font.woff2" | grep -q 'wOF2'
 grep -q 'rabbita' "$data/app.js"
 rpc='{"id":"x","command":"task.list","args":{}}'
 curl -fsS -H "Host: $lan" -H "Origin: http://$lan" \

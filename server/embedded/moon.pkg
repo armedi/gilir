@@ -9,16 +9,16 @@ dev_build(
   output: "styles_css.mbt",
 )
 
-rule(
-  name: "embed-app",
-  command: "sh ../scripts/embed_app.sh $output",
-)
+rule(name: "embed-app", command: "sh ../scripts/embed_app.sh $output")
 
 // The release JS bundle is an input, so any rebuild re-embeds a newer bundle.
 // Build it first with `scripts/build_assets.sh`.
 dev_build(
   rule: "embed-app",
-  input: ["assets.mbt", "../../_build/js/release/build/gilir/client/app/app.js"],
+  input: [
+    "assets.mbt",
+    "../../_build/js/release/build/gilir/client/app/app.js",
+  ],
   output: "app_js.mbt",
 )
 
@@ -61,14 +61,12 @@ dev_build(
 
 // The font bodies, one `Bytes` constant per file, embedded by the script so the
 // static handler can serve them without a UTF-8 round trip.
-rule(
-  name: "embed-fonts",
-  command: "sh ../scripts/embed_fonts.sh $output",
-)
+rule(name: "embed-fonts", command: "sh ../scripts/embed_fonts.sh $output")
 
 dev_build(
   rule: "embed-fonts",
   input: [
+    "../../scripts/embed_fonts.sh",
     "../../client/assets/fonts/instrument-sans-latin-ext-wght-normal.woff2",
     "../../client/assets/fonts/instrument-sans-latin-wght-normal.woff2",
     "../../client/assets/fonts/jetbrains-mono-cyrillic-ext-wght-normal.woff2",

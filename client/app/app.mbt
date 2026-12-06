@@ -12,7 +12,6 @@ using @domain {
   type Session,
   type Comment,
   type Priority,
-  type QueueSettings,
   format_time,
 }
 
@@ -52,6 +51,7 @@ pub impl Eq for Model with fn equal(_self, _other) {
 
 ///|
 
+///|
 /// Which half of the body composer is visible.
 #derive(Eq, @debug.Debug)
 pub(all) enum BodyMode {
@@ -138,16 +138,168 @@ pub struct Model {
   message : String
   error : String
   busy : Bool
-  paused : Bool
-  max_concurrency : Int32
+  /// The last `service.status` snapshot. `None` means no successful read yet,
+  /// which the header renders as the `unknown` state, like main.
+  service : ServiceView?
+  /// `service.status` failed. Shown in the queue-status banner, never as the
+  /// header notice.
+  service_error : String?
+  /// The live-update stream is down. Shown ahead of a watcher warning.
+  live_error : String?
+  /// Per-list refresh failures. Each list owns its own banner so a failing
+  /// project fetch cannot masquerade as a task or service error.
+  projects_error : String?
+  repos_error : String?
+  tasks_error : String?
+  /// An action's pause or concurrency request is in flight; the strip's
+  /// controls are disabled while it is set.
+  pause_busy : Bool
+  concurrency_busy : Bool
+  /// The 4-second action notice and the sequence that expires it.
+  notice : String
+  notice_seq : Int32
+  /// Panel chrome: open state, width in px, and the side currently being
+  /// dragged. Widths start from `localStorage` and are persisted on release.
+  left_open : Bool
+  right_open : Bool
+  left_width : Int32
+  right_width : Int32
+  dragging : PanelSide?
+  /// The task whose inspector is open as the mobile overlay, if any. Keyed by
+  /// canonical id so returning to a task does not reopen an earlier overlay.
+  mobile_inspector_for : String?
   last_event : Int64
   drafts : String
   comment : String
   blocker_text : String
   body_editor : BodyEditor
-  /// Dispatch slots currently in use, from `service.status`. `None` while the
-  /// watcher cannot read OpenCode, matching the original header which shows `-`.
+}
+
+///|
+/// One `service.status` snapshot, decoded so an unknown field is distinguishable
+/// from a zero value. `max_concurrency` and `occupied` are `None` when the server
+/// did not send a number; the header then shows `-`, as main does.
+#derive(Eq, @debug.Debug)
+pub(all) struct ServiceView {
+  paused : Bool
+  max_concurrency : Int32?
   occupied : Int32?
+  watcher_error : String
+}
+
+///|
+/// Which panel a resizer drag belongs to.
+#derive(Eq, @debug.Debug)
+pub(all) enum PanelSide {
+  QueueSide
+  InspectorSide
+}
+
+///|
+/// Which header control an in-flight `service.update` belongs to, and the state
+/// it is moving to. Carrying the target makes the success notice impossible to
+/// invert: `PauseTo(true)` can only mean "Queue paused".
+#derive(Eq, @debug.Debug)
+pub(all) enum ServiceControl {
+  PauseTo(Bool)
+  ConcurrencyTo(Int32)
+}
+
+///|
+/// The notice text for a successful service change, derived from the control
+/// itself rather than a parallel argument that could drift from it.
+pub fn ServiceControl::notice(self : ServiceControl) -> String {
+  match self {
+    PauseTo(paused) => if paused { "Queue paused" } else { "Queue resumed" }
+    ConcurrencyTo(next) => "Max concurrency set to " + next.to_string()
+  }
+}
+
+///|
+/// The service state the header strip shows: `unknown` until a status arrives,
+/// `warning` when the watcher reports an OpenCode error, else paused/running.
+pub fn ServiceView::state(self : ServiceView) -> String {
+  if self.watcher_error.length() > 0 {
+    "warning"
+  } else if self.paused {
+    "paused"
+  } else {
+    "running"
+  }
+}
+
+///|
+/// Decode a `service.status` result. Anything that is not an object means the
+/// header has no status to show (`unknown`), which is different from a healthy
+/// service with zero slots in use.
+pub fn decode_service(value : @json.Json) -> ServiceView? {
+  match value {
+    @json.Json::Object(fields) => {
+      let paused = match fields.get("paused") {
+        Some(@json.Json::True) => true
+        _ => false
+      }
+      let max_concurrency = match fields.get("max_concurrency") {
+        Some(@json.Json::Number(n, ..)) => Some(n.to_int())
+        _ => None
+      }
+      let occupied = match fields.get("occupied") {
+        Some(@json.Json::Number(n, ..)) => Some(n.to_int())
+        _ => None
+      }
+      let watcher_error = match fields.get("watcher_error") {
+        Some(@json.Json::String(text)) => text
+        _ => ""
+      }
+      Some({ paused, max_concurrency, occupied, watcher_error, })
+    }
+    _ => None
+  }
+}
+
+///|
+/// The `paused`/`max_concurrency` a `service.update` acknowledged. Both are
+/// optional so a reply that omits one does not fabricate a value.
+fn decode_acknowledged(value : @json.Json) -> (Bool?, Int32?) {
+  match value {
+    @json.Json::Object(fields) => {
+      let paused = match fields.get("paused") {
+        Some(@json.Json::True) => Some(true)
+        Some(@json.Json::False) => Some(false)
+        _ => None
+      }
+      let max = match fields.get("max_concurrency") {
+        Some(@json.Json::Number(n, ..)) => Some(n.to_int())
+        _ => None
+      }
+      (paused, max)
+    }
+    _ => (None, None)
+  }
+}
+
+///|
+/// A panel width read from storage: a finite number inside `[min, max]`, else
+/// the fallback. Mirrors main's `readStoredNumber`, which rejects out-of-range
+/// and non-numeric values rather than clamping them.
+pub fn parse_width(
+  raw : String,
+  fallback : Int32,
+  min : Int32,
+  max : Int32,
+) -> Int32 {
+  let value = @string.parse_double(raw.trim().to_owned()) catch {
+    _ => return fallback
+  }
+  // `Number.isFinite`: "NaN"/"Infinity" parse as doubles but must not become a
+  // pixel width (`to_int` would turn NaN into 0).
+  if value.is_nan() || value.is_inf() {
+    return fallback
+  }
+  if value < min.to_double() || value > max.to_double() {
+    return fallback
+  }
+  value.round().to_int()
 }
 
 ///|
@@ -156,7 +308,7 @@ pub(all) enum Msg {
   TasksLoaded(Array[Task])
   ProjectsLoaded(Array[Project])
   ReposLoaded(Array[Repo])
-  ServiceLoaded(QueueSettings, occupied~ : Int32?)
+  ServiceLoaded(ServiceView?)
   DetailLoaded(Int32, TaskDetail)
   DetailFailed(Int32, RpcError)
   /// The URL changed (a push/replace we made, or Back/Forward): apply the route.
@@ -176,8 +328,40 @@ pub(all) enum Msg {
   UnblockRequested
   ApproveRequested
   ChangesRequested
-  PauseRequested(Bool)
-  ConcurrencyRequested(Int32)
+  /// Ask the service strip to flip the queue's paused state.
+  PauseToggled
+  /// Ask the service strip to step `max_concurrency` by a delta.
+  ConcurrencyStepped(Int32)
+  /// A `service.update` succeeded; carries the control (which names the change
+  /// and therefore the notice) and the acknowledged `paused`/`max_concurrency`
+  /// so the strip reflects the server before the status refresh lands.
+  ServiceUpdated(ServiceControl, Bool?, Int32?)
+  /// A `service.update` failed; carries the control and the error message.
+  ServiceUpdateFailed(ServiceControl, String)
+  /// A list or status read failed; each owns its banner.
+  TasksFailed(String)
+  ProjectsFailed(String)
+  ReposFailed(String)
+  ServiceFailed(String)
+  /// A person asked to retry one failed read.
+  RetryService
+  RetryProjects
+  RetryRepos
+  RetryLive
+  /// The live-update stream came up (`true`) or dropped (`false`).
+  LiveStatus(Bool)
+  /// Show a 4-second action notice.
+  Notify(String)
+  /// A scheduled notice expired; applies only when it is still current.
+  NoticeExpired(Int32)
+  /// An action succeeded; carries its notice and asks for a refresh.
+  ActionSucceeded(String)
+  ToggleLeftPanel
+  ToggleRightPanel
+  ResizeStarted(PanelSide, Double)
+  ResizeEnded(PanelSide, Int32)
+  OpenMobileInspector
+  CloseMobileInspector
   Failed(String)
   EventTick
   EventsSeen(Int64)
@@ -227,23 +411,75 @@ fn initial() -> Model {
     message: "",
     error: "",
     busy: false,
-    paused: false,
-    max_concurrency: 1,
+    service: None,
+    service_error: None,
+    live_error: None,
+    projects_error: None,
+    repos_error: None,
+    tasks_error: None,
+    pause_busy: false,
+    concurrency_busy: false,
+    notice: "",
+    notice_seq: 0,
+    // Main's defaults: a 312 px queue and 300 px inspector, each restored from
+    // the width the person last dragged it to.
+    left_open: true,
+    right_open: true,
+    left_width: parse_width(
+      storage_get("gilir:panel:left"),
+      312,
+      LEFT_MIN,
+      LEFT_MAX,
+    ),
+    right_width: parse_width(
+      storage_get("gilir:panel:right"),
+      300,
+      RIGHT_MIN,
+      RIGHT_MAX,
+    ),
+    dragging: None,
+    mobile_inspector_for: None,
     last_event: 0L,
     drafts: storage_get("gilir.draft.body"),
     comment: "",
     blocker_text: "",
     body_editor: empty_body_editor(),
-    occupied: None,
   }
 }
 
 ///|
-pub fn Model::slots_used(self : Model) -> Int32 {
-  match self.occupied {
-    Some(value) => value
-    None => 0
+/// The panel width clamp main uses for each side.
+pub const LEFT_MIN : Int32 = 250
+
+///|
+pub const LEFT_MAX : Int32 = 460
+
+///|
+pub const RIGHT_MIN : Int32 = 250
+
+///|
+pub const RIGHT_MAX : Int32 = 420
+
+///|
+/// How long an action notice stays on screen (main's `notify` timer).
+pub const NOTICE_MS : Int32 = 4000
+
+///|
+/// Set a notice and schedule its expiry. The expiry carries the sequence so a
+/// later notice is not cleared early — the stand-in for main's `clearTimeout`.
+fn notify(
+  model : Model,
+  message : String,
+  emit : @cmd.Emit[Msg],
+) -> (Model, @cmd.Cmd) {
+  if message.length() == 0 {
+    return (model, @rabbita.none)
   }
+  let seq = model.notice_seq + 1
+  (
+    { ..model, notice: message, notice_seq: seq, },
+    @cmd.delay(emit(NoticeExpired(seq)), NOTICE_MS),
+  )
 }
 
 ///|
@@ -279,9 +515,9 @@ pub fn Model::forget_task(self : Model, key : String) -> Model {
     next
   }
   let tasks = self.tasks.filter(fn(task) { task.id.to_string() != key })
-  let mut next = { ..self, deleted, tasks, detail_seq: self.detail_seq + 1 }
+  let mut next = { ..self, deleted, tasks, detail_seq: self.detail_seq + 1, }
   if next.selected_key() == Some(key) {
-    next = { ..next, detail: None, missing: Some(key), detail_pending: false }
+    next = { ..next, detail: None, missing: Some(key), detail_pending: false, }
   }
   next
 }
@@ -321,6 +557,9 @@ fn apply_route(
       ..empty_body_editor(),
       generation: model.body_editor.generation + 1,
     },
+    // Returning to a task (A -> B -> A, or Back from the queue) must not reopen
+    // an inspector overlay left open on an earlier visit.
+    mobile_inspector_for: None,
   }
   request_detail(base, emit)
 }
@@ -413,74 +652,60 @@ fn repo_array(value : @json.Json) -> Array[Repo] {
 }
 
 ///|
+/// The task-list read, owning its own slot and failure banner.
+fn load_tasks_cmd(emit : @cmd.Emit[Msg]) -> @cmd.Cmd {
+  rpc_cmd("task.list", @json.Json::object({}), slot="task.list", fn(result) {
+    match result {
+      Ok(value) => emit(TasksLoaded(task_array(value)))
+      Err(error) => emit(TasksFailed(error.message))
+    }
+  })
+}
+
+///|
+fn load_projects_cmd(emit : @cmd.Emit[Msg]) -> @cmd.Cmd {
+  rpc_cmd("project.list", @json.Json::object({}), slot="project.list", fn(
+    result,
+  ) {
+    match result {
+      Ok(value) => emit(ProjectsLoaded(project_array(value)))
+      Err(error) => emit(ProjectsFailed(error.message))
+    }
+  })
+}
+
+///|
+fn load_repos_cmd(emit : @cmd.Emit[Msg]) -> @cmd.Cmd {
+  rpc_cmd("repo.list", @json.Json::object({}), slot="repo.list", fn(result) {
+    match result {
+      Ok(value) => emit(ReposLoaded(repo_array(value)))
+      Err(error) => emit(ReposFailed(error.message))
+    }
+  })
+}
+
+///|
+fn load_service_cmd(emit : @cmd.Emit[Msg]) -> @cmd.Cmd {
+  rpc_cmd("service.status", @json.Json::object({}), slot="service.status", fn(
+    result,
+  ) {
+    match result {
+      Ok(value) => emit(ServiceLoaded(decode_service(value)))
+      Err(error) => emit(ServiceFailed(error.message))
+    }
+  })
+}
+
+///|
 fn cmd_load(emit : @cmd.Emit[Msg]) -> @cmd.Cmd {
   // Each list request owns its slot, so a poll supersedes the previous poll of
   // the same list instead of racing it.
-  let tasks = rpc_cmd(
-    "task.list",
-    @json.Json::object({}),
-    slot="task.list",
-    fn(result) {
-      match result {
-        Ok(value) => emit(TasksLoaded(task_array(value)))
-        Err(error) => emit(Failed(error.message))
-      }
-    },
-  )
-  let projects = rpc_cmd(
-    "project.list",
-    @json.Json::object({}),
-    slot="project.list",
-    fn(result) {
-      match result {
-        Ok(value) => emit(ProjectsLoaded(project_array(value)))
-        Err(error) => emit(Failed(error.message))
-      }
-    },
-  )
-  let repos = rpc_cmd(
-    "repo.list",
-    @json.Json::object({}),
-    slot="repo.list",
-    fn(result) {
-      match result {
-        Ok(value) => emit(ReposLoaded(repo_array(value)))
-        Err(error) => emit(Failed(error.message))
-      }
-    },
-  )
-  let status = rpc_cmd(
-    "service.status",
-    @json.Json::object({}),
-    slot="service.status",
-    fn(result) {
-      match result {
-        Ok(value) =>
-          match value {
-            @json.Json::Object(fields) => {
-              let paused = match fields.get("paused") {
-                Some(@json.Json::True) => true
-                _ => false
-              }
-              let max = match fields.get("max_concurrency") {
-                Some(@json.Json::Number(n, ..)) => n.to_int()
-                _ => 1
-              }
-              let occupied = match fields.get("occupied") {
-                Some(@json.Json::Number(n, ..)) => Some(n.to_int())
-                _ => None
-              }
-              emit(
-                ServiceLoaded({ paused, max_concurrency: max, updated_at: 0L }, occupied=occupied),
-              )
-            }
-            _ => @rabbita.none
-          }
-        Err(error) => emit(Failed(error.message))
-      }
-    },
-  )
-  @rabbita.batch([tasks, projects, repos, status])
+  @rabbita.batch([
+    load_tasks_cmd(emit),
+    load_projects_cmd(emit),
+    load_repos_cmd(emit),
+    load_service_cmd(emit),
+  ])
 }
 
 ///|
@@ -488,7 +713,9 @@ fn cmd_load(emit : @cmd.Emit[Msg]) -> @cmd.Cmd {
 /// remaining payload as the activity feed.
 fn decode_detail(value : @json.Json) -> TaskDetail? {
   try {
-    let task = @protocol.task_from_json(field(value, "task").unwrap_or(@json.null))
+    let task = @protocol.task_from_json(
+      field(value, "task").unwrap_or(@json.null),
+    )
     // The wire carries the blocker list; dropping it made every task claim
     // "no blockers" in the detail pane.
     let blockers : Array[TaskId] = []
@@ -543,11 +770,7 @@ fn decode_detail(value : @json.Json) -> TaskDetail? {
 /// Request one task's detail under `seq`. The reply carries the seq so a stale
 /// response cannot be applied; the `task.show` slot means a newer request
 /// aborts this one at the transport.
-fn cmd_detail(
-  emit : @cmd.Emit[Msg],
-  key : String,
-  seq : Int32,
-) -> @cmd.Cmd {
+fn cmd_detail(emit : @cmd.Emit[Msg], key : String, seq : Int32) -> @cmd.Cmd {
   rpc_cmd(
     "task.show",
     @json.Json::object({ "id": @json.Json::string(key) }),
@@ -573,35 +796,99 @@ fn cmd_detail(
 }
 
 ///|
+/// One task write. A success reports `notice` (via `ActionSucceeded`, which
+/// also refreshes) and a failure stays on `model.error` for the owning form,
+/// matching main's inline per-form errors.
 fn cmd_action(
   emit : @cmd.Emit[Msg],
   command : String,
   args : @json.Json,
-  done : Msg,
+  notice~ : String,
 ) -> @cmd.Cmd {
   // Writes are never superseded: no slot.
-  rpc_cmd(
-    command,
-    args,
-    fn(result) {
-      match result {
-        // `done` callers already ask for a refresh, so only refresh here when
-        // the message is a completion marker that does not.
-        Ok(_) => emit(done)
-        Err(error) => emit(Failed(error.message))
+  rpc_cmd(command, args, fn(result) {
+    match result {
+      Ok(_) => emit(ActionSucceeded(notice))
+      Err(error) => emit(Failed(error.message))
+    }
+  })
+}
+
+///|
+/// Clamp a dragged panel width into its allowed range.
+fn clamp_width(value : Int32, min : Int32, max : Int32) -> Int32 {
+  if value < min {
+    min
+  } else if value > max {
+    max
+  } else {
+    value
+  }
+}
+
+///|
+/// Persist a released width. A storage failure is swallowed in the FFI, the same
+/// way main's `writeStoredValue` ignores a blocked `localStorage`.
+fn store_width_cmd(key : String, width : Int32) -> @cmd.Cmd {
+  @cmd.custom_cmd(fn(_scheduler) { storage_set(key, width.to_string()) })
+}
+
+///|
+/// Watch a pointer drag on `selector`; the final width arrives as `ResizeEnded`.
+/// JS moves the panel live, so dragging never re-renders the dashboard.
+fn start_panel_drag_cmd(
+  emit : @cmd.Emit[Msg],
+  side : PanelSide,
+  selector : String,
+  direction : Double,
+  start_x : Double,
+  start_width : Int32,
+  min : Int32,
+  max : Int32,
+) -> @cmd.Cmd {
+  @cmd.custom_cmd(fn(scheduler) {
+    start_panel_drag(
+      selector,
+      direction,
+      start_x,
+      start_width.to_double(),
+      min.to_double(),
+      max.to_double(),
+      fn(width) { scheduler.add(emit(ResizeEnded(side, width))) },
+    )
+  })
+}
+
+///|
+/// Ask the live-update stream to reconnect now, as main's `retryLiveUpdates`.
+fn retry_live_cmd() -> @cmd.Cmd {
+  @cmd.custom_cmd(fn(_scheduler) { retry_live() })
+}
+
+///|
+/// One `service.update` write, reporting the control it belongs to so the
+/// matching busy flag clears and the notice names the change.
+fn service_update_cmd(
+  emit : @cmd.Emit[Msg],
+  control : ServiceControl,
+  args : @json.Json,
+) -> @cmd.Cmd {
+  rpc_cmd("service.update", args, fn(result) {
+    match result {
+      Ok(value) => {
+        let (acknowledged_paused, acknowledged_max) = decode_acknowledged(value)
+        emit(ServiceUpdated(control, acknowledged_paused, acknowledged_max))
       }
-    },
-  )
+      Err(error) => emit(ServiceUpdateFailed(control, error.message))
+    }
+  })
 }
 
 ///|
 /// Load the body editor for a task. A stored draft that matches the saved body
 /// carries no information and is dropped; a different one surfaces in view mode
 /// with the unsaved bar, so returning to a task is not a mode switch.
-fn load_body_editor(
-  editor : BodyEditor,
-  task : Task,
-) -> BodyEditor {
+fn load_body_editor(editor : BodyEditor, task : Task) -> BodyEditor {
   let key = body_draft_key(task.id)
   let base = task.body
   let stored = storage_get_opt(key)
@@ -610,10 +897,7 @@ fn load_body_editor(
     None => false
   }
   match stored {
-    Some(value) =>
-      if value == base {
-        storage_remove(key)
-      }
+    Some(value) => if value == base { storage_remove(key) }
     None => ()
   }
   {
@@ -646,10 +930,7 @@ fn body_draft_key(id : TaskId) -> String {
 ///|
 /// Follow live updates into the draft without ever overwriting the user's own
 /// work. A pinned draft that now matches the server body is dropped.
-fn follow_body(
-  editor : BodyEditor,
-  task : Task,
-) -> BodyEditor {
+fn follow_body(editor : BodyEditor, task : Task) -> BodyEditor {
   // A poll that predates the accepted baseline says nothing new.
   if task.updated_at < editor.base_updated_at {
     return editor
@@ -670,7 +951,7 @@ fn follow_body(
         base_updated_at: task.updated_at,
       }
     } else {
-      { ..editor, base: incoming, base_updated_at: task.updated_at }
+      { ..editor, base: incoming, base_updated_at: task.updated_at, }
     }
   } else if !editor.editing || !editor.touched {
     {
@@ -680,7 +961,7 @@ fn follow_body(
       base_updated_at: task.updated_at,
     }
   } else {
-    { ..editor, base: incoming, base_updated_at: task.updated_at }
+    { ..editor, base: incoming, base_updated_at: task.updated_at, }
   }
 }
 
@@ -742,7 +1023,10 @@ fn body_save_cmd(
       match result {
         Ok(value) => {
           let task = @protocol.task_from_json(value) catch {
-            _ => return emit(BodySaveFailed(generation, id, "cannot decode the saved task"))
+            _ =>
+              return emit(
+                BodySaveFailed(generation, id, "cannot decode the saved task"),
+              )
           }
           emit(BodySaved(generation, id, submitted, task))
         }
@@ -768,20 +1052,27 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
       } else {
         tasks.filter(fn(task) { !model.deleted.contains(task.id.to_string()) })
       }
-      ({ ..model, tasks, busy: false, }, @rabbita.none)
+      ({ ..model, tasks, busy: false, tasks_error: None, }, @rabbita.none)
     }
-    ProjectsLoaded(projects) => ({ ..model, projects, }, @rabbita.none)
-    ReposLoaded(repos) => ({ ..model, repos, }, @rabbita.none)
-    ServiceLoaded(settings, occupied~) =>
+    ProjectsLoaded(projects) =>
+      ({ ..model, projects, projects_error: None, }, @rabbita.none)
+    ReposLoaded(repos) =>
+      ({ ..model, repos, repos_error: None, }, @rabbita.none)
+    ServiceLoaded(service) =>
+      ({ ..model, service, service_error: None, }, @rabbita.none)
+    TasksFailed(message) =>
       (
-        {
-          ..model,
-          paused: settings.paused,
-          max_concurrency: settings.max_concurrency,
-          occupied,
-        },
+        { ..model, busy: false, tasks_error: Some(error_text(message)), },
         @rabbita.none,
       )
+    ProjectsFailed(message) =>
+      ({ ..model, projects_error: Some(error_text(message)), }, @rabbita.none)
+    ReposFailed(message) =>
+      ({ ..model, repos_error: Some(error_text(message)), }, @rabbita.none)
+    ServiceFailed(message) =>
+      // main keeps the last snapshot on a failed refresh and shows the error in
+      // the banner; it does not blank the strip.
+      ({ ..model, service_error: Some(error_text(message)), }, @rabbita.none)
     DetailLoaded(seq, detail) => {
       // A response is stale when a newer route or request has moved on, or when
       // it describes a different task than the URL. Either way it is dropped. A
@@ -850,7 +1141,12 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
         // Other failures leave any detail in place and surface a notice; main's
         // "Could not load this task." banner with Retry is a separate finding.
         (
-          { ..model, error: error_text(error.message), busy: false, detail_pending: false },
+          {
+            ..model,
+            error: error_text(error.message),
+            busy: false,
+            detail_pending: false,
+          },
           @rabbita.none,
         )
       }
@@ -884,10 +1180,10 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
                 "id": @json.Json::string(id.to_string()),
                 "status": @json.Json::string("todo"),
               }),
-              Refresh,
+              notice="Task re-queued",
             ),
           )
-        None => ({ ..model, error: "select a task first" }, @rabbita.none)
+        None => ({ ..model, error: "select a task first", }, @rabbita.none)
       }
     TitleChanged(value) => ({ ..model, title: value, }, @rabbita.none)
     BodyChanged(value) => {
@@ -919,9 +1215,7 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
             fn(result) {
               match result {
                 Ok(value) => {
-                  let created : Task? = try {
-                    Some(@protocol.task_from_json(value))
-                  } catch {
+                  let created : Task? = Some(@protocol.task_from_json(value)) catch {
                     _ => None
                   }
                   match created {
@@ -941,16 +1235,24 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
       // take them to the result when the composer is still the current page;
       // otherwise the create must not replace the entry they chose. The composer
       // state is cleared either way, so a later visit starts fresh.
-      let cleared = { ..model, title: "", body: "", comment: "", busy: false }
+      let cleared = { ..model, title: "", body: "", comment: "", busy: false, }
+      let (notified, notice) = notify(cleared, "Task created", emit)
       if model.route != NewTask {
-        (cleared, cmd_load(emit))
+        (notified, @rabbita.batch([notice, cmd_load(emit)]))
       } else {
         let path = match created_path(id) {
           Some(path) => path
           None => "/"
         }
         // Replace the composer entry so Back cannot reopen a submitted form.
-        (cleared, @rabbita.batch([cmd_load(emit), history_cmd(emit, path, replace=true)]))
+        (
+          notified,
+          @rabbita.batch([
+            notice,
+            cmd_load(emit),
+            history_cmd(emit, path, replace=true),
+          ]),
+        )
       }
     }
     BlockRequested =>
@@ -965,7 +1267,7 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
                 "id": @json.Json::string(id.to_string()),
                 "message": @json.Json::string(model.message),
               }),
-              Refresh,
+              notice="Task blocked",
             ),
           )
         _ =>
@@ -983,7 +1285,7 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
               emit,
               "task.unblock",
               @json.Json::object({ "id": @json.Json::string(id.to_string()) }),
-              Refresh,
+              notice="Task unblocked",
             ),
           )
         None => ({ ..model, error: "select a task first", }, @rabbita.none)
@@ -1000,7 +1302,7 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
                 "id": @json.Json::string(id.to_string()),
                 "approve": @json.Json::boolean(true),
               }),
-              Refresh,
+              notice="Task approved",
             ),
           )
         None => ({ ..model, error: "select a task first", }, @rabbita.none)
@@ -1021,34 +1323,180 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
                   "approve": @json.Json::boolean(false),
                   "message": @json.Json::string(model.message),
                 }),
-                Refresh,
+                notice="Changes requested",
               ),
             )
           }
         None => ({ ..model, error: "select a task first", }, @rabbita.none)
       }
-    PauseRequested(paused) =>
+    PauseToggled =>
+      // main does not flip optimistically: the strip keeps its state until the
+      // write answers, and the controls are disabled meanwhile.
+      match (model.service, model.pause_busy) {
+        (Some(service), false) => {
+          let next = !service.paused
+          (
+            { ..model, pause_busy: true, },
+            service_update_cmd(
+              emit,
+              PauseTo(next),
+              @json.Json::object({ "paused": @json.Json::boolean(next) }),
+            ),
+          )
+        }
+        _ => (model, @rabbita.none)
+      }
+    ConcurrencyStepped(delta) =>
+      match (model.service, model.concurrency_busy) {
+        (Some(service), false) =>
+          match service.max_concurrency {
+            Some(current) => {
+              let next = current + delta
+              if next < 1 {
+                (model, @rabbita.none)
+              } else {
+                (
+                  { ..model, concurrency_busy: true, },
+                  service_update_cmd(
+                    emit,
+                    ConcurrencyTo(next),
+                    @json.Json::object({
+                      "max_concurrency": @json.Json::number(next.to_double()),
+                    }),
+                  ),
+                )
+              }
+            }
+            None => (model, @rabbita.none)
+          }
+        _ => (model, @rabbita.none)
+      }
+    ServiceUpdated(control, acknowledged_paused, acknowledged_max) => {
+      // Apply the acknowledged fields so a slow status refresh cannot leave the
+      // strip on the old settings and let a second click re-send a stale value.
+      let service = match model.service {
+        Some(view) => {
+          let paused = match acknowledged_paused {
+            Some(value) => value
+            None => view.paused
+          }
+          let max = match acknowledged_max {
+            Some(value) => Some(value)
+            None => view.max_concurrency
+          }
+          Some({ ..view, paused, max_concurrency: max, })
+        }
+        None => model.service
+      }
+      let cleared = match control {
+        PauseTo(_) => { ..model, pause_busy: false, service, }
+        ConcurrencyTo(_) => { ..model, concurrency_busy: false, service, }
+      }
+      let (notified, notice) = notify(cleared, control.notice(), emit)
+      (notified, @rabbita.batch([notice, load_service_cmd(emit)]))
+    }
+    ServiceUpdateFailed(control, message) => {
+      let cleared = match control {
+        PauseTo(_) => { ..model, pause_busy: false, }
+        ConcurrencyTo(_) => { ..model, concurrency_busy: false, }
+      }
+      let (notified, notice) = notify(cleared, error_text(message), emit)
+      (notified, notice)
+    }
+    RetryService => (model, load_service_cmd(emit))
+    RetryProjects => (model, load_projects_cmd(emit))
+    RetryRepos => (model, load_repos_cmd(emit))
+    RetryLive => {
+      // A manual retry reconnects and refetches everything, including the open
+      // detail: a reconnected stream starts at the live edge, so a comment or
+      // blocker change missed while it was down would otherwise wait for the
+      // next poll.
+      let (model, detail) = request_detail(model, emit, force=true)
+      (model, @rabbita.batch([retry_live_cmd(), cmd_load(emit), detail]))
+    }
+    LiveStatus(up) =>
+      if up {
+        // A fresh stream resumes at the live edge, so refresh once to pick up
+        // whatever changed while it was down.
+        match model.live_error {
+          Some(_) => {
+            let cleared = { ..model, live_error: None, }
+            let (cleared, detail) = request_detail(cleared, emit, force=true)
+            (cleared, @rabbita.batch([cmd_load(emit), detail]))
+          }
+          None => (model, @rabbita.none)
+        }
+      } else {
+        (
+          { ..model, live_error: Some("Cannot reach the Gilir API."), },
+          @rabbita.none,
+        )
+      }
+    Notify(message) => notify(model, message, emit)
+    NoticeExpired(seq) =>
+      if seq == model.notice_seq {
+        ({ ..model, notice: "", }, @rabbita.none)
+      } else {
+        (model, @rabbita.none)
+      }
+    ActionSucceeded(message) => {
+      let (notified, notice) = notify(model, message, emit)
+      let (refreshed, refresh) = update(notified, Refresh, emit)
+      (refreshed, @rabbita.batch([notice, refresh]))
+    }
+    ToggleLeftPanel =>
+      ({ ..model, left_open: !model.left_open, }, @rabbita.none)
+    ToggleRightPanel =>
+      // Closing the inspector also dismisses any mobile overlay keyed to it, so
+      // a narrow viewport does not jump straight back into the closed panel.
+      if model.right_open {
+        (
+          { ..model, right_open: false, mobile_inspector_for: None, },
+          @rabbita.none,
+        )
+      } else {
+        ({ ..model, right_open: true, }, @rabbita.none)
+      }
+    ResizeStarted(side, client_x) => {
+      let (width, min, max, selector, direction) = match side {
+        QueueSide => (model.left_width, LEFT_MIN, LEFT_MAX, ".queue-panel", 1.0)
+        InspectorSide =>
+          (model.right_width, RIGHT_MIN, RIGHT_MAX, ".inspector-panel", -1.0)
+      }
       (
-        { ..model, paused, },
-        cmd_action(
-          emit,
-          "service.update",
-          @json.Json::object({ "paused": @json.Json::boolean(paused) }),
-          Refresh,
+        { ..model, dragging: Some(side), },
+        start_panel_drag_cmd(
+          emit, side, selector, direction, client_x, width, min, max,
         ),
       )
-    ConcurrencyRequested(value) =>
+    }
+    ResizeEnded(side, width) => {
+      let (clamped, key) = match side {
+        QueueSide =>
+          (clamp_width(width, LEFT_MIN, LEFT_MAX), "gilir:panel:left")
+        InspectorSide =>
+          (clamp_width(width, RIGHT_MIN, RIGHT_MAX), "gilir:panel:right")
+      }
+      let next = match side {
+        QueueSide => { ..model, left_width: clamped, dragging: None, }
+        InspectorSide => { ..model, right_width: clamped, dragging: None, }
+      }
+      (next, store_width_cmd(key, clamped))
+    }
+    OpenMobileInspector =>
+      // Opening the overlay also opens the panel itself: a person may have
+      // collapsed the inspector on desktop before narrowing to a phone, and the
+      // Inspector button must still reveal it.
       (
-        { ..model, max_concurrency: value, },
-        cmd_action(
-          emit,
-          "service.update",
-          @json.Json::object({
-            "max_concurrency": @json.Json::number(value.to_double()),
-          }),
-          Refresh,
-        ),
+        {
+          ..model,
+          right_open: true,
+          mobile_inspector_for: model.selected_key(),
+        },
+        @rabbita.none,
       )
+    CloseMobileInspector =>
+      ({ ..model, mobile_inspector_for: None, }, @rabbita.none)
     Failed(message) =>
       ({ ..model, busy: false, error: error_text(message), }, @rabbita.none)
     // The SSE stream is the primary signal. If it is unavailable (a proxy that
@@ -1077,7 +1525,7 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
                 "id": @json.Json::string(id.to_string()),
                 "message": @json.Json::string(model.comment),
               }),
-              Refresh,
+              notice="Comment added",
             ),
           )
         _ =>
@@ -1098,7 +1546,7 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
                 "id": @json.Json::string(id.to_string()),
                 "comment_id": @json.Json::number(comment_id.to_double()),
               }),
-              Refresh,
+              notice="Comment removed",
             ),
           )
         None => ({ ..model, error: "select a task first", }, @rabbita.none)
@@ -1116,7 +1564,7 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
                 "blocker_id": @json.Json::string(blocker.to_string()),
                 "present": @json.Json::boolean(true),
               }),
-              Refresh,
+              notice="Blocker added",
             ),
           )
         _ =>
@@ -1138,7 +1586,7 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
                 "blocker_id": @json.Json::string(blocker.to_string()),
                 "present": @json.Json::boolean(false),
               }),
-              Refresh,
+              notice="Blocker removed",
             ),
           )
         _ =>
@@ -1170,18 +1618,12 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
       // textarea is disabled then, but a programmatic or racing input event must
       // not be dropped. `BodySaved` below keeps such a newer draft.
       (
-        {
-          ..model,
-          body_editor: update_body_draft(model.body_editor, value),
-        },
+        { ..model, body_editor: update_body_draft(model.body_editor, value), },
         @rabbita.none,
       )
     BodyModeChanged(mode) =>
-      (
-        { ..model, body_editor: { ..model.body_editor, mode, } },
-        @rabbita.none,
-      )
-    BodyTaskToggled(index) => {
+      ({ ..model, body_editor: { ..model.body_editor, mode, }, }, @rabbita.none)
+    BodyTaskToggled(index) =>
       // A checkbox click edits the draft only, never the server: saving stays an
       // explicit action, surfaced behind the unsaved bar.
       if model.body_editor.busy || model.body_editor.editing {
@@ -1200,7 +1642,6 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
           )
         }
       }
-    }
     BodyDiscardRequested =>
       if model.body_editor.busy {
         (model, @rabbita.none)
@@ -1212,7 +1653,8 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
       }
     BodySaveRequested =>
       match (model.detail, model.body_editor.task) {
-        (Some(detail), Some(loaded)) if !model.body_editor.busy && detail.task.id == loaded => {
+        (Some(detail), Some(loaded)) if !model.body_editor.busy &&
+          detail.task.id == loaded =>
           // An unchanged draft sends no request, which also keeps an untouched
           // editor from rewriting a CRLF body the textarea normalises.
           if !model.body_editor.dirty() {
@@ -1226,16 +1668,11 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
             (
               {
                 ..model,
-                body_editor: {
-                  ..model.body_editor,
-                  busy: true,
-                  error: "",
-                },
+                body_editor: { ..model.body_editor, busy: true, error: "", },
               },
               body_save_cmd(emit, detail.task.id, generation, submitted),
             )
           }
-        }
         _ => (model, @rabbita.none)
       }
     BodySaved(generation, id, submitted, task) =>
@@ -1247,10 +1684,7 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
       } else {
         let key = body_draft_key(id)
         match storage_get_opt(key) {
-          Some(stored) =>
-            if stored == submitted {
-              storage_remove(key)
-            }
+          Some(stored) => if stored == submitted { storage_remove(key) }
           None => ()
         }
         let accepted = task.body
@@ -1282,22 +1716,21 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
             base_updated_at: task.updated_at,
           }
         }
-        (
-          {
-            ..model,
-            detail: match model.detail {
-              Some(detail) =>
-                if detail.task.id == id {
-                  Some({ ..detail, task, })
-                } else {
-                  Some(detail)
-                }
-              None => model.detail
-            },
-            body_editor: editor,
+        let saved = {
+          ..model,
+          detail: match model.detail {
+            Some(detail) =>
+              if detail.task.id == id {
+                Some({ ..detail, task, })
+              } else {
+                Some(detail)
+              }
+            None => model.detail
           },
-          @rabbita.none,
-        )
+          body_editor: editor,
+        }
+        let (notified, notice) = notify(saved, "Body updated", emit)
+        (notified, notice)
       }
     BodySaveFailed(generation, id, message) =>
       if generation != model.body_editor.generation ||
@@ -1307,11 +1740,7 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
         (
           {
             ..model,
-            body_editor: {
-              ..model.body_editor,
-              busy: false,
-              error: message,
-            },
+            body_editor: { ..model.body_editor, busy: false, error: message, },
           },
           @rabbita.none,
         )
@@ -1378,10 +1807,9 @@ fn start_body_keys(emit : @cmd.Emit[Msg]) -> @sub.Sub {
     @sub.Global,
     (NoEventPayload : Error),
     @sub.SubLoader(fn(_payload, scheduler) {
-      let _ = bind_body_keys(
-        fn() { scheduler.add(emit(BodySaveRequested)) },
-        fn() { scheduler.add(emit(BodyDiscardRequested)) },
-      )
+      let _ = bind_body_keys(fn() { scheduler.add(emit(BodySaveRequested)) }, fn() {
+        scheduler.add(emit(BodyDiscardRequested))
+      })
       Some({ unload: fn(_scheduler) { () }, update_tagger: fn(_error) { () }, })
     }),
   )
@@ -1414,7 +1842,11 @@ fn start_events(emit : @cmd.Emit[Msg]) -> @sub.Sub {
     @sub.SubLoader(fn(_payload, scheduler) {
       // `emit` only builds a Cmd; a subscription must schedule it, otherwise
       // the message is dropped and the dashboard never refreshes.
-      subscribe_events(fn(text) { scheduler.add(emit(ServerEvent(text))) })
+      subscribe_events(fn(text) { scheduler.add(emit(ServerEvent(text))) }, fn(
+        up,
+      ) {
+        scheduler.add(emit(LiveStatus(up)))
+      })
       Some({ unload: fn(_scheduler) { () }, update_tagger: fn(_error) { () }, })
     }),
   )
@@ -1425,7 +1857,11 @@ fn app() -> @rabbita.Val[Html] {
   let (model, emit) = @rabbita.create_state_with_init(
     init=fn(emit) {
       // A direct load or refresh restores the view from the URL.
-      let (model, detail) = apply_route(initial(), parse_route(current_path()), emit)
+      let (model, detail) = apply_route(
+        initial(),
+        parse_route(current_path()),
+        emit,
+      )
       (model, @rabbita.batch([cmd_load(emit), detail]))
     },
     update~,

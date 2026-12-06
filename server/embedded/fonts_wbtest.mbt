@@ -32,3 +32,31 @@ test "every declared font URL is embedded as WOFF2" {
   assert_false(css.contains("url(data:"))
   assert_false(css.contains("url(./files/"))
 }
+
+///|
+/// Every font URL the stylesheet references resolves to a served asset, not just
+/// every embedded font appearing somewhere in the CSS. This catches a dangling
+/// URL the other direction would miss.
+test "every font URL in the CSS is served" {
+  let css = styles_css()
+  let mut cursor = 0
+  let mut urls = 0
+  while true {
+    let rest = css[cursor:].to_owned()
+    let at = match rest.find("url(/assets/") {
+      Some(value) => value
+      None => break
+    }
+    // `at` points at "url("; the path begins after "url(" and runs to ")".
+    let path_start = cursor + at + 4
+    let close = match css[path_start:].find(")") {
+      Some(value) => path_start + value
+      None => break
+    }
+    let path = css[path_start:close].to_owned()
+    urls = urls + 1
+    assert_true(font(path) is Some(_))
+    cursor = close + 1
+  }
+  assert_eq(urls, 8)
+}

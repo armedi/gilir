@@ -23,7 +23,7 @@ extern "js" fn js_history_go(path : String, replace : Bool) -> Unit =
 
 ///|
 /// Listen for Back/Forward (`popstate`). Returns an unsubscribe function.
-extern "js" fn js_bind_popstate(on_change : () -> Unit) -> (() -> Unit) =
+extern "js" fn js_bind_popstate(on_change : () -> Unit) -> () -> Unit =
   #|(onChange) => {
   #|  const handler = () => onChange()
   #|  window.addEventListener('popstate', handler)
@@ -101,9 +101,7 @@ extern "js" fn js_storage_remove(key : String) -> Unit =
 /// `task_toggle` messages and are not applied by the browser; the Copy button is
 /// handled entirely here because it only touches the clipboard. Returns an
 /// unsubscribe function.
-extern "js" fn js_bind_body_clicks(
-  on_toggle : (Int32) -> Unit,
-) -> (() -> Unit) =
+extern "js" fn js_bind_body_clicks(on_toggle : (Int32) -> Unit) -> () -> Unit =
   #|(onToggle) => {
   #|  const root = () => document.querySelector('[data-body-host]')
   #|  const handler = (event) => {
@@ -182,6 +180,83 @@ extern "js" fn js_now_ms() -> Int64 =
   #|() => BigInt(Date.now())
 
 ///|
+/// Watch one panel-resizer drag. JS clamps the width as the pointer moves and
+/// writes it straight to the panel's `style.width`, so the dashboard does not
+/// re-render on every pointer event. On release it reports the final width,
+/// which the model clamps, persists and re-renders once.
+///
+/// The drag ends on `pointerup` or `pointercancel` (and on
+/// `lostpointercapture`), so a cancelled gesture never leaves the panel
+/// half-dragged with live listeners. A competing drag is torn down first, so
+/// two gestures can never stack listeners and fight over the width.
+extern "js" fn js_start_panel_drag(
+  selector : String,
+  direction : Double,
+  start_x : Double,
+  start_width : Double,
+  min : Double,
+  max : Double,
+  done : (Int32) -> Unit,
+) -> Unit =
+  #|(selector, direction, startX, startWidth, min, max, done) => {
+  #|  // Tear down a competing drag without committing it: its pending
+  #|  // `ResizeEnded` must not clear this drag's `dragging` class or overwrite its
+  #|  // width. A superseded drag is simply abandoned at its start width.
+  #|  if (window.__gilirDrag) window.__gilirDrag.abort()
+  #|  const panel = document.querySelector(selector)
+  #|  let width = startWidth
+  #|  let finished = false
+  #|  const onMove = (event) => {
+  #|    width = Math.max(min, Math.min(max, startWidth + direction * (event.clientX - startX)))
+  #|    if (panel) panel.style.width = width + 'px'
+  #|  }
+  #|  const cleanup = () => {
+  #|    window.removeEventListener('pointermove', onMove)
+  #|    window.removeEventListener('pointerup', onUp)
+  #|    window.removeEventListener('pointercancel', onUp)
+  #|    window.removeEventListener('lostpointercapture', onUp)
+  #|    window.removeEventListener('blur', onBlur)
+  #|  }
+  #|  const onUp = () => {
+  #|    if (finished) return
+  #|    finished = true
+  #|    cleanup()
+  #|    window.__gilirDrag = null
+  #|    done(Math.round(width))
+  #|  }
+  #|  // Losing focus mid-drag (Alt-Tab, a browser dialog) can swallow the
+  #|  // pointerup; end the drag at the current width so listeners never linger.
+  #|  const onBlur = () => onUp()
+  #|  const abort = () => {
+  #|    if (finished) return
+  #|    finished = true
+  #|    cleanup()
+  #|    if (window.__gilirDrag === handle) window.__gilirDrag = null
+  #|    if (panel) panel.style.width = startWidth + 'px'
+  #|  }
+  #|  const handle = { abort, finish: onUp }
+  #|  window.__gilirDrag = handle
+  #|  window.addEventListener('pointermove', onMove)
+  #|  window.addEventListener('pointerup', onUp)
+  #|  window.addEventListener('pointercancel', onUp)
+  #|  window.addEventListener('lostpointercapture', onUp)
+  #|  window.addEventListener('blur', onBlur)
+  #|}
+
+///|
+pub fn start_panel_drag(
+  selector : String,
+  direction : Double,
+  start_x : Double,
+  start_width : Double,
+  min : Double,
+  max : Double,
+  done : (Int32) -> Unit,
+) -> Unit {
+  js_start_panel_drag(selector, direction, start_x, start_width, min, max, done)
+}
+
+///|
 /// A relative label ("just now", "3 hours ago") computed in JS, where the
 /// timestamp arithmetic is plain numbers. MoonBit's Int64 is a BigInt on this
 /// target, and mixing it with number literals throws.
@@ -257,7 +332,7 @@ pub fn history_go(path : String, replace : Bool) -> Unit {
 }
 
 ///|
-pub fn bind_popstate(on_change : () -> Unit) -> (() -> Unit) {
+pub fn bind_popstate(on_change : () -> Unit) -> () -> Unit {
   js_bind_popstate(on_change)
 }
 
@@ -282,7 +357,7 @@ pub fn storage_remove(key : String) -> Unit {
 }
 
 ///|
-pub fn bind_body_clicks(on_toggle : (Int32) -> Unit) -> (() -> Unit) {
+pub fn bind_body_clicks(on_toggle : (Int32) -> Unit) -> () -> Unit {
   js_copy_code_hook()
   js_bind_body_clicks(on_toggle)
 }
@@ -291,7 +366,7 @@ pub fn bind_body_clicks(on_toggle : (Int32) -> Unit) -> (() -> Unit) {
 extern "js" fn js_bind_body_keys(
   on_save : () -> Unit,
   on_discard : () -> Unit,
-) -> (() -> Unit) =
+) -> () -> Unit =
   #|(onSave, onDiscard) => {
   #|  const handler = (event) => {
   #|    const editor = event.target
@@ -318,6 +393,6 @@ pub fn focus_body_editor() -> Unit {
 pub fn bind_body_keys(
   on_save : () -> Unit,
   on_discard : () -> Unit,
-) -> (() -> Unit) {
+) -> () -> Unit {
   js_bind_body_keys(on_save, on_discard)
 }
