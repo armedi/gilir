@@ -12,8 +12,9 @@ pub const MAX_REDIRECTS : Int32 = 5
 ///|
 fn ascii_lower(text : String) -> String {
   let out = StringBuilder()
-  for i = 0; i < text.length(); i = i + 1 {
-    let ch = text.get_char(i).unwrap()
+  // Characters, not code units: a surrogate's second unit has no character
+  // of its own, so indexing by `length()` would panic on non-BMP input.
+  for ch in text {
     if ch >= 'A' && ch <= 'Z' {
       out.write_char(Int32::unsafe_to_char(ch.to_int() + 32))
     } else {
@@ -169,13 +170,17 @@ fn resolve_location(base : String, location : String) -> String {
         None => rest.to_owned()
       }
       let raw_path = rest[authority_end.length():].to_owned()
-      let mut path_end = raw_path.length()
-      for i = 0; i < raw_path.length(); i = i + 1 {
-        let ch = raw_path.get_char(i).unwrap()
-        if ch == '?' || ch == '#' {
-          path_end = i
-          break
-        }
+      // Cut at the first `?` or `#`. The offset slices `raw_path`, so it
+      // must be a code-unit offset, which `find` reports.
+      let path_end = match (raw_path.find("?"), raw_path.find("#")) {
+        (Some(query), Some(fragment)) =>
+          if query < fragment {
+            query
+          } else {
+            fragment
+          }
+        (Some(end), None) | (None, Some(end)) => end
+        (None, None) => raw_path.length()
       }
       let path = raw_path[:path_end].to_owned()
       let path = if path.length() == 0 { "/" } else { path }
@@ -191,11 +196,9 @@ fn resolve_location(base : String, location : String) -> String {
     return origin + remove_dot_segments(trimmed)
   }
   // Keep everything up to and including the last `/` of the base path.
-  let mut directory_end = 1
-  for i = 0; i < path.length(); i = i + 1 {
-    if path.get_char(i).unwrap() == '/' {
-      directory_end = i + 1
-    }
+  let directory_end = match path.rev_find("/") {
+    Some(slash) => slash + 1
+    None => 1
   }
   origin + remove_dot_segments(path[:directory_end].to_owned() + trimmed)
 }
@@ -419,13 +422,27 @@ pub async fn run_self_update(
       raise @protocol.Internal("cannot replace \{exe}")
     }
   }
-  with_fields(result, [
+  updated_result(result, exe, service_running())
+}
+
+///|
+/// The result of a completed update. The new binary is on disk, but a running
+/// service still executes the old one until it restarts, so the result says so
+/// and the human output can remind the user. Like main's `omitempty`
+/// `service_running`, the field is present only when it is true.
+fn updated_result(
+  result : @json.Json,
+  path : String,
+  service_running : Bool,
+) -> @json.Json {
+  let fields = [
     ("updated", @json.Json::boolean(true)),
-    ("path", @json.Json::string(exe)),
-    // The new binary is on disk, but a running service still executes the old
-    // one until it restarts. Report it so the human output can say so.
-    ("service_running", @json.Json::boolean(service_running())),
-  ])
+    ("path", @json.Json::string(path)),
+  ]
+  if service_running {
+    fields.push(("service_running", @json.Json::boolean(true)))
+  }
+  with_fields(result, fields)
 }
 
 ///|
@@ -570,16 +587,11 @@ fn absolute(path : String) -> String {
 
 ///|
 fn parent_dir(path : String) -> String {
-  let mut slash = -1
-  for i = 0; i < path.length(); i = i + 1 {
-    if path.get_char(i).unwrap() == '/' {
-      slash = i
-    }
-  }
-  if slash <= 0 {
-    "."
-  } else {
-    path[:slash].to_owned()
+  // The offset slices `path`, so it must be a code-unit offset: `rev_find`
+  // reports one, where a character loop would panic on a non-BMP install path.
+  match path.rev_find("/") {
+    Some(slash) if slash > 0 => path[:slash].to_owned()
+    _ => "."
   }
 }
 

@@ -69,3 +69,45 @@ async test "check never guesses for a local build" {
   assert_false(state.can_self_update)
   assert_false(state.is_release)
 }
+
+///|
+/// A non-BMP character in an install path or a redirect must not panic.
+/// `String::length()` counts UTF-16 units, so indexing characters by it hits a
+/// surrogate's second unit; the slicing index must stay a code-unit offset.
+test "non-BMP paths and redirects resolve without panicking" {
+  assert_eq(parent_dir("/home/u/bin😀/gilir"), "/home/u/bin😀")
+  assert_eq(parent_dir("/😀/x😀"), "/😀")
+  assert_eq(parent_dir("gilir😀"), ".")
+  assert_eq(parent_dir("/gilir"), ".")
+  assert_eq(
+    resolve_location("https://host/r😀/a/b?q=😀#f", "c"),
+    "https://host/r😀/a/c",
+  )
+  assert_eq(
+    resolve_location("https://host/a😀#x?y", "?n"),
+    "https://host/a😀?n",
+  )
+  assert_eq(resolve_location("https://host", "c😀"), "https://host/c😀")
+  assert_eq(
+    resolve_location("https://host/a", "HTTPS://Ö😀/z"),
+    "HTTPS://Ö😀/z",
+  )
+  assert_eq(ascii_lower("AÖ😀Z"), "aÖ😀z")
+}
+
+///|
+/// main's `service_running` is `omitempty`: an update with no managed service
+/// running must not report the field at all, so JSON output matches main.
+test "service_running appears only when a service still runs the old binary" {
+  let base = @json.Json::object(Map([("current", @json.Json::string("0.5.0"))]))
+  let idle = updated_result(base, "/bin/gilir", false)
+  assert_eq(
+    idle.stringify(),
+    "{\"current\":\"0.5.0\",\"updated\":true,\"path\":\"/bin/gilir\"}",
+  )
+  let live = updated_result(base, "/bin/gilir", true)
+  assert_eq(
+    live.stringify(),
+    "{\"current\":\"0.5.0\",\"updated\":true,\"path\":\"/bin/gilir\",\"service_running\":true}",
+  )
+}

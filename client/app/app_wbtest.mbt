@@ -402,3 +402,16 @@ test "edits typed during a save are kept, not discarded" {
   assert_true(model.body_editor.pinned)
   assert_false(model.body_editor.busy)
 }
+
+///|
+/// Repository paths come from the server and may hold any Unicode. A non-BMP
+/// character must not panic the view: indexing characters by `length()` hits a
+/// surrogate's second unit, so the slicing offsets must stay code units.
+test "repo basenames keep non-BMP characters" {
+  assert_eq(basename("/home/u/😀proj"), "😀proj")
+  assert_eq(basename("/😀/a😀b/"), "a😀b")
+  assert_eq(basename("C:\\😀\\repo😀\\\\"), "repo😀")
+  assert_eq(basename("😀"), "😀")
+  assert_eq(basename("/"), "")
+  assert_eq(basename("  /a/b//  "), "b")
+}
