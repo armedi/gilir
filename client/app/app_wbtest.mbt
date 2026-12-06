@@ -640,20 +640,40 @@ test "delete confirms, cancels and tombstones the task" {
 
 ///|
 test "deleting a task while another is open leaves it fetchable" {
-  let model = loaded(
+  // Task 2 is opened but its first detail reply has not arrived yet, so its
+  // request is still in flight when task 1's delete resolves.
+  let in_flight = opened(2)
+  assert_true(in_flight.detail_pending)
+  let (model, _) = update(in_flight, DeleteDone("GILIR-1", in_flight.visit), no_emit())
+  assert_true(model.deleted.contains("GILIR-1"))
+  assert_eq(model.route, TaskPage("GILIR-2"))
+  // The reply task 2 is waiting for is still accepted; deleting task 1 must not
+  // invalidate another task's request.
+  let (model, _) = update(
+    model,
+    DetailLoaded(model.detail_seq, action_detail(action_task(2, @domain.Todo(@domain.Queued)))),
+    no_emit(),
+  )
+  assert_true(model.detail is Some(_))
+  assert_false(model.detail_pending)
+  // And task 2's own confirmation must survive another task's delete.
+  let loaded_b = loaded(
     opened(2),
     action_detail(action_task(2, @domain.Todo(@domain.Queued))),
   )
-  // The confirmation belonged to task 1, which is no longer displayed.
-  let (model, _) = update(model, DeleteDone("GILIR-1", model.visit), no_emit())
-  assert_true(model.deleted.contains("GILIR-1"))
-  assert_eq(model.route, TaskPage("GILIR-2"))
-  // Task 2's detail must not be left marked pending, or the tick never retries.
-  assert_false(model.detail_pending)
-  // And a stale confirm cannot retarget the displayed task.
-  let (stale, _) = update(model, DeleteConfirmed, no_emit())
-  assert_false(stale.delete_busy)
-  assert_eq(stale.route, TaskPage("GILIR-2"))
+  let (confirming, _) = update(loaded_b, DeleteStarted, no_emit())
+  assert_true(confirming.confirming_delete)
+  let (confirming, _) = update(
+    confirming,
+    DeleteDone("GILIR-1", confirming.visit),
+    no_emit(),
+  )
+  assert_true(confirming.confirming_delete)
+  assert_eq(confirming.route, TaskPage("GILIR-2"))
+  // With no confirmation showing, a stray confirm sends nothing.
+  let (stray, _) = update(loaded_b, DeleteConfirmed, no_emit())
+  assert_false(stray.delete_busy)
+  assert_eq(stray.route, TaskPage("GILIR-2"))
 }
 
 ///|
@@ -822,9 +842,13 @@ test "removing a comment confirms first, then drops the live row" {
 
 ///|
 test "the activity feed folds comment edits and hides removed comments" {
+  let edited : @domain.Comment = {
+    ..action_comment(1, "edited note"),
+    edited_at: Some(9L),
+  }
   let detail = action_detail(
     action_task(1, @domain.Todo(@domain.Queued)),
-    comments=[action_comment(1, "edited note")],
+    comments=[edited],
     activity=[
       action_activity(3, "task.commented", "{\"comment\":{\"id\":1,\"message\":\"original\"}}"),
       action_activity(4, "task.comment_edited", "{\"comment\":{\"id\":1,\"message\":\"edited note\"}}"),
@@ -835,23 +859,17 @@ test "the activity feed folds comment edits and hides removed comments" {
   let projected = project_activity(detail)
   assert_eq(projected.length(), 1)
   assert_eq(projected[0].kind, "task.commented")
-  // The row renders the live text, so the original message is gone.
-  let live = match projected[0].data {
-    @json.Json::Object(fields) =>
-      match fields.get("comment") {
-        Some(@json.Json::Object(comment)) =>
-          match comment.get("id") {
-            Some(@json.Json::Number(_, ..)) => true
-            _ => false
-          }
-        _ => false
-      }
-    _ => false
-  }
-  // The creation event still carries its own payload; the view joins the live
-  // row by id, which is what `comment_item` receives.
-  assert_true(live)
-  assert_eq(detail.comments[0].message, "edited note")
+  // The mutation rows are gone and the removed comment's creation row is
+  // suppressed; only the edited comment's creation row survives.
+  assert_eq(comment_id_of(projected[0]), Some(1L))
+  // The rendered row is joined to the live comment, so it shows the edited text
+  // (and the "· edited" marker), never the creation payload.
+  let model = loaded(opened(1), detail)
+  let html = main_view(model, no_emit()).render_to_string()
+  assert_true(html.contains("<p>edited note</p>"))
+  assert_false(html.contains("<p>original</p>"))
+  assert_false(html.contains("<p>gone</p>"))
+  assert_true(html.contains("· edited"))
 }
 
 ///|
@@ -919,4 +937,35 @@ test "only http sessions are linkable" {
     None,
   )
   assert_eq(session_url(action_detail(action_task(1, @domain.InReview))), None)
+}
+
+///|
+test "a pre-save poll cannot flash the old title back after a rename" {
+  let task = action_task(1, @domain.Todo(@domain.Queued), title="Before")
+  let model = loaded(opened(1), action_detail(task))
+  let (model, _) = update(model, TitleEditStarted, no_emit())
+  let (model, _) = update(model, TitleSaveRequested("After"), no_emit())
+  let stale_seq = model.detail_seq
+  let (model, _) = update(
+    model,
+    TitleSaved("GILIR-1", model.visit, { ..task, title: "After", updated_at: 20L }),
+    no_emit(),
+  )
+  match model.detail {
+    Some(detail) => assert_eq(detail.task.title, "After")
+    None => fail("detail should stay loaded")
+  }
+  // A poll issued before the rename lands under an older sequence and is
+  // dropped, not rendered.
+  let (model, _) = update(
+    model,
+    DetailLoaded(stale_seq, action_detail(task)),
+    no_emit(),
+  )
+  match model.detail {
+    Some(detail) => assert_eq(detail.task.title, "After")
+    None => fail("detail should stay loaded")
+  }
+  // The rename advanced the editor baseline, so an older snapshot is stale too.
+  assert_eq(model.body_editor.base_updated_at, 20L)
 }

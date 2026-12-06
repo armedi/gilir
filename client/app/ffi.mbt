@@ -357,16 +357,6 @@ extern "js" fn js_open_title_editor(value : String) -> Unit =
   #|}
 
 ///|
-/// The title editor's current text, read at save time (main reads the event's
-/// own `innerText`; this falls back to the single editor on the page).
-extern "js" fn js_title_text() -> String =
-  #|() => {
-  #|  const editor = document.querySelector('[data-title-editor]')
-  #|  if (!editor) return ''
-  #|  return editor.innerText || editor.textContent || ''
-  #|}
-
-///|
 /// The value of the control that owns `event`. Rabbita re-renders on its own
 /// frame, so a shortcut pressed right after typing must look at the input itself
 /// rather than at the last rendered model.
@@ -390,7 +380,7 @@ extern "js" fn js_event_title_text(event : @dom.Event) -> String =
 /// Returns `""` when the value is missing or unsafe.
 extern "js" fn js_safe_http_url(value : String) -> String =
   #|(value) => {
-  #|  if (!value) return ''
+  #|  if (!value || !String(value).trim()) return ''
   #|  try {
   #|    const base = typeof window === 'undefined' ? undefined : window.location.href
   #|    const url = new URL(value, base)
@@ -419,11 +409,6 @@ pub fn focus_selector(selector : String) -> Unit {
 ///|
 pub fn open_title_editor(value : String) -> Unit {
   js_open_title_editor(value)
-}
-
-///|
-pub fn title_text() -> String {
-  js_title_text()
 }
 
 ///|

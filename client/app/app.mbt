@@ -356,8 +356,10 @@ pub fn Model::selected_key(self : Model) -> String? {
 ///|
 /// Record a confirmed deletion. Task ids are never reused, so the tombstone
 /// keeps a stale payload captured before the delete from replaying the row.
-/// The detail sequence is bumped so any reply still in flight for the deleted
-/// task is dropped rather than undoing the tombstone.
+/// Only the deleted task's own pane is invalidated: bumping the sequence for
+/// any other task would drop a reply it still needs (and the tombstone already
+/// blocks a pre-delete snapshot of the deleted row, since `DetailLoaded` checks
+/// `deleted` too).
 pub fn Model::forget_task(self : Model, key : String) -> Model {
   let deleted = if self.deleted.contains(key) {
     self.deleted
@@ -367,11 +369,18 @@ pub fn Model::forget_task(self : Model, key : String) -> Model {
     next
   }
   let tasks = self.tasks.filter(fn(task) { task.id.to_string() != key })
-  let mut next = { ..self, deleted, tasks, detail_seq: self.detail_seq + 1 }
+  let next = { ..self, deleted, tasks }
   if next.selected_key() == Some(key) {
-    next = { ..next, detail: None, missing: Some(key), detail_pending: false }
+    {
+      ..next,
+      detail: None,
+      missing: Some(key),
+      detail_pending: false,
+      detail_seq: next.detail_seq + 1,
+    }
+  } else {
+    next
   }
-  next
 }
 
 ///|
@@ -1581,10 +1590,8 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
       }
     DeleteDone(key, visit) => {
       // Evict first so the row disappears at once; the tombstone keeps an
-      // in-flight list reply from putting it back. `forget_task` bumps the
-      // detail sequence, so only clear a still-pending request when the pane is
-      // still showing the deleted task; otherwise another task's request would
-      // be left marked pending and the tick would never retry it.
+      // in-flight list reply from putting it back. Only the deleted task's own
+      // pane is reset; another task keeps its pending request and controls.
       let showing = model.selected_key() == Some(key)
       let base = model.forget_task(key)
       if showing && visit == model.visit {
@@ -1604,10 +1611,9 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
           ]),
         )
       } else {
-        (
-          { ..base, detail_pending: false, },
-          cmd_load(emit),
-        )
+        // Another task's pane is unaffected, so its in-flight reply is left
+        // alone; only the deleted row leaves this snapshot.
+        (base, cmd_load(emit))
       }
     }
     DeleteFailed(key, visit, message) =>
@@ -1706,8 +1712,10 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
           },
         }
         // Supersede any detail request issued before the rename landed; a
-        // pre-save poll would otherwise flash the old title back.
-        request_detail(base, emit, force=true)
+        // pre-save poll would otherwise flash the old title back. The queue
+        // sidebar shows titles, so it is refreshed with the same reply.
+        let (base, detail) = request_detail(base, emit, force=true)
+        (base, @rabbita.batch([cmd_load(emit), detail]))
       }
     TitleSaveFailed(key, visit, message) =>
       if visit != model.visit || model.selected_key() != Some(key) {

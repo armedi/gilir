@@ -760,9 +760,11 @@ fn activity_summary(activity : Activity) -> Html {
       span([text(label(old) + " → "), strong(label(new))])
     }
     "session.linked" => {
-      let url = json_text(activity.data, "url")
       let id = json_text(activity.data, "session_id")
-      if url.has_prefix("http://") || url.has_prefix("https://") {
+      // main routes this through `safeHttpUrl`, which accepts relative and
+      // upper-case forms and rejects any other protocol.
+      let url = safe_http_url(json_text(activity.data, "url"))
+      if url.length() > 0 {
         a(
           class="activity-inline-mono",
           href=url,
@@ -1054,9 +1056,9 @@ fn comment_item(
   }
   let id_text = comment.id.to_string()
   let manageable = activity.actor == DASHBOARD_ACTOR && mode is None
-  // main falls back to "system" when a record carries no actor.
+  // main trims the actor and falls back to "system" when it is blank.
   let actor = if comment.actor.trim().length() > 0 {
-    comment.actor
+    comment.actor.trim().to_owned()
   } else {
     "system"
   }
