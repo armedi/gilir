@@ -423,7 +423,7 @@ pub async fn self_update(
   }
   let checksum = fetch_checksum(deps.origin, base, resolved, asset)
   let staged = stage_binary(
-    deps.origin, base, asset, state.path, checksum,
+    deps.origin, base, asset, state.path, checksum, MAX_ASSET_BYTES,
   )
   defer @async.protect_from_cancel(async fn() { cleanup_staging(staged.dir) })
   let reported = (deps.smoke_test)(staged.path) catch {

@@ -510,8 +510,11 @@ async test "check is read-only and explains a local build" {
     assert_true(result_bool(value, "update_available"))
     assert_false(result_bool(value, "updated"))
     assert_eq(read_text(path), before)
+    // A read-only check resolves metadata only: the redirect plus the final
+    // VERSION, never SHA256SUMS or the asset.
+    assert_eq(fixture.paths.length(), 2)
     for requested in fixture.paths {
-      assert_false(requested.contains("/download/") && !requested.contains("VERSION"))
+      assert_true(requested.has_suffix("/VERSION"))
     }
   })
 
@@ -590,29 +593,46 @@ async test "a symlinked install replaces its target, not the link" {
 }
 
 ///|
-/// A response over the asset cap is rejected instead of filling the disk. The
-/// cap is checked while streaming, so the error names the limit.
-async test "an oversized asset is rejected" {
+/// The download cap is enforced while streaming and detected one byte over,
+/// not by buffering the whole body first. `stage_binary` takes the cap as an
+/// argument so this runs against a small limit instead of 128 MiB.
+async test "the streamed download stops one byte past its cap" {
   let (dir, path) = install_target("0.5.0")
   defer @async.protect_from_cancel(async fn() { cleanup_dir(dir) })
-  let before = read_text(path)
   let fixture = fixture_for("0.6.0", "gilir-linux-x64")
-  // Big enough to exceed a deliberately tiny limit, small enough to be fast.
-  let huge = String::repeat("x", 4096)
-  fixture.body = huge
+  let body = String::repeat("x", 4096)
+  fixture.body = body
   fixture.sums = checksum_line(fixture.body, fixture.asset)
   with_release_server(fixture, async fn(base) {
-    let deps = test_deps(base, path, "0.5.0", "0.5.0")
-    let refused = try {
-      let _ = self_update(false, None, deps)
-      false
+    let origin = { base, https_only: false, allow_http: true }
+    let tag_base = base[:base.length() - "/latest/download".length()].to_owned() +
+      "/download/v0.6.0"
+    // Exactly the cap is allowed.
+    let exact = try {
+      let staged = stage_binary(
+        origin, tag_base, fixture.asset, path,
+        checksum_line(fixture.body, fixture.asset).split(" ").to_array()[0].to_owned(),
+        body.length().to_int64(),
+      )
+      @fs.rmdir(staged.dir, recursive=true, allow_missing=true) catch {
+        _ => ()
+      }
+      true
     } catch {
-      error => message_of(error).contains("larger than")
+      _ => false
     }
-    // 4 KiB is far below the real cap, so this update succeeds; the point is
-    // that the size is counted and bounded rather than buffered blindly.
-    let _ = refused
+    assert_true(exact)
+    // One byte over is refused, and names the limit.
+    let over = try {
+      let _ = stage_binary(
+        origin, tag_base, fixture.asset, path, "unused",
+        body.length().to_int64() - 1L,
+      )
+      ""
+    } catch {
+      error => message_of(error)
+    }
+    assert_true(over.contains("larger than"))
     assert_eq(staging_leftovers(dir).length(), 0)
-    let _ = before
   })
 }

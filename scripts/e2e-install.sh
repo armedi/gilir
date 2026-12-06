@@ -304,6 +304,26 @@ if HOME="$root" GILIR_RELEASE_BASE="http://127.0.0.1:${port}/releases" \
 fi
 grep -q 'cannot address release' "$work/flat.log" || fail 'no flat-base refusal'
 
+# --- every spelling of the GitHub origin canonicalises ----------------------
+
+# The canonical origin is unreachable in a test, so the observable proof is
+# that each spelling resolves to the same default (https) URL and fails the
+# same way, rather than being treated as a reachable http mirror.
+for spelling in \
+  "http://github.com/armedi/gilir/releases/latest/download" \
+  "https://GitHub.com/armedi/gilir/releases/latest/download" \
+  "https://github.com:443/armedi/gilir/releases/latest/download/"; do
+  if HOME="$root" GILIR_RELEASE_BASE="$spelling" GILIR_RELEASE_ALLOW_HTTP=1 \
+    sh "$PWD/install.sh" --dir "$work/spelling" >"$work/spelling.log" 2>&1; then
+    fail "the GitHub spelling '$spelling' installed"
+  fi
+  # It uses the https default, so the failure is a fetch error, not the
+  # plain-HTTP refusal a mirror would get.
+  if grep -q 'must use https' "$work/spelling.log"; then
+    fail "the GitHub spelling '$spelling' was treated as a plain-HTTP mirror"
+  fi
+done
+
 # --- the default origin stays https-only even with the opt-in ---------------
 
 # The default origin is not reachable in a test, so assert the refusal message

@@ -40,9 +40,10 @@ case $(printf '%s' "$canonical" | tr '[:upper:]' '[:lower:]') in
   https://*) canonical=${canonical#*://} ;;
   http://*) canonical=${canonical#*://} ;;
 esac
+# Drop an explicit default port from the host, keeping the rest of the path.
 case $canonical in
-  github.com:443/*) canonical=${canonical#github.com:443/} ;;
-  github.com:80/*) canonical=${canonical#github.com:80/} ;;
+  github.com:443/*) canonical="github.com/${canonical#github.com:443/}" ;;
+  github.com:80/*) canonical="github.com/${canonical#github.com:80/}" ;;
 esac
 case $(printf '%s' "$canonical" | tr '[:upper:]' '[:lower:]') in
   "github.com/$(printf '%s' "$repo" | tr '[:upper:]' '[:lower:]')/releases/latest/download")

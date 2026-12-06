@@ -516,6 +516,7 @@ async fn stage_binary(
   asset : String,
   target_path : String,
   want : String,
+  cap : Int64,
 ) -> Staged raise @protocol.AppError {
   let url = base + "/" + asset
   let fetched = open(origin, url)
@@ -551,7 +552,7 @@ async fn stage_binary(
       match chunk {
         Some(data) => {
           total = total + data.length().to_int64()
-          if total > MAX_ASSET_BYTES {
+          if total > cap {
             ok = false
           } else {
             file.write(data)
@@ -574,9 +575,9 @@ async fn stage_binary(
   file.close()
   if !copied {
     @fs.rmdir(dir, recursive=true, allow_missing=true) catch { _ => () }
-    if total > MAX_ASSET_BYTES {
+    if total > cap {
       raise @protocol.Internal(
-        "download \{asset}: release asset is larger than \{MAX_ASSET_BYTES} bytes",
+        "download \{asset}: release asset is larger than \{cap} bytes",
       )
     }
     raise @protocol.Internal("download \{asset}: download failed")
