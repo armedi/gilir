@@ -252,7 +252,6 @@ fn release_base_for(configured : String, version : @domain.SemVer) -> String {
   }
 }
 
-///|
 /// Run the self-update command and return its result shape, following main's
 /// `SelfUpdateResult`: what this binary is, what it could become, and what it
 /// did. A build that cannot replace itself still returns a result and raises
@@ -487,14 +486,20 @@ fn classify_install() -> InstallState {
 /// `VERSION`; taking the display string as an argument keeps the decision
 /// testable, since the binary's own version is a compile-time constant.
 pub fn classify_install_for(display : String) -> InstallState {
-  let fallback = @domain.SemVer::{ major: 0, minor: 0, patch: 0, prerelease: "", }
+  let fallback = @domain.SemVer::{
+    major: 0UL,
+    minor: 0UL,
+    patch: 0UL,
+    prerelease: [],
+    build: "",
+  }
   let current = match @domain.SemVer::parse(display) {
     Some(value) => value
     None => fallback
   }
   // A version with a prerelease suffix or a build marker is a local build, not
   // a release install.sh placed.
-  if current.prerelease.length() > 0 || display.contains("+") {
+  if current.prerelease.length() > 0 || current.is_dirty() {
     return {
       can_self_update: false,
       hint: "self-update only applies to release binaries installed with install.sh; this binary reports \"" +
@@ -513,12 +518,21 @@ pub fn classify_install_for(display : String) -> InstallState {
 }
 
 ///|
+/// Parse a release version read from the VERSION artifact. The asset is a text
+/// file written with a trailing newline, which is not part of the version;
+/// `SemVer::parse` itself accepts no surrounding whitespace. The local build
+/// stamp is a compiled constant and parses as-is.
+fn release_version(body : String) -> @domain.SemVer? {
+  @domain.SemVer::parse(body.trim().to_owned())
+}
+
+///|
 /// Resolve the latest release's version from the configured base.
 async fn latest_release(
   configured : String,
 ) -> @domain.SemVer raise @protocol.AppError {
   let (_, remote_text) = fetch(configured + "/VERSION")
-  match @domain.SemVer::parse(remote_text) {
+  match release_version(remote_text) {
     Some(value) => value
     None => raise @protocol.Internal("release VERSION is not valid semver")
   }

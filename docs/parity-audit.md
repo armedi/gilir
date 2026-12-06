@@ -27,6 +27,16 @@ agents and cite code on both sides.
 Test coverage: main has 304 Go test functions + 94 dashboard tests; the port has
 112 tests. `server/watcher` has no tests at all.
 
+**Resolved findings.** This snapshot records the baseline at `main` 82debe0.
+Later fix tasks mark their own rows resolved in the sections below and in the
+per-area reports; the row text stays as written to keep the history readable.
+GILIR-22 resolved the `SemVer` findings: N48 (prerelease ordering is now by the
+specification, not a plain string compare), V14 (leading zeros, empty
+identifiers and illegal characters are rejected; build metadata is parsed and
+printed; `is_pseudo`/`is_dirty`/`equal` exist; the core is a full `UInt64`),
+and the `stamp_version.sh` half of N51 (it now accepts exactly what
+`SemVer::parse` accepts, including build metadata, and rejects `01.2.3`).
+
 ---
 
 ## 1. Dashboard (`client/`) — biggest gap
