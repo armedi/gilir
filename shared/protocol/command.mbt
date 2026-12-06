@@ -20,6 +20,10 @@ using @domain {
   comment_json,
   activity_json,
   session_json,
+  int64_json,
+  int_json,
+  exact_int64,
+  exact_int,
 }
 
 ///|
@@ -383,16 +387,14 @@ pub fn attempt_json(attempt : DispatchAttempt) -> @json.Json {
     "task_id": @json.Json::string(attempt.task_id.to_string()),
     "repo_path": @json.Json::string(attempt.repo_path),
     "server_url": @json.Json::string(attempt.server_url),
-    "server_pid": @json.Json::number(attempt.server_pid.to_double()),
+    "server_pid": int64_json(attempt.server_pid),
     "state": @json.Json::string(attempt.state.to_string()),
     "detail": @json.Json::string(attempt.detail),
-    "created_at": @json.Json::number(attempt.created_at.to_double()),
+    "created_at": int64_json(attempt.created_at),
     "prompt_claimed": @json.Json::boolean(attempt.prompt_claimed),
     "task_status": @json.Json::string(attempt.task_status.to_string()),
     "task_status_detail": @json.Json::string(attempt.task_status_detail),
-    "task_status_since": @json.Json::number(
-      attempt.task_status_since.to_double(),
-    ),
+    "task_status_since": int64_json(attempt.task_status_since),
   }
   match attempt.worktree {
     Some(path) => fields["worktree"] = @json.Json::string(path)
@@ -407,7 +409,7 @@ pub fn attempt_json(attempt : DispatchAttempt) -> @json.Json {
     None => ()
   }
   match attempt.finished_at {
-    Some(ts) => fields["finished_at"] = @json.Json::number(ts.to_double())
+    Some(ts) => fields["finished_at"] = int64_json(ts)
     None => ()
   }
   @json.Json::object(fields)
@@ -417,8 +419,8 @@ pub fn attempt_json(attempt : DispatchAttempt) -> @json.Json {
 pub fn queue_json(settings : QueueSettings) -> @json.Json {
   @json.Json::object({
     "paused": @json.Json::boolean(settings.paused),
-    "max_concurrency": @json.Json::number(settings.max_concurrency.to_double()),
-    "updated_at": @json.Json::number(settings.updated_at.to_double()),
+    "max_concurrency": int_json(settings.max_concurrency),
+    "updated_at": int64_json(settings.updated_at),
   })
 }
 
@@ -427,11 +429,11 @@ pub fn status_json(status : ServiceStatus) -> @json.Json {
   let fields = {
     "running": @json.Json::boolean(status.running),
     "paused": @json.Json::boolean(status.paused),
-    "max_concurrency": @json.Json::number(status.max_concurrency.to_double()),
+    "max_concurrency": int_json(status.max_concurrency),
     // Always present: `null` says watcher health is unknown, which is different
     // from a healthy worker with no slots in use.
     "occupied": match status.occupied {
-      Some(n) => @json.Json::number(n.to_double())
+      Some(n) => int_json(n)
       None => @json.Json::null()
     },
     "watcher_error": @json.Json::string(status.watcher_error),
@@ -490,9 +492,9 @@ pub fn repo_from_json(value : @json.Json) -> Repo raise AppError {
   match fields.get("project_ids") {
     Some(@json.Json::Array(items)) =>
       for item in items {
-        match item {
-          @json.Json::Number(n, ..) => project_ids.push(n.to_int64())
-          _ => ()
+        match exact_int64(item) {
+          Some(id) => project_ids.push(id)
+          None => ()
         }
       }
     _ => ()
@@ -598,13 +600,23 @@ pub fn optional_bool(fields : Map[String, @json.Json], key : String) -> Bool? {
 }
 
 ///|
+/// Exact integer decoding. IDs and counts must be integers: a fractional,
+/// exponent or out-of-range number is invalid rather than silently truncated,
+/// and a value above 2^53 keeps its exact source digits.
 pub fn required_int64(
   fields : Map[String, @json.Json],
   key : String,
 ) -> Int64 raise AppError {
   match fields.get(key) {
-    Some(@json.Json::Number(value, ..)) => value.to_int64()
-    Some(_) => raise Invalid("\{key} must be a number")
+    Some(value) =>
+      if value is @json.Json::Number(_) {
+        match exact_int64(value) {
+          Some(number) => number
+          None => raise Invalid("\{key} must be an integer")
+        }
+      } else {
+        raise Invalid("\{key} must be a number")
+      }
     None => raise Invalid("\{key} is required")
   }
 }
@@ -612,8 +624,8 @@ pub fn required_int64(
 ///|
 pub fn optional_int64(fields : Map[String, @json.Json], key : String) -> Int64? {
   match fields.get(key) {
-    Some(@json.Json::Number(value, ..)) => Some(value.to_int64())
-    _ => None
+    Some(value) => exact_int64(value)
+    None => None
   }
 }
 
@@ -622,13 +634,24 @@ pub fn required_int(
   fields : Map[String, @json.Json],
   key : String,
 ) -> Int32 raise AppError {
-  required_int64(fields, key).to_int()
+  match fields.get(key) {
+    Some(value) =>
+      if value is @json.Json::Number(_) {
+        match exact_int(value) {
+          Some(number) => number
+          None => raise Invalid("\{key} must be an integer")
+        }
+      } else {
+        raise Invalid("\{key} must be a number")
+      }
+    None => raise Invalid("\{key} is required")
+  }
 }
 
 ///|
 pub fn optional_int(fields : Map[String, @json.Json], key : String) -> Int32? {
-  match optional_int64(fields, key) {
-    Some(value) => Some(value.to_int())
+  match fields.get(key) {
+    Some(value) => exact_int(value)
     None => None
   }
 }

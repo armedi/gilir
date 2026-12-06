@@ -6,7 +6,7 @@ fn attempt_from_row(
   let outcome = column_opt_text(stmt, 7)
   {
     id: column_text(stmt, 0),
-    task_id: @domain.TaskId::new(column_int64(stmt, 1).to_int()).unwrap(),
+    task_id: @domain.TaskId::new(column_int64(stmt, 1)).unwrap(),
     repo_path: column_text(stmt, 2),
     worktree: column_opt_text(stmt, 3),
     server_url: column_text(stmt, 4),
@@ -150,7 +150,7 @@ pub fn Store::resume_sessions(
             "INSERT INTO dispatch_attempts (id, task_id, repo_path, server_url, server_pid, state, detail, created_at, prompt_claimed_at) VALUES (?, ?, ?, ?, ?, 'reserved', '', ?, ?)",
           )
           bind_text(insert, 1, attempt_id)
-          bind_int(insert, 2, item.task.id.value.to_int64())
+          bind_int(insert, 2, item.task.id.value)
           bind_text(insert, 3, repo.path)
           bind_text(insert, 4, server_url)
           bind_int(insert, 5, server_pid)
@@ -268,7 +268,7 @@ fn Store::resume_rows(
         let session_seq = column_int64(stmt, 1)
         let session_url = column_text(stmt, 2)
         let task : Task = {
-          id: @domain.TaskId::new(column_int64(stmt, 6).to_int()).unwrap(),
+          id: @domain.TaskId::new(column_int64(stmt, 6)).unwrap(),
           project_id: column_int64(stmt, 7),
           repo_id: column_int64(stmt, 8),
           title: column_text(stmt, 9),
@@ -323,7 +323,7 @@ pub fn Store::open_attempt_for_task(
   let stmt = self.prepare(
     "SELECT a.id, a.task_id, a.repo_path, t.worktree, a.server_url, a.server_pid, a.state, a.outcome, a.detail, a.created_at, a.finished_at, a.prompt_claimed_at, (SELECT s.id FROM sessions s WHERE s.attempt_id = a.id ORDER BY s.seq LIMIT 1), t.status, t.status_detail, t.status_since FROM dispatch_attempts a JOIN tasks t ON t.seq = a.task_id WHERE a.task_id = ? AND a.state = 'reserved' ORDER BY a.seq LIMIT 1",
   )
-  bind_int(stmt, 1, id.value.to_int64())
+  bind_int(stmt, 1, id.value)
   let result : DispatchAttempt? = try {
     if stmt.step() {
       Some(attempt_from_row(stmt))
@@ -348,7 +348,7 @@ pub fn Store::sessions_for_task(
   let stmt = self.prepare(
     "SELECT s.id, s.url, s.state, s.attempt_id, s.worktree, s.created_at FROM sessions s JOIN dispatch_attempts a ON a.id = s.attempt_id WHERE a.task_id = ? ORDER BY s.seq",
   )
-  bind_int(stmt, 1, id.value.to_int64())
+  bind_int(stmt, 1, id.value)
   let items : Array[Session] = []
   let failure = try {
     while stmt.step() {
@@ -431,7 +431,7 @@ pub fn Store::reserve(
           "INSERT INTO dispatch_attempts (id, task_id, repo_path, server_url, server_pid, state, detail, created_at) VALUES (?, ?, ?, ?, ?, 'reserved', '', ?)",
         )
         bind_text(insert, 1, attempt_id)
-        bind_int(insert, 2, task.id.value.to_int64())
+        bind_int(insert, 2, task.id.value)
         bind_text(insert, 3, repo.path)
         bind_text(insert, 4, server_url)
         bind_int(insert, 5, server_pid)
@@ -486,8 +486,8 @@ fn Store::load_all_dependencies(
   let failure = try {
     while stmt.step() {
       edges.push({
-        task_id: @domain.TaskId::new(column_int64(stmt, 0).to_int()).unwrap(),
-        depends_on: @domain.TaskId::new(column_int64(stmt, 1).to_int()).unwrap(),
+        task_id: @domain.TaskId::new(column_int64(stmt, 0)).unwrap(),
+        depends_on: @domain.TaskId::new(column_int64(stmt, 1)).unwrap(),
       })
     }
     None
@@ -553,7 +553,7 @@ pub fn Store::set_task_worktree(
               }
             }
             Store::finalize(update)
-            let task_id = @domain.TaskId::new(task_seq.to_int()).unwrap()
+            let task_id = @domain.TaskId::new(task_seq).unwrap()
             let _ = self.append_event(
               "system",
               TaskWorktreeRecorded(task_id~, worktree=directory),
@@ -620,7 +620,7 @@ pub fn Store::link_session(
       if lookup.step() {
         Some(
           (
-            @domain.TaskId::new(column_int64(lookup, 0).to_int()).unwrap(),
+            @domain.TaskId::new(column_int64(lookup, 0)).unwrap(),
             column_int64(lookup, 1),
           ),
         )

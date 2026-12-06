@@ -289,21 +289,17 @@ async fn lifecycle_run(
   let port = server_port(options).unwrap_or(
     running.map(fn(record) { record.port }).unwrap_or(configured_port()),
   )
-  let db = match
+  let chosen = match
     (server_flag(options, "db"), running, @env.get_env_var("GILIR_SERVICE_DB")) {
-    (Some(path), _, _) => path
-    (None, Some(record), _) => record.db
-    (None, None, Some(path)) if path.length() > 0 => path
-    _ => default_db()
+    (Some(path), _, _) => Some(path)
+    (None, Some(record), _) => Some(record.db)
+    (None, None, Some(path)) if path.length() > 0 => Some(path)
+    _ => None
   }
-  let db = if db.has_prefix("/") {
-    db
-  } else {
-    match @env.current_dir() {
-      Some(dir) => dir + "/" + db
-      None => raise @protocol.Internal("cannot resolve database path \{db}")
-    }
-  }
+  // Prepare the same way a foreground `serve` does: create the parent (0700)
+  // and file (0600), and record the canonical path so the worker and the
+  // record agree even through a symlink.
+  let db = prepare_database(chosen)
   let _ = @httpd.listen_address(host, port)
   if action == "restart" {
     stop_service(running)

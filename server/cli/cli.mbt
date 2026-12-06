@@ -138,96 +138,26 @@ fn require_flag(
 
 ///|
 fn id_arg(value : String, label : String) -> Int64 raise @protocol.AppError {
-  let parsed = @string.parse_int(value) catch {
-    _ => raise @protocol.Invalid("\{label} must be a positive integer")
+  // A positive decimal integer without sign, fraction or separators. Parsing as
+  // Int64 (not Int32) keeps ids above 2^31 addressable and passing them as exact
+  // JSON numbers avoids the 2^53 precision loss a Double would bring.
+  let invalid = @protocol.Invalid("\{label} must be a positive integer")
+  if value.length() == 0 {
+    raise invalid
   }
-  let id = parsed.to_int64()
+  for i = 0; i < value.length(); i = i + 1 {
+    let ch = value.get_char(i).unwrap()
+    if ch < '0' || ch > '9' {
+      raise invalid
+    }
+  }
+  let id = @string.parse_int64(value) catch { _ => raise invalid }
   if id <= 0L {
-    raise @protocol.Invalid("\{label} must be a positive integer")
+    raise invalid
   }
   id
 }
 
-///|
-fn base_url() -> String {
-  @env.get_env_var("GILIR_URL").unwrap_or("http://127.0.0.1:44547")
-}
-
-///|
-async fn rpc(
-  actor : String,
-  command : String,
-  args : @json.Json,
-) -> @json.Json raise @protocol.AppError {
-  rpc_at(base_url(), actor, command, args)
-}
-
-///|
-async fn rpc_at(
-  base : String,
-  actor : String,
-  command : String,
-  args : @json.Json,
-) -> @json.Json raise @protocol.AppError {
-  let request = @json.Json::object({
-    "id": @json.Json::string(@store.Store::now().to_string()),
-    "command": @json.Json::string(command),
-    "actor": @json.Json::string(actor),
-    "args": args,
-  })
-  let headers : Map[@http.CaseInsensitiveString, String] = Map([])
-  headers[@http.CaseInsensitiveString("content-type")] = "application/json"
-  let (_, body) = @http.post(
-    base + "/api/v1/rpc",
-    request.stringify(),
-    headers~,
-  ) catch {
-    _ => raise @protocol.Internal("cannot reach Gilir at \{base}")
-  }
-  let text = body.text() catch { _ => "{}" }
-  let value = @json.parse(text) catch {
-    _ => raise @protocol.Internal("Gilir returned invalid JSON")
-  }
-  let fields = match value {
-    @json.Json::Object(fields) => fields
-    _ => raise @protocol.Internal("Gilir returned an unexpected response")
-  }
-  let ok = match fields.get("ok") {
-    Some(@json.Json::True) => true
-    _ => false
-  }
-  if ok {
-    fields
-    .get("result")
-    .unwrap_or(@json.Json::object({ "ok": @json.Json::boolean(true) }))
-  } else {
-    let error = fields.get("error").unwrap_or(@json.null)
-    let code = match error {
-      @json.Json::Object(fields) =>
-        match fields.get("code") {
-          Some(@json.Json::String(value)) => value
-          _ => "internal_error"
-        }
-      _ => "internal_error"
-    }
-    let message = match error {
-      @json.Json::Object(fields) =>
-        match fields.get("message") {
-          Some(@json.Json::String(value)) => value
-          _ => "command failed"
-        }
-      _ => "command failed"
-    }
-    match code {
-      "not_found" => raise @protocol.NotFound(message)
-      "invalid" => raise @protocol.Invalid(message)
-      "conflict" => raise @protocol.Conflict(message)
-      _ => raise @protocol.Internal(message)
-    }
-  }
-}
-
-///|
 fn print_result(options : Options, value : @json.Json) -> Unit {
   if options.json {
     println(value.stringify())
@@ -252,7 +182,7 @@ fn str(value : String) -> @json.Json {
 
 ///|
 fn num(value : Int64) -> @json.Json {
-  @json.Json::number(value.to_double())
+  @domain.int64_json(value)
 }
 
 ///|
@@ -557,7 +487,7 @@ async fn service_rpc(
   args : @json.Json,
 ) -> @json.Json raise @protocol.AppError {
   match managed_service_url() {
-    Some(url) => rpc_at(url, actor, command, args)
+    Some(url) => send_command(command_endpoint(url), actor, command, args)
     None =>
       raise @protocol.Conflict(
         "the managed service is not running; start it with `gilir service start`",

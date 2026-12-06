@@ -4,11 +4,7 @@
 async fn serve_run(options : Options) -> Unit raise @protocol.AppError {
   let host = server_flag(options, "host").unwrap_or("127.0.0.1")
   let port = server_port(options).unwrap_or(44547)
-  let db = match server_flag(options, "db") {
-    Some(value) => value
-    None => default_db()
-  }
-  ensure_parent_dir(db)
+  let db = prepare_database(server_flag(options, "db"))
   let lock = acquire_lock(db + ".lock")
   let store = {
     errdefer lock.close()
@@ -51,11 +47,8 @@ async fn serve_run(options : Options) -> Unit raise @protocol.AppError {
   // cancellation of the async main, so the group is wrapped in
   // `handle_cancellation` and a cancellation maps to exit 0 instead of the
   // "killed by signal" status the runtime would otherwise report.
-  let signals : ReadOnlyArray[@signal.Signal] = [
-    @signal.SIGINT,
-    @signal.SIGTERM,
-  ]
-  @signal.set_global_cancellation_signals(signals)
+  // The executable installs the cancellation signals before any command runs;
+  // `serve` only reacts to the cancellation they raise.
   let result : Int32? = @async.handle_cancellation(async fn() -> Int32 {
     @async.with_task_group(fn(group) {
       group.spawn_bg(async fn() { bound.serve(app, store) })
@@ -123,18 +116,3 @@ fn server_port(options : Options) -> Int32? raise @protocol.AppError {
   Some(port)
 }
 
-///|
-async fn ensure_parent_dir(path : String) -> Unit raise @protocol.AppError {
-  let mut slash = -1
-  for i = 0; i < path.length(); i = i + 1 {
-    if path.get_char(i).unwrap() == '/' {
-      slash = i
-    }
-  }
-  if slash > 0 {
-    let dir = path[:slash].to_owned()
-    @fs.mkdir(dir, permission=0o755, recursive=true, allow_exist=true) catch {
-      _ => raise @protocol.Internal("cannot create database directory \{dir}")
-    }
-  }
-}

@@ -297,76 +297,63 @@ pub async fn self_update(check_only : Bool) -> Unit raise @protocol.AppError {
     store_time() +
     "-" +
     random_suffix()
-  // Create the staging file exclusively next to the target so the final
-  // rename stays on one filesystem and cannot clobber a concurrent update.
-  let file = @fs.open(
-    temp,
-    mode=@fs.Mode::WriteOnly,
-    create_mode=@fs.CreateMode::CreateNew,
-    permission=0o700,
-  ) catch {
-    _ => raise @protocol.Internal("cannot create a staging file next to \{exe}")
-  }
-  let written = try {
-    file.write(bytes)
-    file.sync()
-    file.close()
-    true
-  } catch {
-    _ => {
+  // Everything that creates the staging file runs in a cancellation scope: a
+  // Ctrl-C removes a half-written download instead of leaving it beside the
+  // installed binary forever.
+  with_staging(temp, async fn() raise @protocol.AppError {
+    // Create the staging file exclusively next to the target so the final
+    // rename stays on one filesystem and cannot clobber a concurrent update.
+    let file = @fs.open(
+      temp,
+      mode=@fs.Mode::WriteOnly,
+      create_mode=@fs.CreateMode::CreateNew,
+      permission=0o700,
+    ) catch {
+      _ =>
+        raise @protocol.Internal("cannot create a staging file next to \{exe}")
+    }
+    let written = try {
+      file.write(bytes)
+      file.sync()
       file.close()
-      false
-    }
-  }
-  if !written {
-    @fs.remove(temp, allow_missing=true) catch {
-      _ => ()
-    }
-    raise @protocol.Internal("cannot write the downloaded binary")
-  }
-  @fs.chmod(temp, 0o755) catch {
-    _ =>
-      raise @protocol.Internal("cannot make the downloaded binary executable")
-  }
-  let (code, stdout, _) = @process.collect_output(temp, ["--version"]) catch {
-    _ => {
-      @fs.remove(temp, allow_missing=true) catch {
-        _ => ()
+      true
+    } catch {
+      _ => {
+        file.close()
+        false
       }
-      raise @protocol.Internal("downloaded binary failed to start")
     }
-  }
-  if code != 0 {
-    @fs.remove(temp, allow_missing=true) catch {
-      _ => ()
+    if !written {
+      raise @protocol.Internal("cannot write the downloaded binary")
     }
-    raise @protocol.Internal(
-      "downloaded binary failed its --version smoke test",
-    )
-  }
-  // The asset must be the release VERSION claims, not a stale or mismatched
-  // build that happens to start.
-  let reported = (stdout.text() catch { _ => "" }).trim().to_owned()
-  let expected = "gilir " + remote.to_string()
-  if reported != expected {
-    @fs.remove(temp, allow_missing=true) catch {
-      _ => ()
+    @fs.chmod(temp, 0o755) catch {
+      _ =>
+        raise @protocol.Internal("cannot make the downloaded binary executable")
     }
-    raise @protocol.Internal(
-      "downloaded binary reports \{reported}, expected \{expected}",
-    )
-  }
-  try {
-    @fs.rename(temp, exe, replace=true)
-    @fs.chmod(exe, 0o755)
-  } catch {
-    _ => {
-      @fs.remove(temp, allow_missing=true) catch {
-        _ => ()
-      }
-      raise @protocol.Internal("cannot replace \{exe}")
+    let (code, stdout, _) = @process.collect_output(temp, ["--version"]) catch {
+      _ => raise @protocol.Internal("downloaded binary failed to start")
     }
-  }
+    if code != 0 {
+      raise @protocol.Internal(
+        "downloaded binary failed its --version smoke test",
+      )
+    }
+    // The asset must be the release VERSION claims, not a stale or mismatched
+    // build that happens to start.
+    let reported = (stdout.text() catch { _ => "" }).trim().to_owned()
+    let expected = "gilir " + remote.to_string()
+    if reported != expected {
+      raise @protocol.Internal(
+        "downloaded binary reports \{reported}, expected \{expected}",
+      )
+    }
+    try {
+      @fs.rename(temp, exe, replace=true)
+      @fs.chmod(exe, 0o755)
+    } catch {
+      _ => raise @protocol.Internal("cannot replace \{exe}")
+    }
+  })
   println("updated gilir to \{remote.to_string()}")
 }
 
@@ -465,4 +452,30 @@ fn random_suffix() -> String {
     }
     None => @async.now().to_string()
   }
+}
+
+///|
+/// Run a staging step and guarantee the staging file is gone on every path
+/// except a successful rename. A `defer` runs on cancellation too (unlike a
+/// `catch`), so a Ctrl-C during the download removes the half-written file
+/// instead of leaving it beside the installed binary. The removal itself is
+/// shielded from cancellation so it can finish while the command unwinds.
+async fn with_staging(
+  temp : String,
+  body : async () -> Unit raise @protocol.AppError,
+) -> Unit raise @protocol.AppError {
+  let mut renamed = false
+  defer (
+    if !renamed {
+      @async.protect_from_cancel(async fn() {
+        @fs.remove(temp, allow_missing=true) catch {
+          _ => ()
+        }
+      }) catch {
+        _ => ()
+      }
+    }
+  )
+  body()
+  renamed = true
 }

@@ -1,4 +1,5 @@
 import {
+  "gilir/shared/domain",
   "gilir/shared/protocol",
   "gilir/server/store",
   "gilir/server/httpd",
@@ -13,10 +14,18 @@ import {
   "moonbitlang/async/http",
   "moonbitlang/async/fs",
   "moonbitlang/async/process",
-  "moonbitlang/core/async/signal",
   "moonbitlang/core/json",
   "moonbitlang/core/env",
   "moonbitlang/core/string",
+  "moonbitlang/core/encoding/utf8",
 }
 
 supported_targets = "native"
+
+import {
+  "moonbitlang/async/socket",
+  "moonbitlang/async/fs",
+  "moonbitlang/core/encoding/utf8",
+  "moonbitlang/async/process",
+  "moonbitlang/core/env",
+} for "wbtest"

@@ -376,7 +376,7 @@ pub fn Store::append_event(
     activity,
     3,
     match task_id {
-      Some(id) => Some(id.value.to_int64())
+      Some(id) => Some(id.value)
       None => None
     },
   )

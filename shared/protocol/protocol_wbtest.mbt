@@ -109,3 +109,63 @@ test "service status reports occupied as the only slot count" {
     _ => fail("status must encode as an object")
   }
 }
+
+///|
+/// IDs above 2^53 must decode and encode exactly. A `Double`-only decode would
+/// turn `9223372036854775807` into `9223372036854775808`.
+test "large integer ids decode and encode exactly" {
+  let parsed = @json.parse(
+    "{\"project_id\":9223372036854775807}",
+    preserve_number_repr=true,
+  ) catch {
+    _ => fail("bad json")
+  }
+  let command = Command::from_wire("task.list", parsed) catch {
+    _ => fail("decode")
+  }
+  match command {
+    TaskList(project_id~, ..) => assert_eq(project_id, Some(9223372036854775807L))
+    _ => fail("wrong command")
+  }
+  let project : @domain.Project = { id: 9223372036854775807L, name: "Big", }
+  assert_eq(
+    project_json(project).stringify(),
+    "{\"id\":9223372036854775807,\"name\":\"Big\"}",
+  )
+}
+
+///|
+/// A fractional or out-of-range number is not an id, so it is refused rather
+/// than truncated into `1` or wrapped.
+test "fractional and out-of-range integers are rejected" {
+  for text in [
+    "{\"id\":1.5}", "{\"id\":1e3}", "{\"id\":1.0}", "{\"id\":9223372036854775808}",
+  ] {
+    let parsed = @json.parse(text, preserve_number_repr=true) catch {
+      _ => fail("bad json")
+    }
+    let refused = try {
+      ignore(Command::from_wire("project.remove", parsed))
+      false
+    } catch {
+      Invalid(_) => true
+      _ => false
+    }
+    assert_true(refused)
+  }
+}
+
+///|
+test "task ids above Int32 decode from the wire" {
+  let args = @json.parse("{\"id\":\"GILIR-9223372036854775807\"}") catch {
+    _ => fail("bad json")
+  }
+  let command = Command::from_wire("task.show", args) catch {
+    _ => fail("decode")
+  }
+  match command {
+    TaskShow(id~) =>
+      assert_eq(id.to_string(), "GILIR-9223372036854775807")
+    _ => fail("wrong command")
+  }
+}
