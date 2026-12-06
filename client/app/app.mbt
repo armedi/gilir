@@ -357,7 +357,7 @@ fn apply_route(
   // draft and clears its error. Leaving it closes nothing on the server, but the
   // draft must follow what the fields last held, so re-read it on either edge.
   let add_repo = if route == AddRepo || model.route == AddRepo {
-    restore_add_repo_form(model.store)
+    restore_add_repo_form_keeping(model.store, busy=model.add_repo.busy)
   } else {
     model.add_repo
   }
@@ -503,46 +503,30 @@ fn cmd_list_projects(emit : @cmd.Emit[Msg]) -> @cmd.Cmd {
 }
 
 ///|
-/// Reload the lists a management action changed, then report `done` so the row
-/// or form can leave its busy state. No slot: a slotted request can be aborted
-/// by the poll, and an aborted request reports nothing, which would leave the
-/// row busy forever (main's `finally` always runs).
-fn reload_then(
+/// Reload the lists a management action changed. The row that asked for it
+/// stays busy until the payload arrives: `ReposLoaded`/`ProjectsLoaded` settle
+/// any row that is awaiting one, and `ReposFailed`/`ProjectsFailed` settle it
+/// too so a transient error cannot wedge the row.
+///
+/// The reload takes the same slot as the poll, so it supersedes an in-flight
+/// poll and the newest request is the one that lands. That is what stops a poll
+/// started before the change from delivering the old list afterwards and
+/// bringing a removed repository back.
+fn reload_lists(
   emit : @cmd.Emit[Msg],
   repos~ : Bool = false,
   projects~ : Bool = false,
-  done~ : Msg,
 ) -> @cmd.Cmd {
   let reloads : Array[@cmd.Cmd] = []
   if repos {
-    reloads.push(rpc_cmd(
-      "repo.list",
-      @json.Json::object({}),
-      fn(result) {
-        match result {
-          Ok(value) => emit(ReposLoaded(repo_array(value)))
-          Err(error) => emit(ReposFailed(error))
-        }
-      },
-    ))
+    reloads.push(cmd_list_repos(emit))
   }
   if projects {
-    reloads.push(rpc_cmd(
-      "project.list",
-      @json.Json::object({}),
-      fn(result) {
-        match result {
-          Ok(value) => emit(ProjectsLoaded(project_array(value)))
-          Err(error) => emit(ProjectsFailed(error))
-        }
-      },
-    ))
+    reloads.push(cmd_list_projects(emit))
   }
-  reloads.push(@cmd.custom_cmd(fn(scheduler) { scheduler.add(emit(done)) }))
   @rabbita.batch(reloads)
 }
 
-///|
 fn cmd_load(emit : @cmd.Emit[Msg]) -> @cmd.Cmd {
   // Each list request owns its slot, so a poll supersedes the previous poll of
   // the same list instead of racing it.
@@ -881,14 +865,73 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
       ({ ..model, tasks, busy: false, }, @rabbita.none)
     }
     ProjectsLoaded(projects) => {
-      // Prune against the list that just arrived, not the old one: a project
-      // that disappeared must lose its row state.
-      let next = { ..model, projects, projects_load: Ready }
-      ({ ..next, project_rows: next.prune_manage_rows().project_rows }, @rabbita.none)
+      // A project that disappeared must lose its row state, and a queue scoped
+      // to a project that no longer exists would stay filtered with no option
+      // selected, so the scope resets with it.
+      let project_filter = match model.project_filter {
+        Some(id) =>
+          if projects.any(fn(project) { project.id == id }) {
+            model.project_filter
+          } else {
+            None
+          }
+        None => None
+      }
+      let next = {
+        ..model,
+        projects,
+        projects_load: Ready,
+        project_filter,
+        // The reload that a project command triggered lands here: every project
+        // row and the create form drop their busy state now, with the new list
+        // on screen.
+        project_rows: model.project_rows.map(fn(_id, state) {
+          settled_project_row(state)
+        }),
+        new_project: { ..model.new_project, busy: false, open: false },
+      }
+      let pruned = next.prune_manage_rows()
+      // A finished rename hands focus back to its Rename button, the way main's
+      // `createEffect` does once the editor closes.
+      let renamed = model.project_rows
+        .iter()
+        .filter(fn(entry) { was_renaming(entry.1) })
+        .map(fn(entry) { entry.0 })
+        .collect()
+      let cmd = if renamed.length() == 1 {
+        manage_focus_cmd(selector_for("data-project-rename", renamed[0]))
+      } else {
+        @rabbita.none
+      }
+      (
+        { ..next, project_rows: pruned.project_rows, repo_rows: pruned.repo_rows },
+        cmd,
+      )
     }
     ReposLoaded(repos) => {
-      let next = { ..model, repos, repos_load: Ready }
-      ({ ..next, repo_rows: next.prune_manage_rows().repo_rows }, @rabbita.none)
+      let next = {
+        ..model,
+        repos,
+        repos_load: Ready,
+        // The reload that a repository command (or a successful add) triggered
+        // lands here, so rows and the add form settle against the new list.
+        repo_rows: model.repo_rows.map(fn(_id, state) { settled_repo_row(state) }),
+        add_repo: { ..model.add_repo, busy: false },
+      }
+      let pruned = next.prune_manage_rows()
+      // First run: the form only mounts once the empty list has arrived, so
+      // focus the path input now (main passes `autofocus` to the queue form).
+      let cmd = if model.route == Queue &&
+        model.repos_load != Ready &&
+        repos.length() == 0 {
+        focus_add_repo_path_cmd()
+      } else {
+        @rabbita.none
+      }
+      (
+        { ..next, repo_rows: pruned.repo_rows, project_rows: pruned.project_rows },
+        cmd,
+      )
     }
     ReposFailed(error) =>
       (
@@ -896,6 +939,9 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
           ..model,
           repos_load: Failed,
           error: error_text(error.message),
+          // A failed reload must not wedge a row: main's `finally` clears busy.
+          repo_rows: model.repo_rows.map(fn(_id, state) { settled_repo_row(state) }),
+          add_repo: { ..model.add_repo, busy: false },
         },
         @rabbita.none,
       )
@@ -905,6 +951,10 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
           ..model,
           projects_load: Failed,
           error: error_text(error.message),
+          project_rows: model.project_rows.map(fn(_id, state) {
+            settled_project_row(state)
+          }),
+          new_project: { ..model.new_project, busy: false },
         },
         @rabbita.none,
       )

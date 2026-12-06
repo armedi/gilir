@@ -124,8 +124,6 @@ pub(all) enum AddRepoMsg {
   /// `repo.add` succeeded; the reply is not needed, only the reload is.
   Added
   AddFailed(String)
-  /// The reload that follows a successful add has settled.
-  Settled
 }
 
 ///|
@@ -136,7 +134,6 @@ pub(all) enum NewProjectMsg {
   Submitted
   CreateOk
   CreateFailed(String)
-  Settled
 }
 
 ///|
@@ -152,8 +149,6 @@ pub(all) enum RepoRowMsg {
   /// The command finished; reload the list and keep the row busy until it
   /// lands.
   Done
-  /// The reload landed; leave the busy state.
-  RepoRowSettled
   RowFailed(String)
 }
 
@@ -168,7 +163,6 @@ pub(all) enum ProjectRowMsg {
   RemoveCancelled
   RemoveConfirmed
   Done
-  ProjectRowSettled
   RowFailed(String)
 }
 
@@ -205,11 +199,21 @@ pub fn persist_add_repo_draft(
 /// Restore the add-repository draft. A corrupt or absent draft reads as an empty
 /// form, matching main's per-field `typeof` checks.
 pub fn restore_add_repo_form(store : DraftStore) -> AddRepoForm {
+  restore_add_repo_form_keeping(store, busy=false)
+}
+
+///|
+/// Restore the draft but keep an in-flight submit: pressing Back mid-request
+/// must not re-enable Submit and allow a duplicate `repo.add`.
+pub fn restore_add_repo_form_keeping(
+  store : DraftStore,
+  busy~ : Bool,
+) -> AddRepoForm {
   let draft = match store.load_draft(add_repo_draft_key()) {
     Some(value) => AddRepoDraft::from_json(value)
     None => AddRepoDraft::{ path: "", project_id: "" }
   }
-  { path: draft.path, project: draft.project_id, busy: false, error: "" }
+  { path: draft.path, project: draft.project_id, busy, error: "" }
 }
 
 ///|
@@ -452,6 +456,13 @@ pub fn settled_project_row(state : ProjectRowState) -> ProjectRowState {
 }
 
 ///|
+/// True when the row was mid-rename, so the settle can hand focus back to its
+/// Rename button the way main's `createEffect` does.
+pub fn was_renaming(state : ProjectRowState) -> Bool {
+  state.busy == Some(Renaming)
+}
+
+///|
 /// Push the add-repository form as a forward destination that remembers it was
 /// opened from the management screen. Main does the same so closing the form
 /// pops back to `/projects` instead of stacking a second `/projects` entry.
@@ -518,14 +529,24 @@ pub fn update_add_repo(
         (model, close_add_repo_cmd(emit))
       }
     PathChanged(value) => {
-      let form = { ..model.add_repo, path: value, error: "" }
-      persist_add_repo_draft(model.store, form)
-      ({ ..model, add_repo: form }, @rabbita.none)
+      // A busy form is disabled; accepting an edit here would let `Added` wipe
+      // text the user never saw submitted.
+      if model.add_repo.busy {
+        (model, @rabbita.none)
+      } else {
+        let form = { ..model.add_repo, path: value, error: "" }
+        persist_add_repo_draft(model.store, form)
+        ({ ..model, add_repo: form }, @rabbita.none)
+      }
     }
     ProjectChanged(value) => {
-      let form = { ..model.add_repo, project: value, error: "" }
-      persist_add_repo_draft(model.store, form)
-      ({ ..model, add_repo: form }, @rabbita.none)
+      if model.add_repo.busy {
+        (model, @rabbita.none)
+      } else {
+        let form = { ..model.add_repo, project: value, error: "" }
+        persist_add_repo_draft(model.store, form)
+        ({ ..model, add_repo: form }, @rabbita.none)
+      }
     }
     Submitted => {
       let form = model.add_repo
@@ -574,7 +595,7 @@ pub fn update_add_repo(
       store.clear_draft(add_repo_draft_key())
       let form = empty_add_repo_form()
       let cleared = { ..model, add_repo: { ..form, busy: true } }
-      let reload = reload_then(emit, repos=true, projects=true, done=AddRepo(AddRepoMsg::Settled))
+      let reload = reload_lists(emit, repos=true, projects=true)
       if model.route == AddRepo {
         (cleared, @rabbita.batch([close_add_repo_cmd(emit), reload]))
       } else {
@@ -593,8 +614,6 @@ pub fn update_add_repo(
         },
         @rabbita.none,
       )
-    Settled =>
-      ({ ..model, add_repo: { ..model.add_repo, busy: false } }, @rabbita.none)
   }
 }
 
@@ -618,9 +637,13 @@ pub fn update_new_project(
       )
     }
     NameChanged(value) => {
-      let form = { ..model.new_project, name: value, error: "" }
-      persist_new_project_draft(model.store, value)
-      ({ ..model, new_project: form }, @rabbita.none)
+      if model.new_project.busy {
+        (model, @rabbita.none)
+      } else {
+        let form = { ..model.new_project, name: value, error: "" }
+        persist_new_project_draft(model.store, value)
+        ({ ..model, new_project: form }, @rabbita.none)
+      }
     }
     Submitted => {
       let form = model.new_project
@@ -656,10 +679,7 @@ pub fn update_new_project(
         ..model,
         new_project: { ..empty_new_project_form(), busy: true },
       }
-      (
-        cleared,
-        reload_then(emit, projects=true, done=NewProject(NewProjectMsg::Settled)),
-      )
+      (cleared, reload_lists(emit, projects=true))
     }
     CreateFailed(message) =>
       (
@@ -670,14 +690,6 @@ pub fn update_new_project(
             busy: false,
             error: error_text(message),
           },
-        },
-        @rabbita.none,
-      )
-    Settled =>
-      (
-        {
-          ..model,
-          new_project: { ..model.new_project, busy: false, open: false },
         },
         @rabbita.none,
       )
@@ -813,13 +825,9 @@ pub fn update_repo_row(
       }
     Done =>
       // The command succeeded but the row keeps its busy state until the reload
-      // lands, so a removed repo cannot flash back as removable.
-      (
-        model,
-        reload_then(emit, repos=true, done=RepoRow(id, RepoRowMsg::RepoRowSettled)),
-      )
-    RepoRowSettled =>
-      (model.with_repo_row(id, settled_repo_row), @rabbita.none)
+      // lands, so a removed repo cannot flash back as removable. `ReposLoaded`
+      // settles it.
+      (model, reload_lists(emit, repos=true))
     RowFailed(message) =>
       (
         model.with_repo_row(id, fn(row) {
@@ -974,17 +982,8 @@ pub fn update_project_row(
       }
     Done =>
       // A removed project can own repository links, so reload both lists.
-      (
-        model,
-        reload_then(
-          emit,
-          repos=true,
-          projects=true,
-          done=ProjectRow(id, ProjectRowMsg::ProjectRowSettled),
-        ),
-      )
-    ProjectRowSettled =>
-      (model.with_project_row(id, settled_project_row), @rabbita.none)
+      // `ProjectsLoaded` settles the row.
+      (model, reload_lists(emit, repos=true, projects=true))
     RowFailed(message) =>
       (
         model.with_project_row(id, fn(row) {

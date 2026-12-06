@@ -1401,6 +1401,7 @@ fn main_view(model : Model, emit : @cmd.Emit[Msg]) -> Html {
                 // this select is the escape hatch main's full filter panel has.
                 select(
                   class="select queue-scope-select",
+                  attrs=@html.Attrs::build().attribute("aria-label", "Project"),
                   on_change=@cmd.Emit(fn(value) {
                     let parsed = @string.parse_int64(value) catch { _ => -1L }
                     emit(
@@ -1504,8 +1505,9 @@ fn main_view(model : Model, emit : @cmd.Emit[Msg]) -> Html {
             } else {
               detail_pane(model, key, emit)
             }
-          // The add-repository form is a separate finding; both management URLs
-          // currently render the same Projects view.
+          // `/projects` and `/projects/repos/new` are the same screen with the
+          // add form open, so both render the management view; the route decides
+          // `adding_repo`.
           Projects | AddRepo => projects_view(model, emit)
           NotFound => not_found_page(emit)
         },

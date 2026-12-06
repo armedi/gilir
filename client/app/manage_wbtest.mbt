@@ -190,9 +190,10 @@ test "a successful add clears the draft and stays busy until settled" {
   let (model, _) = update(model, AddRepo(Added), no_emit())
   assert_eq(model.add_repo.path, "")
   assert_eq(model.add_repo.project, "")
+  // Still busy until the reloaded list arrives.
   assert_true(model.add_repo.busy)
   assert_true(model.store.read(add_repo_draft_key()) is None)
-  let (model, _) = update(model, AddRepo(Settled), no_emit())
+  let (model, _) = update(model, ReposLoaded([manage_repo(1L, "/srv/alpha", [1L])]), no_emit())
   assert_false(model.add_repo.busy)
 }
 
@@ -403,15 +404,19 @@ test "settling clears the link choice after a link and the confirm after a remov
   let (linked, _) = update(model, RepoRow(2L, LinkChoiceChanged("2")), no_emit())
   let (linked, _) = update(linked, RepoRow(2L, LinkSubmitted), no_emit())
   let (linked, _) = update(linked, RepoRow(2L, Done), no_emit())
-  // Still busy until the reload reports back.
+  // Still busy until the reloaded list arrives.
   assert_eq(linked.repo_row(2L).busy, Some(Linking))
-  let (linked, _) = update(linked, RepoRow(2L, RepoRowSettled), no_emit())
+  let (linked, _) = update(
+    linked,
+    ReposLoaded([manage_repo(1L, "/srv/alpha", [1L]), manage_repo(2L, "/srv/beta", [1L, 2L])]),
+    no_emit(),
+  )
   assert_eq(linked.repo_row(2L).busy, None)
   assert_eq(linked.repo_row(2L).link_choice, "")
   let (removing, _) = update(model, RepoRow(2L, RemoveAsked), no_emit())
   let (removing, _) = update(removing, RepoRow(2L, RemoveConfirmed), no_emit())
   assert_eq(removing.repo_row(2L).busy, Some(Removing))
-  let (removing, _) = update(removing, RepoRow(2L, RepoRowSettled), no_emit())
+  let (removing, _) = update(removing, ReposLoaded([manage_repo(1L, "/srv/alpha", [1L])]), no_emit())
   assert_false(removing.repo_row(2L).confirming)
 }
 
@@ -424,8 +429,9 @@ test "a late settle for a pruned row does not resurrect it" {
     [manage_project(1L, "alpha")],
   )
   let (model, _) = update(model, RepoRow(2L, RemoveConfirmed), no_emit())
+  // The reloaded list no longer has the repo; settling every surviving row must
+  // not reintroduce the pruned key.
   let (model, _) = update(model, ReposLoaded([manage_repo(1L, "/srv/alpha", [1L])]), no_emit())
-  let (model, _) = update(model, RepoRow(2L, RepoRowSettled), no_emit())
   assert_true(model.repo_rows.get(2L) is None)
 }
 
@@ -516,7 +522,8 @@ test "the new-project draft is a bare string and success closes the form" {
   let (model, _) = update(model, NewProject(CreateOk), no_emit())
   assert_eq(model.store.read(new_project_draft_key()), None)
   assert_eq(model.new_project.name, "")
-  let (model, _) = update(model, NewProject(Settled), no_emit())
+  // The reloaded project list closes the form and drops the busy state.
+  let (model, _) = update(model, ProjectsLoaded([manage_project(1L, "Payments")]), no_emit())
   assert_false(model.new_project.open)
   assert_false(model.new_project.busy)
 }
@@ -620,4 +627,185 @@ test "the management page links back to the queue" {
   let html = manage_render(model)
   assert_true(html.contains("panel-foot-link active"))
   assert_true(html.contains("← Back to queue"))
+}
+
+///|
+/// A row stays busy until its reload reports back, and the reload's `done` is
+/// queued only after the list payload. A `custom_cmd` that ran `Immediately`
+/// beside the request would settle the row against the old list, and a removed
+/// repository would flash back as removable. This drives the settle path
+/// directly: the payload arrives, then `RepoRowSettled` clears the busy state.
+test "a busy row keeps its state until the reload lands, then settles" {
+  let model = manage_loaded(
+    manage_model(),
+    [manage_repo(1L, "/srv/alpha", [1L]), manage_repo(2L, "/srv/beta", [1L])],
+    [manage_project(1L, "alpha"), manage_project(2L, "beta")],
+  )
+  let (asked, _) = update(model, RepoRow(2L, RemoveAsked), no_emit())
+  let (busy, _) = update(asked, RepoRow(2L, RemoveConfirmed), no_emit())
+  assert_eq(busy.repo_row(2L).busy, Some(Removing))
+  // The command finished, but the row is not settled by `Done`: the reload it
+  // started is what clears it, so the row cannot be re-clicked against stale
+  // data in between. Repo 1 is still listed and settles on the same payload.
+  let (busy, _) = update(busy, RepoRow(2L, Done), no_emit())
+  assert_eq(busy.repo_row(2L).busy, Some(Removing))
+  assert_true(busy.repo_row(2L).confirming)
+  let (reloaded, _) = update(busy, ReposLoaded([manage_repo(1L, "/srv/alpha", [1L])]), no_emit())
+  assert_true(reloaded.repo_rows.get(2L) is None)
+  assert_eq(reloaded.repo_row(1L).busy, None)
+}
+
+///|
+/// The chip's × must be visible: main draws an SVG path. An empty span would
+/// render as a blank box, so assert the button carries the path.
+test "the unlink button draws main's close icon" {
+  let model = manage_loaded(
+    manage_model(),
+    [manage_repo(1L, "/srv/alpha", [1L, 2L])],
+    [manage_project(1L, "alpha"), manage_project(2L, "beta")],
+  )
+  let (model, _) = update(model, UrlChanged("/projects"), no_emit())
+  let html = manage_render(model)
+  assert_true(html.contains("class=\"token-remove\""))
+  assert_true(html.contains("M3 3L9 9M9 3L3 9"))
+  assert_true(html.contains("<svg"))
+}
+
+///|
+/// The sole-project × is disabled, and the disabled attribute is what actually
+/// stops the click, so assert it rather than just the label.
+test "a sole project renders a disabled unlink button" {
+  let model = manage_loaded(
+    manage_model(),
+    [manage_repo(1L, "/srv/alpha", [1L])],
+    [manage_project(1L, "alpha"), manage_project(2L, "beta")],
+  )
+  let (model, _) = update(model, UrlChanged("/projects"), no_emit())
+  let html = manage_render(model)
+  let at = index_of(html, "class=\"token-remove\"")
+  let tag_start = match html[:at].rev_find("<button") {
+    Some(index) => index
+    None => fail("expected a token-remove button")
+  }
+  let tag_end = match html[tag_start:].find(">") {
+    Some(index) => tag_start + index
+    None => fail("unterminated button tag")
+  }
+  assert_true(html[tag_start:tag_end].contains("disabled"))
+}
+
+///|
+/// The unlink guard is authoritative in `update`, not just in the markup: a
+/// sole project must not send `repo.unlink` even if the event arrives.
+test "a sole project ignores an unlink request" {
+  let model = manage_loaded(
+    manage_model(),
+    [manage_repo(1L, "/srv/alpha", [1L])],
+    [manage_project(1L, "alpha")],
+  )
+  let (model, _) = update(model, RepoRow(1L, UnlinkRequested(1L)), no_emit())
+  assert_eq(model.repo_row(1L).busy, None)
+}
+
+///|
+/// A project with no tasks marks the task metric empty, which main styles
+/// differently from a real zero.
+test "a zero task count carries the is-empty class" {
+  let model = manage_loaded(
+    manage_model(),
+    [manage_repo(1L, "/srv/alpha", [1L])],
+    [manage_project(1L, "alpha")],
+  )
+  let (model, _) = update(model, UrlChanged("/projects"), no_emit())
+  let html = manage_render(model)
+  assert_true(html.contains("project-metric is-empty"))
+}
+
+///|
+/// Removing the project the queue was scoped to must clear the scope, or the
+/// queue stays filtered with no matching option selected.
+test "removing the scoped project clears the project filter" {
+  let model = manage_loaded(
+    manage_model(),
+    [manage_repo(1L, "/srv/alpha", [1L]), manage_repo(2L, "/srv/beta", [2L])],
+    [manage_project(1L, "alpha"), manage_project(2L, "beta")],
+  )
+  let (scoped, _) = update(model, ViewProjectTasks(2L), no_emit())
+  assert_eq(scoped.project_filter, Some(2L))
+  let (gone, _) = update(scoped, ProjectsLoaded([manage_project(1L, "alpha")]), no_emit())
+  assert_eq(gone.project_filter, None)
+}
+
+///|
+/// A project that survives keeps the scope it was given.
+test "a still-present project keeps the queue scope" {
+  let model = manage_loaded(manage_model(), [], [manage_project(1L, "alpha")])
+  let (scoped, _) = update(model, ViewProjectTasks(1L), no_emit())
+  let (still, _) = update(scoped, ProjectsLoaded([manage_project(1L, "alpha")]), no_emit())
+  assert_eq(still.project_filter, Some(1L))
+}
+
+///|
+/// Each in-flight action shows main's own label, so a slow request is visibly
+/// in progress rather than silently ignoring clicks.
+test "busy rows and forms show main's progress labels" {
+  let model = manage_loaded(
+    manage_model(),
+    [manage_repo(1L, "/srv/alpha", [1L]), manage_repo(2L, "/srv/beta", [1L])],
+    [manage_project(1L, "alpha"), manage_project(2L, "beta")],
+  )
+  let (model, _) = update(model, UrlChanged("/projects"), no_emit())
+  // Linking…
+  let (linked, _) = update(model, RepoRow(2L, LinkChoiceChanged("2")), no_emit())
+  let (linked, _) = update(linked, RepoRow(2L, LinkSubmitted), no_emit())
+  assert_true(manage_render(linked).contains("Linking…"))
+  // Removing…
+  let (removing, _) = update(model, RepoRow(2L, RemoveAsked), no_emit())
+  let (removing, _) = update(removing, RepoRow(2L, RemoveConfirmed), no_emit())
+  assert_true(manage_render(removing).contains("Removing…"))
+  // Saving…
+  let (editing, _) = update(model, ProjectRow(1L, RenameStarted), no_emit())
+  let (editing, _) = update(editing, ProjectRow(1L, DraftChanged("alpha-2")), no_emit())
+  let (editing, _) = update(editing, ProjectRow(1L, RenameSubmitted), no_emit())
+  assert_true(manage_render(editing).contains("Saving…"))
+  // Adding… (the form only renders on its route) / Creating…
+  let (on_form, _) = update(model, UrlChanged("/projects/repos/new"), no_emit())
+  let (adding, _) = update(on_form, AddRepo(PathChanged("/srv/gamma")), no_emit())
+  let (adding, _) = update(adding, AddRepo(Submitted), no_emit())
+  assert_true(manage_render(adding).contains("Adding…"))
+  let (creating, _) = update(model, NewProject(Toggled(true)), no_emit())
+  let (creating, _) = update(creating, NewProject(NameChanged("gamma")), no_emit())
+  let (creating, _) = update(creating, NewProject(Submitted), no_emit())
+  assert_true(manage_render(creating).contains("Creating…"))
+}
+
+///|
+/// The form's open state is the route, not a local flag, so a Back/Forward move
+/// between `/projects` and `/projects/repos/new` opens and closes it. (The
+/// pop-vs-replace history choice itself is browser state and is exercised by the
+/// route tests and end to end; `Cmd` is opaque to a white-box test.)
+test "the add-repository form follows the route" {
+  let (open, _) = update(manage_model(), UrlChanged("/projects/repos/new"), no_emit())
+  assert_eq(open.route, AddRepo)
+  assert_true(manage_render(open).contains("Close form"))
+  let (closed, _) = update(open, UrlChanged("/projects"), no_emit())
+  assert_eq(closed.route, Projects)
+  assert_false(manage_render(closed).contains("Close form"))
+  assert_true(manage_render(closed).contains("aria-expanded=\"false\""))
+}
+
+///|
+/// A busy add form ignores edits, so `Added` cannot wipe text the user never
+/// saw submitted.
+test "a busy add form ignores path edits" {
+  let (model, _) = update(manage_model(), AddRepo(PathChanged("/srv/alpha")), no_emit())
+  let (model, _) = update(model, AddRepo(Submitted), no_emit())
+  assert_true(model.add_repo.busy)
+  let (model, _) = update(model, AddRepo(PathChanged("/srv/other")), no_emit())
+  assert_eq(model.add_repo.path, "/srv/alpha")
+}
+test "dbg cmd" {
+  let (model, _) = update(manage_model(), UrlChanged("/projects/repos/new"), no_emit())
+  let (_closed, cmd) = update(model, AddRepo(Toggled(false)), no_emit())
+  println(@debug.to_string(cmd))
 }

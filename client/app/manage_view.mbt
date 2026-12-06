@@ -4,12 +4,28 @@
 /// identical to main's) does the layout.
 
 ///|
-/// The small × inside a project chip.
+/// main's `SmallCloseIcon`: the 12px × inside a project chip, drawn as an SVG
+/// path so it is visible without any CSS for a synthetic glyph.
 fn small_close_icon() -> Html {
   span(
-    class="token-remove-icon",
     attrs=@html.Attrs::build().attribute("aria-hidden", "true"),
-    "",
+    [
+      @svg.svg(
+        width=12,
+        height=12,
+        view_box="0 0 12 12",
+        attrs=@svg.Attrs::build().fill("none"),
+        [
+          @svg.path(
+            d="M3 3L9 9M9 3L3 9",
+            attrs=@svg.Attrs::build()
+              .stroke("currentColor")
+              .stroke_width("1.5")
+              .stroke_linecap("round"),
+          ),
+        ],
+      ),
+    ],
   )
 }
 
@@ -27,10 +43,11 @@ pub fn add_repo_form(
   let error_shown = draft.error.length() > 0
   form(
     class="stack",
-    attrs=@html.Attrs::build().attribute(
-      "aria-describedby",
-      if error_shown { "add-repo-error" } else { "" },
-    ),
+    attrs=if error_shown {
+      @html.Attrs::build().attribute("aria-describedby", "add-repo-error")
+    } else {
+      @html.Attrs::build()
+    },
     [
       div(class="field", [
         label(
@@ -46,7 +63,7 @@ pub fn add_repo_form(
           attrs=@html.Attrs::build()
             .attribute("type", "text")
             .attribute("data-add-repo-path", "")
-            .attribute("aria-disabled", if busy { "true" } else { "false" })
+            .disabled(busy)
             .attribute("autocomplete", "off")
             .attribute("autocapitalize", "off")
             .attribute("spellcheck", "false")
@@ -132,10 +149,11 @@ pub fn new_project_form(model : Model, emit : @cmd.Emit[Msg]) -> Html {
   let error_shown = draft.error.length() > 0
   form(
     class="stack",
-    attrs=@html.Attrs::build().attribute(
-      "aria-describedby",
-      if error_shown { "new-project-error" } else { "" },
-    ),
+    attrs=if error_shown {
+      @html.Attrs::build().attribute("aria-describedby", "new-project-error")
+    } else {
+      @html.Attrs::build()
+    },
     [
       div(class="field", [
         label(
@@ -151,7 +169,7 @@ pub fn new_project_form(model : Model, emit : @cmd.Emit[Msg]) -> Html {
           attrs=@html.Attrs::build()
             .attribute("type", "text")
             .attribute("data-new-project-name", "")
-            .attribute("aria-disabled", if busy { "true" } else { "false" })
+            .disabled(busy)
             .attribute("autocomplete", "off")
             .on_input(fn(event) {
               emit(NewProject(NameChanged(input_value(event))))
@@ -234,7 +252,11 @@ fn repo_row(model : Model, repo : Repo, emit : @cmd.Emit[Msg]) -> Html {
               let project_name = project_display_name(model.projects, project_id)
               li(
                 class="token",
-                attrs=@html.Attrs::build().attribute("title", unlink_title),
+                attrs=if sole {
+                  @html.Attrs::build().attribute("title", unlink_title)
+                } else {
+                  @html.Attrs::build()
+                },
                 [
                   span(class="token-name", project_name),
                   button(
@@ -433,7 +455,7 @@ fn project_row(
                   class="sr-only",
                   attrs=@html.Attrs::build().attribute(
                     "for",
-                    "rename-{project.id}",
+                    "rename-" + project.id.to_string(),
                   ),
                   "Project name",
                 ),
@@ -443,7 +465,7 @@ fn project_row(
                   value=state.draft,
                   attrs=@html.Attrs::build()
                     .attribute("type", "text")
-                    .attribute("aria-disabled", if busy { "true" } else { "false" })
+                    .disabled(busy)
                     .attribute(
                       "data-rename-input",
                       project.id.to_string(),

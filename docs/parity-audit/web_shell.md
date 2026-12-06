@@ -315,7 +315,7 @@ deviations left in the port's own design:
   tombstones removed, instead of main's extra unfiltered `task.list` request.
   Same numbers, one fewer request (the port's queue list is not filtered on the
   server).
-- Toasts (`notify('Repository added')`, …) stay out: they are D18/GILIR-32. The
-  handlers carry a `// D18` note where main notifies.
+- Toasts (`notify('Repository added')`, …) stay out: they are D18/GILIR-32.
+  Nothing here announces success; the changed list is the feedback.
 - `/tasks/new` redirecting to `/projects/repos/new` when no repository exists
   (`NewTaskPage`) belongs to the composer task, which owns that pane.
