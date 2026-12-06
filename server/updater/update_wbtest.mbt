@@ -728,3 +728,30 @@ async test "a stalled download times out and cleans up" {
     assert_eq(staging_leftovers(dir).length(), 0)
   })
 }
+
+///|
+/// An oversized SHA256SUMS reports the parser's size message for any size past
+/// the cap, not an asset-download message. `fetch_checksum` is called directly
+/// so the assertion is about the manifest, not the update flow.
+async test "an oversized SHA256SUMS keeps its own message" {
+  // Every size past the cap, not just one byte over, must reach the parser's
+  // message. The sizes are the cap, the cap + 1, the cap + 2 and a few KiB.
+  for excess in [1, 2, 4096] {
+    let fixture = fixture_for("0.6.0", "gilir-linux-x64")
+    fixture.sums = "0".repeat(MAX_CHECKSUM_BYTES + excess)
+    with_release_server(fixture, async fn(base) {
+      let origin = { base, https_only: false, allow_http: true }
+      let tag_base = base[:base.length() - "/latest/download".length()].to_owned() +
+        "/download/v0.6.0"
+      let message = try {
+        let _ = fetch_checksum(origin, tag_base, "0.6.0", fixture.asset)
+        ""
+      } catch {
+        error => message_of(error)
+      }
+      assert_true(message.contains("larger than expected"), msg=message)
+      // The asset-download wording must not leak into a manifest error.
+      assert_false(message.contains("release asset"), msg=message)
+    })
+  }
+}

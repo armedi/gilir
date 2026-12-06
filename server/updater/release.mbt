@@ -313,6 +313,38 @@ async fn read_capped(
 }
 
 ///|
+/// Read a body without treating its size as an error, up to a generous hard
+/// bound. Used where a size mismatch has its own message and must come from the
+/// parser rather than from this layer; the bound still stops an infinite body.
+async fn read_until_closed(
+  client : @http.Client,
+  hard_bound : Int64,
+) -> Bytes raise @protocol.AppError {
+  let chunks : Array[Bytes] = []
+  let mut total : Int64 = 0
+  while true {
+    let chunk = client.read_some(max_len=65536) catch {
+      _ => raise @protocol.Internal("download failed")
+    }
+    match chunk {
+      Some(data) => {
+        total = total + data.length().to_int64()
+        if total > hard_bound {
+          raise @protocol.Internal("download failed: body is too large")
+        }
+        chunks.push(data)
+      }
+      None => break
+    }
+  }
+  let mut out = b""
+  for chunk in chunks {
+    out = out + chunk
+  }
+  out
+}
+
+///|
 /// Read a whole small text body, with the caller's own error messages.
 async fn fetch_text(
   origin : Origin,
@@ -497,11 +529,12 @@ async fn fetch_checksum(
       "download SHA256SUMS for v\{version}: HTTP \{fetched.code}",
     )
   }
-  // Read one byte past the cap rather than failing here, so the parser keeps
-  // its distinct "larger than expected" message for an oversized file, exactly
-  // as main does.
+  // Read without failing at the cap, so the parser owns the size decision and
+  // keeps its distinct "larger than expected" message for any oversized file,
+  // exactly as main's `io.LimitReader` does. A body far past the cap only
+  // wastes one extra MiB of reading, not a wrong message.
   let bytes = @async.with_timeout(METADATA_TIMEOUT_MS, async fn() {
-    read_capped(fetched.client, MAX_CHECKSUM_BYTES.to_int64() + 1L)
+    read_until_closed(fetched.client, MAX_CHECKSUM_BYTES.to_int64() * 2L)
   }) catch {
     error =>
       raise @protocol.Internal(
@@ -673,12 +706,51 @@ fn hex(bytes : FixedArray[Byte]) -> String {
 /// The version a binary at `path` reports, run under a hard timeout with its
 /// output bounded so a staged binary that hangs, floods its output or leaves a
 /// child holding the pipe open cannot hang or bloat the update.
+///
+/// A freshly written executable can transiently fail with `ETXTBSY` ("Text file
+/// busy") when another process forked while the write end was still open; Go's
+/// `os/exec` retries that and so must this, because the staged binary is written
+/// immediately before it is run.
 pub async fn run_version(
   path : String,
   timeout_ms : Int,
 ) -> String raise @protocol.AppError {
+  let mut attempt = 0
+  let mut last = ""
+  let mut done = false
+  while attempt < 6 && !done {
+    // The attempt reports its failure as `Err`, but any escape (a panic in a
+    // helper) is folded into the same message rather than propagating.
+    let outcome : Result[String, String] = try {
+      run_version_once(path, timeout_ms)
+    } catch {
+      error => Err(error_message(error))
+    }
+    match outcome {
+      Ok(version) => return version
+      Err(message) => {
+        last = message
+        if !message.contains("Text file busy") {
+          done = true
+        } else {
+          attempt = attempt + 1
+          @async.sleep(20)
+        }
+      }
+    }
+  }
+  raise @protocol.Internal(last)
+}
+
+///|
+/// One attempt at reading `path --version`. A failure is returned as a message
+/// so the caller can decide whether it is worth retrying.
+async fn run_version_once(
+  path : String,
+  timeout_ms : Int,
+) -> Result[String, String] {
   let (reader, writer) = @process.read_from_process() catch {
-    _ => raise @protocol.Internal("cannot capture output")
+    _ => return Err("cannot capture output")
   }
   let sink = @process.redirect_to_file(
     "/dev/null",
@@ -687,13 +759,14 @@ pub async fn run_version(
   ) catch {
     _ => {
       reader.close()
-      raise @protocol.Internal("cannot discard output")
+      return Err("cannot discard output")
     }
   }
   let devnull = @process.redirect_from_file("/dev/null") catch {
     _ => {
       reader.close()
-      raise @protocol.Internal("cannot open /dev/null")
+      sink.close()
+      return Err("cannot open /dev/null")
     }
   }
   // A dedicated timeout error lets the catch below tell "the child never
@@ -735,14 +808,14 @@ pub async fn run_version(
     error => {
       reader.close()
       sink.close()
-      raise @protocol.Internal(error_message(error))
+      return Err(error_message(error))
     }
   }
   reader.close()
   sink.close()
   let (code, chunks) = captured
   if code != 0 {
-    raise @protocol.Internal("exit status \{code}")
+    return Err("exit status \{code}")
   }
   let out = StringBuilder()
   let mut budget = SMOKE_OUTPUT_CAP
@@ -758,7 +831,7 @@ pub async fn run_version(
       break
     }
   }
-  out.to_string().trim().to_owned()
+  Ok(out.to_string().trim().to_owned())
 }
 
 ///|
