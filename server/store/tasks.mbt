@@ -446,8 +446,9 @@ pub fn Store::update_task(
               "status \{requested.to_string()} is owned by the scheduler",
             )
         }
-        if next.status == InReview &&
-          (requested == Backlog || requested == Todo(Queued)) {
+        // Only in-review -> todo needs the review message; main's
+        // `updateTrigger` maps in-review -> backlog to a plain unqueue.
+        if next.status == InReview && requested == Todo(Queued) {
           let message = match patch.message {
             Some(value) =>
               if value.trim().length() > 0 {

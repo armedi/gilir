@@ -948,3 +948,67 @@ async test "resume_sessions counts the slot and never doubles the attempt" {
   assert_eq(again.length(), 0)
   assert_eq(store.list_open_attempts().length(), 1)
 }
+
+///|
+/// main maps in-review -> backlog to a plain unqueue, so no review message is
+/// required (only in-review -> todo asks for one).
+async test "in-review can move to backlog without a review message" {
+  let dir = @fs.tmpdir(prefix="gilir-store-unqueue-")
+  defer @fs.rmdir(dir, recursive=true)
+  let store = Store::open(dir + "/store.sqlite")
+  defer store.close()
+  let project = store.create_project("user", "Unqueue")
+  let repo = store.add_repo("user", Some(project.id), "/tmp/opencode/unqueue")
+  let task = store.create_task("user", {
+    project_id: None,
+    repo_id: repo.id,
+    title: "reviewed",
+    body: "",
+    status: Some(Todo(Queued)),
+    priority: None,
+  })
+  let review = store.update_task("user", task.id, {
+    title: None,
+    body: None,
+    priority: None,
+    repo_id: None,
+    status: Some(InReview),
+    message: None,
+  })
+  assert_eq(review.status, InReview)
+  // No message: this must unqueue, not fail as a request-changes.
+  let backlog = store.update_task("user", task.id, {
+    title: None,
+    body: None,
+    priority: None,
+    repo_id: None,
+    status: Some(Backlog),
+    message: None,
+  })
+  assert_eq(backlog.status, Backlog)
+  // in-review -> todo still requires the message.
+  let review_again = store.update_task("user", task.id, {
+    title: None,
+    body: None,
+    priority: None,
+    repo_id: None,
+    status: Some(InReview),
+    message: None,
+  })
+  assert_eq(review_again.status, InReview)
+  let refused = activity_error_of(() => {
+    let _ = store.update_task("user", task.id, {
+      title: None,
+      body: None,
+      priority: None,
+      repo_id: None,
+      status: Some(Todo(Queued)),
+      message: None,
+    })
+  })
+  match refused {
+    Some(@protocol.Invalid(message)) =>
+      assert_true(message.contains("message is required"))
+    _ => fail("expected a message-required refusal")
+  }
+}

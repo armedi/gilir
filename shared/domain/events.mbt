@@ -1,6 +1,8 @@
 ///|
 /// The fields `task.updated` says changed. main records a `{old, new}` delta so
-/// the feed can name them; the port keeps the whole task too.
+/// the feed can name them; the port keeps the whole task too. The keys go in
+/// alphabetically because main's feed prints them in the order Go's encoder
+/// sorts a map, so the two say "Changed body, priority, title".
 pub(all) struct TaskPatch {
   title : String?
   body : String?
@@ -9,19 +11,11 @@ pub(all) struct TaskPatch {
 }
 
 ///|
-pub fn TaskPatch::is_empty(self : TaskPatch) -> Bool {
-  self.title is None &&
-  self.body is None &&
-  self.priority is None &&
-  self.repo_id is None
-}
-
-///|
 /// The previous value of each field the patch names, read from `old`.
 pub fn TaskPatch::old_json(self : TaskPatch, old : Task) -> @json.Json {
   let fields : Map[String, @json.Json] = Map([])
-  match self.title {
-    Some(_) => fields["title"] = @json.Json::string(old.title)
+  match self.body {
+    Some(_) => fields["body"] = @json.Json::string(old.body)
     None => ()
   }
   match self.priority {
@@ -32,14 +26,18 @@ pub fn TaskPatch::old_json(self : TaskPatch, old : Task) -> @json.Json {
     Some(_) => fields["repo_id"] = @json.Json::number(old.repo_id.to_double())
     None => ()
   }
+  match self.title {
+    Some(_) => fields["title"] = @json.Json::string(old.title)
+    None => ()
+  }
   @json.Json::object(fields)
 }
 
 ///|
 pub fn TaskPatch::new_json(self : TaskPatch) -> @json.Json {
   let fields : Map[String, @json.Json] = Map([])
-  match self.title {
-    Some(value) => fields["title"] = @json.Json::string(value)
+  match self.body {
+    Some(value) => fields["body"] = @json.Json::string(value)
     None => ()
   }
   match self.priority {
@@ -50,8 +48,8 @@ pub fn TaskPatch::new_json(self : TaskPatch) -> @json.Json {
     Some(value) => fields["repo_id"] = @json.Json::number(value.to_double())
     None => ()
   }
-  match self.body {
-    Some(value) => fields["body"] = @json.Json::string(value)
+  match self.title {
+    Some(value) => fields["title"] = @json.Json::string(value)
     None => ()
   }
   @json.Json::object(fields)
@@ -178,7 +176,7 @@ pub fn EventEnvelope::to_json(self : EventEnvelope) -> @json.Json {
       })
     // The whole task stays (the port's own shape); main's summary fields are
     // duplicated alongside it so the dashboard can say "Todo, High priority"
-    // and "Changed priority, title" from the payload alone.
+    // and list the changed fields from the payload alone.
     TaskCreated(task~) =>
       @json.Json::object({
         "task": task_json(task),

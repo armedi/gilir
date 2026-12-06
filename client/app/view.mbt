@@ -808,7 +808,9 @@ fn status_reason_label(reason : String) -> String {
 fn status_from_text(text : String) -> String {
   match @domain.TaskStatus::parse(text) {
     Some(status) => full_status_label(status)
-    None => if text.length() > 0 { text } else { "Unknown" }
+    // main's `fullStatusLabel` falls back to the parent's label (or `humanize`)
+    // for a value the parser does not know.
+    None => status_label_text(text)
   }
 }
 
@@ -1256,14 +1258,12 @@ fn is_scheduler_bookkeeping(activity : Activity) -> Bool {
 
 ///|
 /// main's `projectTaskActivity`: comment mutations are folded into the live
-/// comment row they belong to, and removes/modifies inside in-progress are
-/// dropped. A removed comment disappears from the feed.
+/// comment row they belong to. main's event count reads this list, before the
+/// bookkeeping filter the component applies to rendering, so this does not hide
+/// in-progress moves. A removed comment disappears from the feed.
 fn project_activity(detail : TaskDetail) -> Array[Activity] {
   let projected : Array[Activity] = []
   for activity in detail.activity {
-    if is_scheduler_bookkeeping(activity) {
-      continue
-    }
     if activity.kind == "task.comment_edited" ||
       activity.kind == "task.comment_removed" {
       continue
@@ -2078,7 +2078,10 @@ fn activity_section(
   detail : TaskDetail,
   emit : @cmd.Emit[Msg],
 ) -> Html {
-  let events = project_activity(detail)
+  // main counts `detail().activity` after comment folding but before hiding the
+  // in-progress bookkeeping, so the count can exceed the rows shown.
+  let folded = project_activity(detail)
+  let events = folded.filter(fn(activity) { !is_scheduler_bookkeeping(activity) })
   section(
     class="stream-section",
     attrs=@html.Attrs::build().attribute(
@@ -2093,8 +2096,8 @@ fn activity_section(
         ),
         span(
           class="muted-small",
-          events.length().to_string() +
-          (if events.length() == 1 { " event" } else { " events" }),
+          folded.length().to_string() +
+          (if folded.length() == 1 { " event" } else { " events" }),
         ),
       ]),
       // main renders an ordered list, and an empty feed says so instead of
@@ -2153,10 +2156,6 @@ fn detail_pane(model : Model, key : String, emit : @cmd.Emit[Msg]) -> Html {
             button(
               class="btn btn-secondary btn-sm",
               type_="button",
-              attrs=@html.Attrs::build().attribute(
-                "aria-label",
-                "Open task inspector",
-              ),
               on_click=emit(OpenMobileInspector),
               "Inspector",
             ),
@@ -2877,9 +2876,10 @@ fn inspector_properties(
       ]),
       div(class="stack", [
         div(class="field", [
-          label(class="field-label", "Status"),
+          label(class="field-label", for_="inspector-status", "Status"),
           select(
             class="select select-sm",
+            id="inspector-status",
             disabled=model.prop_busy,
             on_change=@cmd.Emit(fn(value) {
               emit(PropertyChanged("status", value))
@@ -2902,9 +2902,10 @@ fn inspector_properties(
           ),
         ]),
         div(class="field", [
-          label(class="field-label", "Priority"),
+          label(class="field-label", for_="inspector-priority", "Priority"),
           select(
             class="select select-sm",
+            id="inspector-priority",
             disabled=model.prop_busy,
             on_change=@cmd.Emit(fn(value) {
               emit(PropertyChanged("priority", value))
@@ -2919,9 +2920,14 @@ fn inspector_properties(
           ),
         ]),
         div(class="field", [
-          label(class="field-label", "Repository"),
+          label(
+            class="field-label",
+            for_="inspector-repository",
+            "Repository",
+          ),
           select(
             class="select select-sm",
+            id="inspector-repository",
             disabled=model.prop_busy,
             on_change=@cmd.Emit(fn(value) {
               emit(PropertyChanged("repo_id", value))
@@ -3078,7 +3084,13 @@ fn inspector_blockers(
     ascii_lower(left.title).compare(ascii_lower(right.title))
   })
   let busy = model.blocker_busy.length() > 0
-  let picker = if model.blocker_loading {
+  let picker = if model.blocker_load_error.length() > 0 {
+    div(
+      class="inline-alert",
+      attrs=@html.Attrs::build().attribute("role", "alert"),
+      [span(model.blocker_load_error)],
+    )
+  } else if model.blocker_loading {
     p(class="muted-small", "Loading project tasks…")
   } else if available.length() > 0 {
     form(
@@ -3086,9 +3098,14 @@ fn inspector_blockers(
       on_submit=emit(BlockerAddRequested),
       [
         div(class="field", [
-          label(class="sr-only", "Add blocker"),
+          label(
+            class="sr-only",
+            for_="inspector-blocker",
+            "Add blocker",
+          ),
           select(
             class="select select-sm",
+            id="inspector-blocker",
             disabled=busy,
             on_change=@cmd.Emit(fn(value) {
               emit(BlockerChoiceChanged(value))
@@ -3140,19 +3157,21 @@ fn inspector_blockers(
         ul(
           class="flat-list",
           detail.blockers.map(fn(blocker) {
-            let title = match task_in(model.blocker_tasks, blocker) {
-              Some(task) =>
-                if task.title.trim().length() > 0 {
-                  task.title
-                } else {
-                  "Untitled task"
-                }
-              None => "Unknown task"
+            // main shows `title || 'Unknown task'` and names the button after
+            // the title or, when blank, the id.
+            let found_title = match task_in(model.blocker_tasks, blocker) {
+              Some(task) => task.title.trim().to_owned()
+              None => ""
             }
-            let label = if title == "Unknown task" {
-              blocker.to_string()
+            let title = if found_title.length() > 0 {
+              found_title
             } else {
-              title
+              "Unknown task"
+            }
+            let label = if found_title.length() > 0 {
+              found_title
+            } else {
+              blocker.to_string()
             }
             li(class="flat-item", [
               div(class="blocker-main", [

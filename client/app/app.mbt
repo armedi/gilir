@@ -212,6 +212,13 @@ pub struct Model {
   blocker_tasks : Array[Task]
   blocker_loading : Bool
   blocker_loaded_for : Int64?
+  /// The picker's own load failure (main's `blockerSource().error`), shown as an
+  /// inline alert beside the picker.
+  blocker_load_error : String
+  /// Ask the next detail snapshot to reload the picker, the way main's
+  /// `refreshAfterTaskChange` reloads `blockerSource` after a task write or a
+  /// live change.
+  blocker_reload : Bool
   /// The phone layer: `true` while the inspector is the visible pane. main's
   /// `mobileLayer()` picks `inspector` from the per-task signal; the port keeps
   /// a plain flag and clears it whenever the route changes.
@@ -292,21 +299,22 @@ pub(all) enum Msg {
   /// Inspector: patch a property (`status`, `priority`, `repo_id`) through
   /// `task.update`. The name is what main's notice says on success.
   PropertyChanged(String, String)
-  /// The inspector's property patch succeeded; carries the acknowledged values
-  /// so the selects move before the refresh lands. (main also shows a notice;
-  /// notices are GILIR-32's surface.)
-  PropertySaved(TaskStatus?, Priority?, Int64?)
-  PropertyFailed(String)
+  /// The inspector's property patch succeeded; carries the task it patched and
+  /// the acknowledged values so the selects move before the refresh lands.
+  /// (main also shows a notice; notices are GILIR-32's surface.)
+  PropertySaved(TaskId, TaskStatus?, Priority?, Int64?)
+  PropertyFailed(TaskId, String)
   /// The inspector's blocker picker selection.
   BlockerChoiceChanged(String)
   /// Add the selected task as a blocker (main's `addBlocker`).
   BlockerAddRequested
   /// Remove `task.depend {present:false}` for one blocker id.
   BlockerRemoveRequested(TaskId)
-  /// A `task.depend` write finished. `removed` is the blocker id that left the
-  /// list, or `None` after an add (main's notice is GILIR-32's surface).
-  BlockerWritten(TaskId?)
-  BlockerWriteFailed(String)
+  /// A `task.depend` write finished; carries the task it patched. `removed` is
+  /// the blocker id that left the list, or `None` after an add (main's notice is
+  /// GILIR-32's surface).
+  BlockerWritten(TaskId, TaskId?)
+  BlockerWriteFailed(TaskId, String)
   /// The blocker picker's project-scoped task list arrived, or failed.
   BlockerTasksLoaded(Int64, Array[Task])
   BlockerTasksFailed(Int64, String)
@@ -375,6 +383,8 @@ fn initial() -> Model {
     blocker_tasks: [],
     blocker_loading: false,
     blocker_loaded_for: None,
+    blocker_load_error: "",
+    blocker_reload: false,
     mobile_inspector: false,
     occupied: None,
   }
@@ -492,6 +502,8 @@ fn apply_route(
     blocker_tasks: [],
     blocker_loading: false,
     blocker_loaded_for: None,
+    blocker_load_error: "",
+    blocker_reload: false,
     mobile_inspector: false,
     body_editor: {
       ..empty_body_editor(),
@@ -799,6 +811,7 @@ fn cmd_action(
 /// acknowledgment carries the accepted values.
 fn property_cmd(
   emit : @cmd.Emit[Msg],
+  task_id : TaskId,
   args : @json.Json,
   status : TaskStatus?,
   priority : Priority?,
@@ -809,8 +822,8 @@ fn property_cmd(
     args,
     fn(result) {
       match result {
-        Ok(_) => emit(PropertySaved(status, priority, repo_id))
-        Err(error) => emit(PropertyFailed(error.message))
+        Ok(_) => emit(PropertySaved(task_id, status, priority, repo_id))
+        Err(error) => emit(PropertyFailed(task_id, error.message))
       }
     },
   )
@@ -834,8 +847,14 @@ fn blocker_cmd(
     }),
     fn(result) {
       match result {
-        Ok(_) => emit(BlockerWritten(if present { None } else { Some(blocker_id) }))
-        Err(error) => emit(BlockerWriteFailed(error.message))
+        Ok(_) =>
+          emit(
+            BlockerWritten(
+              task_id,
+              if present { None } else { Some(blocker_id) },
+            ),
+          )
+        Err(error) => emit(BlockerWriteFailed(task_id, error.message))
       }
     },
   )
@@ -1509,9 +1528,12 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
         ""
       }
       // The inspector's Add-blocker picker lists the task's project. Load it
-      // once per project, and again when the open task moves to another one.
+      // once per project, when the open task moves to another one, and whenever
+      // a write or live change asks for a reload (main's
+      // `refreshAfterTaskChange`).
       let load_blockers = !model.blocker_loading &&
-        model.blocker_loaded_for != Some(detail.task.project_id)
+        (model.blocker_reload ||
+          model.blocker_loaded_for != Some(detail.task.project_id))
       let blocker_cmd = if load_blockers {
         cmd_blocker_tasks(emit, detail.task.project_id)
       } else {
@@ -1527,6 +1549,8 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
           body_editor: editor,
           comment_editors: editors,
           blocker_loading: if load_blockers { true } else { model.blocker_loading },
+          blocker_load_error: if load_blockers { "" } else { model.blocker_load_error },
+          blocker_reload: false,
           blocker_choice,
         },
         blocker_cmd,
@@ -2146,7 +2170,7 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
             } else {
               (
                 { ..model, prop_busy: true, prop_error: "", },
-                property_cmd(emit, args, status, priority, repo_id),
+                property_cmd(emit, task_id, args, status, priority, repo_id),
               )
             }
           }
@@ -2154,7 +2178,16 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
         }
       }
     }
-    PropertySaved(status, priority, repo_id) => {
+    PropertySaved(task_id, status, priority, repo_id) => {
+      // A reply for a task the pane has since left would move another task's
+      // selects and clamp its busy flag, so it is dropped.
+      match model.detail {
+        Some(detail) =>
+          if detail.task.id != task_id {
+            return (model, @rabbita.none)
+          }
+        None => return (model, @rabbita.none)
+      }
       let detail = match model.detail {
         Some(detail) =>
           Some({
@@ -2183,11 +2216,19 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
       let (next, refresh) = request_detail(base, emit, force=true)
       (next, refresh)
     }
-    PropertyFailed(message) =>
-      (
-        { ..model, prop_busy: false, prop_error: error_text(message), },
-        @rabbita.none,
-      )
+    PropertyFailed(task_id, message) =>
+      match model.detail {
+        Some(detail) =>
+          if detail.task.id != task_id {
+            (model, @rabbita.none)
+          } else {
+            (
+              { ..model, prop_busy: false, prop_error: error_text(message), },
+              @rabbita.none,
+            )
+          }
+        None => (model, @rabbita.none)
+      }
     BlockerChoiceChanged(value) =>
       ({ ..model, blocker_choice: value, blocker_error: "", }, @rabbita.none)
     BlockerAddRequested => {
@@ -2197,8 +2238,13 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
         (model, @rabbita.none)
       } else {
         match (model.detail, model.blocker_choice) {
-          (Some(detail), choice) =>
-            if choice.length() > 0 {
+          (Some(detail), choice) => {
+            let offered = model.blocker_tasks.any(fn(candidate) {
+              candidate.id.to_string() == choice &&
+              candidate.id != detail.task.id &&
+              !detail.blockers.contains(candidate.id)
+            })
+            if choice.length() > 0 && offered {
               match TaskId::parse(choice) {
                 Some(blocker) =>
                   (
@@ -2216,6 +2262,7 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
                 @rabbita.none,
               )
             }
+          }
           (None, _) => (model, @rabbita.none)
         }
       }
@@ -2237,7 +2284,16 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
           None => (model, @rabbita.none)
         }
       }
-    BlockerWritten(removed) => {
+    BlockerWritten(task_id, removed) => {
+      // A reply for another task must not edit this task's blockers or free its
+      // busy flag mid-write.
+      match model.detail {
+        Some(detail) =>
+          if detail.task.id != task_id {
+            return (model, @rabbita.none)
+          }
+        None => return (model, @rabbita.none)
+      }
       let detail = match (model.detail, removed) {
         (Some(detail), Some(blocker)) =>
           Some({
@@ -2254,15 +2310,28 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
         detail,
       }
       // Removing a blocker is the only write that changes the list locally;
-      // an add simply refreshes and lets the server name the edge.
-      let (next, detail_cmd) = request_detail(base, emit, force=true)
+      // an add simply refreshes and lets the server name the edge. Either way
+      // the picker reloads so an added blocker disappears from it.
+      let (next, detail_cmd) = request_detail(
+        { ..base, blocker_reload: true },
+        emit,
+        force=true,
+      )
       (next, @rabbita.batch([cmd_load(emit), detail_cmd]))
     }
-    BlockerWriteFailed(message) =>
-      (
-        { ..model, blocker_busy: "", blocker_error: error_text(message), },
-        @rabbita.none,
-      )
+    BlockerWriteFailed(task_id, message) =>
+      match model.detail {
+        Some(detail) =>
+          if detail.task.id != task_id {
+            (model, @rabbita.none)
+          } else {
+            (
+              { ..model, blocker_busy: "", blocker_error: error_text(message), },
+              @rabbita.none,
+            )
+          }
+        None => (model, @rabbita.none)
+      }
     BlockerTasksLoaded(project_id, tasks) => {
       // A reply for a project the open task has since left is stale: applying it
       // would fill the picker with another project's tasks.
@@ -2279,6 +2348,7 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
             blocker_tasks: tasks,
             blocker_loading: false,
             blocker_loaded_for: Some(project_id),
+            blocker_load_error: "",
           },
           @rabbita.none,
         )
@@ -2287,7 +2357,6 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
     OpenMobileInspector => ({ ..model, mobile_inspector: true }, @rabbita.none)
     CloseMobileInspector => ({ ..model, mobile_inspector: false }, @rabbita.none)
     BlockerTasksFailed(project_id, message) => {
-      let _ = message
       // Only the project still open owns the load state.
       let current_project = match model.detail {
         Some(detail) => Some(detail.task.project_id)
@@ -2302,6 +2371,7 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
             blocker_loading: false,
             blocker_loaded_for: Some(project_id),
             blocker_tasks: [],
+            blocker_load_error: error_text(message),
           },
           @rabbita.none,
         )
@@ -2530,7 +2600,8 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
         _ => model.last_event
       }
       if id > model.last_event {
-        let base = { ..model, last_event: id, }
+        // A live change can create, rename or delete a task the picker lists.
+        let base = { ..model, last_event: id, blocker_reload: true, }
         let (base, detail) = request_detail(base, emit, force=true)
         (base, @rabbita.batch([cmd_load(emit), detail]))
       } else {
