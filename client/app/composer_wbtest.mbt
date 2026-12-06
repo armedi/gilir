@@ -96,6 +96,22 @@ test "repositories arriving after the composer opens restore the draft once" {
 }
 
 ///|
+test "a project list arriving later completes the auto-selection only" {
+  let emit = no_emit()
+  // Repos arrive first, so the composer cannot infer a project yet.
+  let (model, _) = update(memory_model(), ReposLoaded(multi_project_repos()), emit)
+  let (model, _) = update(model, SetView(NewTask), emit)
+  assert_eq(model.composer.form.repo_id, Some(1L))
+  assert_eq(model.composer.form.project_id, None)
+  // The projects arrive on a later poll: the ambiguous repository now picks the
+  // first linked project, and the typed form is untouched.
+  let (model, _) = update(model, FormChanged(FormTitle("typed")), emit)
+  let (model, _) = update(model, ProjectsLoaded(multi_project_projects()), emit)
+  assert_eq(model.composer.form.project_id, Some(1L))
+  assert_eq(model.composer.form.title, "typed")
+}
+
+///|
 test "creating a task clears the draft and opens the created task" {
   let emit = no_emit()
   let (model, _) = update(composer_model(), SetView(NewTask), emit)
