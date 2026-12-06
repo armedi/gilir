@@ -138,6 +138,9 @@ pub async fn tick(
             // `in-progress.starting` refuses every tree trigger on purpose.
             // The `prompt_claimed` guard is stricter than main so an attempt
             // that was linked but never prompted cannot be marked running.
+            // A conflict here means a person moved the task between the
+            // snapshot and this write; main's `transition` swallows that, so a
+            // racing move must not fail the whole tick.
             let attempt = find_attempt(attempts, attempt_id)
             match attempt {
               Some(item) =>
@@ -148,7 +151,13 @@ pub async fn tick(
                     "system",
                     task_id,
                     @domain.PromptAccepted,
-                  )
+                  ) catch {
+                    (error : @protocol.AppError) =>
+                      match error {
+                        Conflict(_) => store.show(task_id).task
+                        _ => raise error
+                      }
+                  }
                 }
               None => ()
             }
