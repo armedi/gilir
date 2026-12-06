@@ -184,15 +184,19 @@ fn render_block(ctx : Context, block : Block, tight~ : Bool) -> Unit {
         first = false
         raw.write_string(line.v)
       }
-      let text = raw.to_string()
-      // `decorate` wraps every `<pre>` that has no code-block wrapper yet, even
-      // one that came from raw HTML.
-      if is_bare_pre_block(text) {
-        ctx.markup("<div class=\"md-code-block\"><div class=\"md-code-head\"><button type=\"button\" class=\"md-code-copy\" aria-label=\"Copy code\">Copy</button></div>")
-        ctx.raw_html(text)
-        ctx.markup("</div>")
-      } else {
-        ctx.raw_html(text)
+      // Raw HTML is parsed and re-serialised into `out`; capture it so
+      // `decorate_raw_pre` can wrap an author's `<pre>` the way main does.
+      let before = ctx.out.to_string()
+      let mark = before.length()
+      ctx.raw_html(raw.to_string())
+      let after = ctx.out.to_string()
+      if after.length() > mark {
+        let visible = after[mark:].to_owned()
+        if ascii_lower(visible).contains("<pre") {
+          ctx.out = StringBuilder()
+          ctx.out.write_string(before)
+          ctx.out.write_string(decorate_raw_pre(visible))
+        }
       }
       ctx.html_block_end()
     }
@@ -280,7 +284,7 @@ fn render_code(ctx : Context, block : @cmark.CodeBlock) -> Unit {
   } else {
     body.to_string() + "\n"
   }
-  write_code_block(ctx, code_language(language), text)
+  write_code_block(ctx, language, text)
 }
 
 ///|
@@ -304,14 +308,6 @@ fn render_code_like(ctx : Context, block : @cmark.CodeBlock) -> Unit {
     body.to_string() + "\n"
   }
   write_code_block(ctx, info, text)
-}
-
-///|
-fn code_language(language : String) -> String {
-  match @cmark.CodeBlock::language_of_info_string(language + " ") {
-    Some(pair) => pair.0
-    None => ""
-  }
 }
 
 ///|
@@ -589,17 +585,6 @@ fn checkbox_label(text : String, li_index : Int) -> String {
 fn is_high_surrogate(c : Char) -> Bool {
   let code = c.to_int()
   code >= 0xD800 && code <= 0xDBFF
-}
-
-///|
-/// Whether a raw HTML block is a single `<pre>…</pre>` that the code-block
-/// decorator would wrap.
-fn is_bare_pre_block(text : String) -> Bool {
-  let lower = ascii_lower(truncate_js(text))
-  lower.has_prefix("<pre") &&
-  lower.has_suffix("</pre>") &&
-  !lower.contains("<pre><code") &&
-  !lower.contains("<pre class=\"language-")
 }
 
 ///|

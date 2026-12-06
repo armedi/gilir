@@ -420,3 +420,28 @@ test "a loose literal item keeps its bracket inside the paragraph" {
     "<ul>\n<li><p>[a] text</p>\n<p>second para</p>\n</li>\n</ul>\n",
   )
 }
+
+///|
+test "a raw html pre block gets the code-block wrapper" {
+  assert_eq(
+    render("<pre><code>const x = 1;</code></pre>"),
+    "<div class=\"md-code-block\"><div class=\"md-code-head\"><button type=\"button\" class=\"md-code-copy\" aria-label=\"Copy code\">Copy</button></div><pre><code>const x = 1;</code></pre></div>",
+  )
+  assert_eq(
+    render("<pre><code class=\"language-js\">x</code></pre>"),
+    "<div class=\"md-code-block\"><div class=\"md-code-head\"><span class=\"md-code-lang\">js</span><button type=\"button\" class=\"md-code-copy\" aria-label=\"Copy js code\">Copy</button></div><pre class=\"language-js\"><code class=\"language-js\">x</code></pre></div>",
+  )
+  // A code class that names no language is removed, as `decorate` does.
+  assert_eq(
+    render("<pre><code class=\"lang-js\">x</code></pre>"),
+    "<div class=\"md-code-block\"><div class=\"md-code-head\"><button type=\"button\" class=\"md-code-copy\" aria-label=\"Copy code\">Copy</button></div><pre><code>x</code></pre></div>",
+  )
+}
+
+///|
+test "a nested raw html pre is wrapped inside its parent" {
+  assert_eq(
+    render("<div><pre>nested</pre></div>"),
+    "<div><div class=\"md-code-block\"><div class=\"md-code-head\"><button type=\"button\" class=\"md-code-copy\" aria-label=\"Copy code\">Copy</button></div><pre>nested</pre></div></div>",
+  )
+}

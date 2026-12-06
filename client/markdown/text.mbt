@@ -182,16 +182,8 @@ fn uri_allowed(value : String) -> Bool {
   if compact.get_char(i) != Some(':') {
     return true
   }
-  let scheme = compact[:i].to_owned()
-  let lower = StringBuilder()
-  for c in scheme {
-    if c >= 'A' && c <= 'Z' {
-      lower.write_char((c.to_int() + 32).unsafe_to_char())
-    } else {
-      lower.write_char(c)
-    }
-  }
-  match lower.to_string() {
+  let scheme = ascii_lower(compact[:i].to_owned())
+  match scheme {
     "http" | "https" | "ftp" | "ftps" | "mailto" | "tel" | "callto" | "sms" | "cid" |
     "xmpp" | "matrix" => true
     _ => false
@@ -200,15 +192,7 @@ fn uri_allowed(value : String) -> Bool {
 
 ///|
 fn is_http_href(href : String) -> Bool {
-  let lower = StringBuilder()
-  for c in href {
-    if c >= 'A' && c <= 'Z' {
-      lower.write_char((c.to_int() + 32).unsafe_to_char())
-    } else {
-      lower.write_char(c)
-    }
-  }
-  let text = lower.to_string()
+  let text = ascii_lower(href)
   text.has_prefix("http://") || text.has_prefix("https://")
 }
 
