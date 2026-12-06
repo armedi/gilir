@@ -159,18 +159,19 @@ test "sessions and the open attempt decode from task.show" {
 }
 
 ///|
-test "an unknown attempt state is rejected rather than read as live" {
-  let args = @json.parse(
+test "an unknown or missing attempt state is rejected rather than read as live" {
+  for payload in [
     "{\"id\":\"a1\",\"task_id\":\"GILIR-1\",\"state\":\"bogus\",\"task_status\":\"blocked.manual\"}",
-  ) catch {
-    _ => fail("bad json")
+    "{\"id\":\"a1\",\"task_id\":\"GILIR-1\",\"task_status\":\"blocked.manual\"}",
+  ] {
+    let args = @json.parse(payload) catch { _ => fail("bad json") }
+    let rejected = try {
+      ignore(attempt_from_json(args))
+      false
+    } catch {
+      Invalid(_) => true
+      _ => false
+    }
+    assert_true(rejected)
   }
-  let rejected = try {
-    ignore(attempt_from_json(args))
-    false
-  } catch {
-    Invalid(_) => true
-    _ => false
-  }
-  assert_true(rejected)
 }

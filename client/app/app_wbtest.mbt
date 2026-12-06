@@ -644,6 +644,8 @@ test "deleting a task while another is open leaves it fetchable" {
   // request is still in flight when task 1's delete resolves.
   let in_flight = opened(2)
   assert_true(in_flight.detail_pending)
+  // The sequence task 2's request was issued under, captured before the delete.
+  let seq = in_flight.detail_seq
   let (model, _) = update(in_flight, DeleteDone("GILIR-1", in_flight.visit), no_emit())
   assert_true(model.deleted.contains("GILIR-1"))
   assert_eq(model.route, TaskPage("GILIR-2"))
@@ -651,7 +653,7 @@ test "deleting a task while another is open leaves it fetchable" {
   // invalidate another task's request.
   let (model, _) = update(
     model,
-    DetailLoaded(model.detail_seq, action_detail(action_task(2, @domain.Todo(@domain.Queued)))),
+    DetailLoaded(seq, action_detail(action_task(2, @domain.Todo(@domain.Queued)))),
     no_emit(),
   )
   assert_true(model.detail is Some(_))
@@ -955,11 +957,12 @@ test "a pre-save poll cannot flash the old title back after a rename" {
     Some(detail) => assert_eq(detail.task.title, "After")
     None => fail("detail should stay loaded")
   }
-  // A poll issued before the rename lands under an older sequence and is
-  // dropped, not rendered.
+  // A poll issued before the rename is dropped by sequence, not rendered. Its
+  // timestamp is equal to the rename's, so the baseline check cannot be what
+  // rejects it.
   let (model, _) = update(
     model,
-    DetailLoaded(stale_seq, action_detail(task)),
+    DetailLoaded(stale_seq, action_detail({ ..task, updated_at: 20L })),
     no_emit(),
   )
   match model.detail {

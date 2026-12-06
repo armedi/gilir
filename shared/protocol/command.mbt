@@ -565,9 +565,9 @@ pub fn attempt_from_json(value : @json.Json) -> DispatchAttempt raise AppError {
     worktree: optional_string(fields, "worktree"),
     server_url: optional_string(fields, "server_url").unwrap_or(""),
     server_pid: optional_int64(fields, "server_pid").unwrap_or(0L),
-    state: attempt_state_from_text(
-      optional_string(fields, "state").unwrap_or("reserved"),
-    ),
+    // `attempt_json` always writes the state, so it is required: a decoder bug
+    // must not silently turn a finished attempt into a live one.
+    state: attempt_state_from_text(required_string(fields, "state")),
     outcome: optional_string(fields, "outcome"),
     detail: optional_string(fields, "detail").unwrap_or(""),
     session_id: optional_string(fields, "session_id"),
