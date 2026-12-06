@@ -125,21 +125,9 @@ test "navigating away from a missing task clears the missing state" {
 
 ///|
 test "a tombstoned task short-circuits to the not-found state" {
-  let task : @domain.Task = {
-    id: @domain.TaskId::new(4).unwrap(),
-    project_id: 1L,
-    repo_id: 1L,
-    title: "doomed",
-    body: "",
-    status: @domain.Todo(@domain.Queued),
-    status_detail: "",
-    status_since: 0L,
-    priority: @domain.Medium,
-    worktree: None,
-    created_at: 0L,
-    updated_at: 0L,
-  }
-  let (model, _) = update(initial(), TasksLoaded([task]), no_emit())
+  let query = (initial()).filters
+  let task = named_queue_task(4, "doomed", "todo.queued")
+  let (model, _) = update(initial(), TasksLoaded(query, [task]), no_emit())
   assert_eq(model.tasks.length(), 1)
   let model = model.forget_task("GILIR-4")
   assert_eq(model.tasks.length(), 0)
@@ -148,7 +136,7 @@ test "a tombstoned task short-circuits to the not-found state" {
   assert_eq(model.missing, Some("GILIR-4"))
   assert_eq(@debug.to_string(cmd), "[]")
   // A payload captured before the delete cannot replay the row.
-  let (model, _) = update(model, TasksLoaded([task]), no_emit())
+  let (model, _) = update(model, TasksLoaded(query, [task]), no_emit())
   assert_eq(model.tasks.length(), 0)
 }
 

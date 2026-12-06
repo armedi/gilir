@@ -17,11 +17,10 @@ fn loaded(model : Model, detail : @domain.TaskDetail) -> Model {
 ///|
 test "filters and routes update purely" {
   let emit = no_emit()
-  let (model, _) = update(initial(), SetFilter(Some(@domain.InReview)), emit)
-  match model.filter {
-    Some(status) => assert_eq(status, @domain.InReview)
-    None => fail("expected a filter")
-  }
+  let (model, _) = update(initial(), SetFilter(Status, "in-review"), emit)
+  assert_eq(model.filters.status, "in-review")
+  // A status change that is not the row's own group requests a filtered list.
+  assert_true(model.tasks_query == model.filters)
   let (model, _) = update(model, UrlChanged("/projects"), emit)
   assert_eq(model.route, Projects)
 }
@@ -46,23 +45,11 @@ test "creating without a repository is rejected locally" {
 ///|
 test "loaded tasks replace the queue" {
   let emit = no_emit()
-  let task : @domain.Task = {
-    id: @domain.TaskId::new(1).unwrap(),
-    project_id: 1L,
-    repo_id: 1L,
-    title: "First",
-    body: "",
-    status: @domain.Todo(@domain.Queued),
-    status_detail: "",
-    status_since: 0L,
-    priority: @domain.Medium,
-    worktree: None,
-    created_at: 0L,
-    updated_at: 0L,
-  }
-  let (model, _) = update(initial(), TasksLoaded([task]), emit)
+  let query = (initial()).filters
+  let (model, _) = update(initial(), TasksLoaded(query, [queue_task(1, "todo.queued", "medium", 0L)]), emit)
   assert_eq(model.tasks.length(), 1)
   assert_eq(model.tasks[0].title, "First")
+  assert_false(model.tasks_loading)
 }
 
 ///|
@@ -370,4 +357,28 @@ test "edits typed during a save are kept, not discarded" {
   assert_true(model.body_editor.dirty())
   assert_true(model.body_editor.pinned)
   assert_false(model.body_editor.busy)
+}
+
+///|
+test "the tick does not supersede an outstanding task list request" {
+  let emit = no_emit()
+  let (model, _) = update(initial(), SetFilter(Status, "todo"), emit)
+  assert_true(model.tasks_pending)
+  // A five-second tick must leave the pending list request alone: the transport
+  // would abort it on the same slot, and a slow server would never answer.
+  let (model, cmd) = update(model, EventTick, emit)
+  assert_true(model.tasks_pending)
+  assert_true(model.tasks_query == model.filters)
+  let _ = cmd
+  // Once the reply lands, a tick asks for a fresh list again.
+  let (model, _) = update(model, TasksLoaded(model.filters, []), emit)
+  assert_false(model.tasks_pending)
+  let (model, _) = update(model, EventTick, emit)
+  assert_true(model.tasks_pending)
+}
+
+///|
+test "a refresh marks the list pending so a tick cannot abort it" {
+  let (model, _) = update(initial(), Refresh, no_emit())
+  assert_true(model.tasks_pending)
 }
