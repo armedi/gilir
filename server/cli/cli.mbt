@@ -15,11 +15,22 @@ pub struct Options {
 }
 
 ///|
+/// The actor for CLI requests: `GILIR_ACTOR` when it names someone, otherwise
+/// `user`. The service rejects a blank actor, so an empty variable must not be
+/// forwarded as-is.
+fn default_actor() -> String {
+  match @env.get_env_var("GILIR_ACTOR") {
+    Some(value) if value.trim().length() > 0 => value
+    _ => "user"
+  }
+}
+
+///|
 fn parse_options(args : Array[String]) -> Options {
   let positionals : Array[String] = []
   let flags : Map[String, String] = Map([])
   let bool_flags : Map[String, Bool] = Map([])
-  let mut actor = @env.get_env_var("GILIR_ACTOR").unwrap_or("user")
+  let mut actor = default_actor()
   let mut json = false
   let mut help = false
   let mut version = false

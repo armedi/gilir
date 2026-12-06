@@ -86,24 +86,25 @@ LAN IP with `gilir serve --host <server-ip>` or `gilir service start --host
 URL for CLI commands. Gilir has no authentication, so restrict network access
 to trusted clients.
 
-Set `GILIR_ALLOWED_HOSTS` to a comma-separated list of additional HTTP
-authorities for LAN names, wildcard binds, and reverse proxies. Use the host
-and port as they appear in the request, such as `gilir.lan:44547`. Loopback
-addresses and the specific listen address are allowed automatically. The
-service reads the setting only when it starts, so export it before
-`gilir service start`, and run `gilir service restart` to apply a change to a
-running service.
-
-For tailnet access over HTTPS, keep Gilir on loopback and use Tailscale Serve.
+Gilir accepts any `Host` (LAN names, wildcard binds, and reverse proxies all
+work) and defends against cross-site requests with the `Origin` header: a
+request that carries an `Origin` must have it match the request's own scheme
+and host. For tailnet access over HTTPS, keep Gilir on loopback and use
+Tailscale Serve, which sends a matching loopback-forwarded `Origin`.
 
 ```sh
-export GILIR_ALLOWED_HOSTS=my-machine.my-tailnet.ts.net:44547
 gilir service restart --host 127.0.0.1
 tailscale serve --bg --https=44547 http://127.0.0.1:44547
 ```
 
-Replace the example authority with the host and port from your Tailscale URL.
-Open that HTTPS URL or use it as `GILIR_URL`.
+Open the Tailscale HTTPS URL, or use it as `GILIR_URL`.
+
+The dashboard is embedded in the binary. Set `GILIR_WEB_DIR` to serve an
+external bundle from disk instead (the directory must contain `index.html`).
+Without an embedded bundle and without a usable `GILIR_WEB_DIR` or `web/dist`
+directory, Gilir runs API-only: `/`, page routes, and assets answer
+`404 web interface not available` (or `not found`) while the RPC API and the
+SSE feed keep working.
 
 ## Workflow
 

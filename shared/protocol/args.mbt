@@ -1,0 +1,395 @@
+///|
+/// Strict per-command argument decoding.
+///
+/// `ArgReader` is the one place that knows which keys a command accepts: each
+/// accessor records the key it read, so `finish` can reject anything left over
+/// without a second, hand-maintained field list per command. It mirrors the
+/// acceptance rules of main's per-command arg structs decoded with
+/// `DisallowUnknownFields`: absent and `null` differ for pointer fields, ids
+/// must be positive integers, and a numeric field never silently truncates a
+/// float or saturates an out-of-range value.
+///
+/// The accessors never raise. They record the first error of each class, and
+/// `finish` raises the winning one after the command value is built, so a
+/// command with several faults reports the same class main would.
+
+///|
+priv struct ArgReader {
+  fields : Map[String, @json.Json]
+  seen : Set[String]
+  mut type_error : String?
+  mut semantic_error : AppError?
+}
+
+///|
+fn ArgReader::new(args : @json.Json) -> ArgReader raise AppError {
+  match args {
+    @json.Json::Object(fields) =>
+      { fields, seen: Set([]), type_error: None, semantic_error: None }
+    _ => raise Invalid("args must be a JSON object")
+  }
+}
+
+///|
+/// Record the first type fault. A Go decode failure surfaces before any
+/// command-specific validation, so a type error always wins over a semantic
+/// one regardless of field order.
+fn ArgReader::fail_type(self : ArgReader, message : String) -> Unit {
+  if self.type_error is None {
+    self.type_error = Some(message)
+  }
+}
+
+///|
+/// Record the first semantic fault (an invalid value or a missing record) in
+/// the order fields are read, matching the command's post-decode checks.
+fn ArgReader::fail_semantic(self : ArgReader, error : AppError) -> Unit {
+  if self.semantic_error is None {
+    self.semantic_error = Some(error)
+  }
+}
+
+///|
+fn ArgReader::fail_value(self : ArgReader, message : String) -> Unit {
+  self.fail_semantic(Invalid(message))
+}
+
+///|
+fn ArgReader::fail_not_found(self : ArgReader, message : String) -> Unit {
+  self.fail_semantic(NotFound(message))
+}
+
+///|
+/// Raise the recorded faults in main's order: an unknown key beats a decode
+/// (type) error, which beats the first semantic fault.
+fn ArgReader::finish(self : ArgReader) -> Unit raise AppError {
+  for key in self.fields.keys() {
+    if !self.seen.contains(key) {
+      raise Invalid("unknown field \{quote(key)}")
+    }
+  }
+  match self.type_error {
+    Some(message) => raise Invalid(message)
+    None => ()
+  }
+  match self.semantic_error {
+    Some(error) => raise error
+    None => ()
+  }
+}
+
+///|
+fn quote(value : String) -> String {
+  "\"" + value + "\""
+}
+
+///|
+fn ArgReader::has(self : ArgReader, key : String) -> Bool {
+  self.fields.contains(key)
+}
+
+///|
+/// A Go `string` field: absent or `null` decodes to the empty string, a JSON
+/// string is itself, and anything else is a type error.
+fn ArgReader::string(self : ArgReader, key : String) -> String {
+  self.seen.insert(key)
+  match self.fields.get(key) {
+    None | Some(@json.Json::Null) => ""
+    Some(@json.Json::String(value)) => value
+    Some(_) => {
+      self.fail_type("\{key} must be a string")
+      ""
+    }
+  }
+}
+
+///|
+/// A Go `*string` field: absent or `null` is `None`; any other value must be a
+/// string.
+fn ArgReader::opt_string(self : ArgReader, key : String) -> String? {
+  self.seen.insert(key)
+  match self.fields.get(key) {
+    None | Some(@json.Json::Null) => None
+    Some(@json.Json::String(value)) => Some(value)
+    Some(_) => {
+      self.fail_type("\{key} must be a string")
+      None
+    }
+  }
+}
+
+///|
+/// A required, non-blank string. Blank input is a value error whose message the
+/// caller sets, because main's wording differs per field.
+fn ArgReader::nonblank(
+  self : ArgReader,
+  key : String,
+  message : String,
+) -> String {
+  let value = self.string(key)
+  if value.trim().length() == 0 {
+    self.fail_value(message)
+  }
+  value
+}
+
+///|
+/// Decode a JSON number that must be an integer, and return its value only when
+/// it is exact and in range. `repr` holds the source text for values the parser
+/// could not keep losslessly, which is the only way to tell `1` from `1.0` or
+/// from a saturated `2^63`.
+fn json_integer(value : @json.Json) -> Int64? {
+  match value {
+    @json.Json::Number(number, repr~) =>
+      match repr {
+        Some(text) => {
+          let text = text.trim()
+          guard text.length() > 0 else { return None }
+          let mut start = 0
+          if text.get_char(0).unwrap() == '-' {
+            start = 1
+          }
+          guard start < text.length() else { return None }
+          for i = start; i < text.length(); i = i + 1 {
+            let ch = text.get_char(i).unwrap()
+            guard ch >= '0' && ch <= '9' else { return None }
+          }
+          let parsed = @string.parse_int64(text) catch { _ => return None }
+          Some(parsed)
+        }
+        // Without a preserved literal the value came from a caller that built
+        // the JSON directly (the CLI), so accept an exact integral double.
+        None =>
+          if number != number.floor() || number.abs() > 9007199254740991.0 {
+            None
+          } else {
+            Some(number.to_int64())
+          }
+      }
+    _ => None
+  }
+}
+
+///|
+/// A Go `int64` field: absent or `null` is zero; a non-integer or out-of-range
+/// number is a type error.
+fn ArgReader::int64_value(self : ArgReader, key : String) -> Int64 {
+  self.seen.insert(key)
+  match self.fields.get(key) {
+    None | Some(@json.Json::Null) => 0L
+    Some(value) =>
+      match json_integer(value) {
+        Some(number) => number
+        None => {
+          self.fail_type("\{key} must be an integer")
+          0L
+        }
+      }
+  }
+}
+
+///|
+/// A Go `*int64` field: absent or `null` is `None`.
+fn ArgReader::opt_int64(self : ArgReader, key : String) -> Int64? {
+  self.seen.insert(key)
+  match self.fields.get(key) {
+    None | Some(@json.Json::Null) => None
+    Some(value) =>
+      match json_integer(value) {
+        Some(number) => Some(number)
+        None => {
+          self.fail_type("\{key} must be an integer")
+          None
+        }
+      }
+  }
+}
+
+///|
+fn ArgReader::positive(
+  self : ArgReader,
+  key : String,
+  value : Int64,
+) -> Int64 {
+  if value <= 0L {
+    self.fail_value("\{key} must be a positive ID")
+  }
+  value
+}
+
+///|
+/// A required id (`requireID`): absent, `null`, zero and negatives are all
+/// invalid, unlike a plain integer field.
+fn ArgReader::id(self : ArgReader, key : String) -> Int64 {
+  self.positive(key, self.int64_value(key))
+}
+
+///|
+/// An optional id that still distinguishes presence from absence
+/// (`optionalIDValue`): absent is `None`, while an explicit `null`, zero, or
+/// negative value is invalid.
+fn ArgReader::opt_id(self : ArgReader, key : String) -> Int64? {
+  if !self.has(key) {
+    self.seen.insert(key)
+    return None
+  }
+  Some(self.id(key))
+}
+
+///|
+fn ArgReader::opt_bool(self : ArgReader, key : String) -> Bool? {
+  self.seen.insert(key)
+  match self.fields.get(key) {
+    None | Some(@json.Json::Null) => None
+    Some(@json.Json::True) => Some(true)
+    Some(@json.Json::False) => Some(false)
+    Some(_) => {
+      self.fail_type("\{key} must be a boolean")
+      None
+    }
+  }
+}
+
+///|
+/// A required boolean (`requireBool`): `null` is not a value, so it is missing.
+fn ArgReader::required_bool(self : ArgReader, key : String) -> Bool {
+  self.seen.insert(key)
+  match self.fields.get(key) {
+    None | Some(@json.Json::Null) => {
+      self.fail_type("\{key} is required")
+      false
+    }
+    Some(@json.Json::True) => true
+    Some(@json.Json::False) => false
+    Some(_) => {
+      self.fail_type("\{key} must be a boolean")
+      false
+    }
+  }
+}
+
+///|
+/// A 32-bit integer field such as `max_concurrency`. The port stores settings
+/// as `Int32`, so a value that fits a Go `int` but not an `Int32` is rejected
+/// instead of being truncated.
+fn ArgReader::opt_int32(self : ArgReader, key : String) -> Int32? {
+  match self.opt_int64(key) {
+    Some(value) =>
+      if value > 2147483647L || value < -2147483648L {
+        self.fail_value("\{key} must be a 32-bit integer")
+        None
+      } else {
+        Some(value.to_int())
+      }
+    None => None
+  }
+}
+
+///|
+/// A `GILIR-<n>` task id. The value must parse as a positive decimal; an id in
+/// range for main but past the port's `Int32` sequence is reported as a missing
+/// task, which is what a client sees for any id without a row.
+fn ArgReader::task_id(self : ArgReader, key : String) -> @domain.TaskId {
+  let text = self.string(key)
+  if text.trim().length() == 0 {
+    self.fail_type("\{key} is required")
+    return @domain.TaskId::new(1).unwrap()
+  }
+  match @domain.parse_task_seq(text) {
+    Some(seq) => {
+      if seq > 2147483647L {
+        self.fail_not_found("task \{canonical_task_id(seq)}")
+      }
+      match @domain.TaskId::new(seq.to_int()) {
+        Some(id) => id
+        None => {
+          self.fail_value("\{key} must look like GILIR-42")
+          @domain.TaskId::new(1).unwrap()
+        }
+      }
+    }
+    None => {
+      self.fail_value("\{key} must look like GILIR-42")
+      @domain.TaskId::new(1).unwrap()
+    }
+  }
+}
+
+///|
+fn canonical_task_id(seq : Int64) -> String {
+  "GILIR-" + seq.to_string()
+}
+
+///|
+/// An optional task status string. `""` means absent only where main's field is
+/// a plain string (task creation); for `task.update` main uses a pointer, so an
+/// explicit empty string is an invalid value.
+fn ArgReader::task_status(
+  self : ArgReader,
+  key : String,
+  empty_absent~ : Bool,
+) -> @domain.TaskStatus? {
+  match self.opt_string(key) {
+    None => None
+    Some("") =>
+      if empty_absent {
+        None
+      } else {
+        self.fail_value("unsupported task status ")
+        None
+      }
+    Some(text) =>
+      match @domain.TaskStatus::parse(text) {
+        Some(status) => Some(status)
+        None => {
+          self.fail_value("unsupported task status \{text}")
+          None
+        }
+      }
+  }
+}
+
+///|
+fn ArgReader::status_filter(
+  self : ArgReader,
+  key : String,
+) -> @domain.StatusFilter? {
+  match self.opt_string(key) {
+    None => None
+    Some("") => None
+    Some(text) =>
+      match @domain.StatusFilter::parse(text) {
+        Some(status) => Some(status)
+        None => {
+          self.fail_value("unsupported task status \{text}")
+          None
+        }
+      }
+  }
+}
+
+///|
+fn ArgReader::priority(
+  self : ArgReader,
+  key : String,
+  empty_absent~ : Bool = true,
+) -> @domain.Priority? {
+  match self.opt_string(key) {
+    None => None
+    Some("") =>
+      if empty_absent {
+        None
+      } else {
+        self.fail_value("unsupported task priority ")
+        None
+      }
+    Some(text) =>
+      match @domain.Priority::parse(text) {
+        Some(priority) => Some(priority)
+        None => {
+          self.fail_value("unsupported task priority \{text}")
+          None
+        }
+      }
+  }
+}

@@ -188,13 +188,104 @@ pub(all) struct RpcResponse {
 }
 
 ///|
+/// Decode an RPC request body. The body is the port's own envelope
+/// (`{id,command,actor,args}`), but the acceptance rules match main's command
+/// API: the body must be a single JSON object, unknown top-level fields are
+/// rejected, `actor` must be a non-blank string when present, and a missing
+/// `args` member means `{}` while an explicit `null` is not an object.
+pub fn RpcRequest::parse(text : StringView) -> RpcRequest raise AppError {
+  let trimmed = text.trim()
+  if trimmed.length() == 0 {
+    raise Invalid("request body is empty")
+  }
+  let value = @json.parse(trimmed, preserve_number_repr=true) catch {
+    _ => raise Invalid("request body must be valid JSON")
+  }
+  match value {
+    @json.Json::Object(fields) => RpcRequest::from_fields(fields)
+    _ => raise Invalid("request body must be a JSON object")
+  }
+}
+
+///|
 pub fn RpcRequest::from_json(value : @json.Json) -> RpcRequest raise AppError {
-  let fields = json_object(value)
-  let id = optional_string(fields, "id").unwrap_or("")
-  let command = required_string(fields, "command")
-  let actor = optional_string(fields, "actor").unwrap_or("user")
-  let args = fields.get("args").unwrap_or(@json.null)
+  match value {
+    @json.Json::Object(fields) => RpcRequest::from_fields(fields)
+    _ => raise Invalid("request body must be a JSON object")
+  }
+}
+
+///|
+fn RpcRequest::from_fields(
+  fields : Map[String, @json.Json],
+) -> RpcRequest raise AppError {
+  let unknown : Array[String] = []
+  for key in fields.keys() {
+    match key {
+      "id" | "command" | "actor" | "args" => ()
+      _ => unknown.push(key)
+    }
+  }
+  if unknown.length() > 0 {
+    // main sorts the unknown keys and names the first.
+    let mut first = unknown[0]
+    for key in unknown {
+      if compare_ascii(key, first) < 0 {
+        first = key
+      }
+    }
+    raise Invalid("unknown field \{quote(first)}")
+  }
+  let id = match fields.get("id") {
+    None => ""
+    Some(@json.Json::String(value)) => value
+    Some(_) => raise Invalid("id must be a string")
+  }
+  let command = match fields.get("command") {
+    None | Some(@json.Json::Null) => raise Invalid("command is required")
+    Some(@json.Json::String(value)) =>
+      if value.trim().length() == 0 {
+        raise Invalid("command must be a non-empty string")
+      } else {
+        value
+      }
+    Some(_) => raise Invalid("command must be a non-empty string")
+  }
+  let actor = match fields.get("actor") {
+    None => "user"
+    Some(@json.Json::String(value)) =>
+      if value.trim().length() == 0 {
+        raise Invalid("actor must be a non-empty string")
+      } else {
+        value
+      }
+    Some(_) => raise Invalid("actor must be a non-empty string")
+  }
+  let args = match fields.get("args") {
+    None => @json.Json::object({})
+    Some(@json.Json::Object(_) as value) => value
+    Some(_) => raise Invalid("args must be a JSON object")
+  }
   { id, command, actor, args, }
+}
+
+///|
+fn compare_ascii(left : String, right : String) -> Int32 {
+  let length = if left.length() < right.length() {
+    left.length()
+  } else {
+    right.length()
+  }
+  for i = 0; i < length; i = i + 1 {
+    let l = left.get_char(i).unwrap()
+    let r = right.get_char(i).unwrap()
+    if l < r {
+      return -1
+    } else if l > r {
+      return 1
+    }
+  }
+  left.length() - right.length()
 }
 
 ///|
@@ -218,110 +309,131 @@ pub fn RpcResponse::to_json(self : RpcResponse) -> @json.Json {
 }
 
 ///|
+/// Decode a command name and its args object. Unknown commands are rejected by
+/// name before any arg is read, and each command reads exactly the keys main's
+/// arg struct accepts: `ArgReader::finish` rejects anything else.
 pub fn Command::from_wire(
   command : String,
   args : @json.Json,
 ) -> Command raise AppError {
-  let fields = json_object(args)
-  match command {
+  let reader = ArgReader::new(args)
+  let decoded = match command {
     "project.list" => ProjectList
-    "project.create" => ProjectCreate(name=required_string(fields, "name"))
+    "project.create" => ProjectCreate(name=reader.nonblank("name", "name is required"))
     "project.rename" =>
       ProjectRename(
-        id=required_id(fields, "id"),
-        name=required_string(fields, "name"),
+        id=reader.id("id"),
+        name=reader.nonblank("name", "name is required"),
       )
-    "project.remove" => ProjectRemove(id=required_id(fields, "id"))
-    "repo.list" => RepoList(project_id=optional_id(fields, "project_id"))
+    "project.remove" => ProjectRemove(id=reader.id("id"))
+    "repo.list" => RepoList(project_id=reader.opt_id("project_id"))
     "repo.add" =>
       RepoAdd(
-        path=required_string(fields, "path"),
-        project_id=optional_id(fields, "project_id"),
+        path=reader.nonblank("path", "path is required"),
+        project_id=reader.opt_id("project_id"),
       )
     "repo.link" =>
-      RepoLink(
-        repo_id=required_id(fields, "repo_id"),
-        project_id=required_id(fields, "project_id"),
-      )
+      RepoLink(repo_id=reader.id("repo_id"), project_id=reader.id("project_id"))
     "repo.unlink" =>
       RepoUnlink(
-        repo_id=required_id(fields, "repo_id"),
-        project_id=required_id(fields, "project_id"),
+        repo_id=reader.id("repo_id"),
+        project_id=reader.id("project_id"),
       )
-    "repo.remove" => RepoRemove(id=required_id(fields, "id"))
+    "repo.remove" => RepoRemove(id=reader.id("id"))
     "task.list" =>
       TaskList(
-        project_id=optional_id(fields, "project_id"),
-        repo_id=optional_id(fields, "repo_id"),
-        status=optional_status(fields, "status"),
-        priority=optional_priority(fields, "priority"),
+        project_id=reader.opt_id("project_id"),
+        repo_id=reader.task_list_repo_id(),
+        status=reader.status_filter("status"),
+        priority=reader.priority("priority"),
       )
     "task.create" =>
       TaskCreate(
-        project_id=optional_id(fields, "project_id"),
-        repo_id=required_id(fields, "repo_id"),
-        title=required_string(fields, "title"),
-        body=optional_string(fields, "body").unwrap_or(""),
-        status=optional_task_status(fields, "status"),
-        priority=optional_priority(fields, "priority"),
+        project_id=reader.opt_id("project_id"),
+        repo_id=reader.id("repo_id"),
+        title=reader.string("title"),
+        body=reader.string("body"),
+        status=reader.task_status("status", empty_absent=true),
+        priority=reader.priority("priority"),
       )
-    "task.show" => TaskShow(id=required_task_id(fields, "id"))
-    "task.delete" => TaskDelete(id=required_task_id(fields, "id"))
+    "task.show" => TaskShow(id=reader.task_id("id"))
+    "task.delete" => TaskDelete(id=reader.task_id("id"))
     "task.update" =>
       TaskUpdate(
-        id=required_task_id(fields, "id"),
-        title=optional_string(fields, "title"),
-        body=optional_string(fields, "body"),
-        priority=optional_priority(fields, "priority"),
-        repo_id=optional_id(fields, "repo_id"),
-        status=optional_task_status(fields, "status"),
-        message=optional_string(fields, "message"),
+        id=reader.task_id("id"),
+        title=reader.opt_string("title"),
+        body=reader.opt_string("body"),
+        priority=reader.priority("priority", empty_absent=false),
+        repo_id=reader.opt_int64("repo_id"),
+        status=reader.task_status("status", empty_absent=false),
+        message=reader.opt_string("message"),
       )
     "task.block" =>
       TaskBlock(
-        id=required_task_id(fields, "id"),
-        message=required_string(fields, "message"),
+        id=reader.task_id("id"),
+        message=reader.nonblank("message", "message is required when blocking a task"),
       )
     "task.unblock" =>
       TaskUnblock(
-        id=required_task_id(fields, "id"),
-        message=optional_string(fields, "message"),
+        id=reader.task_id("id"),
+        message=reader.opt_string("message"),
       )
     "task.depend" =>
       TaskDepend(
-        id=required_task_id(fields, "id"),
-        blocker_id=required_task_id(fields, "blocker_id"),
-        present=required_bool(fields, "present"),
+        id=reader.task_id("id"),
+        blocker_id=reader.task_id("blocker_id"),
+        present=reader.required_bool("present"),
       )
     "task.comment" =>
       TaskComment(
-        id=required_task_id(fields, "id"),
-        message=required_string(fields, "message"),
+        id=reader.task_id("id"),
+        message=reader.nonblank("message", "message is required"),
       )
     "task.comment.edit" =>
       TaskCommentEdit(
-        id=required_task_id(fields, "id"),
-        comment_id=required_id(fields, "comment_id"),
-        message=required_string(fields, "message"),
+        id=reader.task_id("id"),
+        comment_id=reader.id("comment_id"),
+        message=reader.nonblank("message", "message is required"),
       )
     "task.comment.remove" =>
       TaskCommentRemove(
-        id=required_task_id(fields, "id"),
-        comment_id=required_id(fields, "comment_id"),
+        id=reader.task_id("id"),
+        comment_id=reader.id("comment_id"),
       )
-    "task.review" =>
-      TaskReview(
-        id=required_task_id(fields, "id"),
-        approve=required_bool(fields, "approve"),
-        message=optional_string(fields, "message"),
-      )
+    "task.review" => {
+      let id = reader.task_id("id")
+      let approve = reader.required_bool("approve")
+      let message = reader.opt_string("message")
+      if !approve {
+        let blank = match message {
+          Some(value) => value.trim().length() == 0
+          None => true
+        }
+        if blank {
+          reader.fail_value("message is required when requesting changes")
+        }
+      }
+      TaskReview(id~, approve~, message~)
+    }
     "service.status" => ServiceStatus
     "service.update" =>
       ServiceUpdate(
-        paused=optional_bool(fields, "paused"),
-        max_concurrency=optional_int(fields, "max_concurrency"),
+        paused=reader.opt_bool("paused"),
+        max_concurrency=reader.opt_int32("max_concurrency"),
       )
-    _ => raise Invalid("unknown command \{command}")
+    _ => raise Invalid("unknown command \{quote(command)}")
+  }
+  reader.finish()
+  decoded
+}
+
+///|
+/// `task.list`'s repo filter is a Go `*int64`: `null` means absent, but a
+/// present zero or negative value is rejected.
+fn ArgReader::task_list_repo_id(self : ArgReader) -> Int64? {
+  match self.opt_int64("repo_id") {
+    Some(value) => Some(self.positive("repo_id", value))
+    None => None
   }
 }
 

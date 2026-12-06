@@ -1037,3 +1037,245 @@ async test "resume_sessions counts the slot and never doubles the attempt" {
   assert_eq(again.length(), 0)
   assert_eq(store.list_open_attempts().length(), 1)
 }
+
+///|
+async test "a failed repo remove leaves the repository and links intact" {
+  let dir = @fs.tmpdir(prefix="gilir-repo-remove-test-")
+  defer @fs.rmdir(dir, recursive=true)
+  let store = Store::open(dir + "/store.sqlite")
+  defer store.close()
+  let project = store.create_project("user", "R")
+  let repo = store.add_repo("user", Some(project.id), "/tmp/opencode/repo-remove")
+  let _ = store.create_task("user", {
+    project_id: None,
+    repo_id: repo.id,
+    title: "holder",
+    body: "",
+    status: None,
+    priority: None,
+  })
+  let conflict = try {
+    store.remove_repo("user", repo.id)
+    false
+  } catch {
+    @protocol.Conflict(message) => {
+      assert_eq(message, "repository \{repo.id} still has dependent tasks")
+      true
+    }
+    _ => false
+  }
+  assert_true(conflict)
+  let still_there = store.repo_by_id(repo.id)
+  assert_eq(still_there.id, repo.id)
+  assert_eq(still_there.project_ids, [project.id])
+}
+
+///|
+async test "repo unlink treats an absent link as a no-op and refuses the last one" {
+  let dir = @fs.tmpdir(prefix="gilir-repo-unlink-test-")
+  defer @fs.rmdir(dir, recursive=true)
+  let store = Store::open(dir + "/store.sqlite")
+  defer store.close()
+  let project = store.create_project("user", "U1")
+  let other = store.create_project("user", "U2")
+  let repo = store.add_repo("user", Some(project.id), "/tmp/opencode/repo-unlink")
+
+  // The link to `other` does not exist yet: unlinking is a no-op that leaves no
+  // audit event.
+  let before = store.latest_event_id()
+  let unchanged = store.unlink_repo("user", repo.id, other.id)
+  assert_eq(unchanged.project_ids, [project.id])
+  assert_eq(store.latest_event_id(), before)
+
+  // Relinking an already-linked pair is likewise a no-op.
+  let _ = store.link_repo("user", repo.id, other.id)
+  let after_link = store.latest_event_id()
+  let _ = store.link_repo("user", repo.id, other.id)
+  assert_eq(store.latest_event_id(), after_link)
+
+  // The last remaining link cannot be removed.
+  let _ = store.unlink_repo("user", repo.id, other.id)
+  let last = try {
+    let _ = store.unlink_repo("user", repo.id, project.id)
+    false
+  } catch {
+    @protocol.Conflict(_) => true
+    _ => false
+  }
+  assert_true(last)
+}
+
+///|
+async test "repo unlink is refused while tasks in the project use the repo" {
+  let dir = @fs.tmpdir(prefix="gilir-repo-unlink-tasks-test-")
+  defer @fs.rmdir(dir, recursive=true)
+  let store = Store::open(dir + "/store.sqlite")
+  defer store.close()
+  let first = store.create_project("user", "P1")
+  let second = store.create_project("user", "P2")
+  let repo = store.add_repo("user", Some(first.id), "/tmp/opencode/repo-unlink-tasks")
+  let _ = store.link_repo("user", repo.id, second.id)
+  let _ = store.create_task("user", {
+    project_id: Some(first.id),
+    repo_id: repo.id,
+    title: "uses it",
+    body: "",
+    status: None,
+    priority: None,
+  })
+  let refused = try {
+    let _ = store.unlink_repo("user", repo.id, first.id)
+    false
+  } catch {
+    @protocol.Conflict(message) => {
+      assert_true(message.contains("still has tasks"))
+      true
+    }
+    _ => false
+  }
+  assert_true(refused)
+  // The other project has no tasks, so its link can go.
+  let unlinked = store.unlink_repo("user", repo.id, second.id)
+  assert_eq(unlinked.project_ids, [first.id])
+}
+
+///|
+async test "link and unlink report a missing repo or project" {
+  let dir = @fs.tmpdir(prefix="gilir-repo-missing-test-")
+  defer @fs.rmdir(dir, recursive=true)
+  let store = Store::open(dir + "/store.sqlite")
+  defer store.close()
+  let project = store.create_project("user", "M")
+  let repo = store.add_repo("user", Some(project.id), "/tmp/opencode/repo-missing")
+  let missing_repo = try {
+    let _ = store.link_repo("user", 999L, project.id)
+    false
+  } catch {
+    @protocol.NotFound(_) => true
+    _ => false
+  }
+  assert_true(missing_repo)
+  let missing_project = try {
+    let _ = store.unlink_repo("user", repo.id, 999L)
+    false
+  } catch {
+    @protocol.NotFound(_) => true
+    _ => false
+  }
+  assert_true(missing_project)
+}
+
+///|
+async test "creating a task under an unknown project is not found" {
+  let dir = @fs.tmpdir(prefix="gilir-create-project-test-")
+  defer @fs.rmdir(dir, recursive=true)
+  let store = Store::open(dir + "/store.sqlite")
+  defer store.close()
+  let project = store.create_project("user", "C")
+  let repo = store.add_repo("user", Some(project.id), "/tmp/opencode/repo-create")
+  let missing = try {
+    let _ = store.create_task("user", {
+      project_id: Some(999L),
+      repo_id: repo.id,
+      title: "x",
+      body: "",
+      status: None,
+      priority: None,
+    })
+    false
+  } catch {
+    @protocol.NotFound(message) => {
+      assert_eq(message, "project 999")
+      true
+    }
+    _ => false
+  }
+  assert_true(missing)
+}
+
+///|
+async test "task.update rejects a stray message and rolls back" {
+  let dir = @fs.tmpdir(prefix="gilir-stray-message-test-")
+  defer @fs.rmdir(dir, recursive=true)
+  let store = Store::open(dir + "/store.sqlite")
+  defer store.close()
+  let project = store.create_project("user", "S")
+  let repo = store.add_repo("user", Some(project.id), "/tmp/opencode/repo-stray")
+  let task = store.create_task("user", {
+    project_id: None,
+    repo_id: repo.id,
+    title: "original",
+    body: "",
+    status: None,
+    priority: None,
+  })
+  let refused = try {
+    let _ = store.update_task("user", task.id, {
+      title: Some("renamed"),
+      body: None,
+      priority: None,
+      repo_id: None,
+      status: None,
+      message: Some("note"),
+    })
+    false
+  } catch {
+    @protocol.Invalid(message) => {
+      assert_eq(message, "a message is only valid when requesting changes")
+      true
+    }
+    _ => false
+  }
+  assert_true(refused)
+  // The refused update must not have applied its other fields.
+  assert_eq(store.task_by_id(task.id).title, "original")
+
+  // A blank message is treated as absent, and a genuine request-changes works.
+  let blank = store.update_task("user", task.id, {
+    title: None,
+    body: None,
+    priority: None,
+    repo_id: None,
+    status: Some(Todo(Queued)),
+    message: Some("   "),
+  })
+  assert_eq(blank.status, Todo(Queued))
+  let _ = store.update_task("user", task.id, {
+    title: None,
+    body: None,
+    priority: None,
+    repo_id: None,
+    status: Some(InReview),
+    message: None,
+  })
+  let changes = store.update_task("user", task.id, {
+    title: None,
+    body: None,
+    priority: None,
+    repo_id: None,
+    status: Some(Todo(Queued)),
+    message: Some("please fix"),
+  })
+  assert_eq(changes.status, Todo(ChangesRequested))
+}
+
+///|
+async test "a long actor is stored verbatim" {
+  let dir = @fs.tmpdir(prefix="gilir-long-actor-test-")
+  defer @fs.rmdir(dir, recursive=true)
+  let store = Store::open(dir + "/store.sqlite")
+  defer store.close()
+  let actor = "agent:" + "x".repeat(180)
+  let project = store.create_project(actor, "L")
+  assert_eq(project.name, "L")
+  let repo = store.add_repo(actor, Some(project.id), "/tmp/opencode/repo-actor")
+  let task = store.create_task(actor, {
+    project_id: None,
+    repo_id: repo.id,
+    title: "t",
+    body: "",
+    status: None,
+    priority: None,
+  })
+  assert_eq(task.id.value > 0, true)
+}

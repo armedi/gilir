@@ -118,11 +118,18 @@ fn Store::mutate_repo_link(
   }
   let mut repo : Repo = { id: 0L, path: "", project_ids: [], }
   self.with_tx(fn() raise AppError {
+    // main loads the repository before the project, and both a missing repo
+    // and a missing project are not-found.
+    repo = self.repo_by_id(repo_id)
     let _ = self.project_by_id(project_id)
-    let _ = self.repo_by_id(repo_id)
+    let present = self.repo_linked(project_id, repo_id)
     if link {
+      if present {
+        // Linking an already-linked pair is a no-op without an audit event.
+        return
+      }
       let stmt = self.prepare(
-        "INSERT OR IGNORE INTO project_repos (project_id, repo_id) VALUES (?, ?)",
+        "INSERT INTO project_repos (project_id, repo_id) VALUES (?, ?)",
       )
       bind_int(stmt, 1, project_id)
       bind_int(stmt, 2, repo_id)
@@ -134,10 +141,18 @@ fn Store::mutate_repo_link(
       }
       Store::finalize(stmt)
     } else {
-      let count = self.repo_project_count(repo_id)
-      if count <= 1 {
+      if !present {
+        // Unlinking an absent link is a no-op without an audit event.
+        return
+      }
+      if repo.project_ids.length() <= 1 {
         raise @protocol.Conflict(
-          "a repository must stay linked to at least one project",
+          "repository \{repo_id} must remain linked to at least one project",
+        )
+      }
+      if self.repo_task_count(project_id, repo_id) > 0L {
+        raise @protocol.Conflict(
+          "repository \{repo_id} still has tasks in project \{project_id}",
         )
       }
       let stmt = self.prepare(
@@ -185,6 +200,13 @@ pub fn Store::remove_repo(
   }
   self.with_tx(fn() raise AppError {
     let repo = self.repo_by_id(repo_id)
+    // Count first: the tasks foreign key is RESTRICT, so deleting the links of
+    // a repository that still has tasks would fail with an opaque SQLite error.
+    if self.repo_task_count_any(repo_id) > 0L {
+      raise @protocol.Conflict(
+        "repository \{repo_id} still has dependent tasks",
+      )
+    }
     let unlink = self.prepare("DELETE FROM project_repos WHERE repo_id = ?")
     bind_int(unlink, 1, repo_id)
     let _ = unlink.step() catch {
@@ -196,12 +218,10 @@ pub fn Store::remove_repo(
     Store::finalize(unlink)
     let stmt = self.prepare("DELETE FROM repos WHERE id = ?")
     bind_int(stmt, 1, repo_id)
-    try {
-      let _ = stmt.step()
-    } catch {
+    let _ = stmt.step() catch {
       _ => {
         Store::finalize(stmt)
-        raise @protocol.Conflict("repository \{repo.path} still has tasks")
+        raise @protocol.Internal("sqlite: repository removal failed")
       }
     }
     Store::finalize(stmt)
@@ -280,13 +300,35 @@ fn Store::load_project_ids(
 }
 
 ///|
-fn Store::repo_project_count(
+/// Count the tasks in one project that target one repository, used to refuse
+/// unlinking a repository that is still in use there.
+fn Store::repo_task_count(
   self : Store,
+  project_id : Int64,
   repo_id : Int64,
-) -> Int32 raise AppError {
+) -> Int64 raise AppError {
   let stmt = self.prepare(
-    "SELECT count(*) FROM project_repos WHERE repo_id = ?",
+    "SELECT count(*) FROM tasks WHERE project_id = ? AND repo_id = ?",
   )
+  bind_int(stmt, 1, project_id)
+  bind_int(stmt, 2, repo_id)
+  let count = try {
+    let _ = stmt.step()
+    column_int64(stmt, 0)
+  } catch {
+    _ => {
+      Store::finalize(stmt)
+      raise @protocol.Internal("sqlite: repository task count failed")
+    }
+  }
+  Store::finalize(stmt)
+  count
+}
+
+///|
+/// Count every task that targets a repository, whichever project it is in.
+fn Store::repo_task_count_any(self : Store, repo_id : Int64) -> Int64 raise AppError {
+  let stmt = self.prepare("SELECT count(*) FROM tasks WHERE repo_id = ?")
   bind_int(stmt, 1, repo_id)
   let count = try {
     let _ = stmt.step()
@@ -294,11 +336,11 @@ fn Store::repo_project_count(
   } catch {
     _ => {
       Store::finalize(stmt)
-      raise @protocol.Internal("sqlite: repository count failed")
+      raise @protocol.Internal("sqlite: repository task count failed")
     }
   }
   Store::finalize(stmt)
-  count.to_int()
+  count
 }
 
 ///|

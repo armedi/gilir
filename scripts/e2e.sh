@@ -13,8 +13,7 @@ tailnet="gilir.example.ts.net:$port"
 moon build server/cmd/main --target native --release
 bin="_build/native/release/build/gilir/server/cmd/main/main.exe"
 
-GILIR_DB="$db" GILIR_ALLOWED_HOSTS="$lan, $tailnet" \
-  "$bin" serve --port "$port" >"$data/service.log" 2>&1 &
+GILIR_DB="$db" "$bin" serve --port "$port" >"$data/service.log" 2>&1 &
 pid=$!
 trap 'kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; rm -rf "$data"' EXIT
 
@@ -42,22 +41,24 @@ if grep -q 'dashboard assets were not built' "$data/app.js"; then
 fi
 grep -q 'rabbita' "$data/app.js"
 rpc='{"id":"x","command":"task.list","args":{}}'
+# Any Host is served when the Origin matches it: LAN addresses and a tailnet
+# reverse proxy both work without a host allowlist (main R21).
 curl -fsS -H "Host: $lan" -H "Origin: http://$lan" \
   -H 'content-type: application/json' -d "$rpc" "$base/api/v1/rpc" | grep -q 'GILIR-1'
 curl -fsS -H "Host: $tailnet" -H "Origin: https://$tailnet" -H 'X-Forwarded-Proto: https' \
   -H 'content-type: application/json' -d "$rpc" "$base/api/v1/rpc" | grep -q 'GILIR-1'
+# main emits no CORS headers and answers OPTIONS with 405 Allow: POST.
 code="$(curl -sS -o /dev/null -w '%{http_code}' -X OPTIONS \
   -H "Host: $tailnet" -H "Origin: https://$tailnet" -H 'X-Forwarded-Proto: https' "$base/api/v1/rpc")"
-test "$code" = "204" || { echo "e2e: tailnet preflight failed ($code)" >&2; exit 1; }
-unlisted="unlisted.example:$port"
-code="$(curl -sS -o /dev/null -w '%{http_code}' -H "Host: $unlisted" \
-  -H "Origin: http://$unlisted" -H 'content-type: application/json' -d "$rpc" "$base/api/v1/rpc")"
-test "$code" = "403" || { echo "e2e: RPC accepted an unlisted host ($code)" >&2; exit 1; }
-code="$(curl -sS -o /dev/null -w '%{http_code}' -H "Host: $unlisted" "$base/api/v1/events")"
-test "$code" = "403" || { echo "e2e: SSE accepted an unlisted host ($code)" >&2; exit 1; }
-code="$(curl -sS -o /dev/null -w '%{http_code}' -X OPTIONS -H "Host: $unlisted" \
-  -H "Origin: http://$unlisted" "$base/api/v1/rpc")"
-test "$code" = "403" || { echo "e2e: preflight accepted an unlisted host ($code)" >&2; exit 1; }
+test "$code" = "405" || { echo "e2e: OPTIONS was not 405 ($code)" >&2; exit 1; }
+allow="$(curl -sS -D - -o /dev/null -X OPTIONS "$base/api/v1/rpc" | tr -d '\r' | awk 'tolower($1)=="allow:"{print $2}')"
+test "$allow" = "POST" || { echo "e2e: OPTIONS Allow header was $allow" >&2; exit 1; }
+code="$(curl -sS -o /dev/null -w '%{http_code}' "$base/api/v1/rpc")"
+test "$code" = "405" || { echo "e2e: GET /api/v1/rpc was not 405 ($code)" >&2; exit 1; }
+# A request without a JSON content type is 415.
+code="$(curl -sS -o /dev/null -w '%{http_code}' -H 'content-type: text/plain' \
+  -d "$rpc" "$base/api/v1/rpc")"
+test "$code" = "415" || { echo "e2e: text/plain RPC was not 415 ($code)" >&2; exit 1; }
 for origin in https://evil.example http://localhost.evil.example \
   http://127.0.0.1.attacker.test "http://localhost:$port" "https://127.0.0.1:$port"; do
   code="$(curl -sS -o /dev/null -w '%{http_code}' -H "Origin: $origin" \
@@ -65,8 +66,15 @@ for origin in https://evil.example http://localhost.evil.example \
     -d "$rpc" "$base/api/v1/rpc")"
   test "$code" = "403" || { echo "e2e: origin $origin was not rejected ($code)" >&2; exit 1; }
 done
-code="$(curl -sS -o /dev/null -w '%{http_code}' -X OPTIONS -H 'Origin: https://evil.example' "$base/api/v1/rpc")"
-test "$code" = "403" || { echo "e2e: evil preflight was not rejected" >&2; exit 1; }
+# Static routes: only the SPA page shapes answer with the entry point.
+code="$(curl -sS -o /dev/null -w '%{http_code}' "$base/tasks/GILIR-1")"
+test "$code" = "200" || { echo "e2e: task page was not served ($code)" >&2; exit 1; }
+code="$(curl -sS -o /dev/null -w '%{http_code}' "$base/random")"
+test "$code" = "404" || { echo "e2e: unknown path was not 404 ($code)" >&2; exit 1; }
+code="$(curl -sS -o /dev/null -w '%{http_code}' -I "$base/")"
+test "$code" = "200" || { echo "e2e: HEAD / was not 200 ($code)" >&2; exit 1; }
+code="$(curl -sS -o /dev/null -w '%{http_code}' -H 'Range: bytes=0-9' "$base/assets/app.js")"
+test "$code" = "206" || { echo "e2e: ranged app.js was not 206 ($code)" >&2; exit 1; }
 code="$(curl -sS -o /dev/null -w '%{http_code}' -H 'Last-Event-ID: not-a-number' "$base/api/v1/events")"
 test "$code" = "400" || { echo "e2e: malformed Last-Event-ID was not rejected" >&2; exit 1; }
 # A fresh EventSource starts at the live edge; an explicit Last-Event-ID

@@ -632,11 +632,43 @@ fn find_char(text : String, needle : Char) -> Int32? {
 }
 
 ///|
+/// Trim an actor and reject a blank one. Any non-blank actor is kept as-is:
+/// main stores exactly what the caller sent (apart from surrounding space), so
+/// a long `agent:<session>` name is never truncated or replaced.
 pub fn normalize_actor(actor : String) -> String? {
   let trimmed = actor.trim().to_owned()
-  if trimmed.length() == 0 || trimmed.length() > 128 {
+  if trimmed.length() == 0 {
     None
   } else {
     Some(trimmed)
+  }
+}
+
+///|
+/// Parse the sequence number of a `<prefix><positive integer>` task id the way
+/// main's `taskid.Parse` does: the prefix matches case-insensitively, the
+/// digits are positive decimal without sign, spaces, or leading zeros, and the
+/// value fits a signed 64-bit integer. Unlike `TaskId::parse` this does not
+/// bound the value to the port's `Int32` id space, so page-path validation can
+/// accept the same ids main does.
+pub fn parse_task_seq(text : String) -> Int64? {
+  let trimmed = text.trim()
+  let prefix_len = 6 // "gilir-"
+  guard trimmed.length() > prefix_len else { return None }
+  guard ascii_lower(trimmed[:prefix_len].to_owned()) == "gilir-" else {
+    return None
+  }
+  let digits = trimmed[prefix_len:]
+  guard digits.length() <= 19 else { return None }
+  guard digits.get_char(0).unwrap() != '0' else { return None }
+  for i = 0; i < digits.length(); i = i + 1 {
+    let ch = digits.get_char(i).unwrap()
+    guard ch >= '0' && ch <= '9' else { return None }
+  }
+  let value = @string.parse_int64(digits) catch { _ => return None }
+  if value <= 0L {
+    None
+  } else {
+    Some(value)
   }
 }

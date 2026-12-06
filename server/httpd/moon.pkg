@@ -4,6 +4,7 @@ import {
   "gilir/server/store",
   "gilir/server/embedded",
   "moonbitlang/async",
+  "moonbitlang/async/fs",
   "moonbitlang/async/http",
   "moonbitlang/async/socket",
   "moonbitlang/async/io",

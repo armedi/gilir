@@ -1084,3 +1084,28 @@ test "reattach selection skips owned, blocked and runtime tasks" {
   let ids = selected.map(fn(item) { item.session_id })
   assert_eq(ids, ["ses_newer", "ses_second"])
 }
+
+///|
+test "actors are trimmed and kept verbatim, however long" {
+  assert_eq(normalize_actor("  alice  "), Some("alice"))
+  assert_eq(normalize_actor(""), None)
+  assert_eq(normalize_actor("   "), None)
+  let long = "a".repeat(200)
+  assert_eq(normalize_actor(long), Some(long))
+}
+
+///|
+test "task sequence parsing matches main's taskid rules" {
+  assert_eq(parse_task_seq("GILIR-42"), Some(42L))
+  assert_eq(parse_task_seq("gilir-7"), Some(7L))
+  assert_eq(parse_task_seq("  GILIR-8  "), Some(8L))
+  assert_eq(parse_task_seq("GILIR-0"), None)
+  assert_eq(parse_task_seq("GILIR-01"), None)
+  assert_eq(parse_task_seq("GILIR-"), None)
+  assert_eq(parse_task_seq("GILIR-42x"), None)
+  assert_eq(parse_task_seq("TASK-42"), None)
+  assert_eq(parse_task_seq("GILIR-9223372036854775807"), Some(9223372036854775807L))
+  assert_eq(parse_task_seq("GILIR-9223372036854775808"), None)
+  // Twenty digits cannot fit an int64 even when it starts below the max.
+  assert_eq(parse_task_seq("GILIR-00000000000000000001"), None)
+}

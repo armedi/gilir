@@ -140,3 +140,50 @@ These break 1:1 parity even where they look like improvements.
 5. **P7** timestamps are epoch ms everywhere (main RFC3339 strings).
 6. **H2** no `Content-Type` gate on the RPC path.
 7. **H12** 5xx internal text leaks (repo.unlink/remove errors surface as 500 instead of 409).
+
+---
+
+## 7. GILIR-5 resolutions
+
+The task "Give the HTTP server main's validation, errors, static serving and
+headers" closes the transport/validation half of this report while keeping the
+port's `POST /api/v1/rpc` envelope, its error-code set and epoch-ms timestamps.
+Rows addressed: **H2–H12, H14, H16–H26, H27 (command exists), H29, H30, H31,
+H32, H33, H34, H40, H52, P3, P4, P8, P9, P10, P11**. Remaining rows belong to
+other tasks (comments H35–H38, SSE/web.changes H46–H50, service snapshot
+H39/H45, timestamps P7).
+
+Implementation:
+
+- `shared/protocol/args.mbt` — a strict `ArgReader` that reads exactly each
+  command's fields and rejects the rest, distinguishes absent from explicit
+  `null`, and accepts only exact in-range integers for ids and counts. This is
+  the single source of truth for the per-command field set.
+- `shared/protocol/command.mbt` — `RpcRequest::parse` (single JSON object,
+  unknown top-level fields rejected, `args` defaults to `{}`), and `from_wire`
+  rewritten on top of `ArgReader`.
+- `server/store` — `repo.remove`/`repo.unlink` count tasks up front and answer
+  `conflict` instead of a 500; `repo.unlink` treats an absent link as a no-op
+  and refuses only the last link or a link with tasks; `task.create` resolves an
+  explicit project first (unknown → `not_found`); `task.update` rejects a stray
+  `message` unless it is a request-changes move; `normalize_actor` keeps long
+  actors verbatim.
+- `server/httpd/http.mbt`, `static.mbt`, `content.mbt`, `mediatype.mbt`,
+  `httpdate.mbt` — main's transport rules: JSON content-type gate (415), method
+  gate (405 `Allow: POST` / `GET, HEAD`), 5xx message sanitising, a Host-agnostic
+  Origin check, main's exact static CSP and `Cross-Origin-Resource-Policy`, the
+  page-fallback shape, HEAD and `Range`/`If-*` conditional serving, an external
+  `GILIR_WEB_DIR` bundle with the `web/dist` fallback and API-only mode.
+
+Deliberate deviations (technical, not user-visible as a capability):
+
+- Multi-range requests answer the full body (RFC 9110 permits ignoring
+  `Range`) instead of `multipart/byteranges`; a browser never sends one.
+- Only IMF-fixdate dates are understood; RFC 850 and asctime are treated as
+  unparseable (the precondition is then ignored).
+- `max_concurrency` above `Int32` is rejected because the port stores it as
+  `Int32`; the wire error is `invalid`.
+- Go decodes args keys case-insensitively; the port is case-sensitive, which
+  main's own tests never exercise.
+- The port's task ids are `Int32`; a `GILIR-<n>` above that range answers
+  `not_found`, matching what a client sees for an id without a row.

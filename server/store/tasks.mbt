@@ -125,6 +125,9 @@ pub fn Store::create_task(
   let repo = self.repo_by_id(params.repo_id)
   let project_id = match params.project_id {
     Some(id) => {
+      // main resolves an explicit project first, so an unknown one is a
+      // not-found rather than an unlinked-repository invalid.
+      let _ = self.project_by_id(id)
       if !self.repo_linked(id, params.repo_id) {
         raise @protocol.Invalid("repository is not linked to project \{id}")
       }
@@ -133,6 +136,10 @@ pub fn Store::create_task(
     None =>
       if repo.project_ids.length() == 1 {
         repo.project_ids[0]
+      } else if repo.project_ids.length() == 0 {
+        raise @protocol.Conflict(
+          "repository \{params.repo_id} is not linked to any project",
+        )
       } else {
         raise @protocol.Invalid(
           "repository is linked to several projects; project_id is required",
@@ -367,6 +374,26 @@ pub fn Store::update_task(
   let mut result = self.task_by_id(id)
   self.with_tx(fn() raise AppError {
     let task = self.task_by_id(id)
+    // A message is only meaningful for a request-changes move (in-review to
+    // backlog or todo). Anything else rejects it, so a stray `message` cannot
+    // be silently dropped.
+    let request_changes = match patch.status {
+      Some(requested) =>
+        task.status == InReview &&
+        (requested == Backlog || requested == Todo(Queued))
+      None => false
+    }
+    if !request_changes {
+      match patch.message {
+        Some(value) =>
+          if value.trim().length() > 0 {
+            raise @protocol.Invalid(
+              "a message is only valid when requesting changes",
+            )
+          }
+        None => ()
+      }
+    }
     let mut next = task
     match patch.title {
       Some(value) => {
