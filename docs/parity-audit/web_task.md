@@ -178,7 +178,8 @@ Method: node+jsdom + main's real `renderMarkdown`; the port's
 - `L` | `view.mbt:1130-1138`: the new-task `Create task` button submits without a `<form>`, so `Enter` in Title/Body does nothing (main submits via `onSubmit`).
 - `L` | `view.mbt:1026-1032`: activity count is derived from `detail.activity.length` after no filtering, so it counts in-progress→in-progress bookkeeping events main hides.
 - `L` | `view.mbt` + `#warnings("-alert_xss_vulnerable")`: `inner_html` of the renderer output. The warning stays because it belongs to the Rabbita API; the output is now generated markup plus raw HTML re-serialised through the DOMPurify allowlist, so it is safe by construction as well as by the sanitizer.
-- `L` | `sanitize.mbt`: DOMPurify keeps `id`/`name` unless they clobber a document/form property (`value in document`). That check needs a live DOM, so the port drops them unconditionally. Observable difference: `<div id="x1">` keeps its id on main and loses it here; no Gilir content depends on author-supplied ids.
+- `L` | `markdown.mbt`: GFM has no footnotes, so main renders `[^1]: …` as an ordinary paragraph; the definition's own source is re-parsed as paragraph text (with the list cmark finds inside it staying literal), matching main.
+- `L` | `sanitize.mbt`: DOMPurify keeps an `id`/`name` unless it clobbers a document/form property (`value in document`); that check needs a live DOM, so the port drops both unconditionally. Observable difference: `<div id="x1">` keeps its id on main and loses it here; no Gilir content depends on author-supplied ids, and the always-drop rule is the safe choice.
 - `L` | `ffi.mbt:123-135`: `relative_time` hand-rolled (`"3 hours ago"`); main uses `Intl.RelativeTimeFormat` (`utils.js:15-18, 65-79`) → different wording/locale behavior (already inside D26).
 
 ---
@@ -193,15 +194,22 @@ like in practice:
 - `<details>`/`<summary>` written inline in a paragraph: `cmark` treats the tags
   as inline raw HTML and keeps one paragraph, main's parser starts a block, so
   main splits the paragraph around it. The sanitized markup is the same.
-- An unterminated inline tag (`a<b>c`): the sanitizer drops the unclosed tag,
-  while main's browser parse leaves it open across the rest of the fragment.
+- An unterminated inline tag (`a<b>c`): the sanitizer writes the `<b>` and lets
+  the browser close it at the end of the paragraph, that is `<p>a<b>c</p>`;
+  main's fragment parse also re-opens a `<b>` after the paragraph. The rendered
+  text is identical.
 - A task item whose bracket is the whole item (`- [ ] `): `cmark` trims the
-  item's trailing whitespace, so the literal text loses the final space.
-- `<xmp>`/`<plaintext>` and an `<svg>`/`<math>` left open across blocks: the
-  browser's raw-text and foreign-content rules differ from the sanitizer's
-  block boundaries in those edge cases.
-- A URL path containing a backslash-escaped underscore keeps the backslash in
-  the link text here and loses it on main.
+  item's trailing whitespace, so the literal text loses the final space. The
+  space is invisible in the rendered list.
+- `<xmp>`/`<plaintext>`: the browser's raw-text rules differ from the
+  sanitizer's block boundaries for these two obsolete elements.
+- A URL followed by an HTML entity (`https://x.test/a&amp;`): `cmark` decodes
+  the entity before the autolink scanner runs, so the link here is
+  `https://x.test/a&amp;` where main stops at `https://x.test/a`. The visible
+  text matches; only the href tail differs on a malformed URL.
+- A bare URL path with a backslash-escaped underscore (`a\_b`): `cmark`
+  unescapes it before the scan, so the port's link text loses the backslash that
+  main keeps (`a%5C_b`). Cosmetic for a URL that is unusual in a task body.
 
 ---
 

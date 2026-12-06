@@ -51,6 +51,21 @@ fn marker_has_label(item : ListItem) -> Bool {
 }
 
 ///|
+/// Whether the item's content is itself a GFM table. marked only classifies a
+/// task when the item starts with text or a paragraph, so a table header that
+/// swallowed the marker clears the task flag and the bracket stays literal.
+fn item_starts_with_table(item : ListItem, source : String) -> Bool {
+  match first_block(item.block) {
+    Some(Paragraph(paragraph)) =>
+      match paragraph_lines(paragraph.v, source) {
+        Some(lines) => find_table(lines) is Some(_)
+        None => false
+      }
+    _ => false
+  }
+}
+
+///|
 fn item_kind(item : ListItem, source : String) -> ItemKind {
   match item.ext_task_marker {
     None => Plain
@@ -65,7 +80,7 @@ fn item_kind(item : ListItem, source : String) -> ItemKind {
         return Literal(prefix_end=marker.meta.loc.first_ccode.to_int() + 3)
       }
       let gfm = state == ' ' || state == 'x' || state == 'X'
-      if gfm && marker_has_label(item) {
+      if gfm && marker_has_label(item) && !item_starts_with_table(item, source) {
         Task(state~, offset~)
       } else {
         // The bracket pair stays text; the item's own content starts after it.
@@ -122,6 +137,9 @@ fn collect_offsets(block : Block, source : String, out : Array[Int32]) -> Bool {
       true
     }
     BlockQuote(node) => collect_offsets(node.v.block, source, out)
+    // GFM has no footnotes; a definition is rendered as literal text, so its
+    // list markers are never checkboxes.
+    ExtFootnoteDefinition(_) => true
     Blocks(node) => {
       for child in node.v.iter() {
         if !collect_offsets(child, source, out) {

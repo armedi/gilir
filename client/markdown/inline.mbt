@@ -59,20 +59,19 @@ fn render_inline(ctx : Context, inline : Inline) -> Unit {
       ctx.raw_html(raw.to_string())
     }
     ExtMathSpan(node) => {
-      // GFM has no math; marked renders the delimiters as text.
-      let out = StringBuilder()
-      out.write_string(if node.v.display { "$$" } else { "$" })
+      // GFM has no math; marked renders the delimiters as text around the
+      // source. cmark keeps the delimiters out of `tex`, so re-emit them.
+      let delimiter = if node.v.display { "$$" } else { "$" }
+      ctx.markup(escape_text_to_string(delimiter))
       let mut first = true
       for line in node.v.tex_layout.iter() {
         if !first {
           ctx.markup("<br>")
         }
         first = false
-        let text = line.node.v
-        ctx.markup(escape_text_to_string(text))
+        ctx.markup(escape_text_to_string(line.node.v))
       }
-      out.write_string(if node.v.display { "$$" } else { "$" })
-      ctx.markup(out.to_string())
+      ctx.markup(escape_text_to_string(delimiter))
     }
   }
 }
@@ -231,10 +230,13 @@ fn anchor_markup(href : String?, title : String?) -> String {
     None => ()
   }
   match title {
-    Some(text) =>
-      if text.length() > 0 {
-        attrs.push(("title", text))
+    Some(text) => {
+      let trimmed = truncate_js(text)
+      // DOMPurify drops any attribute value that can break out of markup.
+      if trimmed.length() > 0 && !breakout_value(trimmed) {
+        attrs.push(("title", trimmed))
       }
+    }
     None => ()
   }
   anchor_policy(attrs)

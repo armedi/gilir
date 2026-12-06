@@ -121,26 +121,9 @@ fn clean_url(value : String) -> String? {
       percent_encode(out, c)
     }
   }
-  let encoded = out.to_string()
-  let fixed = StringBuilder()
-  let mut i = 0
-  while i < encoded.length() {
-    if i + 2 < encoded.length() &&
-      encoded.get_char(i) == Some('%') &&
-      encoded.get_char(i + 1) == Some('2') &&
-      encoded.get_char(i + 2) == Some('5') {
-      // `encodeURI` leaves `%25` for a literal percent; marked keeps `%`.
-      fixed.write_char('%')
-      i = i + 3
-    } else {
-      match encoded.get_char(i) {
-        Some(c) => fixed.write_char(c)
-        None => ()
-      }
-      i = i + 1
-    }
-  }
-  Some(fixed.to_string())
+  // `encodeURI` escapes a literal `%` to `%25`; marked then replaces `%25`
+  // with `%`. Keeping `%` unescaped here is the same result in one pass.
+  Some(out.to_string())
 }
 
 ///|
@@ -148,9 +131,16 @@ fn clean_url(value : String) -> String? {
 fn compact_uri(value : String) -> String {
   let out = StringBuilder()
   for c in value {
-    if !is_js_space(c) &&
-      !(c >= '\u{0000}' && c <= '\u{0020}') &&
-      c != '\u{00A0}' {
+    // DOMPurify's ATTR_WHITESPACE: controls, spaces and the Unicode spaces a
+    // scheme could be split with.
+    let strip = (c >= '\u{0000}' && c <= '\u{0020}') ||
+      c == '\u{00A0}' ||
+      c == '\u{1680}' ||
+      c == '\u{180E}' ||
+      (c >= '\u{2000}' && c <= '\u{2029}') ||
+      c == '\u{205F}' ||
+      c == '\u{3000}'
+    if !strip {
       out.write_char(c)
     }
   }

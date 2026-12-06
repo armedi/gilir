@@ -462,7 +462,7 @@ fn body_block(model : Model, emit : @cmd.Emit[Msg]) -> Html {
           div(
             class="task-body-view",
             attrs=@html.Attrs::build().attribute("data-body-host", ""),
-            [markdown_html(editor.draft, true)],
+            [markdown_html(editor.draft, !editor.busy)],
           )
         },
         if editor.error.length() > 0 {

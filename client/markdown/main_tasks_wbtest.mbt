@@ -38,11 +38,11 @@ test "a same-line nested task list maps both markers" {
 
 ///|
 test "a lazily continued blockquote keeps later task items aligned" {
-  let source = "> before\nlazy\n- [ ] item\n\n- [ ] next"
+  let source = "> before\nlazy\n> - [ ] item\n\n- [ ] next"
   assert_eq(markers(source), [' ', ' '])
   assert_eq(
     toggle_task(source, 1),
-    "> before\nlazy\n- [ ] item\n\n- [x] next",
+    "> before\nlazy\n> - [ ] item\n\n- [x] next",
   )
 }
 
@@ -204,8 +204,9 @@ test "handles empty input" {
 test "a misaligned document fails closed" {
   // A parsed document whose offsets do not match the source it is rendered
   // against must not offer any interactive checkbox.
-  // Two markers in the parsed document, but only one in the rendered source:
-  // the counts disagree, so no checkbox may be interactive.
+  // The parsed document has the same number of markers as the source, but the
+  // second source character is `x` where the document says ` `. Alignment
+  // fails on the character, so no checkbox may be interactive.
   let parsed = @cmark.Doc::from_string("- [ ] a\n- [ ] b", strict=false, locs=true)
   let html = render_doc(parsed, "- [ ] a\n- [x] b", true)
   assert_eq(count_occurrences(html, "<input"), 2)

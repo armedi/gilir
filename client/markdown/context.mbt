@@ -27,6 +27,9 @@ priv enum RawTextMode {
 priv struct Checkbox {
   checked : Bool
   label : String
+  /// The source offset the checkbox was rendered from, checked against the
+  /// collected offsets before any checkbox is made interactive.
+  offset : Int
 }
 
 ///|
@@ -63,9 +66,24 @@ fn Context::write(self : Context, text : String) -> Unit {
 
 ///|
 /// Generated markup. A newline also becomes a space on the label tap, because
-/// main computes a checkbox label from the rendered text.
+/// main computes a checkbox label from the rendered text. Inside a kept
+/// `<textarea>` the markup is inert RCDATA, so its `<`/`>` must be escaped
+/// instead of being written as live HTML.
 fn Context::markup(self : Context, text : String) -> Unit {
-  self.write(text)
+  match self.mode {
+    RawText(Keep, _) => {
+      let escaped = StringBuilder()
+      for c in text {
+        match c {
+          '<' => escaped.write_string("&lt;")
+          '>' => escaped.write_string("&gt;")
+          _ => escaped.write_char(c)
+        }
+      }
+      self.hidden.write_string(escaped.to_string())
+    }
+    _ => self.write(text)
+  }
   if text.contains("\n") {
     match self.tap {
       Some(tap) => tap.write_char(' ')
@@ -75,11 +93,35 @@ fn Context::markup(self : Context, text : String) -> Unit {
 }
 
 ///|
-fn Context::raw_html(self : Context, text : String) -> Unit {
-  match self.mode {
-    Normal => sanitize(self, text)
-    _ => ()
+/// A source text run that must be escaped but not autolinked or re-parsed.
+fn Context::escape_text_write(self : Context, text : String) -> Unit {
+  if text.length() == 0 {
+    return
   }
+  self.write(escape_text_to_string(text))
+  match self.tap {
+    Some(tap) => tap.write_string(text)
+    None => ()
+  }
+}
+
+///|
+/// Flush a kept `<textarea>` buffer. Declared here so the block writer can close
+/// an unclosed RCDATA element at the end of the document, while the sanitizer
+/// owns the buffer's contents.
+fn Context::flush_kept(self : Context) -> Unit {
+  if self.mode is RawText(Keep, _) {
+    self.mode = Normal
+    flush_kept_buffer(self)
+  }
+}
+
+///|
+fn Context::raw_html(self : Context, text : String) -> Unit {
+  // Raw HTML arrives in pieces (inline runs, HTML-block lines). A piece that
+  // arrives inside a raw-text or dropped mode still has to be parsed: it may
+  // contain the closing tag that ends the mode.
+  sanitize(self, text)
 }
 
 ///|

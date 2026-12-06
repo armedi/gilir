@@ -23,7 +23,7 @@ test "text and inline emphasis are escaped and rendered" {
 
 
 ///|
-test "links keep http(s) and drop every other scheme" {
+test "links keep safe schemes and harden anchors" {
   let http = render("[a](https://example.test/x)")
   assert_true(http.contains("href=\"https://example.test/x\""))
   assert_true(http.contains("target=\"_blank\""))
@@ -168,7 +168,7 @@ test "a non-gfm bracket stays text and never steals a checkbox" {
   assert_true(html.contains("data-task-index=\"0\""))
   assert_false(html.contains("data-task-index=\"1\""))
   assert_true(html.contains("class=\"task-checkbox\""))
-  assert_true(html.contains("[a] text") || html.contains("data-task-index"))
+  assert_true(html.contains("[a] text"))
   let offsets = task_offsets(src).unwrap()
   assert_eq(offsets.length(), 1)
   assert_eq(src.get_char(offsets[0].to_int()), Some(' '))

@@ -330,3 +330,17 @@ fn render_table(
   }
   ctx.markup("</table>\n")
 }
+
+///|
+/// Render arbitrary source lines as a paragraph or a GFM table.
+fn render_lines_run(ctx : Context, lines : Array[String], tight~ : Bool) -> Unit {
+  match find_table(lines) {
+    None => render_lines_paragraph(ctx, lines, tight~)
+    Some(spec) => {
+      if spec.start > 0 {
+        render_lines_paragraph(ctx, slice_lines(lines, 0, spec.start), tight~)
+      }
+      render_table(ctx, spec.header, spec.aligns, spec.rows)
+    }
+  }
+}

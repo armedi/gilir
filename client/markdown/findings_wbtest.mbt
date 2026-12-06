@@ -132,7 +132,7 @@ test "tables render inside quotes and list items" {
   assert_true(quoted.contains("<blockquote>"))
   assert_true(quoted.contains("<th>a</th>"))
   let listed = render("- a | b\n  --- | ---\n  1 | 2")
-  assert_true(listed.contains("<li><table>") || listed.contains("<li><p>"))
+  assert_true(listed.contains("<li><table>"))
   assert_true(listed.contains("<th>a</th>"))
 }
 
@@ -283,4 +283,140 @@ test "a long label is truncated at 120 units" {
   let html = render("- [ ] " + long)
   let label = "x".repeat(117) + "…"
   assert_true(html.contains("aria-label=\"" + label + "\""))
+}
+
+///|
+test "a raw-text element closes at its own end tag, not the block" {
+  // Regression: a dropped/raw-text mode used to swallow the rest of the
+  // document because raw HTML was not parsed while a mode was active.
+  let svg = render("<svg><rect/></svg>\n\n- [ ] real", interactive=true)
+  assert_true(svg.contains("<input"))
+  assert_false(svg.contains("disabled=\"\""))
+  let script = render("a <script>x</script>\n\n- [ ] real", interactive=true)
+  assert_true(script.contains("class=\"task-checkbox\""))
+  let video = render("a <video>x</video>\n\n- [ ] real", interactive=true)
+  assert_true(video.contains("class=\"task-checkbox\""))
+}
+
+///|
+test "an inline textarea keeps its content as inert text" {
+  assert_eq(
+    render("a <textarea><b>bold</b></textarea> b"),
+    "<p>a &lt;b&gt;bold&lt;/b&gt; b</p>\n",
+  )
+}
+
+///|
+test "self-closing raw-text tags still open their element" {
+  assert_eq(render("<script/>alert(1)</script>after"), "<p>after</p>\n")
+  assert_eq(render("<style/>p{}</style>after"), "<p>after</p>\n")
+  assert_eq(render("<textarea/><b>hi</b></textarea>"), "<p>&lt;b&gt;hi&lt;/b&gt;</p>\n")
+}
+
+///|
+test "comments end at html5 abrupt-close forms and ignore internal dashes" {
+  assert_eq(render("<!-- a -- b -->after"), "after")
+  assert_eq(render("<!-- a -- <b>bold</b> -->after"), "after")
+  assert_eq(render("<!-->after"), "after")
+  assert_eq(render("<!--->after"), "after")
+}
+
+///|
+test "dom-clobbering id and name attributes are always dropped" {
+  assert_eq(
+    render("<a id=\"location\" name=\"cookie\" href=\"/x\">l</a>"),
+    "<p><a href=\"/x\" rel=\"noopener noreferrer\">l</a></p>\n",
+  )
+  assert_eq(render("<div id=\"body\" name=\"createElement\">d</div>"), "<div>d</div>")
+}
+
+///|
+test "percent-encoded destinations keep their encoding" {
+  assert_eq(
+    render("[p](https://example.com/100%25)"),
+    "<p><a href=\"https://example.com/100%25\" target=\"_blank\" rel=\"noopener noreferrer\">p</a></p>\n",
+  )
+  assert_eq(
+    render("[l](https://example.com/%2520)"),
+    "<p><a href=\"https://example.com/%2520\" target=\"_blank\" rel=\"noopener noreferrer\">l</a></p>\n",
+  )
+}
+
+///|
+test "math delimiters stay around their content" {
+  assert_eq(render("inline $x + y$ math"), "<p>inline $x + y$ math</p>\n")
+  assert_eq(render("display $$x + y$$ math"), "<p>display $$x + y$$ math</p>\n")
+}
+
+///|
+test "aria attribute names may contain a hyphen" {
+  assert_eq(
+    render("<p aria-label=\"ok\" aria-foo-bar=\"1\">x</p>"),
+    "<p aria-label=\"ok\" aria-foo-bar=\"1\">x</p>",
+  )
+}
+
+///|
+test "a link title is trimmed and never breaks out of markup" {
+  assert_eq(
+    render("[t](https://e.test \"  spaced  \")"),
+    "<p><a href=\"https://e.test\" title=\"spaced\" target=\"_blank\" rel=\"noopener noreferrer\">t</a></p>\n",
+  )
+  assert_false(render("[t](https://e.test \"x</script>y\")").contains("title="))
+  assert_false(render("[t](https://e.test \"x-->y\")").contains("title="))
+}
+
+///|
+test "a stray closing br is a br and implicit table bodies appear" {
+  assert_eq(render("hello</br>world"), "<p>hello<br>world</p>\n")
+  assert_eq(
+    render("<table>\n<thead><tr><th>h</th></tr></thead>\n<tr><td>a</td></tr>\n</table>"),
+    "<table>\n<thead><tr><th>h</th></tr></thead>\n<tbody><tr><td>a</td></tr>\n</tbody></table>",
+  )
+}
+
+///|
+test "a footnote definition is literal text and never a checkbox" {
+  assert_eq(render("[^1]: the note"), "<p>[^1]: the note</p>\n")
+  assert_eq(render("[^1]: - [ ] footnote"), "<p>[^1]: - [ ] footnote</p>\n")
+  let html = render("[^1]: - [ ] footnote\n\n- [ ] real", interactive=true)
+  // Only the real list item is a checkbox, and it is interactive at index 0.
+  assert_eq(count_occurrences(html, "<input"), 1)
+  assert_true(html.contains("data-task-index=\"0\""))
+  assert_false(html.contains("disabled=\"\""))
+}
+
+///|
+test "a misaligned render disables every checkbox" {
+  let parsed = @cmark.Doc::from_string("- [ ] a\n- [ ] b", strict=false, locs=true)
+  let html = render_doc(parsed, "- [ ] a\n- [x] b", true)
+  assert_eq(count_occurrences(html, "<input"), 2)
+  assert_false(html.contains("class=\"task-checkbox\""))
+}
+
+///|
+test "a literal multi-block item keeps all of its blocks" {
+  let html = render("- [ ]\n  ```\n  code\n  ```\n  - [ ] dropped\n\n- [ ] target", interactive=true)
+  // The label-less outer bracket stays text, then its blocks render in order;
+  // the nested item is a real checkbox, and the last item is interactive.
+  assert_true(html.contains("<li><p>[ ]</p>\n<div class=\"md-code-block\">"))
+  assert_eq(count_occurrences(html, "<input"), 2)
+  assert_true(html.contains("data-task-index=\"1\""))
+  assert_false(html.contains("disabled=\"\""))
+}
+
+///|
+test "a task item that starts with a table is not a task" {
+  assert_eq(
+    render("- [ ] a | b\n  --- | ---\n  1 | 2"),
+    "<ul>\n<li><table>\n<thead>\n<tr>\n<th>[ ] a</th>\n<th>b</th>\n</tr>\n</thead>\n<tbody><tr>\n<td>1</td>\n<td>2</td>\n</tr>\n</tbody></table>\n</li>\n</ul>\n",
+  )
+}
+
+///|
+test "a loose literal item keeps its bracket inside the paragraph" {
+  assert_eq(
+    render("- [a] text\n\n  second para"),
+    "<ul>\n<li><p>[a] text</p>\n<p>second para</p>\n</li>\n</ul>\n",
+  )
 }

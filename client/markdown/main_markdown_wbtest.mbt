@@ -176,7 +176,7 @@ test "wraps fenced code with a language label and copy button" {
 test "omits the language label when no language is given" {
   let html = render("```\nplain\n```")
   assert_false(html.contains("md-code-lang"))
-  assert_true(html.contains("button.md-code-copy") || html.contains("md-code-copy"))
+  assert_true(html.contains("class=\"md-code-copy\""))
 }
 
 ///|
@@ -223,7 +223,7 @@ test "a forged raw checkbox never shifts the interactive index mapping" {
 test "same-line nested and lazily continued quote lists stay interactive" {
   for source in [
     "- - [ ] nested\n- [ ] next",
-    "> before\nlazy\n- [ ] item\n\n- [ ] next",
+    "> before\nlazy\n> - [ ] item\n\n- [ ] next",
   ] {
     let html = render(source, interactive=true)
     assert_true(html.contains("<input"))

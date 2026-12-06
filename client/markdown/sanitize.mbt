@@ -378,6 +378,11 @@ fn sanitize_attrs(tag : String, attrs : Array[RawAttr]) -> Array[(String, String
     if !allowed {
       continue
     }
+    // DOMPurify's clobber check needs a live DOM; dropping them always is the
+    // documented, safe choice for a pure renderer.
+    if name == "id" || name == "name" {
+      continue
+    }
     if name == "for" && tag != "label" && tag != "output" {
       continue
     }
@@ -408,7 +413,8 @@ fn aria_name(name : String) -> Bool {
     let ok = (c >= 'a' && c <= 'z') ||
       (c >= 'A' && c <= 'Z') ||
       (c >= '0' && c <= '9') ||
-      c == '_'
+      c == '_' ||
+      c == '-'
     if !ok {
       return false
     }
@@ -504,13 +510,10 @@ fn sanitize_text(ctx : Context, text : String) -> Unit {
 ///|
 /// Open a tag whose content is dropped or kept inert.
 fn enter_raw(ctx : Context, name : String, keep : Bool, self_closing : Bool) -> Unit {
-  if self_closing {
-    return
-  }
-  if keep && name == "textarea" {
-    // A self-closing textarea still opens in the browser's parser.
-    ctx.mode = RawText(Keep, name)
-  } else if keep {
+  // A `/` before `>` is ignored on HTML raw-text elements, so `<script/>` still
+  // opens the element.
+  let _ = self_closing
+  if keep {
     ctx.mode = RawText(Keep, name)
   } else {
     ctx.mode = RawText(Drop, name)
@@ -548,7 +551,7 @@ fn sanitize(ctx : Context, raw : String) -> Unit {
             // Consume the closing tag itself.
             state.skip_to_gt()
             ctx.mode = Normal
-            flush_kept(ctx)
+            flush_kept_buffer(ctx)
           }
           None => {
             let body = raw[state.pos:].to_owned()
@@ -608,26 +611,36 @@ fn sanitize(ctx : Context, raw : String) -> Unit {
             Some('!') =>
               if raw.get_char(state.pos + 2) == Some('-') &&
                 raw.get_char(state.pos + 3) == Some('-') {
-                // Comment: `-->` or `--!>` ends it.
-                let mut index = state.pos + 4
-                let mut done = false
-                while index < raw.length() {
-                  if raw.get_char(index) == Some('-') &&
-                    raw.get_char(index + 1) == Some('-') {
-                    state.pos = index + 2
-                    if raw.get_char(state.pos) == Some('>') {
-                      state.pos = state.pos + 1
-                    } else if raw.get_char(state.pos) == Some('!') &&
-                      raw.get_char(state.pos + 1) == Some('>') {
-                      state.pos = state.pos + 2
+                // Comment. `<!-->`, `<!--->`, `-->` and `--!>` all end one.
+                state.pos = state.pos + 4
+                if raw.get_char(state.pos) == Some('>') {
+                  state.pos = state.pos + 1
+                } else if raw.get_char(state.pos) == Some('-') &&
+                  raw.get_char(state.pos + 1) == Some('>') {
+                  state.pos = state.pos + 2
+                } else {
+                  let mut index = state.pos
+                  let mut done = false
+                  while index < raw.length() {
+                    if raw.get_char(index) == Some('-') &&
+                      raw.get_char(index + 1) == Some('-') {
+                      if raw.get_char(index + 2) == Some('>') {
+                        state.pos = index + 3
+                        done = true
+                        break
+                      }
+                      if raw.get_char(index + 2) == Some('!') &&
+                        raw.get_char(index + 3) == Some('>') {
+                        state.pos = index + 4
+                        done = true
+                        break
+                      }
                     }
-                    done = true
-                    break
+                    index = index + 1
                   }
-                  index = index + 1
-                }
-                if !done {
-                  state.pos = raw.length()
+                  if !done {
+                    state.pos = raw.length()
+                  }
                 }
               } else {
                 state.skip_to_gt()
@@ -645,7 +658,18 @@ fn sanitize(ctx : Context, raw : String) -> Unit {
                 state.skip_to_gt()
                 // An end tag with no matching open tag is harmless, but it must
                 // not close a sanitizer-opened raw-text mode.
-                if element_in(name, allowed_tags) {
+                if name == "br" {
+                  // A browser turns a stray `</br>` into a `<br>`.
+                  ctx.markup("<br>")
+                } else if element_in(name, allowed_tags) {
+                  if name == "thead" || name == "tbody" || name == "tfoot" {
+                    match implicit_bodies.search_by(fn(open) { open == name }) {
+                      Some(index) => {
+                        let _ = implicit_bodies.remove(index)
+                      }
+                      None => ()
+                    }
+                  }
                   if name == "table" {
                     match implicit_bodies.search_by(fn(open) { open == "table" }) {
                       Some(index) => {
@@ -685,17 +709,22 @@ fn sanitize(ctx : Context, raw : String) -> Unit {
                 enter_dropped(ctx, name, false, self_closing)
               } else if element_in(name, allowed_tags) {
                 if (name == "tr" || name == "td" || name == "th") &&
-                  implicit_bodies.search_by(fn(open) { open == "table" }) is Some(_) &&
-                  !implicit_bodies.contains("tbody") {
+                  implicit_bodies.contains("table") &&
+                  !implicit_bodies.contains("tbody") &&
+                  !implicit_bodies.contains("thead") &&
+                  !implicit_bodies.contains("tfoot") {
                   ctx.markup("<tbody>")
                   implicit_bodies.push("tbody")
                 }
                 write_open_tag(ctx, name, sanitize_attrs(name, attrs))
-                if self_closing {
-                  write_close_tag(ctx, name)
-                } else if name == "table" && table_needs_tbody(raw, state.pos) {
-                  // The HTML parser inserts a `<tbody>` for rows written
-                  // directly inside a `<table>`, around them.
+                // A `/` on a non-void HTML element is ignored; the element
+                // stays open. Only void tags have no content.
+                if name == "table" {
+                  // Rows written directly inside a `<table>` get an implicit
+                  // `<tbody>`; track the open table so `<tr>` can tell.
+                  implicit_bodies.push(name)
+                } else if (name == "thead" || name == "tbody" || name == "tfoot") &&
+                  implicit_bodies.contains("table") {
                   implicit_bodies.push(name)
                 } else if name == "pre" && raw.get_char(state.pos) == Some('\n') {
                   // The HTML parser drops one newline right after `<pre>`.
@@ -713,17 +742,12 @@ fn sanitize(ctx : Context, raw : String) -> Unit {
         }
     }
   }
-  if ctx.mode is RawText(Keep, _) {
-    // An unclosed `<textarea>` keeps everything after it as text.
-    ctx.mode = Normal
-    flush_kept(ctx)
-  }
 }
 
 ///|
 /// Release the buffer kept for a `<textarea>`: it holds already-escaped text and
 /// markup, so it is written verbatim once the element ends.
-fn flush_kept(ctx : Context) -> Unit {
+fn flush_kept_buffer(ctx : Context) -> Unit {
   if ctx.hidden.is_empty() {
     return
   }
@@ -807,26 +831,4 @@ fn strip_placeholders(text : String) -> String {
   out.to_string()
 }
 
-///|
-/// Whether a `<table>`'s next non-space token is a `<tr>`, which the browser
-/// implicitly wraps in a `<tbody>`.
-fn table_needs_tbody(raw : String, pos : Int) -> Bool {
-  let mut index = pos
-  while index < raw.length() {
-    let c = raw.get_char(index).unwrap_or(' ')
-    if c == '\n' || c == '\r' || c == '\t' || c == '\u{000C}' || c == ' ' {
-      index = index + 1
-      continue
-    }
-    if c != '<' {
-      return false
-    }
-    if raw.get_char(index + 1) == Some('/') {
-      return false
-    }
-    let name = tag_name_at(raw, index)
-    return name == "tr" || name == "td" || name == "th"
-  }
-  false
-}
 

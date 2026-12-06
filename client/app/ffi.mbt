@@ -86,11 +86,19 @@ extern "js" fn js_copy_code_hook() -> Unit =
   #|      scratch.remove()
   #|    }
   #|  }
+  #|  // Mirror main's copyCodeText: the selection copy runs synchronously inside
+  #|  // the click (which keeps user activation for execCommand), and only its
+  #|  // own failure rejects.
   #|  const copyText = (value) => {
   #|    if (navigator.clipboard && navigator.clipboard.writeText) {
   #|      return navigator.clipboard.writeText(value).catch(() => { legacy(value) })
   #|    }
-  #|    return Promise.resolve().then(() => { legacy(value) })
+  #|    try {
+  #|      legacy(value)
+  #|      return Promise.resolve()
+  #|    } catch (error) {
+  #|      return Promise.reject(error)
+  #|    }
   #|  }
   #|  window.__gilirCopyCode = (button) => {
   #|    const block = button.closest('.md-code-block')
@@ -111,10 +119,14 @@ extern "js" fn js_copy_code_hook() -> Unit =
   #|      announce(message)
   #|      window.setTimeout(reset, 1600)
   #|    }
-  #|    copyText(text).then(
-  #|      () => settle('Copied', 'Code copied to clipboard.'),
-  #|      () => settle('Copy failed', 'Could not copy the code.'),
-  #|    )
+  #|    try {
+  #|      Promise.resolve(copyText(text)).then(
+  #|        () => settle('Copied', 'Code copied to clipboard.'),
+  #|        () => settle('Copy failed', 'Could not copy the code.'),
+  #|      )
+  #|    } catch (_) {
+  #|      settle('Copy failed', 'Could not copy the code.')
+  #|    }
   #|  }
   #|}
 
