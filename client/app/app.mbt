@@ -132,6 +132,9 @@ pub struct Model {
   /// without a request.
   deleted : Array[String]
   filter : TaskStatus?
+  /// The project the queue is scoped to, from the Projects card's metrics
+  /// button. `None` is "All projects".
+  project_filter : Int64?
   title : String
   body : String
   repo_text : String
@@ -148,6 +151,19 @@ pub struct Model {
   /// Dispatch slots currently in use, from `service.status`. `None` while the
   /// watcher cannot read OpenCode, matching the original header which shows `-`.
   occupied : Int32?
+  /// Draft storage. The browser wraps `localStorage`; tests capture a map.
+  store : DraftStore
+  /// Whether each management list has arrived yet, so the first run can tell
+  /// "no repositories" from "not loaded".
+  repos_load : ListLoad
+  projects_load : ListLoad
+  /// The add-repository form, and whether its card composer is open
+  /// (`route == AddRepo`).
+  add_repo : AddRepoForm
+  new_project : NewProjectForm
+  /// Per-row transient state, keyed by id. A missing key is the idle state.
+  repo_rows : Map[Int64, RepoRowState]
+  project_rows : Map[Int64, ProjectRowState]
 }
 
 ///|
@@ -198,6 +214,17 @@ pub(all) enum Msg {
   BodySaveRequested
   BodySaved(Int32, TaskId, String, Task)
   BodySaveFailed(Int32, TaskId, String)
+  /// A management list request failed; the code is kept so a later task can
+  /// distinguish "not found" from a transport failure.
+  ReposFailed(RpcError)
+  ProjectsFailed(RpcError)
+  AddRepo(AddRepoMsg)
+  NewProject(NewProjectMsg)
+  RepoRow(Int64, RepoRowMsg)
+  ProjectRow(Int64, ProjectRowMsg)
+  /// The Projects card's metrics button: scope the queue to one project.
+  ViewProjectTasks(Int64)
+  ProjectFilterChanged(Int64?)
 }
 
 ///|
@@ -210,6 +237,11 @@ fn field(value : @json.Json, name : String) -> @json.Json? {
 
 ///|
 fn initial() -> Model {
+  initial_with(DraftStore::browser())
+}
+
+///|
+fn initial_with(store : DraftStore) -> Model {
   {
     tasks: [],
     projects: [],
@@ -221,6 +253,7 @@ fn initial() -> Model {
     detail_pending: false,
     deleted: [],
     filter: None,
+    project_filter: None,
     title: "",
     body: "",
     repo_text: storage_get("gilir.draft.repo"),
@@ -235,6 +268,16 @@ fn initial() -> Model {
     blocker_text: "",
     body_editor: empty_body_editor(),
     occupied: None,
+    store,
+    repos_load: Pending,
+    projects_load: Pending,
+    add_repo: restore_add_repo_form(store),
+    new_project: {
+      ..empty_new_project_form(),
+      name: restore_new_project_name(store),
+    },
+    repo_rows: Map([]),
+    project_rows: Map([]),
   }
 }
 
@@ -310,9 +353,18 @@ fn apply_route(
   route : Route,
   emit : @cmd.Emit[Msg],
 ) -> (Model, @cmd.Cmd) {
+  // Entering the add-repository route remounts main's form, which re-reads the
+  // draft and clears its error. Leaving it closes nothing on the server, but the
+  // draft must follow what the fields last held, so re-read it on either edge.
+  let add_repo = if route == AddRepo || model.route == AddRepo {
+    restore_add_repo_form(model.store)
+  } else {
+    model.add_repo
+  }
   let base = {
     ..model,
     route,
+    add_repo,
     detail_seq: model.detail_seq + 1,
     detail: None,
     missing: None,
@@ -322,7 +374,12 @@ fn apply_route(
       generation: model.body_editor.generation + 1,
     },
   }
-  request_detail(base, emit)
+  let (base, detail) = request_detail(base, emit)
+  if route == AddRepo {
+    (base, @rabbita.batch([detail, focus_add_repo_path_cmd()]))
+  } else {
+    (base, detail)
+  }
 }
 
 ///|
@@ -413,6 +470,79 @@ fn repo_array(value : @json.Json) -> Array[Repo] {
 }
 
 ///|
+/// Load the repository list. Split from `cmd_load` so a management action can
+/// reload just the list it changed, the way main's `loadRepos`/`loadProjects`
+/// are separate.
+fn cmd_list_repos(emit : @cmd.Emit[Msg]) -> @cmd.Cmd {
+  rpc_cmd(
+    "repo.list",
+    @json.Json::object({}),
+    slot="repo.list",
+    fn(result) {
+      match result {
+        Ok(value) => emit(ReposLoaded(repo_array(value)))
+        Err(error) => emit(ReposFailed(error))
+      }
+    },
+  )
+}
+
+///|
+fn cmd_list_projects(emit : @cmd.Emit[Msg]) -> @cmd.Cmd {
+  rpc_cmd(
+    "project.list",
+    @json.Json::object({}),
+    slot="project.list",
+    fn(result) {
+      match result {
+        Ok(value) => emit(ProjectsLoaded(project_array(value)))
+        Err(error) => emit(ProjectsFailed(error))
+      }
+    },
+  )
+}
+
+///|
+/// Reload the lists a management action changed, then report `done` so the row
+/// or form can leave its busy state. No slot: a slotted request can be aborted
+/// by the poll, and an aborted request reports nothing, which would leave the
+/// row busy forever (main's `finally` always runs).
+fn reload_then(
+  emit : @cmd.Emit[Msg],
+  repos~ : Bool = false,
+  projects~ : Bool = false,
+  done~ : Msg,
+) -> @cmd.Cmd {
+  let reloads : Array[@cmd.Cmd] = []
+  if repos {
+    reloads.push(rpc_cmd(
+      "repo.list",
+      @json.Json::object({}),
+      fn(result) {
+        match result {
+          Ok(value) => emit(ReposLoaded(repo_array(value)))
+          Err(error) => emit(ReposFailed(error))
+        }
+      },
+    ))
+  }
+  if projects {
+    reloads.push(rpc_cmd(
+      "project.list",
+      @json.Json::object({}),
+      fn(result) {
+        match result {
+          Ok(value) => emit(ProjectsLoaded(project_array(value)))
+          Err(error) => emit(ProjectsFailed(error))
+        }
+      },
+    ))
+  }
+  reloads.push(@cmd.custom_cmd(fn(scheduler) { scheduler.add(emit(done)) }))
+  @rabbita.batch(reloads)
+}
+
+///|
 fn cmd_load(emit : @cmd.Emit[Msg]) -> @cmd.Cmd {
   // Each list request owns its slot, so a poll supersedes the previous poll of
   // the same list instead of racing it.
@@ -427,28 +557,8 @@ fn cmd_load(emit : @cmd.Emit[Msg]) -> @cmd.Cmd {
       }
     },
   )
-  let projects = rpc_cmd(
-    "project.list",
-    @json.Json::object({}),
-    slot="project.list",
-    fn(result) {
-      match result {
-        Ok(value) => emit(ProjectsLoaded(project_array(value)))
-        Err(error) => emit(Failed(error.message))
-      }
-    },
-  )
-  let repos = rpc_cmd(
-    "repo.list",
-    @json.Json::object({}),
-    slot="repo.list",
-    fn(result) {
-      match result {
-        Ok(value) => emit(ReposLoaded(repo_array(value)))
-        Err(error) => emit(Failed(error.message))
-      }
-    },
-  )
+  let projects = cmd_list_projects(emit)
+  let repos = cmd_list_repos(emit)
   let status = rpc_cmd(
     "service.status",
     @json.Json::object({}),
@@ -770,8 +880,43 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
       }
       ({ ..model, tasks, busy: false, }, @rabbita.none)
     }
-    ProjectsLoaded(projects) => ({ ..model, projects, }, @rabbita.none)
-    ReposLoaded(repos) => ({ ..model, repos, }, @rabbita.none)
+    ProjectsLoaded(projects) => {
+      // Prune against the list that just arrived, not the old one: a project
+      // that disappeared must lose its row state.
+      let next = { ..model, projects, projects_load: Ready }
+      ({ ..next, project_rows: next.prune_manage_rows().project_rows }, @rabbita.none)
+    }
+    ReposLoaded(repos) => {
+      let next = { ..model, repos, repos_load: Ready }
+      ({ ..next, repo_rows: next.prune_manage_rows().repo_rows }, @rabbita.none)
+    }
+    ReposFailed(error) =>
+      (
+        {
+          ..model,
+          repos_load: Failed,
+          error: error_text(error.message),
+        },
+        @rabbita.none,
+      )
+    ProjectsFailed(error) =>
+      (
+        {
+          ..model,
+          projects_load: Failed,
+          error: error_text(error.message),
+        },
+        @rabbita.none,
+      )
+    AddRepo(msg) => update_add_repo(model, msg, emit)
+    NewProject(msg) => update_new_project(model, msg, emit)
+    RepoRow(id, msg) => update_repo_row(model, id, msg, emit)
+    ProjectRow(id, msg) => update_project_row(model, id, msg, emit)
+    ViewProjectTasks(id) => {
+      let scoped = { ..model, project_filter: Some(id) }
+      (scoped, history_cmd(emit, "/"))
+    }
+    ProjectFilterChanged(project) => ({ ..model, project_filter: project }, @rabbita.none)
     ServiceLoaded(settings, occupied~) =>
       (
         {

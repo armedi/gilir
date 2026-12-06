@@ -35,8 +35,8 @@ Test coverage: main has 304 Go test functions + 94 dashboard tests; the port has
 |---|---|---|---|---|
 | D1 | H ✔ | Block / Request changes can never succeed: `MessageChanged` is never emitted by any view; the only textarea emits `CommentChanged`. | `TaskDetailPane.jsx:465-538` | `client/app/app.mbt:157,765,794-867`, `view.mbt:951-956` |
 | D2 | H ✔ | No URL routing: no `/tasks/GILIR-n`, `/tasks/new`, `/projects`, `/projects/repos/new`, 404 page; refresh/deep link/back-forward lost. | `router.js`, `shell.js`, `NotFoundPage.jsx` | `app.mbt:55-59` (in-memory `View`) |
-| D3 | H ✔ | Add-repository form (first-run + Projects view) absent; no `repo.add` in client. | `AddRepoForm.jsx`, `QueuePage.jsx:14-36` | `view.mbt:1104-1106` (hint only) |
-| D4 | H | Project/repo management absent: link/unlink/remove repo, rename/remove project, counts. | `ProjectsReposView.jsx` | `view.mbt:1149-1222` (read-only) |
+| D3 | H ✔ | Add-repository form (first-run + Projects view) absent; no `repo.add` in client. | `AddRepoForm.jsx`, `QueuePage.jsx:14-36` | fixed: `client/app/manage.mbt`, `manage_view.mbt` (`add_repo_form`), first run in `view.mbt` (`queue_overview`) |
+| D4 | H ✔ | Project/repo management absent: link/unlink/remove repo, rename/remove project, counts. | `ProjectsReposView.jsx` | fixed: `client/app/manage_view.mbt` (`projects_view`, `repo_row`, `project_row`) |
 | D5 | H | Inspector panel absent: status/priority/repo selects, sessions list + OpenCode links, blocker add/remove. Detail decoder hard-codes `sessions: []`, `attempt: None`. | `TaskInspectorPanel.jsx` | `app.mbt:416,443` |
 | D6 | H ✔ | Task delete (with confirm) absent. | `TaskDetailPane.jsx:718-785` | absent |
 | D7 | H | Inline title editing absent. | `TaskDetailPane.jsx:254-312,648-692` | `view.mbt:829` |
@@ -87,7 +87,7 @@ showed errors.
 | U5 | H | Watcher errors are invisible. With OpenCode down, main shows the **Warning** state plus an amber “OpenCode warning … Retry” banner. The port shows **Running** even though `service.status` returns `watcher_error: "cannot read OpenCode sessions"`. |
 | U6 | M | Unknown occupancy renders `0/1` (main `-/1` + sr-only “- of 1 dispatch slots in use”). Decrease isn't disabled at 1; no `title` tooltips. |
 | U7 | M | No inspector toggle button at the header's right edge on task pages. |
-| U8 | M | With no repositories, main's header CTA becomes “Add repository”; the port keeps “New task”. |
+| U8 | M ✔ | With no repositories, main's header CTA becomes “Add repository”; the port keeps “New task”. |
 | U9 | M | No notices (e.g. “Queue paused” after pausing). |
 
 **Queue sidebar**
@@ -97,7 +97,7 @@ showed errors.
 | U10 | M | No “All projects” select (only status). Missing sr-only labels and the `aria-label="Queue filters"` region. |
 | U11 | M | Rows show `alpha alpha` / `beta beta` (repo repeated after the project name of the same name). |
 | U12 | M | Done group isn't collapsed by default; groups have no chevrons and can't collapse. |
-| U13 | H | First run (no repos): main shows “No repositories connected” + Add repository in the sidebar and a “Connect your first repository” form in the center. The port shows “Queue is clear” and the generic “Dispatch queue” landing. |
+| U13 | H ✔ | First run (no repos): main shows “No repositories connected” + Add repository in the sidebar and a “Connect your first repository” form in the center. The port shows “Queue is clear” and the generic “Dispatch queue” landing. |
 | U14 | M | Clicking a task row while Projects & Repos is open highlights the row, but the center panel stays on Projects. The task never opens. |
 
 **Task detail**
@@ -123,7 +123,7 @@ showed errors.
 
 | # | Sev | Finding |
 |---|---|---|
-| U24 | H | A different page. Main: subtitle “2 repositories · 2 projects”. A Repositories card first (description, Add repository, per-repo project chips with ×, “Link to project…” select + Link, Remove, hint). Then a Projects card (description, New project, “1 repo · 3 tasks”, Rename, Remove). Port: subtitle “Manage projects and their linked repositories”, Projects card first listing “ID 1”, then Repositories with “Projects 1”. Read-only, no buttons, no “← Back to queue”. |
+| U24 | H ✔ | A different page. Main: subtitle “2 repositories · 2 projects”. A Repositories card first (description, Add repository, per-repo project chips with ×, “Link to project…” select + Link, Remove, hint). Then a Projects card (description, New project, “1 repo · 3 tasks”, Rename, Remove). Port: subtitle “Manage projects and their linked repositories”, Projects card first listing “ID 1”, then Repositories with “Projects 1”. Read-only, no buttons, no “← Back to queue”. |
 
 ## 2. Watcher / OpenCode (`server/watcher`, `server/opencode`)
 

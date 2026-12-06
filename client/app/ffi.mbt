@@ -257,8 +257,120 @@ pub fn history_go(path : String, replace : Bool) -> Unit {
 }
 
 ///|
+/// Push the add-repository form as a forward destination that remembers it was
+/// opened from the management screen, the way main's `setAddingRepo` marks the
+/// entry with `{fromProjects: true}`. Closing it then pops instead of stacking a
+/// second `/projects` entry.
+extern "js" fn js_history_push_from_projects(path : String) -> Unit =
+  #|(path) => {
+  #|  try { window.history.pushState({ fromProjects: true }, "", path) } catch (_) {}
+  #|}
+
+///|
+pub fn history_push_from_projects(path : String) -> Unit {
+  js_history_push_from_projects(path)
+}
+
+///|
+/// Whether the current history entry was pushed by the management screen. A
+/// direct load of the form carries no state, so closing it replaces instead of
+/// leaving the app.
+extern "js" fn js_history_from_projects() -> Bool =
+  #|() => {
+  #|  try { return Boolean(window.history.state && window.history.state.fromProjects) } catch (_) { return false }
+  #|}
+
+///|
+pub fn history_from_projects() -> Bool {
+  js_history_from_projects()
+}
+
+///|
+/// Step back one history entry. The resulting `popstate` reports the path
+/// through the same `UrlChanged` message a Back button produces.
+extern "js" fn js_history_back() -> Unit =
+  #|() => {
+  #|  try { window.history.back() } catch (_) {}
+  #|}
+
+///|
+pub fn history_back() -> Unit {
+  js_history_back()
+}
+
+///|
 pub fn bind_popstate(on_change : () -> Unit) -> (() -> Unit) {
   js_bind_popstate(on_change)
+}
+
+///|
+/// Focus a selector after the render that mounts it. Rabbita's `after_render`
+/// command kind is what makes the element exist: a plain command runs before
+/// the new tree is in the document.
+extern "js" fn js_focus_selector(selector : String) -> Unit =
+  #|(selector) => {
+  #|  if (typeof document === 'undefined') return
+  #|  let element = null
+  #|  try { element = document.querySelector(selector) } catch (_) { return }
+  #|  if (element && typeof element.focus === 'function') element.focus()
+  #|}
+
+///|
+/// Focus a selector and select its text, for the inline rename editor whose
+/// contents the user usually replaces wholesale.
+extern "js" fn js_focus_select_selector(selector : String) -> Unit =
+  #|(selector) => {
+  #|  if (typeof document === 'undefined') return
+  #|  let element = null
+  #|  try { element = document.querySelector(selector) } catch (_) { return }
+  #|  if (!element) return
+  #|  if (typeof element.focus === 'function') element.focus()
+  #|  if (typeof element.select === 'function') {
+  #|    try { element.select() } catch (_) {}
+  #|  }
+  #|}
+
+///|
+pub fn focus_selector(selector : String) -> Unit {
+  js_focus_selector(selector)
+}
+
+///|
+pub fn focus_select_selector(selector : String) -> Unit {
+  js_focus_select_selector(selector)
+}
+
+///|
+/// The intent behind a keydown, so the pure update decides what it means. IME
+/// composition owns the keyboard until it commits, so those events report
+/// nothing.
+extern "js" fn js_key_intent(event : @dom.KeyboardEvent) -> String =
+  #|(event) => {
+  #|  if (!event || event.isComposing || event.keyCode === 229) return ''
+  #|  if (event.key === 'Enter') return event.metaKey || event.ctrlKey ? 'mod-enter' : 'enter'
+  #|  if (event.key === 'Escape') return 'escape'
+  #|  return ''
+  #|}
+
+///|
+pub fn key_intent(event : @dom.KeyboardEvent) -> String {
+  js_key_intent(event)
+}
+
+///|
+/// The text an input currently holds. `Attrs::on_input` hands over the raw
+/// `InputEvent`, and the value lives on its target, so read it here rather than
+/// letting the view reach into the DOM.
+extern "js" fn js_input_value(event : @dom.InputEvent) -> String =
+  #|(event) => {
+  #|  if (!event || !event.target) return ''
+  #|  const value = event.target.value
+  #|  return typeof value === 'string' ? value : ''
+  #|}
+
+///|
+pub fn input_value(event : @dom.InputEvent) -> String {
+  js_input_value(event)
 }
 
 ///|

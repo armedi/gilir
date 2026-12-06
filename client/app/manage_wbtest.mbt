@@ -1,0 +1,623 @@
+///|
+/// The management screen's rules: the add-repository and new-project forms, the
+/// repo and project rows, the first-run onboarding, and the project filter the
+/// metrics button sets. Every test drives `update` directly and asserts on the
+/// model or the rendered HTML, so it holds without a browser.
+
+///|
+fn manage_repo(id : Int64, path : String, project_ids : Array[Int64]) -> Repo {
+  { id, path, project_ids }
+}
+
+///|
+fn manage_project(id : Int64, name : String) -> Project {
+  { id, name }
+}
+
+///|
+fn manage_task(id : Int32, project_id : Int64) -> Task {
+  {
+    id: @domain.TaskId::new(id).unwrap(),
+    project_id,
+    repo_id: 1L,
+    title: "Task " + id.to_string(),
+    body: "",
+    status: @domain.Todo(@domain.Queued),
+    status_detail: "",
+    status_since: 0L,
+    priority: @domain.Medium,
+    worktree: None,
+    created_at: 0L,
+    updated_at: 0L,
+  }
+}
+
+///|
+/// A model whose drafts live in a captured map, so a test can seed and inspect
+/// exactly what the browser's `localStorage` would hold.
+fn manage_model() -> Model {
+  initial_with(DraftStore::memory())
+}
+
+///|
+fn manage_loaded(
+  model : Model,
+  repos : Array[Repo],
+  projects : Array[Project],
+) -> Model {
+  let (model, _) = update(model, ReposLoaded(repos), no_emit())
+  let (model, _) = update(model, ProjectsLoaded(projects), no_emit())
+  model
+}
+
+///|
+fn manage_render(model : Model) -> String {
+  main_view(model, no_emit()).render_to_string()
+}
+
+///|
+fn index_of(html : String, needle : String) -> Int raise {
+  match html.find(needle) {
+    Some(index) => index
+    None => fail("expected to find " + needle + " in the rendered page")
+  }
+}
+
+///|
+/// The first-run onboarding: the sidebar says nothing is connected and points
+/// at the add-repository form, and the center is main's
+/// "Connect your first repository" form rather than the dispatch overview.
+test "first run shows the onboarding in the sidebar and the center" {
+  let (model, _) = update(manage_model(), ReposLoaded([]), no_emit())
+  let html = manage_render(model)
+  assert_true(html.contains("No repositories connected"))
+  assert_true(html.contains("Connect a local Git repository to start queuing work."))
+  assert_true(html.contains("Connect your first repository"))
+  assert_true(
+    html.contains(
+      "Add a local Git repository so Gilir can dispatch ready tasks to OpenCode.",
+    ),
+  )
+  assert_true(html.contains("href=\"/projects/repos/new\""))
+  assert_true(html.contains("Repository path"))
+  assert_true(html.contains("Auto-create from repository name"))
+  // The first-run form has nowhere to go back to, so main renders no Cancel.
+  assert_false(html.contains(">Cancel<"))
+  assert_false(html.contains("Queue is clear"))
+  assert_false(html.contains("Dispatch queue"))
+}
+
+///|
+/// Until the repository list arrives the port cannot tell "none" from "not
+/// loaded", so it must not claim the workspace is empty.
+test "no onboarding before the repo list arrives" {
+  let html = manage_render(manage_model())
+  assert_false(html.contains("Connect your first repository"))
+  assert_false(html.contains("No repositories connected"))
+}
+
+///|
+test "a repo list failure is remembered and still shows a notice" {
+  let (model, _) = update(
+    manage_model(),
+    ReposFailed({ code: "network_error", message: "Cannot reach the Gilir API.", status: 0 }),
+    no_emit(),
+  )
+  assert_eq(model.repos_load, Failed)
+  assert_true(manage_render(model).contains("Cannot reach the Gilir API."))
+}
+
+///|
+test "one repository restores the dispatch overview" {
+  let model = manage_loaded(
+    manage_model(),
+    [manage_repo(1L, "/srv/alpha", [1L])],
+    [manage_project(1L, "alpha")],
+  )
+  let html = manage_render(model)
+  assert_true(html.contains("Dispatch queue"))
+  assert_false(html.contains("Connect your first repository"))
+}
+
+///|
+/// main stores the add-repository draft untrimmed and clears it only when both
+/// fields are empty, so an abandoned form restores exactly as it was left.
+test "add-repo edits persist the draft and an empty form clears it" {
+  let (model, _) = update(manage_model(), AddRepo(PathChanged("/srv/alpha")), no_emit())
+  assert_eq(
+    model.store.read(add_repo_draft_key()).unwrap(),
+    "{\"path\":\"/srv/alpha\",\"project_id\":\"\"}",
+  )
+  let (model, _) = update(model, AddRepo(ProjectChanged("2")), no_emit())
+  assert_eq(
+    model.store.read(add_repo_draft_key()).unwrap(),
+    "{\"path\":\"/srv/alpha\",\"project_id\":\"2\"}",
+  )
+  let (model, _) = update(model, AddRepo(PathChanged("")), no_emit())
+  assert_true(model.store.read(add_repo_draft_key()) is Some(_))
+  let (_model, _) = update(model, AddRepo(ProjectChanged("")), no_emit())
+  assert_true(model.store.read(add_repo_draft_key()) is None)
+}
+
+///|
+test "a corrupt add-repo draft restores as an empty form" {
+  let store = DraftStore::memory()
+  store.write(add_repo_draft_key(), "{not json")
+  let model = initial_with(store)
+  assert_eq(model.add_repo.path, "")
+  assert_eq(model.add_repo.project, "")
+}
+
+///|
+test "entering /projects/repos/new restores the draft and resets the error" {
+  // An error from a rejected submit does not survive leaving and returning.
+  let (model, _) = update(manage_model(), AddRepo(Submitted), no_emit())
+  assert_eq(model.add_repo.error, ADD_REPO_PATH_REQUIRED)
+  let (model, _) = update(model, UrlChanged("/projects/repos/new"), no_emit())
+  assert_eq(model.add_repo.error, "")
+  assert_eq(model.add_repo.path, "")
+}
+
+///|
+/// main trims the path and refuses a blank one without a request.
+test "a blank path is rejected without a request" {
+  let (model, _) = update(manage_model(), AddRepo(Submitted), no_emit())
+  assert_eq(model.add_repo.error, "Enter a local repository path.")
+  assert_false(model.add_repo.busy)
+  let (model, _) = update(model, AddRepo(PathChanged("   ")), no_emit())
+  let (model, _) = update(model, AddRepo(Submitted), no_emit())
+  assert_eq(model.add_repo.error, "Enter a local repository path.")
+  assert_false(model.add_repo.busy)
+}
+
+///|
+/// A second submit while the first is in flight must not send a second request.
+test "submit while busy is ignored" {
+  let (model, _) = update(manage_model(), AddRepo(PathChanged("/srv/alpha")), no_emit())
+  let (model, _) = update(model, AddRepo(Submitted), no_emit())
+  assert_true(model.add_repo.busy)
+  let (busy, _) = update(model, AddRepo(Submitted), no_emit())
+  assert_eq(busy.add_repo.busy, true)
+  assert_eq(busy.add_repo.path, model.add_repo.path)
+}
+
+///|
+/// After a successful add the fields clear but the form stays busy until the
+/// list reload lands, so the removed/added row cannot flash.
+test "a successful add clears the draft and stays busy until settled" {
+  let (model, _) = update(manage_model(), AddRepo(PathChanged("/srv/alpha")), no_emit())
+  let (model, _) = update(model, AddRepo(Submitted), no_emit())
+  let (model, _) = update(model, AddRepo(Added), no_emit())
+  assert_eq(model.add_repo.path, "")
+  assert_eq(model.add_repo.project, "")
+  assert_true(model.add_repo.busy)
+  assert_true(model.store.read(add_repo_draft_key()) is None)
+  let (model, _) = update(model, AddRepo(Settled), no_emit())
+  assert_false(model.add_repo.busy)
+}
+
+///|
+test "a failed add keeps the input and shows the error" {
+  let (model, _) = update(manage_model(), UrlChanged("/projects/repos/new"), no_emit())
+  let (model, _) = update(model, AddRepo(PathChanged("/srv/alpha")), no_emit())
+  let (model, _) = update(model, AddRepo(Submitted), no_emit())
+  let (model, _) = update(
+    model,
+    AddRepo(AddFailed("repository \"/srv/alpha\" already exists")),
+    no_emit(),
+  )
+  assert_eq(model.add_repo.path, "/srv/alpha")
+  assert_false(model.add_repo.busy)
+  assert_eq(model.add_repo.error, "repository \"/srv/alpha\" already exists")
+  // The form stays open and renders the message in an alert.
+  let html = manage_render(model)
+  assert_true(html.contains("role=\"alert\""))
+  assert_true(html.contains("already exists"))
+}
+
+///|
+/// The add-repository URL is a real route, so a direct load opens the form
+/// inside the management screen.
+test "a direct load of /projects/repos/new shows the form open" {
+  let (model, _) = update(manage_model(), UrlChanged("/projects/repos/new"), no_emit())
+  let html = manage_render(model)
+  assert_true(html.contains("aria-label=\"Projects and repositories\""))
+  assert_true(html.contains("Close form"))
+  assert_true(html.contains("aria-expanded=\"true\""))
+  assert_true(html.contains(">Cancel<"))
+}
+
+///|
+/// main's `.center-meta` holds two separate spans with a CSS gap, not one
+/// string joined by a middle dot.
+test "the projects page header carries both counts and puts repositories first" {
+  let model = manage_loaded(
+    manage_model(),
+    [
+      manage_repo(1L, "/srv/alpha", [1L]),
+      manage_repo(2L, "/srv/beta", [2L]),
+    ],
+    [manage_project(1L, "alpha")],
+  )
+  let (model, _) = update(model, UrlChanged("/projects"), no_emit())
+  let html = manage_render(model)
+  // Counts are separate spans, not one string joined by a middle dot.
+  assert_true(html.contains(">2 repositories</span><span>1 project</span>"))
+  assert_true(html.contains("Projects &amp; Repos"))
+  assert_true(
+    html.contains(
+      "Local Git repositories linked to the projects whose tasks run inside them.",
+    ),
+  )
+  assert_true(html.contains("Projects organize tasks and can share repositories many-to-many."))
+  assert_true(index_of(html, ">Repositories<") < index_of(html, ">Projects<"))
+  // The port used to print the raw id and a bare project list.
+  assert_false(html.contains("ID 1"))
+  assert_false(html.contains("Projects 1"))
+  assert_true(html.contains("← Back to queue"))
+}
+
+///|
+/// A repository with a single project cannot lose that link, so main disables
+/// the chip's × and explains why in its labels.
+test "a sole project disables unlink and explains why" {
+  let model = manage_loaded(
+    manage_model(),
+    [manage_repo(1L, "/srv/alpha", [1L])],
+    [manage_project(1L, "alpha"), manage_project(2L, "beta")],
+  )
+  let (model, _) = update(model, UrlChanged("/projects"), no_emit())
+  let html = manage_render(model)
+  assert_true(html.contains("Link another project before unlinking this one."))
+  assert_true(
+    html.contains(
+      "alpha is the only project for alpha; a repository must stay linked to at least one project",
+    ),
+  )
+  assert_true(html.contains("A repository must stay linked to at least one project."))
+  // The link picker offers only the project it is not on yet.
+  assert_true(html.contains("Link to project…"))
+}
+
+///|
+/// With nowhere else to link, main swaps the hint rather than telling the user
+/// to link first.
+test "a sole project with nowhere to link shows the must-stay hint" {
+  let model = manage_loaded(
+    manage_model(),
+    [manage_repo(1L, "/srv/alpha", [1L])],
+    [manage_project(1L, "alpha")],
+  )
+  let (model, _) = update(model, UrlChanged("/projects"), no_emit())
+  let html = manage_render(model)
+  assert_true(html.contains("Must stay linked to at least one project."))
+  assert_false(html.contains("Link another project before unlinking this one."))
+  assert_false(html.contains("Link to project…"))
+}
+
+///|
+test "a repo on every project says so instead of offering a link" {
+  let model = manage_loaded(
+    manage_model(),
+    [manage_repo(1L, "/srv/alpha", [1L, 2L])],
+    [manage_project(1L, "alpha"), manage_project(2L, "beta")],
+  )
+  let (model, _) = update(model, UrlChanged("/projects"), no_emit())
+  let html = manage_render(model)
+  assert_true(html.contains("Linked to all projects"))
+  assert_false(html.contains("Link to project…"))
+}
+
+///|
+/// The link choice is per row, and a poll that makes it invalid clears only that
+/// row: main's `createEffect` resets a choice that is no longer on offer.
+test "a link choice is keyed per repo and cleared when it is no longer available" {
+  let model = manage_loaded(
+    manage_model(),
+    [
+      manage_repo(1L, "/srv/alpha", [1L]),
+      manage_repo(2L, "/srv/beta", [1L]),
+    ],
+    [manage_project(1L, "alpha"), manage_project(2L, "beta")],
+  )
+  let (model, _) = update(model, RepoRow(1L, LinkChoiceChanged("2")), no_emit())
+  let (model, _) = update(model, RepoRow(2L, LinkChoiceChanged("2")), no_emit())
+  assert_eq(model.repo_row(1L).link_choice, "2")
+  assert_eq(model.repo_row(2L).link_choice, "2")
+  // Repo 1 is now linked to beta, so "2" is no longer available for it.
+  let (model, _) = update(
+    model,
+    ReposLoaded([
+      manage_repo(1L, "/srv/alpha", [1L, 2L]),
+      manage_repo(2L, "/srv/beta", [1L]),
+    ]),
+    no_emit(),
+  )
+  assert_eq(model.repo_row(1L).link_choice, "")
+  assert_eq(model.repo_row(2L).link_choice, "2")
+}
+
+///|
+test "rows of removed repos and projects are pruned" {
+  let model = manage_loaded(
+    manage_model(),
+    [manage_repo(1L, "/srv/alpha", [1L]), manage_repo(2L, "/srv/beta", [1L])],
+    [manage_project(1L, "alpha"), manage_project(2L, "beta")],
+  )
+  let (model, _) = update(model, RepoRow(2L, RemoveAsked), no_emit())
+  let (model, _) = update(model, ProjectRow(2L, RemoveAsked), no_emit())
+  assert_true(model.repo_rows.get(2L) is Some(_))
+  assert_true(model.project_rows.get(2L) is Some(_))
+  let (model, _) = update(model, ReposLoaded([manage_repo(1L, "/srv/alpha", [1L])]), no_emit())
+  let (model, _) = update(model, ProjectsLoaded([manage_project(1L, "alpha")]), no_emit())
+  assert_true(model.repo_rows.get(2L) is None)
+  assert_true(model.project_rows.get(2L) is None)
+}
+
+///|
+test "a repo remove confirms inline and can be cancelled" {
+  let model = manage_loaded(
+    manage_model(),
+    [manage_repo(1L, "/srv/alpha", [1L])],
+    [manage_project(1L, "alpha")],
+  )
+  let (model, _) = update(model, UrlChanged("/projects"), no_emit())
+  let (ask, _) = update(model, RepoRow(1L, RemoveAsked), no_emit())
+  let html = manage_render(ask)
+  assert_true(html.contains("Remove?"))
+  assert_true(html.contains("Confirm remove"))
+  assert_true(html.contains("aria-label=\"Confirm removal of repository alpha\""))
+  let (back, _) = update(ask, RepoRow(1L, RemoveCancelled), no_emit())
+  let idle_html = manage_render(back)
+  assert_true(idle_html.contains("aria-label=\"Remove repository alpha\""))
+  assert_false(idle_html.contains("Remove?"))
+  // Back to the idle state means the key is gone, not a stored idle struct.
+  assert_true(back.repo_rows.get(1L) is None)
+}
+
+///|
+/// A busy row ignores every action, matching main's `if (busy() !== null)`
+/// guards, so a double click cannot unlink twice or open a second confirm.
+test "a busy row ignores further actions" {
+  let model = manage_loaded(
+    manage_model(),
+    [manage_repo(1L, "/srv/alpha", [1L, 2L])],
+    [manage_project(1L, "alpha"), manage_project(2L, "beta")],
+  )
+  let (model, _) = update(model, RepoRow(1L, LinkChoiceChanged("3")), no_emit())
+  let (model, _) = update(model, RepoRow(1L, LinkSubmitted), no_emit())
+  assert_eq(model.repo_row(1L).busy, Some(Linking))
+  let (model, _) = update(model, RepoRow(1L, UnlinkRequested(1L)), no_emit())
+  assert_eq(model.repo_row(1L).busy, Some(Linking))
+  let (model, _) = update(model, RepoRow(1L, RemoveAsked), no_emit())
+  assert_false(model.repo_row(1L).confirming)
+}
+
+///|
+test "settling clears the link choice after a link and the confirm after a remove" {
+  let model = manage_loaded(
+    manage_model(),
+    [manage_repo(1L, "/srv/alpha", [1L]), manage_repo(2L, "/srv/beta", [1L])],
+    [manage_project(1L, "alpha"), manage_project(2L, "beta")],
+  )
+  let (linked, _) = update(model, RepoRow(2L, LinkChoiceChanged("2")), no_emit())
+  let (linked, _) = update(linked, RepoRow(2L, LinkSubmitted), no_emit())
+  let (linked, _) = update(linked, RepoRow(2L, Done), no_emit())
+  // Still busy until the reload reports back.
+  assert_eq(linked.repo_row(2L).busy, Some(Linking))
+  let (linked, _) = update(linked, RepoRow(2L, RepoRowSettled), no_emit())
+  assert_eq(linked.repo_row(2L).busy, None)
+  assert_eq(linked.repo_row(2L).link_choice, "")
+  let (removing, _) = update(model, RepoRow(2L, RemoveAsked), no_emit())
+  let (removing, _) = update(removing, RepoRow(2L, RemoveConfirmed), no_emit())
+  assert_eq(removing.repo_row(2L).busy, Some(Removing))
+  let (removing, _) = update(removing, RepoRow(2L, RepoRowSettled), no_emit())
+  assert_false(removing.repo_row(2L).confirming)
+}
+
+///|
+/// A settle that arrives after the row was pruned must not recreate it.
+test "a late settle for a pruned row does not resurrect it" {
+  let model = manage_loaded(
+    manage_model(),
+    [manage_repo(1L, "/srv/alpha", [1L]), manage_repo(2L, "/srv/beta", [1L])],
+    [manage_project(1L, "alpha")],
+  )
+  let (model, _) = update(model, RepoRow(2L, RemoveConfirmed), no_emit())
+  let (model, _) = update(model, ReposLoaded([manage_repo(1L, "/srv/alpha", [1L])]), no_emit())
+  let (model, _) = update(model, RepoRow(2L, RepoRowSettled), no_emit())
+  assert_true(model.repo_rows.get(2L) is None)
+}
+
+///|
+test "a row error renders in an alert and the row keeps its confirm strip" {
+  let model = manage_loaded(
+    manage_model(),
+    [manage_repo(1L, "/srv/alpha", [1L, 2L])],
+    [manage_project(1L, "alpha"), manage_project(2L, "beta")],
+  )
+  let (model, _) = update(model, UrlChanged("/projects"), no_emit())
+  let (model, _) = update(model, RepoRow(1L, RemoveAsked), no_emit())
+  let (model, _) = update(
+    model,
+    RepoRow(1L, RowFailed("repository 1 still has dependent tasks")),
+    no_emit(),
+  )
+  let html = manage_render(model)
+  assert_true(html.contains("role=\"alert\""))
+  assert_true(html.contains("still has dependent tasks"))
+  assert_true(model.repo_row(1L).confirming)
+  assert_eq(model.repo_row(1L).busy, None)
+}
+
+///|
+test "rename starts from the current name and cancelling resets it" {
+  let model = manage_loaded(
+    manage_model(),
+    [manage_repo(1L, "/srv/alpha", [1L])],
+    [manage_project(1L, "alpha")],
+  )
+  let (model, _) = update(model, UrlChanged("/projects"), no_emit())
+  let (editing, _) = update(model, ProjectRow(1L, RenameStarted), no_emit())
+  assert_true(editing.project_row(1L).editing)
+  assert_eq(editing.project_row(1L).draft, "alpha")
+  let html = manage_render(editing)
+  assert_true(html.contains("aria-label=\"Rename project alpha\""))
+  assert_true(html.contains("Saving…") == false)
+  assert_true(html.contains("Save"))
+  let (back, _) = update(editing, ProjectRow(1L, RenameCancelled), no_emit())
+  assert_false(back.project_row(1L).editing)
+  assert_eq(back.project_row(1L).draft, "")
+  assert_true(back.project_row(1L) == idle_project_row())
+}
+
+///|
+/// main cancels instead of sending a rename to the same name, and rejects a
+/// blank one with its own message.
+test "renaming to the same name just closes and a blank name is rejected" {
+  let model = manage_loaded(
+    manage_model(),
+    [manage_repo(1L, "/srv/alpha", [1L])],
+    [manage_project(1L, "alpha")],
+  )
+  let (editing, _) = update(model, ProjectRow(1L, RenameStarted), no_emit())
+  let (same, _) = update(editing, ProjectRow(1L, RenameSubmitted), no_emit())
+  assert_false(same.project_row(1L).editing)
+  assert_eq(same.project_row(1L).busy, None)
+  let (blank, _) = update(editing, ProjectRow(1L, DraftChanged("  ")), no_emit())
+  let (blank, _) = update(blank, ProjectRow(1L, RenameSubmitted), no_emit())
+  assert_true(blank.project_row(1L).editing)
+  assert_eq(blank.project_row(1L).error, "Enter a project name.")
+  assert_eq(blank.project_row(1L).busy, None)
+}
+
+///|
+test "starting a remove closes the rename editor" {
+  let model = manage_loaded(
+    manage_model(),
+    [manage_repo(1L, "/srv/alpha", [1L])],
+    [manage_project(1L, "alpha")],
+  )
+  let (editing, _) = update(model, ProjectRow(1L, RenameStarted), no_emit())
+  let (removing, _) = update(editing, ProjectRow(1L, RemoveAsked), no_emit())
+  assert_false(removing.project_row(1L).editing)
+  assert_eq(removing.project_row(1L).draft, "")
+  assert_true(removing.project_row(1L).confirming)
+}
+
+///|
+test "the new-project draft is a bare string and success closes the form" {
+  let (model, _) = update(manage_model(), NewProject(Toggled(true)), no_emit())
+  assert_true(model.new_project.open)
+  let (model, _) = update(model, NewProject(NameChanged("Payments")), no_emit())
+  assert_eq(model.store.read(new_project_draft_key()).unwrap(), "\"Payments\"")
+  let (model, _) = update(model, NewProject(Submitted), no_emit())
+  assert_true(model.new_project.busy)
+  let (model, _) = update(model, NewProject(CreateOk), no_emit())
+  assert_eq(model.store.read(new_project_draft_key()), None)
+  assert_eq(model.new_project.name, "")
+  let (model, _) = update(model, NewProject(Settled), no_emit())
+  assert_false(model.new_project.open)
+  assert_false(model.new_project.busy)
+}
+
+///|
+test "a blank project name is rejected and the draft clears when emptied" {
+  let (model, _) = update(manage_model(), NewProject(Toggled(true)), no_emit())
+  let (model, _) = update(model, NewProject(NameChanged("   ")), no_emit())
+  let (model, _) = update(model, NewProject(Submitted), no_emit())
+  assert_eq(model.new_project.error, "Enter a project name.")
+  assert_false(model.new_project.busy)
+  let (model, _) = update(model, NewProject(NameChanged("")), no_emit())
+  assert_true(model.store.read(new_project_draft_key()) is None)
+}
+
+///|
+/// The Projects card's metric reads "1 repo · 3 tasks": each half is its own
+/// element, singular or plural, and the two halves are both visible.
+test "project metrics count repos and tasks with main's singular forms" {
+  let model = manage_loaded(
+    manage_model(),
+    [manage_repo(1L, "/srv/alpha", [1L])],
+    [manage_project(1L, "alpha"), manage_project(2L, "beta")],
+  )
+  let (model, _) = update(
+    model,
+    TasksLoaded([
+      manage_task(1, 1L),
+      manage_task(2, 1L),
+      manage_task(3, 1L),
+      manage_task(4, 2L),
+    ]),
+    no_emit(),
+  )
+  let (model, _) = update(model, UrlChanged("/projects"), no_emit())
+  let html = manage_render(model)
+  assert_true(html.contains("3<span class=\"project-metric-label\">tasks</span>"))
+  // beta has one task and no repositories.
+  assert_true(html.contains("0<span class=\"project-metric-label\">repos</span>"))
+  assert_true(html.contains("1<span class=\"project-metric-label\">task</span>"))
+  assert_true(html.contains("View tasks in project alpha: 1 repository, 3 tasks"))
+}
+
+///|
+test "metrics are disabled when a project has neither repos nor tasks" {
+  let model = manage_loaded(manage_model(), [], [manage_project(1L, "alpha")])
+  let (model, _) = update(model, UrlChanged("/projects"), no_emit())
+  let html = manage_render(model)
+  assert_true(html.contains("No repositories or tasks in this project yet"))
+  assert_true(html.contains("View tasks in project alpha: 0 repositories, 0 tasks"))
+}
+
+///|
+/// The empty states only appear once the list has arrived, without a load
+/// failure, and with the form closed.
+test "the empty states wait for the list and the closed form" {
+  let (model, _) = update(manage_model(), ProjectsLoaded([]), no_emit())
+  let (model, _) = update(model, UrlChanged("/projects"), no_emit())
+  assert_true(manage_render(model).contains("No projects yet."))
+  let (open, _) = update(model, NewProject(Toggled(true)), no_emit())
+  assert_false(manage_render(open).contains("No projects yet."))
+  let (failed, _) = update(
+    model,
+    ProjectsFailed({ code: "network_error", message: "Cannot reach the Gilir API.", status: 0 }),
+    no_emit(),
+  )
+  assert_false(manage_render(failed).contains("No projects yet."))
+}
+
+///|
+/// The metrics button scopes the queue to that project, and the project select
+/// is the way back: without it the queue would stay filtered with no escape.
+test "the metrics button scopes the queue and the project select clears it" {
+  let model = manage_loaded(
+    manage_model(),
+    [manage_repo(1L, "/srv/alpha", [1L]), manage_repo(2L, "/srv/beta", [2L])],
+    [manage_project(1L, "alpha"), manage_project(2L, "beta")],
+  )
+  let (model, _) = update(
+    model,
+    TasksLoaded([manage_task(1, 1L), manage_task(2, 2L)]),
+    no_emit(),
+  )
+  let (jumped, _) = update(model, ViewProjectTasks(2L), no_emit())
+  assert_eq(jumped.project_filter, Some(2L))
+  let html = manage_render(jumped)
+  // The beta task stays, the alpha task is out of scope.
+  assert_true(html.contains("Task 2"))
+  assert_false(html.contains("Task 1<"))
+  assert_true(html.contains(">beta</option>"))
+  let (cleared, _) = update(jumped, ProjectFilterChanged(None), no_emit())
+  assert_eq(cleared.project_filter, None)
+  assert_true(manage_render(cleared).contains("Task 1"))
+}
+
+///|
+/// The management screen's URL is its own page: the footer link toggles back to
+/// the queue and the back bar does the same.
+test "the management page links back to the queue" {
+  let (model, _) = update(manage_model(), UrlChanged("/projects"), no_emit())
+  let html = manage_render(model)
+  assert_true(html.contains("panel-foot-link active"))
+  assert_true(html.contains("← Back to queue"))
+}

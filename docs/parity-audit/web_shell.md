@@ -290,3 +290,32 @@ Components/functions defined per main file (proof of coverage):
 - L — TaskListPanel.jsx:10-15 — `id="tasks"` and `aria-busy` absent (`view.mbt:1375`).
 - L — index.html:12-13 — `#root` vs `#app` mount and the port's added `<noscript>` (`assets.mbt:7`).
 - L — shell.js:22-40 — task-id `isTaskId`/`canonicalTaskId` validation (int64, case-insensitive, canonical) has no port equivalent (`app.mbt:55-59`).
+
+## Projects & Repos and first run (GILIR-30)
+
+D3, D4, U8, U13 and U24 are fixed; see `docs/parity-audit.md`. Deliberate
+deviations left in the port's own design:
+
+- The projects view lives in `client/app/manage_view.mbt` and its state in
+  `client/app/manage.mbt` rather than inside `view.mbt`/`app.mbt`. Rabbita has no
+  component-local signals, so main's per-row `busy`/`error`/`confirming`/
+  `linkChoice`/`editing`/`draft` signals become `Map<Int64, …>` keyed by row id
+  in the model. Same visible rules; the port can test them directly.
+- Focus management is main's (confirm↔remove, editing↔rename, select the rename
+  input, focus the add-repo path) but runs through one `after_render` command
+  and `data-*` selectors instead of refs and `requestAnimationFrame`.
+- Closing the add-repository form pops the history entry when it was opened from
+  `/projects` and replaces it otherwise, matching main's `history.state.fromProjects`.
+  The flag lives in the browser history entry, not the model, so a `popstate`
+  lands on the right behaviour.
+- The Projects card's metric button needs a project filter to jump to. The full
+  filter panel is D9/GILIR-31, so the queue gained a minimal "All projects"
+  select as the way back; GILIR-31 should replace it with main's filter panel.
+- Task counts read `model.tasks`, which is already the unfiltered list with
+  tombstones removed, instead of main's extra unfiltered `task.list` request.
+  Same numbers, one fewer request (the port's queue list is not filtered on the
+  server).
+- Toasts (`notify('Repository added')`, …) stay out: they are D18/GILIR-32. The
+  handlers carry a `// D18` note where main notifies.
+- `/tasks/new` redirecting to `/projects/repos/new` when no repository exists
+  (`NewTaskPage`) belongs to the composer task, which owns that pane.

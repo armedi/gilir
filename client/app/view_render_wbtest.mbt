@@ -70,10 +70,10 @@ test "the projects footer link is active and links back to the queue" {
 test "opening a task while Projects is shown renders the task view" {
   let (model, _) = update(initial(), UrlChanged("/projects"), no_emit())
   let projects_html = render(model)
-  assert_true(projects_html.contains("Manage projects and their linked repositories"))
+  assert_true(projects_html.contains("aria-label=\"Projects and repositories\""))
   let (model, _) = update(model, UrlChanged("/tasks/GILIR-1"), no_emit())
   let task_html = render(model)
-  assert_false(task_html.contains("Manage projects and their linked repositories"))
+  assert_false(task_html.contains("aria-label=\"Projects and repositories\""))
   assert_true(task_html.contains("Loading task…"))
   // On mobile the center pane becomes the destination once a task is open.
   assert_true(task_html.contains("mobile-center-open"))

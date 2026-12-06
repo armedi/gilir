@@ -1253,83 +1253,6 @@ fn new_task_pane(model : Model, emit : @cmd.Emit[Msg]) -> Html {
 }
 
 ///|
-fn projects_view(model : Model) -> Html {
-  section(class="center-panel", [
-    header(class="center-header", [
-      div(class="center-header-inner", [
-        div(class="center-head-main", [
-          h2(class="center-title", "Projects & Repos"),
-          div(class="center-meta", [
-            span("Manage projects and their linked repositories"),
-          ]),
-        ]),
-      ]),
-    ]),
-    div(class="center-scroll", [
-      div(class="manage-view", [
-        section(class="manage-section", [
-          div(class="manage-head", [
-            h3("Projects"),
-            span(class="manage-count", model.projects.length().to_string()),
-          ]),
-          if model.projects.length() == 0 {
-            div(class="manage-empty", "No projects yet.")
-          } else {
-            ul(
-              class="manage-rows",
-              model.projects.map(fn(project) {
-                li(class="project-row", [
-                  div(class="project-main", [
-                    span(class="project-name", project.name),
-                    span(
-                      class="project-metric",
-                      [
-                        span(class="project-metric-label", "ID"),
-                        span(project.id.to_string()),
-                      ],
-                    ),
-                  ]),
-                ])
-              }),
-            )
-          },
-        ]),
-        section(class="manage-section", [
-          div(class="manage-head", [
-            h3("Repositories"),
-            span(class="manage-count", model.repos.length().to_string()),
-          ]),
-          if model.repos.length() == 0 {
-            div(class="manage-empty", "No repositories connected yet.")
-          } else {
-            ul(
-              class="manage-rows",
-              model.repos.map(fn(repo) {
-                li(class="repo-row", [
-                  div(class="repo-main", [
-                    span(class="repo-name", basename(repo.path)),
-                    span(class="repo-path", repo.path),
-                  ]),
-                  div(
-                    class="repo-links",
-                    span(
-                      class="muted-small",
-                      "Projects " +
-                      repo.project_ids.map(fn(id) { id.to_string() }).join(", "),
-                    ),
-                  ),
-                ])
-              }),
-            )
-          },
-        ]),
-      ]),
-    ]),
-  ])
-}
-
-
-///|
 /// The app header: brand, service strip and the call to action. Split out so a
 /// test can check the CTA without the queue's own "New task" link matching.
 fn view_header(model : Model, emit : @cmd.Emit[Msg]) -> Html {
@@ -1435,10 +1358,17 @@ fn view_header(model : Model, emit : @cmd.Emit[Msg]) -> Html {
 
 ///|
 fn main_view(model : Model, emit : @cmd.Emit[Msg]) -> Html {
-  let visible = match model.filter {
+  // Two independent scopes: the status filter and the project the Projects
+  // card's metrics button jumped to.
+  let scoped = match model.project_filter {
     None => model.tasks
+    Some(project_id) =>
+      model.tasks.filter(fn(task) { task.project_id == project_id })
+  }
+  let visible = match model.filter {
+    None => scoped
     Some(filter) =>
-      model.tasks.filter(fn(task) {
+      scoped.filter(fn(task) {
         task.status == filter || task.status.is_within(filter)
       })
   }
@@ -1466,6 +1396,32 @@ fn main_view(model : Model, emit : @cmd.Emit[Msg]) -> Html {
           [
             div(class="queue-panel-top", [
               div(class="queue-panel-bar", [
+                // The project scope the Projects card's metrics button set.
+                // Without a way back the queue would stay filtered forever, so
+                // this select is the escape hatch main's full filter panel has.
+                select(
+                  class="select queue-scope-select",
+                  on_change=@cmd.Emit(fn(value) {
+                    let parsed = @string.parse_int64(value) catch { _ => -1L }
+                    emit(
+                      ProjectFilterChanged(if parsed > 0L { Some(parsed) } else { None }),
+                    )
+                  }),
+                  [
+                    option(
+                      value="",
+                      selected=model.project_filter is None,
+                      "All projects",
+                    ),
+                    ..model.projects.map(fn(project) {
+                      option(
+                        value=project.id.to_string(),
+                        selected=model.project_filter == Some(project.id),
+                        project.name,
+                      )
+                    }),
+                  ],
+                ),
                 select(
                   class="select queue-scope-select",
                   on_change=@cmd.Emit(fn(value) {
@@ -1495,10 +1451,22 @@ fn main_view(model : Model, emit : @cmd.Emit[Msg]) -> Html {
               attrs=@html.Attrs::build().attribute("aria-labelledby", "tasks-title"),
               [
                 if model.tasks.length() == 0 {
-                  div(class="queue-empty", [
-                    h3("Queue is clear"),
-                    p("Create a task to place work in the local dispatch queue."),
-                  ])
+                  let empty : Array[Html] = if model.repos_load == Ready &&
+                    model.repos.length() == 0 {
+                    [
+                      h3("No repositories connected"),
+                      p("Connect a local Git repository to start queuing work."),
+                      route_link("btn btn-primary btn-sm", "/projects/repos/new", emit, [
+                        text("Add repository"),
+                      ]),
+                    ]
+                  } else {
+                    [
+                      h3("Queue is clear"),
+                      p("Create a task to place work in the local dispatch queue."),
+                    ]
+                  }
+                  div(class="queue-empty", empty)
                 } else {
                   task_list(model, visible, emit)
                 },
@@ -1538,7 +1506,7 @@ fn main_view(model : Model, emit : @cmd.Emit[Msg]) -> Html {
             }
           // The add-repository form is a separate finding; both management URLs
           // currently render the same Projects view.
-          Projects | AddRepo => projects_view(model)
+          Projects | AddRepo => projects_view(model, emit)
           NotFound => not_found_page(emit)
         },
       ],
@@ -1560,6 +1528,32 @@ fn filter_from_text(text : String) -> TaskStatus? {
 
 ///|
 fn queue_overview(model : Model, emit : @cmd.Emit[Msg]) -> Html {
+  // First run: main's `QueuePage` shows the add-repository form in the center
+  // while no repository is connected, so a brand new database has a way
+  // forward that does not require the CLI.
+  if model.repos_load == Ready && model.repos.length() == 0 {
+    return section(
+      class="center-panel",
+      attrs=@html.Attrs::build().attribute("aria-label", "Workspace overview"),
+      [
+        header(class="center-header", [
+          div(class="center-header-inner", [
+            div(class="center-head-main", [
+              h2(class="center-title", "Connect your first repository"),
+              div(class="center-meta", [
+                span(
+                  "Add a local Git repository so Gilir can dispatch ready tasks to OpenCode.",
+                ),
+              ]),
+            ]),
+          ]),
+        ]),
+        div(class="center-scroll", [
+          div(class="stream-column", [add_repo_form(model, emit, cancel=false)]),
+        ]),
+      ],
+    )
+  }
   let reviews = model.tasks.filter(fn(task) { task.status == @domain.InReview })
   section(
     class="center-panel",
