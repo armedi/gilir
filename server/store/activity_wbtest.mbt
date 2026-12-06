@@ -382,3 +382,74 @@ async test "activity rows keep their project association" {
   let envelopes = store.event_envelopes(cursor, 100)
   assert_eq(envelopes.length(), 1)
 }
+
+///|
+/// `task.created` carries the status and priority main's feed summarises, and
+/// `task.updated` carries main's `{old, new}` delta beside the whole task.
+async test "created and updated tasks carry the fields the feed summarises" {
+  let dir = @fs.tmpdir(prefix="gilir-activity-summary-")
+  defer @fs.rmdir(dir, recursive=true)
+  let store = Store::open(dir + "/store.sqlite")
+  defer store.close()
+  let (project, repo, _task) = activity_seed(store, "Summary", "/tmp/opencode/summary")
+  let cursor = store.latest_activity_id()
+  let created = store.create_task("user", {
+    project_id: Some(project.id),
+    repo_id: repo.id,
+    title: "summarised",
+    body: "",
+    status: Some(Todo(Queued)),
+    priority: Some(High),
+  })
+  let events = store.activity_after(cursor, 100)
+  assert_eq(events.length(), 1)
+  assert_eq(events[0].kind, "task.created")
+  // main's summary reads `status` and `priority`; the port also keeps `task`.
+  assert_eq(nested_text(events[0].data, "status"), "todo.queued")
+  assert_eq(nested_text(events[0].data, "priority"), "high")
+  match events[0].data {
+    @json.Json::Object(fields) => assert_true(fields.get("task") is Some(_))
+    _ => fail("expected an object payload")
+  }
+  // A priority change records only that field in the delta.
+  let before = store.latest_activity_id()
+  let _ = store.update_task("user", created.id, {
+    title: None,
+    body: None,
+    priority: Some(Urgent),
+    repo_id: None,
+    status: None,
+    message: None,
+  })
+  let updated = store.activity_after(before, 100)
+  assert_eq(updated.length(), 1)
+  assert_eq(updated[0].kind, "task.updated")
+  match updated[0].data {
+    @json.Json::Object(fields) => {
+      let new_fields = match fields.get("new") {
+        Some(@json.Json::Object(inner)) => inner
+        _ => {
+          fail("expected a new delta")
+          Map([])
+        }
+      }
+      assert_true(new_fields.get("priority") is Some(_))
+      assert_false(new_fields.get("title") is Some(_))
+      assert_false(new_fields.get("repo_id") is Some(_))
+      // `old` carries the previous value of the same field.
+      let old_fields = match fields.get("old") {
+        Some(@json.Json::Object(inner)) => inner
+        _ => {
+          fail("expected an old delta")
+          Map([])
+        }
+      }
+      let old_priority = match old_fields.get("priority") {
+        Some(@json.Json::String(value)) => value
+        _ => ""
+      }
+      assert_eq(old_priority, "high")
+    }
+    _ => fail("expected an object payload")
+  }
+}

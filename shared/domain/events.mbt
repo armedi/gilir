@@ -1,4 +1,63 @@
 ///|
+/// The fields `task.updated` says changed. main records a `{old, new}` delta so
+/// the feed can name them; the port keeps the whole task too.
+pub(all) struct TaskPatch {
+  title : String?
+  body : String?
+  priority : Priority?
+  repo_id : Int64?
+}
+
+///|
+pub fn TaskPatch::is_empty(self : TaskPatch) -> Bool {
+  self.title is None &&
+  self.body is None &&
+  self.priority is None &&
+  self.repo_id is None
+}
+
+///|
+/// The previous value of each field the patch names, read from `old`.
+pub fn TaskPatch::old_json(self : TaskPatch, old : Task) -> @json.Json {
+  let fields : Map[String, @json.Json] = Map([])
+  match self.title {
+    Some(_) => fields["title"] = @json.Json::string(old.title)
+    None => ()
+  }
+  match self.priority {
+    Some(_) => fields["priority"] = @json.Json::string(old.priority.to_string())
+    None => ()
+  }
+  match self.repo_id {
+    Some(_) => fields["repo_id"] = @json.Json::number(old.repo_id.to_double())
+    None => ()
+  }
+  @json.Json::object(fields)
+}
+
+///|
+pub fn TaskPatch::new_json(self : TaskPatch) -> @json.Json {
+  let fields : Map[String, @json.Json] = Map([])
+  match self.title {
+    Some(value) => fields["title"] = @json.Json::string(value)
+    None => ()
+  }
+  match self.priority {
+    Some(value) => fields["priority"] = @json.Json::string(value.to_string())
+    None => ()
+  }
+  match self.repo_id {
+    Some(value) => fields["repo_id"] = @json.Json::number(value.to_double())
+    None => ()
+  }
+  match self.body {
+    Some(value) => fields["body"] = @json.Json::string(value)
+    None => ()
+  }
+  @json.Json::object(fields)
+}
+
+///|
 /// Immutable domain events. The server persists the JSON encoding in an
 /// append-only `events` table with a monotonically increasing integer id and
 /// replays it to SSE clients after `Last-Event-ID`.
@@ -12,7 +71,7 @@ pub(all) enum DomainEvent {
   RepoRemoved(repo_id~ : Int64)
   QueueUpdated(paused~ : Bool, max_concurrency~ : Int32)
   TaskCreated(task~ : Task)
-  TaskUpdated(task~ : Task)
+  TaskUpdated(task~ : Task, old~ : Task, patch~ : TaskPatch)
   TaskDeleted(task_id~ : TaskId)
   TaskStatusChanged(
     task_id~ : TaskId,
@@ -117,8 +176,21 @@ pub fn EventEnvelope::to_json(self : EventEnvelope) -> @json.Json {
         "paused": @json.Json::boolean(paused),
         "max_concurrency": @json.Json::number(max_concurrency.to_double()),
       })
-    TaskCreated(task~) => @json.Json::object({ "task": task_json(task) })
-    TaskUpdated(task~) => @json.Json::object({ "task": task_json(task) })
+    // The whole task stays (the port's own shape); main's summary fields are
+    // duplicated alongside it so the dashboard can say "Todo, High priority"
+    // and "Changed priority, title" from the payload alone.
+    TaskCreated(task~) =>
+      @json.Json::object({
+        "task": task_json(task),
+        "status": @json.Json::string(task.status.to_string()),
+        "priority": @json.Json::string(task.priority.to_string()),
+      })
+    TaskUpdated(task~, old~, patch~) =>
+      @json.Json::object({
+        "task": task_json(task),
+        "old": patch.old_json(old),
+        "new": patch.new_json(),
+      })
     TaskDeleted(task_id~) =>
       @json.Json::object({ "task_id": @json.Json::string(task_id.to_string()) })
     TaskStatusChanged(task_id~, old_status~, new_status~, reason~, detail~) =>

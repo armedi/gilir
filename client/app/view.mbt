@@ -2147,6 +2147,20 @@ fn detail_pane(model : Model, key : String, emit : @cmd.Emit[Msg]) -> Html {
         class="center-panel",
         attrs=@html.Attrs::build().attribute("aria-label", "Task stream"),
         [
+          // main's phone bar: back to the queue, and the inspector overlay.
+          div(class="mobile-back-bar", [
+            route_link("btn btn-ghost btn-sm", "/", emit, [text("← Queue")]),
+            button(
+              class="btn btn-secondary btn-sm",
+              type_="button",
+              attrs=@html.Attrs::build().attribute(
+                "aria-label",
+                "Open task inspector",
+              ),
+              on_click=emit(OpenMobileInspector),
+              "Inspector",
+            ),
+          ]),
           detail_header(model, task, key, project_name, emit),
           div(class="center-scroll", [
             div(class="stream-column", [
@@ -2521,6 +2535,8 @@ fn main_view(model : Model, emit : @cmd.Emit[Msg]) -> Html {
     main_(
       class=if model.route == Queue {
         "workbench"
+      } else if model.mobile_inspector {
+        "workbench mobile-inspector-open"
       } else {
         "workbench mobile-center-open"
       },
@@ -2613,6 +2629,17 @@ fn main_view(model : Model, emit : @cmd.Emit[Msg]) -> Html {
           Projects | AddRepo => projects_view(model)
           NotFound => not_found_page(emit)
         },
+        // main renders the inspector whenever a task page is open and the task
+        // exists; a missing task shows only the center pane.
+        match model.route {
+          TaskPage(key) =>
+            if model.missing == Some(key) {
+              text("")
+            } else {
+              inspector_panel(model, emit)
+            }
+          _ => text("")
+        },
       ],
     ),
   ])
@@ -2696,6 +2723,514 @@ fn queue_overview(model : Model, emit : @cmd.Emit[Msg]) -> Html {
           },
         ]),
       ]),
+    ],
+  )
+}
+
+// ---------------------------------------------------------------------------
+// Task inspector (main's `TaskInspectorPanel`): properties, OpenCode sessions
+// and blockers. The panel is the right-hand rail; it renders only for a task
+// page whose task exists.
+
+///|
+/// main's `repoLinkedTo`: a repository belongs to a project when its
+/// `project_ids` contain it.
+fn repo_linked_to(repo : Repo, project_id : Int64) -> Bool {
+  repo.project_ids.contains(project_id)
+}
+
+///|
+/// The repositories the inspector offers: those linked to the task's project.
+fn scoped_repos(model : Model, project_id : Int64) -> Array[Repo] {
+  model.repos.filter(fn(repo) { repo_linked_to(repo, project_id) })
+}
+
+///|
+/// main's `sessionTone`: the semantic-tag class for a session state.
+fn session_tone(state : String) -> String {
+  match ascii_lower(state) {
+    "success" | "succeeded" | "completed" | "done" => "done"
+    "running" | "active" | "in-progress" => "in-progress"
+    _ => "neutral"
+  }
+}
+
+///|
+/// The leaf statuses main's `REVIEWABLE`, `QUEUEABLE` and `UNQUEUEABLE` sets
+/// name. They are matched by leaf spelling because the choice depends on the
+/// substate (`in-progress.starting` queues, `in-progress.running` reviews).
+fn reviewable(status : TaskStatus) -> Bool {
+  match status {
+    @domain.Backlog => true
+    @domain.Todo(_) => true
+    @domain.InProgress(@domain.Running) | @domain.InProgress(@domain.Settling) => true
+    @domain.Waiting(@domain.Idle) => true
+    @domain.Blocked(@domain.Timeout(@domain.Idle)) => true
+    _ => false
+  }
+}
+
+///|
+fn queueable(status : TaskStatus) -> Bool {
+  match status {
+    @domain.Backlog | @domain.Failed | @domain.Done => true
+    @domain.InProgress(@domain.Starting) => true
+    _ => false
+  }
+}
+
+///|
+fn unqueueable(status : TaskStatus) -> Bool {
+  match status {
+    @domain.Todo(_) => true
+    @domain.InProgress(@domain.Starting) => true
+    @domain.Failed | @domain.InReview | @domain.Done => true
+    _ => false
+  }
+}
+
+///|
+/// main's `statusChoiceAllowed`: which status moves a person can pick from each
+/// state. The store's state machine is authoritative; this only disables the
+/// impossible choices. `in-review -> todo` needs a message, so it goes through
+/// Request changes.
+fn status_choice_allowed(current : TaskStatus, target : String) -> Bool {
+  if parent_status(current) == target {
+    return true
+  }
+  match target {
+    "todo" => queueable(current)
+    "backlog" => unqueueable(current)
+    "in-review" => reviewable(current)
+    "done" => reviewable(current) || current == @domain.InReview
+    _ => false
+  }
+}
+
+///|
+/// Whether the inspector renders a status row at all. main hides the parents a
+/// person cannot create in (`in-progress`, `waiting`, `blocked`, `failed`)
+/// unless the current state allows moving into them.
+fn status_choice_visible(current : TaskStatus, target : String) -> Bool {
+  status_choice_allowed(current, target) ||
+  target == "todo" ||
+  target == "backlog" ||
+  target == "in-review" ||
+  target == "done"
+}
+
+///|
+/// The statuses the inspector lists, in main's order.
+fn inspector_statuses() -> Array[String] {
+  [
+    "backlog",
+    "todo",
+    "in-progress",
+    "waiting",
+    "blocked",
+    "failed",
+    "in-review",
+    "done",
+  ]
+}
+
+///|
+fn status_label_for(status : String) -> String {
+  match @domain.TaskStatus::parse(status) {
+    Some(parsed) => status_label(parsed)
+    None => status
+  }
+}
+
+///|
+fn priority_label_for(priority : String) -> String {
+  match @domain.Priority::parse(priority) {
+    Some(parsed) => priority_label(parsed)
+    None => priority
+  }
+}
+
+///|
+/// The inspector's Properties section: main's three selects.
+fn inspector_properties(
+  model : Model,
+  detail : TaskDetail,
+  emit : @cmd.Emit[Msg],
+) -> Html {
+  let task = detail.task
+  let repos = scoped_repos(model, task.project_id)
+  let current_parent = parent_status(task.status)
+  section(
+    class="rail-section",
+    attrs=@html.Attrs::build().attribute("aria-labelledby", "rail-props-heading"),
+    [
+      div(class="rail-head", [
+        h3(
+          attrs=@html.Attrs::build().attribute("id", "rail-props-heading"),
+          "Properties",
+        ),
+        if model.prop_busy {
+          span(class="rail-saving", "Saving…")
+        } else {
+          text("")
+        },
+      ]),
+      div(class="stack", [
+        div(class="field", [
+          label(class="field-label", "Status"),
+          select(
+            class="select select-sm",
+            disabled=model.prop_busy,
+            on_change=@cmd.Emit(fn(value) {
+              emit(PropertyChanged("status", value))
+            }),
+            inspector_statuses()
+            .map(fn(status) {
+              (status, status_choice_visible(task.status, status))
+            })
+            .filter(fn(row) { row.1 })
+            .map(fn(row) {
+              let status = row.0
+              option(
+                value=status,
+                selected=status == current_parent,
+                disabled=status == current_parent ||
+                  !status_choice_allowed(task.status, status),
+                status_label_for(status),
+              )
+            }),
+          ),
+        ]),
+        div(class="field", [
+          label(class="field-label", "Priority"),
+          select(
+            class="select select-sm",
+            disabled=model.prop_busy,
+            on_change=@cmd.Emit(fn(value) {
+              emit(PropertyChanged("priority", value))
+            }),
+            ["urgent", "high", "medium", "low"].map(fn(priority) {
+              option(
+                value=priority,
+                selected=priority == task.priority.to_string(),
+                priority_label_for(priority),
+              )
+            }),
+          ),
+        ]),
+        div(class="field", [
+          label(class="field-label", "Repository"),
+          select(
+            class="select select-sm",
+            disabled=model.prop_busy,
+            on_change=@cmd.Emit(fn(value) {
+              emit(PropertyChanged("repo_id", value))
+            }),
+            repos.map(fn(repo) {
+              let name = match basename(repo.path) {
+                "" => repo.path
+                name => name
+              }
+              option(
+                value=repo.id.to_string(),
+                selected=repo.id == task.repo_id,
+                title=repo.path,
+                name,
+              )
+            }),
+          ),
+        ]),
+        if model.prop_error.length() > 0 {
+          p(
+            class="field-error",
+            attrs=@html.Attrs::build().attribute("role", "alert"),
+            model.prop_error,
+          )
+        } else {
+          text("")
+        },
+      ]),
+    ],
+  )
+}
+
+///|
+/// The inspector's OpenCode sessions list: each session's id, worktree, state
+/// and creation time, plus an "Open session" link when its URL is http(s).
+fn inspector_sessions(detail : TaskDetail) -> Html {
+  section(
+    class="rail-section",
+    attrs=@html.Attrs::build().attribute(
+      "aria-labelledby",
+      "rail-sessions-heading",
+    ),
+    [
+      div(class="rail-head", [
+        h3(
+          attrs=@html.Attrs::build().attribute(
+            "id",
+            "rail-sessions-heading",
+          ),
+          "OpenCode sessions",
+        ),
+        span(class="muted-small", detail.sessions.length().to_string()),
+      ]),
+      if detail.sessions.length() > 0 {
+        ul(
+          class="flat-list",
+          detail.sessions.map(fn(session) {
+            let href = safe_http_url(session.url)
+            li(class="flat-item", [
+              div(class="session-main", [
+                span(class="session-id", session.id),
+                match session.worktree {
+                  Some(worktree) =>
+                    span(
+                      class="session-worktree",
+                      attrs=@html.Attrs::build().attribute("title", worktree),
+                      worktree,
+                    )
+                  None => text("")
+                },
+                div(class="session-meta", [
+                  span(
+                    class="semantic-tag semantic-status-" +
+                    session_tone(session.state),
+                    [
+                      span(
+                        class="semantic-dot",
+                        attrs=@html.Attrs::build().attribute(
+                          "aria-hidden",
+                          "true",
+                        ),
+                        "",
+                      ),
+                      text(
+                        humanize(
+                          if session.state.length() > 0 {
+                            session.state
+                          } else {
+                            "unknown"
+                          },
+                        ),
+                      ),
+                    ],
+                  ),
+                  time(
+                    attrs=@html.Attrs::build()
+                      .attribute("datetime", format_time(session.created_at))
+                      .attribute(
+                        "title",
+                        format_full_datetime(session.created_at),
+                      ),
+                    format_datetime(session.created_at),
+                  ),
+                ]),
+                if href.length() > 0 {
+                  a(
+                    class="session-link",
+                    href=href,
+                    target=Blank,
+                    rel="noopener noreferrer",
+                    escape=true,
+                    "Open session ↗",
+                  )
+                } else {
+                  text("")
+                },
+              ]),
+            ])
+          }),
+        )
+      } else {
+        p(class="muted-small", "No sessions recorded yet.")
+      },
+    ],
+  )
+}
+
+///|
+fn task_in(tasks : Array[Task], id : TaskId) -> Task? {
+  for task in tasks {
+    if task.id == id {
+      return Some(task)
+    }
+  }
+  None
+}
+
+///|
+/// The inspector's Blockers section: the current blockers with a Remove
+/// button, and main's "Add blocker…" picker over the project's other tasks.
+fn inspector_blockers(
+  model : Model,
+  detail : TaskDetail,
+  emit : @cmd.Emit[Msg],
+) -> Html {
+  // The picker offers the project's other tasks that are not already blockers,
+  // sorted by title (main sorts with `localeCompare`, base sensitivity).
+  let available = model.blocker_tasks
+    .filter(fn(candidate) {
+      candidate.id != detail.task.id && !detail.blockers.contains(candidate.id)
+    })
+    .copy()
+  available.sort_by(fn(left, right) {
+    ascii_lower(left.title).compare(ascii_lower(right.title))
+  })
+  let busy = model.blocker_busy.length() > 0
+  let picker = if model.blocker_loading {
+    p(class="muted-small", "Loading project tasks…")
+  } else if available.length() > 0 {
+    form(
+      class="inline-add-form",
+      on_submit=emit(BlockerAddRequested),
+      [
+        div(class="field", [
+          label(class="sr-only", "Add blocker"),
+          select(
+            class="select select-sm",
+            disabled=busy,
+            on_change=@cmd.Emit(fn(value) {
+              emit(BlockerChoiceChanged(value))
+            }),
+            [
+              option(
+                value="",
+                selected=model.blocker_choice.length() == 0,
+                "Add blocker…",
+              ),
+              ..available.map(fn(candidate) {
+                let title = if candidate.title.trim().length() > 0 {
+                  candidate.title
+                } else {
+                  "Untitled task"
+                }
+                option(
+                  value=candidate.id.to_string(),
+                  selected=model.blocker_choice == candidate.id.to_string(),
+                  candidate.id.to_string() + " · " + title,
+                )
+              }),
+            ],
+          ),
+        ]),
+        button(
+          class="btn btn-secondary btn-sm",
+          type_="submit",
+          disabled=busy || model.blocker_choice.length() == 0,
+          if model.blocker_busy == "add" { "…" } else { "Add" },
+        ),
+      ],
+    )
+  } else {
+    p(class="muted-small", "No other tasks in this project.")
+  }
+  section(
+    class="rail-section",
+    attrs=@html.Attrs::build().attribute(
+      "aria-labelledby",
+      "rail-blockers-heading",
+    ),
+    [
+      h3(
+        attrs=@html.Attrs::build().attribute("id", "rail-blockers-heading"),
+        "Blockers",
+      ),
+      if detail.blockers.length() > 0 {
+        ul(
+          class="flat-list",
+          detail.blockers.map(fn(blocker) {
+            let title = match task_in(model.blocker_tasks, blocker) {
+              Some(task) =>
+                if task.title.trim().length() > 0 {
+                  task.title
+                } else {
+                  "Untitled task"
+                }
+              None => "Unknown task"
+            }
+            let label = if title == "Unknown task" {
+              blocker.to_string()
+            } else {
+              title
+            }
+            li(class="flat-item", [
+              div(class="blocker-main", [
+                span(class="blocker-id", blocker.to_string()),
+                span(class="blocker-title", title),
+              ]),
+              button(
+                class="btn btn-ghost btn-sm",
+                type_="button",
+                disabled=busy,
+                attrs=@html.Attrs::build().attribute(
+                  "aria-label",
+                  "Remove blocker " + label,
+                ),
+                on_click=emit(BlockerRemoveRequested(blocker)),
+                "Remove",
+              ),
+            ])
+          }),
+        )
+      } else {
+        p(class="muted-small rail-empty", "No blockers.")
+      },
+      picker,
+      if model.blocker_error.length() > 0 {
+        p(
+          class="field-error",
+          attrs=@html.Attrs::build().attribute("role", "alert"),
+          model.blocker_error,
+        )
+      } else {
+        text("")
+      },
+    ],
+  )
+}
+
+///|
+/// The task's detail when it is the one the inspector should describe.
+fn inspector_detail(model : Model) -> TaskDetail? {
+  match (model.detail, model.selected_key()) {
+    (Some(detail), Some(key)) =>
+      if detail.task.id.to_string() == key {
+        Some(detail)
+      } else {
+        None
+      }
+    _ => None
+  }
+}
+
+///|
+/// main's `TaskInspectorPanel`: the right-hand rail with a mobile "back to
+/// task" bar.
+fn inspector_panel(model : Model, emit : @cmd.Emit[Msg]) -> Html {
+  let children = match inspector_detail(model) {
+    Some(detail) => [
+      inspector_properties(model, detail, emit),
+      inspector_sessions(detail),
+      inspector_blockers(model, detail, emit),
+    ]
+    None => [
+      p(class="muted-small", "Select a task to view its metadata and sessions."),
+    ]
+  }
+  aside(
+    class="inspector-panel",
+    attrs=@html.Attrs::build().attribute("aria-label", "Task inspector"),
+    [
+      div(class="mobile-back-bar", [
+        button(
+          class="btn btn-ghost btn-sm",
+          type_="button",
+          on_click=emit(CloseMobileInspector),
+          "← Back to task",
+        ),
+      ]),
+      div(class="inspector-scroll", children),
     ],
   )
 }

@@ -395,9 +395,32 @@ pub fn Store::update_task(
       bind_int(stmt, 7, id.value.to_int64())
       step_write(stmt, "task update")
       next = { ..next, updated_at: now, }
+      // main records only the fields that moved, so the feed can say which.
+      let patch : @domain.TaskPatch = {
+        title: if next.title != task.title {
+          Some(next.title)
+        } else {
+          None
+        },
+        body: if next.body != task.body {
+          Some(next.body)
+        } else {
+          None
+        },
+        priority: if next.priority != task.priority {
+          Some(next.priority)
+        } else {
+          None
+        },
+        repo_id: if next.repo_id != task.repo_id {
+          Some(next.repo_id)
+        } else {
+          None
+        },
+      }
       let _ = self.append_event(
         actor,
-        TaskUpdated(task=next),
+        TaskUpdated(task=next, old=task, patch~),
         Some(id),
         Some(next.project_id),
         now,

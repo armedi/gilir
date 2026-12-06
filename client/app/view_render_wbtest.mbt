@@ -440,16 +440,16 @@ test "dependency events show their blocker" {
 
 ///|
 test "an in-progress to in-progress move is hidden" {
-  let bookkeeping = feed([
+  let bookkeeping = feed_html([
     action_activity(
       1,
       "task.status_changed",
       "{\"old\":\"in-progress.starting\",\"new\":\"in-progress.running\",\"reason\":\"reserve\"}",
     ),
   ])
-  assert_false(bookkeeping.contains("Status"))
+  assert_false(bookkeeping.contains("activity-event-label"))
   assert_true(bookkeeping.contains("No activity recorded yet."))
-  let real = feed([
+  let real = feed_html([
     action_activity(2, "task.status_changed", "{\"old\":\"todo.queued\",\"new\":\"in-progress.running\"}"),
   ])
   assert_true(real.contains("Todo"))
@@ -501,4 +501,203 @@ test "a bare-string payload renders as its own paragraph" {
   let html = feed_html([action_activity(1, "task.updated", "\"raw payload text\"")])
   assert_true(html.contains("activity-plain"))
   assert_true(html.contains("raw payload text"))
+}
+
+// ---------------------------------------------------------------------------
+// Task inspector (main's `TaskInspectorPanel`, D5/U21).
+
+///|
+fn inspector_detail_model(
+  status : @domain.TaskStatus,
+  sessions~ : Array[@domain.Session] = [],
+  blockers~ : Array[@domain.TaskId] = [],
+  blocker_tasks~ : Array[@domain.Task] = [],
+) -> Model {
+  let task = action_task(1, status)
+  let detail : @domain.TaskDetail = {
+    ..action_detail(task, sessions~),
+    blockers,
+  }
+  let model = loaded(opened(1), detail)
+  { ..model, blocker_tasks, blocker_loaded_for: Some(1L), blocker_loading: false }
+}
+
+///|
+/// Only the inspector rail, so a summary is not mistaken for a property label.
+fn inspector_html(model : Model) -> String {
+  let html = render(model)
+  match html.find("aria-label=\"Task inspector\"") {
+    Some(index) => html[index:].to_owned()
+    None => ""
+  }
+}
+
+///|
+test "the inspector renders properties, sessions and blockers" {
+  let html = inspector_html(inspector_detail_model(@domain.Todo(@domain.Queued)))
+  assert_true(html.contains("aria-label=\"Task inspector\""))
+  assert_true(html.contains(">Properties</h3>"))
+  assert_true(html.contains(">Status</label>"))
+  assert_true(html.contains(">Priority</label>"))
+  assert_true(html.contains(">Repository</label>"))
+  assert_true(html.contains(">OpenCode sessions</h3>"))
+  assert_true(html.contains(">Blockers</h3>"))
+  assert_true(html.contains("← Back to task"))
+  assert_true(html.contains("No blockers."))
+  assert_true(html.contains("No sessions recorded yet."))
+  // The status select carries main's eight parent choices, with the current
+  // one selected and disabled.
+  assert_true(html.contains("<option value=\"todo\" disabled selected>Todo</option>"))
+  assert_true(html.contains("<option value=\"in-review\">In review</option>"))
+}
+
+///|
+test "session rows show their state, worktree and link" {
+  let session : @domain.Session = {
+    id: "ses_1",
+    url: "http://127.0.0.1:4096/session/ses_1",
+    state: "running",
+    attempt_id: "a1",
+    worktree: Some("/tmp/wt/one"),
+    created_at: 10L,
+  }
+  let html = inspector_html(
+    inspector_detail_model(@domain.Waiting(@domain.Idle), sessions=[session]),
+  )
+  assert_true(html.contains("ses_1"))
+  assert_true(html.contains("/tmp/wt/one"))
+  assert_true(html.contains("semantic-status-in-progress"))
+  assert_true(html.contains(">Running<"))
+  assert_true(html.contains("Open session ↗"))
+  assert_true(html.contains("href=\"http://127.0.0.1:4096/session/ses_1\""))
+  // A hostile URL is not linked.
+  let hostile : @domain.Session = { ..session, url: "javascript:alert(1)" }
+  let hostile_html = inspector_html(
+    inspector_detail_model(@domain.Waiting(@domain.Idle), sessions=[hostile]),
+  )
+  assert_false(hostile_html.contains("Open session ↗"))
+}
+
+///|
+test "blockers list their titles and the add picker offers other tasks" {
+  let task2 = { ..action_task(2, @domain.Todo(@domain.Queued)), title: "Beta" }
+  let task3 = { ..action_task(3, @domain.Todo(@domain.Queued)), title: "Alpha" }
+  let html = inspector_html(
+    inspector_detail_model(
+      @domain.Blocked(@domain.Manual),
+      blockers=[@domain.TaskId::new(2).unwrap()],
+      blocker_tasks=[task2, task3],
+    ),
+  )
+  assert_true(html.contains("aria-label=\"Remove blocker Beta\""))
+  assert_true(html.contains(">Beta</span>"))
+  // The picker offers the non-blocker task, under "Add blocker…".
+  assert_true(html.contains("Add blocker…"))
+  assert_true(html.contains("GILIR-3 · Alpha"))
+  assert_false(html.contains("GILIR-2 · Beta"))
+  assert_true(html.contains(">Add</button>"))
+}
+
+///|
+test "the inspector only appears on a task page" {
+  let queue = render(initial())
+  assert_false(queue.contains("aria-label=\"Task inspector\""))
+  let projects = render(at(initial(), "/projects"))
+  assert_false(projects.contains("aria-label=\"Task inspector\""))
+}
+
+///|
+test "changing a property sends one task.update field" {
+  let model = inspector_detail_model(@domain.Todo(@domain.Queued))
+  let (next, _) = update(model, PropertyChanged("priority", "high"), no_emit())
+  assert_true(next.prop_busy)
+  let (failed, _) = update(next, PropertyFailed("nope"), no_emit())
+  assert_false(failed.prop_busy)
+  assert_eq(failed.prop_error, "nope")
+  let (saved, _) = update(model, PropertySaved(None, Some(@domain.High), None), no_emit())
+  match saved.detail {
+    Some(detail) => assert_eq(detail.task.priority, @domain.High)
+    None => fail("expected a detail")
+  }
+}
+
+///|
+test "adding and removing a blocker patches the list" {
+  let task2 = { ..action_task(2, @domain.Todo(@domain.Queued)), title: "Beta" }
+  let model = inspector_detail_model(
+    @domain.Blocked(@domain.Manual),
+    blockers=[@domain.TaskId::new(2).unwrap()],
+    blocker_tasks=[task2],
+  )
+  let (chosen, _) = update(model, BlockerChoiceChanged("GILIR-2"), no_emit())
+  assert_eq(chosen.blocker_choice, "GILIR-2")
+  let (adding, _) = update(chosen, BlockerAddRequested, no_emit())
+  assert_eq(adding.blocker_busy, "add")
+  let (failed, _) = update(adding, BlockerWriteFailed("nope"), no_emit())
+  assert_eq(failed.blocker_busy, "")
+  assert_eq(failed.blocker_error, "nope")
+  // A remove drops the id from the list as soon as the server confirms.
+  let (removed, _) = update(model, BlockerWritten(Some(@domain.TaskId::new(2).unwrap())), no_emit())
+  match removed.detail {
+    Some(detail) => assert_eq(detail.blockers.length(), 0)
+    None => fail("expected a detail")
+  }
+}
+
+///|
+test "an empty blocker choice is refused locally" {
+  let model = inspector_detail_model(@domain.Blocked(@domain.Manual))
+  let (next, _) = update(model, BlockerAddRequested, no_emit())
+  assert_eq(next.blocker_error, "Choose a task to add as a blocker.")
+  assert_eq(next.blocker_busy, "")
+}
+
+///|
+test "the status select offers main's allowed moves" {
+  // From todo.queued a person can queue (no-op), move to backlog, review or
+  // done, but not jump to in-progress/waiting/blocked/failed.
+  let todo = inspector_html(inspector_detail_model(@domain.Todo(@domain.Queued)))
+  assert_true(todo.contains("<option value=\"backlog\">Backlog</option>"))
+  assert_true(todo.contains("<option value=\"in-review\">In review</option>"))
+  assert_true(todo.contains("<option value=\"done\">Done</option>"))
+  assert_false(todo.contains("<option value=\"in-progress\""))
+  assert_false(todo.contains("<option value=\"failed\""))
+  // in-progress.running reviews and finishes. main always lists todo, backlog,
+  // in-review and done, so todo is present but disabled.
+  let running = inspector_html(
+    inspector_detail_model(@domain.InProgress(@domain.Running)),
+  )
+  assert_true(running.contains("<option value=\"in-review\">In review</option>"))
+  assert_true(running.contains("<option value=\"done\">Done</option>"))
+  assert_true(running.contains("<option value=\"todo\" disabled>Todo</option>"))
+  // blocked.timeout_idle can be reviewed and done.
+  let timed_out = inspector_html(
+    inspector_detail_model(@domain.Blocked(@domain.Timeout(@domain.Idle))),
+  )
+  assert_true(timed_out.contains("<option value=\"in-review\">In review</option>"))
+  // A failed task can be re-queued.
+  let failed = inspector_html(inspector_detail_model(@domain.Failed))
+  assert_true(failed.contains("<option value=\"todo\">Todo</option>"))
+  // in-review cannot re-queue without a message, so todo is listed but disabled.
+  let review = inspector_html(inspector_detail_model(@domain.InReview))
+  assert_true(review.contains("<option value=\"todo\" disabled>Todo</option>"))
+}
+
+///|
+test "the phone layer switches between the task and its inspector" {
+  let model = inspector_detail_model(@domain.Todo(@domain.Queued))
+  let task = render(model)
+  assert_true(task.contains("aria-label=\"Open task inspector\""))
+  assert_true(task.contains("mobile-center-open"))
+  let (opened, _) = update(model, OpenMobileInspector, no_emit())
+  let inspector = render(opened)
+  assert_true(inspector.contains("mobile-inspector-open"))
+  assert_false(inspector.contains("mobile-center-open"))
+  // The inspector's back bar returns to the task without leaving the route.
+  let (closed, _) = update(opened, CloseMobileInspector, no_emit())
+  assert_true(render(closed).contains("mobile-center-open"))
+  match closed.route {
+    TaskPage(key) => assert_eq(key, "GILIR-1")
+    _ => fail("expected the task route to survive")
+  }
 }
