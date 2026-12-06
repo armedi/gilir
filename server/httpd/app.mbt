@@ -23,25 +23,39 @@ pub fn App::new(store : @store.Store) -> App raise @protocol.AppError {
 }
 
 ///|
-pub fn App::execute(
+pub async fn App::execute(
   self : App,
   actor : String,
   command : @protocol.Command,
 ) -> @protocol.CommandResult raise @protocol.AppError {
   match command {
     @protocol.ProjectList => @protocol.Projects(self.store.list_projects())
-    @protocol.ProjectCreate(name~) =>
+    @protocol.ProjectCreate(name~) => {
+      // The command layer rejects a blank name with its own short wording, so
+      // the RPC text stays `name is required` as on main.
+      if @store.trim_unicode_space(name).length() == 0 {
+        raise @protocol.Invalid("name is required")
+      }
       @protocol.Project(self.store.create_project(actor, name))
-    @protocol.ProjectRename(id~, name~) =>
+    }
+    @protocol.ProjectRename(id~, name~) => {
+      if @store.trim_unicode_space(name).length() == 0 {
+        raise @protocol.Invalid("name is required")
+      }
       @protocol.Project(self.store.rename_project(actor, id, name))
+    }
     @protocol.ProjectRemove(id~) => {
       self.store.delete_project(actor, id)
       @protocol.Ok
     }
     @protocol.RepoList(project_id~) =>
       @protocol.Repos(self.store.list_repos(project_id))
-    @protocol.RepoAdd(path~, project_id~) =>
+    @protocol.RepoAdd(path~, project_id~) => {
+      if @store.trim_unicode_space(path).length() == 0 {
+        raise @protocol.Invalid("path is required")
+      }
       @protocol.Repo(self.store.add_repo(actor, project_id, path))
+    }
     @protocol.RepoLink(repo_id~, project_id~) =>
       @protocol.Repo(self.store.link_repo(actor, repo_id, project_id))
     @protocol.RepoUnlink(repo_id~, project_id~) =>

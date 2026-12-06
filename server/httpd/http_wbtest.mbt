@@ -49,3 +49,39 @@ test "forwarded HTTPS is trusted only from loopback" {
   headers[@http.CaseInsensitiveString("x-forwarded-proto")] = "https,https"
   assert_false(valid_origin(req, @socket.Addr::parse("127.0.0.1:1234")))
 }
+
+///|
+/// The error a command raised, or `None` when it returned a result.
+async fn execute_error(
+  app : App,
+  command : @protocol.Command,
+) -> @protocol.AppError? {
+  let _ = app.execute("alice", command) catch {
+    error => return Some(error)
+  }
+  None
+}
+
+///|
+/// The command layer rejects a blank project name and repository path with its
+/// own short wording before the store's longer messages are reached.
+async test "project and repo commands reject blank names and paths" {
+  let store = @store.Store::open(":memory:")
+  defer store.close()
+  let app = App::new(store)
+  let blank_name = execute_error(app, @protocol.ProjectCreate(name="   "))
+  assert_true(blank_name is Some(@protocol.Invalid("name is required")))
+  let blank_rename = execute_error(
+    app,
+    @protocol.ProjectRename(id=1L, name="  "),
+  )
+  assert_true(blank_rename is Some(@protocol.Invalid("name is required")))
+  let blank_path = execute_error(
+    app,
+    @protocol.RepoAdd(path="  ", project_id=None),
+  )
+  assert_true(blank_path is Some(@protocol.Invalid("path is required")))
+  // A real project name reaches the store unchanged.
+  let created = app.execute("alice", @protocol.ProjectCreate(name="Core"))
+  assert_true(created is @protocol.Project(_))
+}

@@ -1,19 +1,132 @@
 ///|
 /// Repository operations. A repo is globally registered by its canonical
 /// working directory and linked to one or more projects.
-fn basename(path : String) -> String {
+///
+/// `add_repo` resolves the GitHub work tree before the transaction: the
+/// canonical root is what the port stores, duplicates are detected on it, and
+/// `auto_project_name` is derived from it. Everything resembling I/O runs
+/// outside `with_tx`, which cannot await.
+
+///|
+/// `filepath.Base`: the last element of `path`, with trailing separators
+/// ignored. An empty path is `.`, and a path that is entirely separators is
+/// `/`.
+fn path_base(path : String) -> String {
   let trimmed = path.trim_end(chars="/").to_owned()
-  let mut start = 0
-  for i = 0; i < trimmed.length(); i = i + 1 {
-    if trimmed.get_char(i).unwrap() == '/' {
-      start = i + 1
-    }
+  if trimmed.length() == 0 {
+    return if path.length() == 0 { "." } else { "/" }
   }
-  trimmed[start:].to_owned()
+  match trimmed.rev_find("/") {
+    Some(index) => trimmed[index + 1:].to_owned()
+    None => trimmed
+  }
 }
 
 ///|
-pub fn Store::add_repo(
+/// `filepath.Dir`: everything before the last element, cleaned of trailing
+/// separators. An empty path is `.`, and `/` stays `/`.
+fn path_dir(path : String) -> String {
+  if path.length() == 0 {
+    return "."
+  }
+  let trimmed = path.trim_end(chars="/").to_owned()
+  if trimmed.length() == 0 {
+    return "/"
+  }
+  match trimmed.rev_find("/") {
+    Some(index) =>
+      if index == 0 {
+        "/"
+      } else {
+        trimmed[:index].to_owned().trim_end(chars="/").to_owned()
+      }
+    None => "."
+  }
+}
+
+///|
+/// The OS reason behind a filesystem failure, phrased like Go's error text:
+/// `no such file or directory` rather than `No such file or directory`.
+fn os_reason(error : Error) -> String {
+  match error {
+    @os_error.OSError(_, ..) => {
+      // `OSError` renders as `OSError(context: reason)`; the trailing reason is
+      // the platform's message, which Go lower-cases at the start of a `%v`.
+      let text = error.to_string()
+      let reason = match text.rev_find(": ") {
+        Some(index) => text[index + 2:].to_owned()
+        None => text
+      }
+      let reason = reason.trim_end(chars=")\"").to_owned()
+      match reason.get_char(0) {
+        Some(first) if first >= 'A' && first <= 'Z' =>
+          ((first.to_int() + 32).unsafe_to_char()).to_string() +
+          reason[1:].to_owned()
+        _ => reason
+      }
+    }
+    _ => error.to_string()
+  }
+}
+
+///|
+/// Resolve `path` to the absolute, symlink-free top level of its Git work
+/// tree. The input may be any directory inside the work tree, including a
+/// symlinked path; a non-directory and a path outside any work tree are
+/// refused. This is the port's `canonicalGitRoot`.
+async fn canonical_git_root(path : String) -> String raise AppError {
+  let path = trim_unicode_space(path)
+  if path.length() == 0 {
+    raise @protocol.Invalid("repository path is required")
+  }
+  // `realpath` performs `filepath.Abs` and `filepath.EvalSymlinks` in one
+  // step, resolving a relative path against the process working directory.
+  let resolved = @fs.realpath(path) catch {
+    error => raise @protocol.Invalid("resolve repository path: \{os_reason(error)}")
+  }
+  let kind = @fs.kind(resolved) catch {
+    error => raise @protocol.Invalid("inspect repository path: \{os_reason(error)}")
+  }
+  if kind != @fs.FileKind::Directory {
+    raise @protocol.Invalid("repository path is not a directory")
+  }
+  // Merged output keeps git's diagnostic, as `CombinedOutput` does; a missing
+  // git binary yields an empty detail and the same refusal, like main.
+  let (code, output) = try {
+    @process.collect_output_merged("git", [
+      "-C", resolved, "rev-parse", "--show-toplevel",
+    ])
+  } catch {
+    _ => (1, "")
+  }
+  let text = trim_unicode_space(output.text() catch { _ => "" })
+  if code != 0 {
+    raise @protocol.Invalid(
+      "\{path.escape()} is not inside a Git work tree: \{text}",
+    )
+  }
+  if text.length() == 0 {
+    raise @protocol.Invalid("git did not report a top-level directory")
+  }
+  let root = @fs.realpath(text) catch {
+    error => raise @protocol.Invalid("resolve Git root: \{os_reason(error)}")
+  }
+  let kind = @fs.kind(root) catch {
+    _ => raise @protocol.Invalid("Git root is not an accessible directory")
+  }
+  if kind != @fs.FileKind::Directory {
+    raise @protocol.Invalid("Git root is not an accessible directory")
+  }
+  root
+}
+
+///|
+/// Register the Git work tree containing `path`. The stored path is the
+/// resolved absolute top level, registered globally at most once.
+///
+/// A `Some(project)` links the repo to that existing project; `None` creates a
+/// project named after the repository basename and links the two.
+pub async fn Store::add_repo(
   self : Store,
   actor : String,
   project_id : Int64?,
@@ -23,70 +136,71 @@ pub fn Store::add_repo(
     Some(value) => value
     None => raise @protocol.Invalid("actor must be non-empty")
   }
-  let path = path.trim().to_owned()
-  if path.length() == 0 {
-    raise @protocol.Invalid("path is required")
+  let project_id = match project_id {
+    Some(id) if id < 0L =>
+      raise @protocol.Invalid("project must be a non-negative ID")
+    // A zero project means "choose one", which is the port's `None`.
+    Some(0L) => None
+    Some(id) => Some(id)
+    None => None
   }
-  let mut repo : Repo = { id: 0L, path, project_ids: [], }
+  let root = canonical_git_root(path)
+  self.register_repo_root(actor, project_id, root)
+}
+
+///|
+/// The transactional half of `add_repo`: record an already-canonical root,
+/// link it to its project, and audit both writes in one transaction.
+fn Store::register_repo_root(
+  self : Store,
+  actor : String,
+  project_id : Int64?,
+  root : String,
+) -> Repo raise AppError {
+  let mut repo : Repo = { id: 0L, path: root, project_ids: [], }
   self.with_tx(fn() raise AppError {
-    // Resolve the existing repository before auto-creating a project: main
-    // refuses a duplicate path outright, and in any case a write that changes
-    // nothing must not create a project or record an event. (Turning the
-    // duplicate into a conflict is S13 / GILIR-10.)
-    let existing = self.repo_by_path(path)
-    let target_project = match project_id {
+    // A caller-chosen project must exist before anything is written, so a
+    // failed add never creates an auto project.
+    match project_id {
       Some(id) => {
         let _ = self.project_by_id(id)
-        id
+        ()
       }
-      None =>
-        match existing {
-          // The path is already registered, so there is nothing to attach a
-          // fresh project to; leave the repo exactly as it was.
-          Some(found) => {
-            repo = self.repo_by_id(found.id)
-            return
-          }
-          None => self.project_for_repo_path(actor, path)
-        }
+      None => ()
     }
-    let (repo_id, created) = match existing {
-      Some(found) => (found.id, false)
-      None => {
-        let stmt = self.prepare("INSERT INTO repos (path) VALUES (?)")
-        bind_text(stmt, 1, path)
-        step_write(
-          stmt,
-          "repository insert",
-          duplicate="repository \{path} already exists",
+    match self.repo_by_path(root) {
+      Some(found) =>
+        raise @protocol.Conflict(
+          "repository \{root.escape()} is already registered as repo \{found.id}",
         )
-        (self.last_insert_id(), true)
-      }
+      None => ()
     }
-    let linked = !created && self.repo_linked(target_project, repo_id)
-    if !linked {
-      let link = self.prepare(
-        "INSERT OR IGNORE INTO project_repos (project_id, repo_id) VALUES (?, ?)",
-      )
-      bind_int(link, 1, target_project)
-      bind_int(link, 2, repo_id)
-      step_write(link, "repository link")
+    let target_project = match project_id {
+      Some(id) => id
+      None => self.insert_project(actor, self.auto_project_name(root)).id
     }
+    let stmt = self.prepare("INSERT INTO repos (path) VALUES (?)")
+    bind_text(stmt, 1, root)
+    step_write(
+      stmt,
+      "repository insert",
+      duplicate="repository \{root.escape()} is already registered",
+    )
+    let repo_id = self.last_insert_id()
+    let link = self.prepare(
+      "INSERT INTO project_repos (project_id, repo_id) VALUES (?, ?)",
+    )
+    bind_int(link, 1, target_project)
+    bind_int(link, 2, repo_id)
+    step_write(link, "repository link")
     repo = self.repo_by_id(repo_id)
-    if created || !linked {
-      let event : DomainEvent = if created {
-        RepoAdded(repo~)
-      } else {
-        RepoLinked(repo_id~, project_id=target_project)
-      }
-      let _ = self.append_event(
-        actor,
-        event,
-        None,
-        Some(target_project),
-        Store::now(),
-      )
-    }
+    let _ = self.append_event(
+      actor,
+      RepoAdded(repo~),
+      None,
+      Some(target_project),
+      Store::now(),
+    )
   })
   repo
 }
@@ -123,13 +237,17 @@ fn Store::mutate_repo_link(
     Some(value) => value
     None => raise @protocol.Invalid("actor must be non-empty")
   }
-  if repo_id <= 0L || project_id <= 0L {
-    raise @protocol.Invalid("repo and project IDs must be positive")
+  if repo_id <= 0L {
+    raise @protocol.Invalid("repository must be a positive ID")
+  }
+  if project_id <= 0L {
+    raise @protocol.Invalid("project must be a positive ID")
   }
   let mut repo : Repo = { id: 0L, path: "", project_ids: [], }
   self.with_tx(fn() raise AppError {
-    let _ = self.project_by_id(project_id)
+    // The repository is reported first, as main loads it before the project.
     let _ = self.repo_by_id(repo_id)
+    let _ = self.project_by_id(project_id)
     let present = self.repo_linked(project_id, repo_id)
     if link {
       if present {
@@ -152,7 +270,7 @@ fn Store::mutate_repo_link(
       let count = self.repo_project_count(repo_id)
       if count <= 1 {
         raise @protocol.Conflict(
-          "a repository must stay linked to at least one project",
+          "repository \{repo_id} must remain linked to at least one project",
         )
       }
       let stmt = self.prepare(
@@ -197,7 +315,7 @@ pub fn Store::remove_repo(
     None => raise @protocol.Invalid("actor must be non-empty")
   }
   if repo_id <= 0L {
-    raise @protocol.Invalid("id must be a positive ID")
+    raise @protocol.Invalid("repository must be a positive ID")
   }
   self.with_tx(fn() raise AppError {
     let repo = self.repo_by_id(repo_id)
@@ -244,15 +362,20 @@ pub fn Store::list_repos(
   self : Store,
   project_id : Int64?,
 ) -> Array[Repo] raise AppError {
+  if project_id is Some(id) && id < 0L {
+    raise @protocol.Invalid("project must be a non-negative ID")
+  }
+  // Repositories are listed in registration order, as main does. A positive
+  // project restricts the result; zero lists every repository.
   let stmt = match project_id {
-    Some(id) => {
+    Some(id) if id > 0L => {
       let stmt = self.prepare(
-        "SELECT r.id, r.path FROM repos r JOIN project_repos pr ON pr.repo_id = r.id WHERE pr.project_id = ? ORDER BY r.path",
+        "SELECT r.id, r.path FROM repos r WHERE r.id IN (SELECT repo_id FROM project_repos WHERE project_id = ?) ORDER BY r.id",
       )
       bind_int(stmt, 1, id)
       stmt
     }
-    None => self.prepare("SELECT id, path FROM repos ORDER BY path")
+    _ => self.prepare("SELECT id, path FROM repos ORDER BY id")
   }
   let items : Array[Repo] = []
   let failure = try {
@@ -408,51 +531,4 @@ pub fn Store::repo_linked(
   }
   Store::finalize(stmt)
   count > 0L
-}
-
-///|
-/// Pick the project a repo is added to when `--project` is omitted. If a
-/// project with the repo basename exists it is reused; otherwise it is created
-/// and audited with `project.created`, as main does.
-fn Store::project_for_repo_path(
-  self : Store,
-  actor : String,
-  path : String,
-) -> Int64 raise AppError {
-  let name = basename(path)
-  guard name.length() > 0 else {
-    raise @protocol.Invalid("path has no basename")
-  }
-  let lookup = self.prepare("SELECT id FROM projects WHERE name = ?")
-  bind_text(lookup, 1, name)
-  let existing : Int64? = try {
-    if lookup.step() {
-      Some(column_int64(lookup, 0))
-    } else {
-      None
-    }
-  } catch {
-    _ => {
-      Store::finalize(lookup)
-      raise @protocol.Internal("sqlite: project lookup failed")
-    }
-  }
-  Store::finalize(lookup)
-  match existing {
-    Some(id) => id
-    None => {
-      let insert = self.prepare("INSERT INTO projects (name) VALUES (?)")
-      bind_text(insert, 1, name)
-      step_write(insert, "project create")
-      let id = self.last_insert_id()
-      let _ = self.append_event(
-        actor,
-        ProjectCreated(project={ id, name, }),
-        None,
-        Some(id),
-        Store::now(),
-      )
-      id
-    }
-  }
 }

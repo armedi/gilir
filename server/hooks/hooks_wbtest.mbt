@@ -1,11 +1,32 @@
 ///|
+/// A fresh Git work tree for the store's canonical repository checks. The
+/// hooks tests only need *a* repo row, but `add_repo` now requires a real work
+/// tree. Returns the symlink-resolved root, which is what the store records.
+async fn hook_repo(dir : String) -> String raise @protocol.AppError {
+  let root = dir + "/hook-repo"
+  @fs.mkdir(root + "/sub", permission=0o755, recursive=true, allow_exist=true) catch {
+    _ => raise @protocol.Internal("cannot create \{root}")
+  }
+  let (code, output) = @process.collect_output_merged("git", [
+    "init", "-q", root,
+  ]) catch { _ => raise @protocol.Internal("cannot run git init") }
+  if code != 0 {
+    let detail : String = output.text() catch { _ => "" }
+    raise @protocol.Internal("git init failed: " + detail)
+  }
+  @fs.realpath(root) catch {
+    _ => raise @protocol.Internal("cannot resolve \{root}")
+  }
+}
+
+///|
 async test "hook cursors follow the shared event feed" {
   let dir = @fs.tmpdir(prefix="gilir-hooks-test-")
   defer @fs.rmdir(dir, recursive=true)
   let store = @store.Store::open(dir + "/store.sqlite")
   defer store.close()
   let project = store.create_project("user", "Hooks")
-  let repo = store.add_repo("user", Some(project.id), "/tmp/opencode/hook-repo")
+  let repo = store.add_repo("user", Some(project.id), hook_repo(dir))
   let _ = store.create_task("user", {
     project_id: None,
     repo_id: repo.id,
@@ -32,11 +53,7 @@ async test "a failed delivery does not advance the cursor" {
   let store = @store.Store::open(dir + "/store.sqlite")
   defer store.close()
   let project = store.create_project("user", "Retry")
-  let repo = store.add_repo(
-    "user",
-    Some(project.id),
-    "/tmp/opencode/retry-repo",
-  )
+  let repo = store.add_repo("user", Some(project.id), hook_repo(dir))
   let _ = store.create_task("user", {
     project_id: None,
     repo_id: repo.id,

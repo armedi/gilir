@@ -6,7 +6,7 @@ async test "project, repo and task lifecycle" {
   defer store.close()
   let project = store.create_project("user", "Core")
   assert_eq(project.name, "Core")
-  let repo = store.add_repo("user", Some(project.id), "/tmp/opencode/repo")
+  let repo = store.register_repo_root("user", Some(project.id), "/tmp/opencode/repo")
   assert_eq(repo.project_ids.length(), 1)
   let task = store.create_task("user", {
     project_id: None,
@@ -47,7 +47,7 @@ test "attempt closure records one outcome for all linked sessions atomically" {
   let store = Store::open(":memory:")
   defer store.close()
   let project = store.create_project("user", "Core")
-  let repo = store.add_repo("user", Some(project.id), "/tmp/opencode/repo")
+  let repo = store.register_repo_root("user", Some(project.id), "/tmp/opencode/repo")
   let task = store.create_task("user", {
     project_id: None,
     repo_id: repo.id,
@@ -157,7 +157,7 @@ test "closing an attempt before linking emits an empty session list" {
   let store = Store::open(":memory:")
   defer store.close()
   let project = store.create_project("user", "Core")
-  let repo = store.add_repo("user", Some(project.id), "/tmp/opencode/repo")
+  let repo = store.register_repo_root("user", Some(project.id), "/tmp/opencode/repo")
   let task = store.create_task("user", {
     project_id: None,
     repo_id: repo.id,
@@ -192,7 +192,7 @@ async test "dependency cycles are rejected" {
   let store = Store::open(dir + "/store.sqlite")
   defer store.close()
   let project = store.create_project("user", "Core")
-  let repo = store.add_repo("user", Some(project.id), "/tmp/opencode/repo2")
+  let repo = store.register_repo_root("user", Some(project.id), "/tmp/opencode/repo2")
   let a = store.create_task("user", {
     project_id: None,
     repo_id: repo.id,
@@ -245,7 +245,7 @@ async test "reserve only claims the planned task" {
   let store = Store::open(dir + "/store.sqlite")
   defer store.close()
   let project = store.create_project("user", "R")
-  let repo = store.add_repo(
+  let repo = store.register_repo_root(
     "user",
     Some(project.id),
     "/tmp/opencode/reserve-repo",
@@ -290,7 +290,7 @@ async test "deleting a blocker is refused and comments are validated" {
   let store = Store::open(dir + "/store.sqlite")
   defer store.close()
   let project = store.create_project("user", "D")
-  let repo = store.add_repo(
+  let repo = store.register_repo_root(
     "user",
     Some(project.id),
     "/tmp/opencode/delete-repo",
@@ -380,7 +380,7 @@ async test "review feedback is recorded and queryable" {
   let store = Store::open(dir + "/store.sqlite")
   defer store.close()
   let project = store.create_project("user", "R")
-  let repo = store.add_repo(
+  let repo = store.register_repo_root(
     "user",
     Some(project.id),
     "/tmp/opencode/review-repo",
@@ -421,7 +421,7 @@ async test "a task with removed comments can still be deleted" {
   let store = Store::open(dir + "/store.sqlite")
   defer store.close()
   let project = store.create_project("user", "DC")
-  let repo = store.add_repo("user", Some(project.id), "/tmp/opencode/dc-repo")
+  let repo = store.register_repo_root("user", Some(project.id), "/tmp/opencode/dc-repo")
   let task = store.create_task("user", {
     project_id: None,
     repo_id: repo.id,
@@ -443,8 +443,8 @@ async test "changing a task repository clears its recorded worktree" {
   let store = Store::open(dir + "/store.sqlite")
   defer store.close()
   let project = store.create_project("user", "W")
-  let first = store.add_repo("user", Some(project.id), "/tmp/opencode/w1")
-  let second = store.add_repo("user", Some(project.id), "/tmp/opencode/w2")
+  let first = store.register_repo_root("user", Some(project.id), "/tmp/opencode/w1")
+  let second = store.register_repo_root("user", Some(project.id), "/tmp/opencode/w2")
   let task = store.create_task("user", {
     project_id: None,
     repo_id: first.id,
@@ -499,7 +499,7 @@ async test "slot counting follows the planner's rules" {
   let store = Store::open(dir + "/store.sqlite")
   defer store.close()
   let project = store.create_project("user", "S")
-  let repo = store.add_repo("user", Some(project.id), "/tmp/opencode/slot-repo")
+  let repo = store.register_repo_root("user", Some(project.id), "/tmp/opencode/slot-repo")
   let task = store.create_task("user", {
     project_id: None,
     repo_id: repo.id,
@@ -634,7 +634,7 @@ async test "resume_sessions re-attaches every eligible state" {
     let store = Store::open(dir + "/store.sqlite")
     defer store.close()
     let project = store.create_project("user", "R")
-    let repo = store.add_repo(
+    let repo = store.register_repo_root(
       "user",
       Some(project.id),
       "/tmp/opencode/resume-repo-" + target.to_string(),
@@ -706,7 +706,7 @@ async test "resume_sessions skips manual blocks, open attempts and unknown sessi
   let store = Store::open(dir + "/store.sqlite")
   defer store.close()
   let project = store.create_project("user", "R")
-  let repo = store.add_repo(
+  let repo = store.register_repo_root(
     "user",
     Some(project.id),
     "/tmp/opencode/resume-skip-repo",
@@ -788,7 +788,7 @@ async test "resume_sessions attaches the newest session once" {
   let store = Store::open(dir + "/store.sqlite")
   defer store.close()
   let project = store.create_project("user", "R")
-  let repo = store.add_repo(
+  let repo = store.register_repo_root(
     "user",
     Some(project.id),
     "/tmp/opencode/resume-newest-repo",
@@ -897,7 +897,7 @@ async test "resume_sessions counts the slot and never doubles the attempt" {
   let store = Store::open(dir + "/store.sqlite")
   defer store.close()
   let project = store.create_project("user", "R")
-  let repo = store.add_repo(
+  let repo = store.register_repo_root(
     "user",
     Some(project.id),
     "/tmp/opencode/resume-slot-repo",
