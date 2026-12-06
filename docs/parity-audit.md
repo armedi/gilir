@@ -29,6 +29,48 @@ Test coverage: main has 304 Go test functions + 94 dashboard tests; the port has
 
 ---
 
+## Documentation status (GILIR-38)
+
+`README.md`, `docs/architecture.md`, `AGENTS.md`, `skills/gilir/SKILL.md` and the
+embedded agent manual (`gilir skill`) now describe the port as it behaves after
+the restoration tasks landed, and every command in the manual was run against a
+port service in a scratch directory to confirm it. The documents match `main`
+wherever behavior matches `main`, and keep documenting the port's own design
+(the `/api/v1/rpc` + `/api/v1/events` API, the fresh schema with Go-era
+databases rejected, epoch-ms timestamps and the port's release asset names).
+
+Findings fixed by the documentation work:
+
+- C1–C3, C5–C9, C11–C12 — the CLI section lists main's commands (`version`,
+  `edit-comment`, `remove-comment`, `approve`, `request-changes`), global options,
+  `--json` output and exit codes; the removed `review`/`changes`/`comment-edit`
+  commands are gone from every document.
+- N35 — the README no longer advertises `review`/`changes` or `--approve`.
+- V2, V5, V12–V15, N49–N51 — install and `self-update` options (`--version`,
+  `--dir`, `--check`, `--json`, pinning/rollback, eligibility and the
+  `service restart` reminder), `GILIR_INSTALL`/`GILIR_INSTALL_DIR`,
+  `GILIR_RELEASE_BASE`/`GILIR_RELEASE_ALLOW_HTTP`, and the port's release
+  platforms and asset names.
+- V1, V6, V10, N36–N39 — the service section documents `service restart`, the
+  singleton record (`service.json`/`service.log`/`service.lock`), `db_path`, the
+  host-local queue controls, and `GILIR_SERVICE_PORT`/`GILIR_SERVICE_DB`.
+- R1–R5, R12, N47 — the hooks section documents `GILIR_HOOKS`, command/webhook
+  hooks, `X-Gilir-Event-ID`/`GILIR_EVENT_ID`, `GILIR_ACTOR=hook:<name>`, the
+  service's own `GILIR_URL`, password stripping, backoff and the fail-fast
+  config load.
+- R12 — remote access now documents `GILIR_WEB_DIR`, the Origin check and the
+  loopback-only shutdown endpoint instead of `GILIR_ALLOWED_HOSTS` (which the
+  static-serving work removes).
+
+Findings left for their owning task (cross-area, not edited here):
+
+- S19/D26/U26 and the per-area `web_*` cosmetic findings still track dashboard
+  text and styling that the documentation summarizes rather than enumerates.
+- The remaining open findings are the ones not yet moved to review; the tables
+  above stay the source of truth for them.
+
+---
+
 ## 1. Dashboard (`client/`) — biggest gap
 
 | # | Sev | Finding | Main | Port |
