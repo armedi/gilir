@@ -4,15 +4,26 @@ fn no_emit() -> @cmd.Emit[Msg] {
 }
 
 ///|
-test "filters and views update purely" {
+/// Open a task the way a click or a deep link does: through the URL.
+fn opened(id : Int32) -> Model {
+  update(initial(), UrlChanged("/tasks/GILIR-\{id}"), no_emit()).0
+}
+
+///|
+fn loaded(model : Model, detail : @domain.TaskDetail) -> Model {
+  update(model, DetailLoaded(model.detail_seq, detail), no_emit()).0
+}
+
+///|
+test "filters and routes update purely" {
   let emit = no_emit()
   let (model, _) = update(initial(), SetFilter(Some(@domain.InReview)), emit)
   match model.filter {
     Some(status) => assert_eq(status, @domain.InReview)
     None => fail("expected a filter")
   }
-  let (model, _) = update(model, SetView(Projects), emit)
-  assert_eq(model.view, Projects)
+  let (model, _) = update(model, UrlChanged("/projects"), emit)
+  assert_eq(model.route, Projects)
 }
 
 ///|
@@ -55,7 +66,7 @@ test "loaded tasks replace the queue" {
 }
 
 ///|
-test "selecting a task drops the previous detail" {
+test "opening a task clears the previous detail and requests a fresh one" {
   let emit = no_emit()
   let first : @domain.Task = {
     id: @domain.TaskId::new(1).unwrap(),
@@ -79,16 +90,17 @@ test "selecting a task drops the previous detail" {
     activity: [],
     comments: [],
   }
-  let (model, _) = update(initial(), DetailLoaded(detail), emit)
+  let model = loaded(opened(1), detail)
   assert_true(model.detail is Some(_))
-  let (model, _) = update(model, Select(@domain.TaskId::new(2).unwrap()), emit)
+  let (model, _) = update(model, UrlChanged("/tasks/GILIR-2"), emit)
   // The pane must not keep rendering task 1 while task 2 loads.
   assert_true(model.detail is None)
-  assert_eq(model.selected, @domain.TaskId::new(2))
+  assert_eq(model.selected(), @domain.TaskId::new(2))
+  assert_eq(model.route, TaskPage("GILIR-2"))
 }
 
 ///|
-test "a late detail response cannot steal the selection" {
+test "a late detail response cannot overwrite a newer view" {
   let emit = no_emit()
   let task : @domain.Task = {
     id: @domain.TaskId::new(1).unwrap(),
@@ -112,14 +124,16 @@ test "a late detail response cannot steal the selection" {
     activity: [],
     comments: [],
   }
-  let (model, _) = update(
-    initial(),
-    Select(@domain.TaskId::new(2).unwrap()),
-    emit,
-  )
-  let (model, _) = update(model, DetailLoaded(stale), emit)
+  let model = opened(1)
+  let old_seq = model.detail_seq
+  let (model, _) = update(model, UrlChanged("/tasks/GILIR-2"), emit)
+  // The reply for task 1 arrives after navigating to task 2.
+  let (model, _) = update(model, DetailLoaded(old_seq, stale), emit)
   assert_true(model.detail is None)
-  assert_eq(model.selected, @domain.TaskId::new(2))
+  assert_eq(model.route, TaskPage("GILIR-2"))
+  // Even a reply under the current seq for the wrong task is dropped.
+  let (model, _) = update(model, DetailLoaded(model.detail_seq, stale), emit)
+  assert_true(model.detail is None)
 }
 
 ///|
@@ -158,12 +172,7 @@ fn body_detail(task : @domain.Task) -> @domain.TaskDetail {
 
 ///|
 test "the body starts in view mode with the accepted text" {
-  let emit = no_emit()
-  let (model, _) = update(
-    initial(),
-    DetailLoaded(body_detail(body_task(1, "# Heading", 10L))),
-    emit,
-  )
+  let model = loaded(opened(1), body_detail(body_task(1, "# Heading", 10L)))
   let editor = model.body_editor
   assert_eq(editor.base, "# Heading")
   assert_eq(editor.draft, "# Heading")
@@ -175,11 +184,7 @@ test "the body starts in view mode with the accepted text" {
 ///|
 test "editing then discarding returns to the accepted body" {
   let emit = no_emit()
-  let (model, _) = update(
-    initial(),
-    DetailLoaded(body_detail(body_task(1, "old", 10L))),
-    emit,
-  )
+  let model = loaded(opened(1), body_detail(body_task(1, "old", 10L)))
   let (model, _) = update(model, BodyEditRequested, emit)
   assert_true(model.body_editor.editing)
   let (model, _) = update(model, BodyDraftChanged("new"), emit)
@@ -194,11 +199,7 @@ test "editing then discarding returns to the accepted body" {
 ///|
 test "an unchanged save sends nothing and leaves view mode" {
   let emit = no_emit()
-  let (model, _) = update(
-    initial(),
-    DetailLoaded(body_detail(body_task(1, "same", 10L))),
-    emit,
-  )
+  let model = loaded(opened(1), body_detail(body_task(1, "same", 10L)))
   let (model, _) = update(model, BodyEditRequested, emit)
   let (model, cmd) = update(model, BodySaveRequested, emit)
   assert_false(model.body_editor.editing)
@@ -211,11 +212,7 @@ test "an unchanged save sends nothing and leaves view mode" {
 ///|
 test "a saved body becomes the new baseline" {
   let emit = no_emit()
-  let (model, _) = update(
-    initial(),
-    DetailLoaded(body_detail(body_task(1, "old", 10L))),
-    emit,
-  )
+  let model = loaded(opened(1), body_detail(body_task(1, "old", 10L)))
   let (model, _) = update(model, BodyEditRequested, emit)
   let (model, _) = update(model, BodyDraftChanged("new"), emit)
   let generation = model.body_editor.generation
@@ -239,23 +236,19 @@ test "a saved body becomes the new baseline" {
 ///|
 test "a late save after leaving and returning cannot wipe a newer draft" {
   let emit = no_emit()
-  let (model, _) = update(
-    initial(),
-    DetailLoaded(body_detail(body_task(1, "old", 10L))),
-    emit,
-  )
+  let model = loaded(opened(1), body_detail(body_task(1, "old", 10L)))
   let stale_generation = model.body_editor.generation
   // Navigate away and back, which bumps the generation.
-  let (model, _) = update(model, Select(@domain.TaskId::new(2).unwrap()), emit)
+  let (model, _) = update(model, UrlChanged("/tasks/GILIR-2"), emit)
   let (model, _) = update(
     model,
-    DetailLoaded(body_detail(body_task(2, "second", 11L))),
+    DetailLoaded(model.detail_seq, body_detail(body_task(2, "second", 11L))),
     emit,
   )
-  let (model, _) = update(model, Select(@domain.TaskId::new(1).unwrap()), emit)
+  let (model, _) = update(model, UrlChanged("/tasks/GILIR-1"), emit)
   let (model, _) = update(
     model,
-    DetailLoaded(body_detail(body_task(1, "old", 10L))),
+    DetailLoaded(model.detail_seq, body_detail(body_task(1, "old", 10L))),
     emit,
   )
   let (model, _) = update(model, BodyEditRequested, emit)
@@ -275,24 +268,20 @@ test "a late save after leaving and returning cannot wipe a newer draft" {
 ///|
 test "polling keeps a pinned draft and drops one that matches the server" {
   let emit = no_emit()
-  let (model, _) = update(
-    initial(),
-    DetailLoaded(body_detail(body_task(1, "old", 10L))),
-    emit,
-  )
+  let model = loaded(opened(1), body_detail(body_task(1, "old", 10L)))
   let (model, _) = update(model, BodyEditRequested, emit)
   let (model, _) = update(model, BodyDraftChanged("mine"), emit)
   // A poll with the old body must not overwrite the user's draft.
   let (model, _) = update(
     model,
-    DetailLoaded(body_detail(body_task(1, "old", 10L))),
+    DetailLoaded(model.detail_seq, body_detail(body_task(1, "old", 10L))),
     emit,
   )
   assert_eq(model.body_editor.draft, "mine")
   // A poll that adopts the draft clears the pin.
   let (model, _) = update(
     model,
-    DetailLoaded(body_detail(body_task(1, "mine", 20L))),
+    DetailLoaded(model.detail_seq, body_detail(body_task(1, "mine", 20L))),
     emit,
   )
   assert_false(model.body_editor.pinned)
@@ -302,16 +291,12 @@ test "polling keeps a pinned draft and drops one that matches the server" {
 ///|
 test "an untouched editor follows a concurrent update" {
   let emit = no_emit()
-  let (model, _) = update(
-    initial(),
-    DetailLoaded(body_detail(body_task(1, "old", 10L))),
-    emit,
-  )
+  let model = loaded(opened(1), body_detail(body_task(1, "old", 10L)))
   let (model, _) = update(model, BodyEditRequested, emit)
   // Never typed: the editor keeps following the accepted server body.
   let (model, _) = update(
     model,
-    DetailLoaded(body_detail(body_task(1, "server changed", 20L))),
+    DetailLoaded(model.detail_seq, body_detail(body_task(1, "server changed", 20L))),
     emit,
   )
   assert_eq(model.body_editor.draft, "server changed")
@@ -321,14 +306,10 @@ test "an untouched editor follows a concurrent update" {
 ///|
 test "a stale poll snapshot is ignored" {
   let emit = no_emit()
-  let (model, _) = update(
-    initial(),
-    DetailLoaded(body_detail(body_task(1, "new", 30L))),
-    emit,
-  )
+  let model = loaded(opened(1), body_detail(body_task(1, "new", 30L)))
   let (model, _) = update(
     model,
-    DetailLoaded(body_detail(body_task(1, "old", 20L))),
+    DetailLoaded(model.detail_seq, body_detail(body_task(1, "old", 20L))),
     emit,
   )
   assert_eq(model.body_editor.base, "new")
@@ -337,11 +318,7 @@ test "a stale poll snapshot is ignored" {
 ///|
 test "toggling a task checkbox edits only the draft" {
   let emit = no_emit()
-  let (model, _) = update(
-    initial(),
-    DetailLoaded(body_detail(body_task(1, "- [ ] a\n- [x] b", 10L))),
-    emit,
-  )
+  let model = loaded(opened(1), body_detail(body_task(1, "- [ ] a\n- [x] b", 10L)))
   let (model, _) = update(model, BodyTaskToggled(0), emit)
   assert_eq(model.body_editor.draft, "- [x] a\n- [x] b")
   assert_true(model.body_editor.dirty())
@@ -357,11 +334,7 @@ test "toggling a task checkbox edits only the draft" {
 ///|
 test "a failed save keeps the editor and shows the error" {
   let emit = no_emit()
-  let (model, _) = update(
-    initial(),
-    DetailLoaded(body_detail(body_task(1, "old", 10L))),
-    emit,
-  )
+  let model = loaded(opened(1), body_detail(body_task(1, "old", 10L)))
   let (model, _) = update(model, BodyEditRequested, emit)
   let (model, _) = update(model, BodyDraftChanged("new"), emit)
   let generation = model.body_editor.generation
@@ -378,11 +351,7 @@ test "a failed save keeps the editor and shows the error" {
 ///|
 test "edits typed during a save are kept, not discarded" {
   let emit = no_emit()
-  let (model, _) = update(
-    initial(),
-    DetailLoaded(body_detail(body_task(1, "old", 10L))),
-    emit,
-  )
+  let model = loaded(opened(1), body_detail(body_task(1, "old", 10L)))
   let (model, _) = update(model, BodyEditRequested, emit)
   let (model, _) = update(model, BodyDraftChanged("first"), emit)
   let generation = model.body_editor.generation
