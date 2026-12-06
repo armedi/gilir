@@ -204,6 +204,11 @@ like in practice:
   space is invisible in the rendered list.
 - `<xmp>`/`<plaintext>`: the browser's raw-text rules differ from the
   sanitizer's block boundaries for these two obsolete elements.
+- A footnote-shaped label followed by a blank line and an indented paragraph
+  (`[^1]: para` then `    second`): cmark parses a footnote definition, marked a
+  link reference definition plus an indented code block. Only the second
+  paragraph's rendering differs, and the construct is not something a task body
+  uses.
 - A URL followed by an HTML entity (`https://x.test/a&amp;`): `cmark` decodes
   the entity before the autolink scanner runs, so the link here is
   `https://x.test/a&amp;` where main stops at `https://x.test/a`. The visible
