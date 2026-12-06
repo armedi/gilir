@@ -367,6 +367,15 @@ pub fn Store::update_task(
     Some(value) => value.trim().to_owned()
     None => ""
   }
+  // Main validates the repository id in the same pre-flight block, before it
+  // reads the task, so a non-positive id is reported even for a missing task.
+  match patch.repo_id {
+    Some(repo_id) =>
+      if repo_id <= 0L {
+        raise @protocol.Invalid("repository must be a positive ID")
+      }
+    None => ()
+  }
   let mut result : Task? = None
   self.with_tx(fn() raise AppError {
     let task = self.task_by_id(id)

@@ -587,3 +587,38 @@ async test "review refuses a task that is not in review" {
   )
   assert_eq(kinds.filter(fn(kind) { kind == "task.commented" }).length(), 1)
 }
+
+///|
+async test "update validates a non-positive repository id before the task" {
+  let dir = @fs.tmpdir(prefix="gilir-repo-id-test-")
+  defer @fs.rmdir(dir, recursive=true)
+  let store = Store::open(dir + "/store.sqlite")
+  defer store.close()
+  let project = store.create_project("user", "I")
+  let repo = store.add_repo("user", Some(project.id), "/tmp/opencode/i1")
+  let task = store.create_task("user", {
+    project_id: None,
+    repo_id: repo.id,
+    title: "id check",
+    body: "",
+    status: None,
+    priority: None,
+  })
+  // Main validates the id before it reads the task, so even a missing id
+  // reports the repository error first.
+  for target in [task.id, @domain.TaskId::new(99999).unwrap()] {
+    let caught = mutation_error(fn() raise @protocol.AppError {
+      let _ = store.update_task("user", target, {
+        title: None,
+        body: None,
+        priority: None,
+        repo_id: Some(0L),
+        status: None,
+        message: None,
+      })
+    })
+    assert_eq(caught.code(), "invalid")
+    assert_eq(caught.message(), "repository must be a positive ID")
+  }
+  assert_eq(store.task_by_id(task.id).repo_id, repo.id)
+}
