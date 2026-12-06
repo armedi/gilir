@@ -713,3 +713,31 @@ test "a blocker picker reply for another project is ignored" {
   assert_eq(fresh.blocker_tasks.length(), 1)
   assert_eq(fresh.blocker_loaded_for, Some(1L))
 }
+
+///|
+test "a blocker choice the picker no longer offers is cleared" {
+  let task2 = { ..action_task(2, @domain.Todo(@domain.Queued)), title: "Beta" }
+  let model = inspector_detail_model(
+    @domain.Blocked(@domain.Manual),
+    blocker_tasks=[task2],
+  )
+  let (chosen, _) = update(model, BlockerChoiceChanged("GILIR-2"), no_emit())
+  assert_eq(chosen.blocker_choice, "GILIR-2")
+  // The next detail refresh still offers GILIR-2 as a candidate, so it stays.
+  let (kept, _) = update(
+    chosen,
+    DetailLoaded(
+      chosen.detail_seq,
+      action_detail(action_task(1, @domain.Blocked(@domain.Manual))),
+    ),
+    no_emit(),
+  )
+  assert_eq(kept.blocker_choice, "GILIR-2")
+  // Once it becomes a blocker itself, the picker drops it and the choice clears.
+  let with_blocker : @domain.TaskDetail = {
+    ..action_detail(action_task(1, @domain.Blocked(@domain.Manual))),
+    blockers: [@domain.TaskId::new(2).unwrap()],
+  }
+  let (cleared, _) = update(chosen, DetailLoaded(chosen.detail_seq, with_blocker), no_emit())
+  assert_eq(cleared.blocker_choice, "")
+}

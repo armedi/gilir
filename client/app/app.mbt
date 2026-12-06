@@ -1496,6 +1496,18 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
         }
         false
       })
+      // main clears a blocker choice that its picker no longer offers (the
+      // chosen task was added elsewhere, or the task changed). Keep the select
+      // honest rather than sending a stale id.
+      let choice_offered = model.blocker_tasks.any(fn(candidate) {
+        candidate.id.to_string() == model.blocker_choice &&
+        !detail.blockers.contains(candidate.id)
+      })
+      let blocker_choice = if model.blocker_choice.length() == 0 || choice_offered {
+        model.blocker_choice
+      } else {
+        ""
+      }
       // The inspector's Add-blocker picker lists the task's project. Load it
       // once per project, and again when the open task moves to another one.
       let load_blockers = !model.blocker_loading &&
@@ -1515,6 +1527,7 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
           body_editor: editor,
           comment_editors: editors,
           blocker_loading: if load_blockers { true } else { model.blocker_loading },
+          blocker_choice,
         },
         blocker_cmd,
       )
