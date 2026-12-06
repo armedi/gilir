@@ -8,6 +8,7 @@ import {
   "moonbitlang/async/process",
   "moonbitlang/async/pipe",
   "moonbitlang/async/fs",
+  "moonbitlang/async/os_error",
   "moonbitlang/core/json",
   "moonbitlang/core/env",
   "moonbitlang/core/encoding/utf8",

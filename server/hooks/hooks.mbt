@@ -27,6 +27,7 @@ pub async fn load_configs(
   path : String,
 ) -> Array[HookConfig] raise @protocol.AppError {
   let text = @fs.read_file(path).text() catch {
+    @os_error.OSError(_, context~) => raise @protocol.Invalid(context)
     _ => raise @protocol.Invalid("hooks file \{path}: cannot read the file")
   }
   parse_configs(path, text)
@@ -47,10 +48,12 @@ fn parse_hook(
   }
   for key, _ in fields {
     if !is_known_field(key) {
-      raise @protocol.Invalid("hooks file \{path}: unknown field \"\{key}\"")
+      raise @protocol.Invalid(
+        "hooks file \{path}: json: unknown field \"\{key}\"",
+      )
     }
   }
-  let name = match fields.get("name") {
+  let name = match field(fields, "name") {
     None => ""
     Some(@json.Json::Null) => ""
     Some(@json.Json::String(value)) => value
@@ -60,7 +63,7 @@ fn parse_hook(
       )
   }
   let events : Array[String] = []
-  match fields.get("events") {
+  match field(fields, "events") {
     None | Some(@json.Json::Null) => ()
     Some(@json.Json::Array(values)) =>
       for value in values {
@@ -77,7 +80,7 @@ fn parse_hook(
         "hooks file \{path}: hook \{index}: \"events\" must be an array of strings",
       )
   }
-  let command : Array[String]? = match fields.get("command") {
+  let command : Array[String]? = match field(fields, "command") {
     None | Some(@json.Json::Null) => None
     Some(@json.Json::Array(values)) => {
       let argv : Array[String] = []
@@ -97,7 +100,7 @@ fn parse_hook(
         "hooks file \{path}: hook \{index}: \"command\" must be an argv array",
       )
   }
-  let url : String? = match fields.get("url") {
+  let url : String? = match field(fields, "url") {
     None | Some(@json.Json::Null) => None
     Some(@json.Json::String(value)) =>
       if value.length() == 0 {
@@ -164,14 +167,36 @@ fn validate_hook(
 
 ///|
 fn is_known_field(key : String) -> Bool {
-  key == "name" || key == "events" || key == "command" || key == "url"
+  equals_ignore_ascii_case(key, "name") ||
+  equals_ignore_ascii_case(key, "events") ||
+  equals_ignore_ascii_case(key, "command") ||
+  equals_ignore_ascii_case(key, "url")
 }
 
 ///|
-fn is_ascii_alphanumeric(ch : Char) -> Bool {
-  (ch >= 'a' && ch <= 'z') ||
-  (ch >= 'A' && ch <= 'Z') ||
-  (ch >= '0' && ch <= '9')
+/// Look a field up the way Go's decoder does: key matching ignores ASCII case.
+fn field(fields : Map[String, @json.Json], wanted : String) -> @json.Json? {
+  for key, value in fields {
+    if equals_ignore_ascii_case(key, wanted) {
+      return Some(value)
+    }
+  }
+  None
+}
+
+///|
+/// Every scan below is over ASCII delimiters, so it works on UTF-16 code units
+/// and never splits a surrogate pair: `get_char` returns `None` for the two
+/// halves of a non-BMP character and an index-based scan must not unwrap that.
+fn code_unit(text : StringView, index : Int) -> Int32 {
+  text.code_unit_at(index).to_int()
+}
+
+///|
+fn is_ascii_alphanumeric(unit : Int32) -> Bool {
+  (unit >= 'a'.to_int() && unit <= 'z'.to_int()) ||
+  (unit >= 'A'.to_int() && unit <= 'Z'.to_int()) ||
+  (unit >= '0'.to_int() && unit <= '9'.to_int())
 }
 
 ///|
@@ -182,12 +207,15 @@ fn valid_hook_name(name : String) -> Bool {
   if length < 1 || length > 64 {
     return false
   }
-  if !is_ascii_alphanumeric(name.get_char(0).unwrap()) {
+  if !is_ascii_alphanumeric(code_unit(name, 0)) {
     return false
   }
   for i = 1; i < length; i = i + 1 {
-    let ch = name.get_char(i).unwrap()
-    if !(is_ascii_alphanumeric(ch) || ch == '.' || ch == '_' || ch == '-') {
+    let unit = code_unit(name, i)
+    if !(is_ascii_alphanumeric(unit) ||
+      unit == '.'.to_int() ||
+      unit == '_'.to_int() ||
+      unit == '-'.to_int()) {
       return false
     }
   }
@@ -200,11 +228,11 @@ fn equals_ignore_ascii_case(text : StringView, lower : StringView) -> Bool {
     return false
   }
   for i = 0; i < text.length(); i = i + 1 {
-    let mut actual = text.get_char(i).unwrap().to_int()
+    let mut actual = code_unit(text, i)
     if actual >= 'A'.to_int() && actual <= 'Z'.to_int() {
       actual = actual + 32
     }
-    if actual != lower.get_char(i).unwrap().to_int() {
+    if actual != code_unit(lower, i) {
       return false
     }
   }
@@ -212,16 +240,17 @@ fn equals_ignore_ascii_case(text : StringView, lower : StringView) -> Bool {
 }
 
 ///|
-fn is_hex_digit(ch : Char) -> Bool {
-  (ch >= '0' && ch <= '9') ||
-  (ch >= 'a' && ch <= 'f') ||
-  (ch >= 'A' && ch <= 'F')
+fn is_hex_digit(unit : Int32) -> Bool {
+  (unit >= '0'.to_int() && unit <= '9'.to_int()) ||
+  (unit >= 'a'.to_int() && unit <= 'f'.to_int()) ||
+  (unit >= 'A'.to_int() && unit <= 'F'.to_int())
 }
 
 ///|
 fn index_of_char(text : StringView, needle : Char) -> Int? {
+  let wanted = needle.to_int()
   for i = 0; i < text.length(); i = i + 1 {
-    if text.get_char(i).unwrap() == needle {
+    if code_unit(text, i) == wanted {
       return Some(i)
     }
   }
@@ -230,13 +259,74 @@ fn index_of_char(text : StringView, needle : Char) -> Int? {
 
 ///|
 fn last_index_of_char(text : StringView, needle : Char) -> Int? {
+  let wanted = needle.to_int()
   let mut found : Int? = None
   for i = 0; i < text.length(); i = i + 1 {
-    if text.get_char(i).unwrap() == needle {
+    if code_unit(text, i) == wanted {
       found = Some(i)
     }
   }
   found
+}
+
+///|
+/// Rewrite a validated webhook URL into the form the HTTP client accepts. The
+/// parser matches the scheme case-sensitively and treats everything up to the
+/// first `/` as the host, so an uppercase scheme, a query-only target and a
+/// fragment are normalized here the way Go's client handles them.
+fn request_url(url : String) -> String {
+  let colon = index_of_char(url, ':')
+  let lowered = match colon {
+    Some(at) => ascii_lower(url[:at]) + url[at:].to_owned()
+    None => url
+  }
+  let text = lowered
+  let rest_start = match colon {
+    Some(at) =>
+      if text[at + 1:].has_prefix("//") {
+        at + 3
+      } else {
+        at + 1
+      }
+    None => 0
+  }
+  // The authority ends at the first `/`, `?` or `#`; the client treats
+  // everything before that as the host.
+  let mut authority_end = text.length()
+  for i = rest_start; i < text.length(); i = i + 1 {
+    let unit = code_unit(text, i)
+    if unit == '/'.to_int() || unit == '?'.to_int() || unit == '#'.to_int() {
+      authority_end = i
+      break
+    }
+  }
+  let mut path = text[authority_end:]
+  match index_of_char(path, '#') {
+    Some(position) => path = path[:position].to_owned()
+    None => ()
+  }
+  let path = if path.length() == 0 {
+    "/"
+  } else if code_unit(path, 0) != '/'.to_int() {
+    "/" + path.to_owned()
+  } else {
+    path.to_owned()
+  }
+  text[:authority_end].to_owned() + path
+}
+
+///|
+fn ascii_lower(text : StringView) -> String {
+  let out = StringBuilder()
+  for i = 0; i < text.length(); i = i + 1 {
+    let unit = code_unit(text, i)
+    if unit >= 'A'.to_int() && unit <= 'Z'.to_int() {
+      out.write_char((unit + 32).unsafe_to_char())
+    } else {
+      out.write_char(unit.unsafe_to_char())
+    }
+  }
+  out.to_string()
 }
 
 ///|
@@ -249,17 +339,24 @@ fn validate_hook_url(
   let malformed = @protocol.Invalid(prefix + "url is not a valid URL")
   // Syntax errors come first, exactly like `url.Parse`: invalid escapes,
   // control characters and non-numeric ports are rejected before the scheme.
+  // Go validates escapes in the path and host but defers the query to
+  // `Query()`, so `?sig=%zz` is accepted; control characters are always bad.
   let length = url.length()
+  let mut query_start = length
+  match index_of_char(url, '?') {
+    Some(at) => query_start = at
+    None => ()
+  }
   let mut i = 0
   while i < length {
-    let ch = url.get_char(i).unwrap()
-    if ch.to_int() < 0x20 || ch.to_int() == 0x7f {
+    let unit = code_unit(url, i)
+    if unit < 0x20 || unit == 0x7f {
       raise malformed
     }
-    if ch == '%' {
+    if i < query_start && unit == '%'.to_int() {
       if i + 2 >= length ||
-        !is_hex_digit(url.get_char(i + 1).unwrap()) ||
-        !is_hex_digit(url.get_char(i + 2).unwrap()) {
+        !is_hex_digit(code_unit(url, i + 1)) ||
+        !is_hex_digit(code_unit(url, i + 2)) {
         raise malformed
       }
       i = i + 3
@@ -287,8 +384,8 @@ fn validate_hook_url(
   }
   let mut authority_end = rest.length()
   for j = 0; j < rest.length(); j = j + 1 {
-    let ch = rest.get_char(j).unwrap()
-    if ch == '/' || ch == '?' || ch == '#' {
+    let unit = code_unit(rest, j)
+    if unit == '/'.to_int() || unit == '?'.to_int() || unit == '#'.to_int() {
       authority_end = j
       break
     }
@@ -328,8 +425,8 @@ fn validate_hook_url(
   match port {
     Some(value) =>
       for j = 0; j < value.length(); j = j + 1 {
-        let ch = value.get_char(j).unwrap()
-        if ch < '0' || ch > '9' {
+        let unit = code_unit(value, j)
+        if unit < '0'.to_int() || unit > '9'.to_int() {
           raise malformed
         }
       }
@@ -337,6 +434,18 @@ fn validate_hook_url(
   }
   if host.length() == 0 {
     raise @protocol.Invalid(prefix + "url must include a host")
+  }
+  for j = 0; j < host.length(); j = j + 1 {
+    let unit = code_unit(host, j)
+    if unit == ' '.to_int() ||
+      unit == '|'.to_int() ||
+      unit == '^'.to_int() ||
+      unit == '`'.to_int() ||
+      unit == '{'.to_int() ||
+      unit == '}'.to_int() ||
+      unit == '\\'.to_int() {
+      raise malformed
+    }
   }
   match port {
     Some(value) =>
@@ -359,20 +468,20 @@ fn top_level_array_end(text : String) -> Int? {
   let mut in_string = false
   let mut escaped = false
   for i = 0; i < text.length(); i = i + 1 {
-    let ch = text.get_char(i).unwrap()
+    let unit = code_unit(text, i)
     if in_string {
       if escaped {
         escaped = false
-      } else if ch == '\\' {
+      } else if unit == '\\'.to_int() {
         escaped = true
-      } else if ch == '"' {
+      } else if unit == '"'.to_int() {
         in_string = false
       }
-    } else if ch == '"' {
+    } else if unit == '"'.to_int() {
       in_string = true
-    } else if ch == '[' || ch == '{' {
+    } else if unit == '['.to_int() || unit == '{'.to_int() {
       depth = depth + 1
-    } else if ch == ']' || ch == '}' {
+    } else if unit == ']'.to_int() || unit == '}'.to_int() {
       depth = depth - 1
       if depth == 0 {
         return Some(i + 1)
@@ -390,7 +499,7 @@ fn parse_configs(
   text : String,
 ) -> Array[HookConfig] raise @protocol.AppError {
   let trimmed = text.trim()
-  if trimmed.length() == 0 || trimmed.get_char(0).unwrap() != '[' {
+  if trimmed.length() == 0 || code_unit(trimmed, 0) != '['.to_int() {
     raise @protocol.Invalid("hooks file \{path}: must be a JSON array")
   }
   match top_level_array_end(text) {

@@ -102,18 +102,24 @@ int32_t gilir_spawn_in_group(
 
   posix_spawnattr_t attr;
   posix_spawnattr_init(&attr);
-  sigset_t defaults;
+  /* Clear an inherited signal mask (worker threads block signals). Inherited
+   * dispositions survive exec only for ignored signals, which is what a Go
+   * child sees too; caught handlers already reset. SIGPIPE is the exception:
+   * the runtime ignores it for its own sockets, while a Go child starts with
+   * the default handler, so a hook writing to a closed pipe dies like main's. */
   sigset_t mask;
-  sigfillset(&defaults);
   sigemptyset(&mask);
-  posix_spawnattr_setsigdefault(&attr, &defaults);
+  sigset_t defaults;
+  sigemptyset(&defaults);
+  sigaddset(&defaults, SIGPIPE);
   posix_spawnattr_setsigmask(&attr, &mask);
+  posix_spawnattr_setsigdefault(&attr, &defaults);
 #ifdef POSIX_SPAWN_SETPGROUP
   posix_spawnattr_setpgroup(&attr, 0);
 #endif
   posix_spawnattr_setflags(
     &attr,
-    POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK
+    POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF
 #ifdef POSIX_SPAWN_SETPGROUP
       | POSIX_SPAWN_SETPGROUP
 #endif

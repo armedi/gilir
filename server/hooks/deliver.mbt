@@ -64,17 +64,17 @@ fn nul_block(entries : Array[String]) -> Bytes {
 
 ///|
 /// The leading bytes of a hook's merged output, with a truncation marker when
-/// more arrived than fits. Bounded so a chatty hook cannot exhaust memory.
+/// more arrived than fits. Bytes are kept raw and decoded once, so a multi-byte
+/// character split across two reads is not mangled into replacement characters.
 priv struct OutputCapture {
   limit : Int32
-  mut text : String
-  mut kept : Int32
+  bytes : Array[Byte]
   mut truncated : Bool
 }
 
 ///|
 fn OutputCapture::new(limit : Int32) -> OutputCapture {
-  { limit, text: "", kept: 0, truncated: false }
+  { limit, bytes: [], truncated: false }
 }
 
 ///|
@@ -83,7 +83,7 @@ fn OutputCapture::push(
   buffer : FixedArray[Byte],
   length : Int32,
 ) -> Unit {
-  let room = self.limit - self.kept
+  let room = self.limit - self.bytes.length()
   if room <= 0 {
     self.truncated = true
     return
@@ -94,17 +94,18 @@ fn OutputCapture::push(
     self.truncated = true
     room
   }
-  let chunk = Bytes::from_array(buffer[:kept])
-  self.text = self.text + @utf8.decode_lossy(chunk[:])
-  self.kept = self.kept + kept
+  for i = 0; i < kept; i = i + 1 {
+    self.bytes.push(buffer[i])
+  }
 }
 
 ///|
 fn OutputCapture::text(self : OutputCapture) -> String {
+  let text = @utf8.decode_lossy(Bytes::from_array(self.bytes)[:])
   if self.truncated {
-    self.text + "...(truncated)"
+    text + "...(truncated)"
   } else {
-    self.text
+    text
   }
 }
 
@@ -136,21 +137,47 @@ async fn reap_hook(pid : Int32) -> Unit {
 
 ///|
 fn command_start_error(code : Int32, program : String) -> String {
-  let reason = match -code {
+  let errno = -code
+  if errno == 2 && !program.contains("/") {
+    // A bare name is resolved against PATH, so "not found" names the program.
+    return "command failed: exec: \"\{program}\": executable file not found in $PATH"
+  }
+  let reason = match errno {
     2 => "no such file or directory"
     8 => "exec format error"
     13 => "permission denied"
     20 => "not a directory"
+    22 => "invalid argument"
     _ => "could not be executed"
   }
-  "command failed: exec \"\{program}\": \{reason}"
+  "command failed: fork/exec \{program}: \{reason}"
+}
+
+///|
+/// The OS cannot carry a NUL through argv. Go's exec rejects it instead of
+/// silently splitting the argument at the NUL.
+fn argv_has_nul(argv : Array[String]) -> Bool {
+  for part in argv {
+    for i = 0; i < part.length(); i = i + 1 {
+      if part.code_unit_at(i).to_int() == 0 {
+        return true
+      }
+    }
+  }
+  false
 }
 
 ///|
 fn signal_text(signal : Int32) -> String {
   match signal {
+    1 => "hangup"
     2 => "interrupt"
+    3 => "quit"
+    6 => "aborted"
     9 => "killed"
+    11 => "segmentation fault"
+    13 => "broken pipe"
+    14 => "alarm clock"
     15 => "terminated"
     _ => "signal \{signal}"
   }
@@ -224,6 +251,9 @@ async fn run_command(
         "hook \"\{config.name}\": cannot create the stdin pipe",
       )
   }
+  if argv_has_nul(argv) {
+    raise @protocol.Internal(command_start_error(-22, argv[0]))
+  }
   let (output_read, output_write) = @pipe.pipe() catch {
     _ => {
       stdin_read.close()
@@ -253,12 +283,20 @@ async fn run_command(
     output_read.close()
     raise @protocol.Internal(command_start_error(pid, argv[0]))
   }
+  // The leader is waited for exactly once. If the body is cancelled or fails
+  // before it reaps, the defer kills the group and reaps it instead; waiting
+  // twice could touch a recycled pid.
+  let finished = Ref(false)
   defer @async.protect_from_cancel(async fn() {
-    reap_hook(pid)
+    if !finished.val {
+      reap_hook(pid)
+    }
   })
-  let code = @async.with_task_group(async fn(group) -> Int32 {
-    group.spawn_bg(async fn() {
-      // A hook that exits without reading stdin must not hang its writer.
+  let outcome = @async.with_task_group(async fn(group) -> (Int32, Bool) {
+    // The writer is not joined: a hook that stops reading stdin (or a
+    // descendant holding it open) must not keep a successful delivery alive.
+    // It is cancelled when the body returns.
+    group.spawn_bg(no_wait=true, () => {
       defer stdin_write.close()
       stdin_write.write(payload) catch { _ => () }
     })
@@ -266,21 +304,32 @@ async fn run_command(
       drain_output(output_read, capture)
     })
     let code = @process.wait_pid(pid)
-    // Nothing a hook leaves behind outlives the delivery, and a lingering
-    // descendant must not hold the output pipe open past the wait delay.
-    let _ = @sys.kill_group(pid, @sys.SIGKILL)
-    match @async.with_timeout_opt(WAIT_DELAY_MS, async fn() {
+    // Wait for the output pipes to close, like main's `WaitDelay`: a hook may
+    // leave a short-lived background child whose output still belongs to this
+    // delivery. Only after the wait delay is the whole group killed.
+    let drained = match @async.with_timeout_opt(WAIT_DELAY_MS, async fn() {
       reader.wait()
     }) {
-      Some(_) => ()
+      Some(_) => true
       None => {
         reader.cancel()
         output_read.close()
+        false
       }
     }
-    code
+    let _ = @sys.kill_group(pid, @sys.SIGKILL)
+    finished.val = true
+    (code, drained)
   })
-  code
+  let (code, drained) = outcome
+  // main treats a wait-delay expiry after a successful command as delivered:
+  // only a lingering descendant held the pipes, and re-running would repeat
+  // the hook's side effects.
+  if !drained && code == 0 {
+    0
+  } else {
+    code
+  }
 }
 
 ///|
@@ -299,8 +348,9 @@ async fn post_event(
     body.length().to_string()
   headers[@http.CaseInsensitiveString("x-gilir-event-id")] =
     event_id.to_string()
+  let target = request_url(url)
   let outcome = @async.with_timeout_opt(HOOK_TIMEOUT_MS, async fn() -> Unit {
-    let client = @http.post_stream(url, headers~) catch {
+    let client = @http.post_stream(target, headers~) catch {
       _ => raise @protocol.Internal("webhook request failed")
     }
     defer client.close()

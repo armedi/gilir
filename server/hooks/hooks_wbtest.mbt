@@ -497,10 +497,27 @@ async test "command failure is reported and retried" {
 }
 
 ///|
+/// Whether `pid` has exited. A zombie (exited but not yet reaped) counts as
+/// gone, so a container init that does not reap cannot flake the test.
+async fn process_gone(pid : Int32) -> Bool {
+  if !@sys.signal_process(pid, 0) {
+    return true
+  }
+  let stat = try {
+    @fs.read_file("/proc/\{pid}/stat").text()
+  } catch {
+    _ => ""
+  }
+  stat.contains(") Z ")
+}
+
+///|
 async test "a cancelled command kills its descendants" {
   let (store, task) = seeded_store("gilir-hook-tree-")
   let dir = @fs.tmpdir(prefix="gilir-hook-tree-pid-")
   let pidfile = dir + "/pid"
+  // The backgrounded sleep inherits the output pipe and would outlive a kill
+  // of the shell alone.
   let script = "sleep 60 & echo $! > \"$1\"; wait"
   store.save_hook_cursor("local", 0L)
   let _ = store.comment("user", task.id, "trigger")
@@ -512,9 +529,10 @@ async test "a cancelled command kills its descendants" {
   }
   let reports : Array[String] = []
   let mut descendant = 0
-  @async.with_timeout(10_000, async fn() {
+  let mut elapsed = 0L
+  @async.with_timeout(20_000, async fn() {
     @async.with_task_group(async fn(group) {
-      group.spawn_bg(no_wait=true, () => {
+      let worker = group.spawn(() => {
         run(store, [config], "", fn(message) { reports.push(message) })
       })
       let mut waited = 0
@@ -533,16 +551,213 @@ async test "a cancelled command kills its descendants" {
         }
         waited = waited + 10
       }
+      let began = @async.now()
+      worker.cancel()
+      worker.wait() catch { _ => () }
+      elapsed = @async.now() - began
     })
   })
-  eventually("descendant to exit", () => {
-    !@sys.signal_process(descendant, 0)
-  })
+  // A kill of the direct child alone would leave the reader waiting for the
+  // inherited pipe, which is bounded by the wait delay; the group kill must
+  // stop the delivery immediately.
+  assert_true(
+    elapsed < 4_000L,
+    msg="cancellation took \{elapsed}ms; descendants held it until the wait delay",
+  )
+  let mut waited = 0
+  while !process_gone(descendant) {
+    if waited >= 5000 {
+      fail("the descendant outlived the delivery")
+    }
+    @async.sleep(10)
+    waited = waited + 10
+  }
   let (cursor, _) = store.hook_cursor("local")
   assert_true(
     cursor < event,
     msg="cursor advanced for an interrupted delivery",
   )
-  let _ = reports
+  assert_eq(reports.length(), 0)
 }
 
+///|
+test "hook configs accept non-BMP characters" {
+  // A scan over indices must not unwrap the halves of a surrogate pair, and an
+  // emoji in argv or in a URL path is perfectly valid configuration.
+  let configs = parse_configs(
+    "/x/hooks.json",
+    "[{\"name\":\"n\",\"command\":[\"notify-send\",\"🚀 done\"]},{\"name\":\"w\",\"url\":\"https://example.test/🚀\"}]",
+  )
+  assert_eq(configs.length(), 2)
+  match configs[0].destination {
+    Command(argv) => assert_eq(argv[1], "🚀 done")
+    Webhook(_) => fail("n must be a command")
+  }
+  match configs[1].destination {
+    Webhook(url) => assert_eq(url, "https://example.test/🚀")
+    Command(_) => fail("w must be a webhook")
+  }
+}
+
+///|
+test "hook configs match main's decoder" {
+  // Go's decoder matches keys case-insensitively and accepts an escaped query.
+  let configs = parse_configs(
+    "/x/hooks.json",
+    "[{\"Name\":\"upper\",\"URL\":\"https://example.test/signed?sig=%zz\"}]",
+  )
+  assert_eq(configs.length(), 1)
+  assert_eq(configs[0].name, "upper")
+  // Space in a host name is a syntax error, as in Go's url.Parse.
+  let refused = try {
+    let _ = parse_configs(
+      "/x/hooks.json",
+      "[{\"name\":\"a\",\"url\":\"http://h ost/\"}]",
+    )
+    false
+  } catch {
+    @protocol.AppError::Invalid(message) => message.contains("not a valid URL")
+    _ => false
+  }
+  assert_true(refused)
+}
+
+///|
+test "webhook urls are normalized for the http client" {
+  assert_eq(request_url("https://example.test/hook"), "https://example.test/hook")
+  // The client matches the scheme case-sensitively.
+  assert_eq(request_url("HTTPS://example.test/hook"), "https://example.test/hook")
+  // Everything up to the first `/` is the host to the client.
+  assert_eq(request_url("http://h?x=1"), "http://h/?x=1")
+  assert_eq(request_url("http://h#frag"), "http://h/")
+  assert_eq(request_url("http://h?a=1#frag"), "http://h/?a=1")
+  assert_eq(request_url("http://h"), "http://h/")
+}
+
+///|
+async test "a large payload does not hang a hook that stops reading stdin" {
+  // The payload outgrows the pipe buffer and the descendant escapes the process
+  // group while holding stdin open. The leader exits 0, so the delivery must
+  // succeed once instead of being reported as a timeout and repeated.
+  let (store, task) = seeded_store("gilir-hook-stdin-")
+  let dir = @fs.tmpdir(prefix="gilir-hook-stdin-ran-")
+  let marker = dir + "/ran"
+  let script = "if [ -e \"$1\" ]; then exit 0; fi; : > \"$1\"; exec 3<&0; setsid sh -c 'exec sleep 20' <&3 >/dev/null 2>&1 & exit 0"
+  store.save_hook_cursor("esc", 0L)
+  let big = "x".repeat(120 * 1024)
+  let _ = store.comment("user", task.id, big)
+  let event = store.latest_activity_id()
+  let config : HookConfig = {
+    name: "esc",
+    events: ["task.commented"],
+    destination: Command(["/bin/sh", "-c", script, "sh", marker]),
+  }
+  let reports : Array[String] = []
+  let began = @async.now()
+  @async.with_timeout(20_000, async fn() {
+    drive(store, [config], "", fn(message) { reports.push(message) }, async fn() {
+      eventually("cursor to reach the comment", () => {
+        let (cursor, _) = try {
+          store.hook_cursor("esc")
+        } catch {
+          _ => (0L, false)
+        }
+        cursor == event
+      })
+    })
+  })
+  let elapsed = @async.now() - began
+  assert_eq(reports.length(), 0)
+  assert_true(
+    elapsed < 10_000L,
+    msg="delivery took \{elapsed}ms; the stdin writer was joined",
+  )
+}
+
+///|
+async test "captured output is truncated through a real command" {
+  let (store, task) = seeded_store("gilir-hook-truncate-")
+  // 10 KiB of stderr on a failing hook: only the first 4 KiB is reported, with
+  // the truncation marker.
+  let marker = @fs.tmpdir(prefix="gilir-hook-truncate-ran-") + "/ran"
+  let script = "if [ -e \"$1\" ]; then exit 0; fi; : > \"$1\"; head -c 10240 /dev/zero | tr '\\0' 'y' >&2; exit 7"
+  store.save_hook_cursor("chatty", 0L)
+  let _ = store.comment("user", task.id, "trigger")
+  let event = store.latest_activity_id()
+  let config : HookConfig = {
+    name: "chatty",
+    events: ["task.commented"],
+    destination: Command(["/bin/sh", "-c", script, "sh", marker]),
+  }
+  let reports : Array[String] = []
+  @async.with_timeout(10_000, async fn() {
+    drive(store, [config], "", fn(message) { reports.push(message) }, async fn() {
+      eventually("cursor to reach the comment", () => {
+        let (cursor, _) = try {
+          store.hook_cursor("chatty")
+        } catch {
+          _ => (0L, false)
+        }
+        cursor == event
+      })
+    })
+  })
+  assert_eq(reports.length(), 1)
+  assert_true(reports[0].contains("exit status 7"))
+  assert_true(reports[0].contains("...(truncated)"))
+  // The report carries the capped output, not all 10 KiB.
+  assert_true(
+    reports[0].length() < 5000,
+    msg="report was not capped: \{reports[0].length()} characters",
+  )
+}
+
+///|
+async test "a hook that writes its own event is not delivered to itself" {
+  // The exact acceptance case: a command hook writes an event as
+  // `hook:<name>` (what `gilir comment` from the hook would do). That event is
+  // skipped, so the hook runs once instead of looping on its own write.
+  let (store, task) = seeded_store("gilir-hook-self-")
+  let dir = @fs.tmpdir(prefix="gilir-hook-self-runs-")
+  let runs = dir + "/runs"
+  let script = "echo run >> \"$1\""
+  store.save_hook_cursor("self", 0L)
+  let _ = store.comment("user", task.id, "trigger")
+  let event = store.latest_activity_id()
+  let config : HookConfig = {
+    name: "self",
+    events: ["task.commented"],
+    destination: Command(["/bin/sh", "-c", script, "sh", runs]),
+  }
+  let reports : Array[String] = []
+  @async.with_timeout(10_000, async fn() {
+    drive(store, [config], "", fn(message) { reports.push(message) }, async fn() {
+      eventually("cursor to reach the comment", () => {
+        let (cursor, _) = try {
+          store.hook_cursor("self")
+        } catch {
+          _ => (0L, false)
+        }
+        cursor == event
+      })
+      // The hook's own write lands after the trigger and must be skipped.
+      let _ = store.comment("hook:self", task.id, "hook wrote")
+      let own = store.latest_activity_id()
+      eventually("cursor to pass the hook's own write", () => {
+        let (cursor, _) = try {
+          store.hook_cursor("self")
+        } catch {
+          _ => (0L, false)
+        }
+        cursor == own
+      })
+    })
+  })
+  let seen = try {
+    @fs.read_file(runs).text()
+  } catch {
+    _ => ""
+  }
+  assert_eq(seen, "run\n")
+  assert_eq(reports.length(), 0)
+}
