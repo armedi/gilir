@@ -128,11 +128,11 @@ fn priority_mark(priority : Priority) -> Html {
   }
   span(
     class="priority-mark priority-" + priority.to_string(),
-    attrs=@html.Attrs::build().attribute("title", "Priority: " + priority_label(priority)),
-    [
-      ..cells,
-      span(class="sr-only", "Priority: " + priority_label(priority)),
-    ],
+    attrs=@html.Attrs::build().attribute(
+      "title",
+      "Priority: " + priority_label(priority),
+    ),
+    [..cells, span(class="sr-only", "Priority: " + priority_label(priority))],
   )
 }
 
@@ -203,7 +203,6 @@ fn substate_tone(status : TaskStatus) -> String {
     _ => ""
   }
 }
-
 
 ///|
 /// An in-app link: a real href (refresh, copy, middle-click and open-in-new-tab
@@ -305,7 +304,10 @@ fn task_row(
             text("")
           },
           if project_name.length() > 0 && project_name != repo_label {
-            span(attrs=@html.Attrs::build().attribute("aria-hidden", "true"), "/")
+            span(
+              attrs=@html.Attrs::build().attribute("aria-hidden", "true"),
+              "/",
+            )
           } else {
             text("")
           },
@@ -345,14 +347,14 @@ fn task_row(
 ///|
 fn task_groups() -> Array[(String, String)] {
   [
-  ("waiting", "Waiting"),
-  ("in-review", "In review"),
-  ("in-progress", "In progress"),
-  ("blocked", "Blocked"),
-  ("failed", "Failed"),
-  ("todo", "Todo"),
-  ("backlog", "Backlog"),
-  ("done", "Done"),
+    ("waiting", "Waiting"),
+    ("in-review", "In review"),
+    ("in-progress", "In progress"),
+    ("blocked", "Blocked"),
+    ("failed", "Failed"),
+    ("todo", "Todo"),
+    ("backlog", "Backlog"),
+    ("done", "Done"),
   ]
 }
 
@@ -379,44 +381,50 @@ fn task_list(
   visible : Array[Task],
   emit : @cmd.Emit[Msg],
 ) -> Html {
-  div(class="task-list", [
-    ..group_tasks(visible).map(fn(group) {
-      let (status, label, members) = group
-      section(class="task-group", [
-        h3(class="task-group-heading", [
-          button(
-            class="task-group-toggle",
-            attrs=@html.Attrs::build().attribute("aria-expanded", "true"),
-            [
-              span(
-                class="task-group-chevron",
-                attrs=@html.Attrs::build().attribute("aria-hidden", "true"),
-                "",
-              ),
-              span(
-                class="task-group-dot status-" + status,
-                attrs=@html.Attrs::build().attribute("aria-hidden", "true"),
-                "",
-              ),
-              span(class="task-group-label", label),
-              span(
-                class="task-group-count",
-                members.length().to_string(),
-              ),
-            ],
-          ),
-        ]),
-        div([
-          ul(
-            class="task-rows",
-            members.map(fn(task) {
-              task_row(task, model.selected(), model.projects, model.repos, emit)
-            }),
-          ),
-        ]),
-      ])
-    }),
-  ])
+  div(
+    class="task-list",
+    [
+      ..group_tasks(visible).map(fn(group) {
+        let (status, label, members) = group
+        section(class="task-group", [
+          h3(class="task-group-heading", [
+            button(
+              class="task-group-toggle",
+              attrs=@html.Attrs::build().attribute("aria-expanded", "true"),
+              [
+                span(
+                  class="task-group-chevron",
+                  attrs=@html.Attrs::build().attribute("aria-hidden", "true"),
+                  "",
+                ),
+                span(
+                  class="task-group-dot status-" + status,
+                  attrs=@html.Attrs::build().attribute("aria-hidden", "true"),
+                  "",
+                ),
+                span(class="task-group-label", label),
+                span(class="task-group-count", members.length().to_string()),
+              ],
+            ),
+          ]),
+          div([
+            ul(
+              class="task-rows",
+              members.map(fn(task) {
+                task_row(
+                  task,
+                  model.selected(),
+                  model.projects,
+                  model.repos,
+                  emit,
+                )
+              }),
+            ),
+          ]),
+        ])
+      }),
+    ],
+  )
 }
 
 ///|
@@ -448,195 +456,220 @@ fn body_block(model : Model, emit : @cmd.Emit[Msg]) -> Html {
       class="task-body-block",
       attrs=@html.Attrs::build().attribute("aria-label", "Task body"),
       [
-      div(class="task-body-view-wrap", [
-        div(class="task-body-head", [
-          if !unsaved {
+        div(class="task-body-view-wrap", [
+          div(class="task-body-head", [
+            if !unsaved {
+              button(
+                class="btn btn-ghost btn-sm",
+                type_="button",
+                attrs=@html.Attrs::build().attribute(
+                  "aria-label", "Edit task body",
+                ),
+                on_click=emit(BodyEditRequested),
+                "Edit",
+              )
+            } else {
+              text("")
+            },
+          ]),
+          if unsaved {
+            div(
+              class="task-body-unsaved",
+              attrs=@html.Attrs::build()
+                .attribute("role", "group")
+                .attribute("aria-label", "Unsaved body changes"),
+              [
+                span(class="task-body-unsaved-label", "Unsaved changes"),
+                div(class="action-group", [
+                  button(
+                    class="btn btn-primary btn-sm",
+                    type_="button",
+                    on_click=emit(BodySaveRequested),
+                    if editor.busy {
+                      "Saving…"
+                    } else {
+                      "Save"
+                    },
+                  ),
+                  button(
+                    class="btn btn-secondary btn-sm",
+                    type_="button",
+                    on_click=emit(BodyEditRequested),
+                    "Edit",
+                  ),
+                  button(
+                    class="btn btn-ghost btn-sm",
+                    type_="button",
+                    on_click=emit(BodyDiscardRequested),
+                    "Discard",
+                  ),
+                ]),
+              ],
+            )
+          } else {
+            text("")
+          },
+          if editor.draft.trim().length() == 0 {
             button(
-              class="btn btn-ghost btn-sm",
+              class="task-body-placeholder",
               type_="button",
-              attrs=@html.Attrs::build().attribute(
-                "aria-label",
-                "Edit task body",
-              ),
               on_click=emit(BodyEditRequested),
-              "Edit",
+              "Add a body…",
+            )
+          } else {
+            div(
+              class="task-body-view",
+              attrs=@html.Attrs::build().attribute("data-body-host", ""),
+              [markdown_html(editor.draft, true)],
+            )
+          },
+          if editor.error.length() > 0 {
+            p(
+              class="field-error",
+              attrs=@html.Attrs::build()
+                .attribute("id", "task-body-error")
+                .attribute("role", "alert"),
+              editor.error,
             )
           } else {
             text("")
           },
         ]),
-        if unsaved {
-          div(
-            class="task-body-unsaved",
-            attrs=@html.Attrs::build()
-              .attribute("role", "group")
-              .attribute("aria-label", "Unsaved body changes"),
-            [
-              span(class="task-body-unsaved-label", "Unsaved changes"),
-              div(class="action-group", [
-                button(
-                  class="btn btn-primary btn-sm",
-                  type_="button",
-                  on_click=emit(BodySaveRequested),
-                  if editor.busy { "Saving…" } else { "Save" },
-                ),
-                button(
-                  class="btn btn-secondary btn-sm",
-                  type_="button",
-                  on_click=emit(BodyEditRequested),
-                  "Edit",
-                ),
-                button(
-                  class="btn btn-ghost btn-sm",
-                  type_="button",
-                  on_click=emit(BodyDiscardRequested),
-                  "Discard",
-                ),
-              ]),
-            ],
-          )
-        } else {
-          text("")
-        },
-        if editor.draft.trim().length() == 0 {
-          button(
-            class="task-body-placeholder",
-            type_="button",
-            on_click=emit(BodyEditRequested),
-            "Add a body…",
-          )
-        } else {
-          div(
-            class="task-body-view",
-            attrs=@html.Attrs::build().attribute("data-body-host", ""),
-            [markdown_html(editor.draft, true)],
-          )
-        },
-        if editor.error.length() > 0 {
-          p(
-            class="field-error",
-            attrs=@html.Attrs::build()
-              .attribute("id", "task-body-error")
-              .attribute("role", "alert"),
-            editor.error,
-          )
-        } else {
-          text("")
-        },
-      ]),
-    ])
+      ],
+    )
   } else {
     section(
       class="task-body-block",
       attrs=@html.Attrs::build().attribute("aria-label", "Task body"),
       [
-      div(
-        class="composer-box task-body-editor",
-        attrs=@html.Attrs::build().attribute("data-body-editor-host", ""),
-        [
-        div(class="task-body-editor-tabs", [
-          div(
-            class="segmented segmented-compact",
-            attrs=@html.Attrs::build()
-              .attribute("role", "group")
-              .attribute("aria-label", "Body mode"),
-            [
-              button(
-                class=if editor.mode == Write {
-                  "segmented-item active"
-                } else {
-                  "segmented-item"
-                },
-                type_="button",
-                attrs=@html.Attrs::build().attribute(
-                  "aria-pressed",
-                  if editor.mode == Write { "true" } else { "false" },
-                ),
-                on_click=emit(BodyModeChanged(Write)),
-                "Write",
+        div(
+          class="composer-box task-body-editor",
+          attrs=@html.Attrs::build().attribute("data-body-editor-host", ""),
+          [
+            div(class="task-body-editor-tabs", [
+              div(
+                class="segmented segmented-compact",
+                attrs=@html.Attrs::build()
+                  .attribute("role", "group")
+                  .attribute("aria-label", "Body mode"),
+                [
+                  button(
+                    class=if editor.mode == Write {
+                      "segmented-item active"
+                    } else {
+                      "segmented-item"
+                    },
+                    type_="button",
+                    attrs=@html.Attrs::build().attribute(
+                      "aria-pressed",
+                      if editor.mode == Write {
+                        "true"
+                      } else {
+                        "false"
+                      },
+                    ),
+                    on_click=emit(BodyModeChanged(Write)),
+                    "Write",
+                  ),
+                  button(
+                    class=if editor.mode == Preview {
+                      "segmented-item active"
+                    } else {
+                      "segmented-item"
+                    },
+                    type_="button",
+                    attrs=@html.Attrs::build().attribute(
+                      "aria-pressed",
+                      if editor.mode == Preview {
+                        "true"
+                      } else {
+                        "false"
+                      },
+                    ),
+                    on_click=emit(BodyModeChanged(Preview)),
+                    "Preview",
+                  ),
+                ],
               ),
-              button(
-                class=if editor.mode == Preview {
-                  "segmented-item active"
-                } else {
-                  "segmented-item"
-                },
-                type_="button",
-                attrs=@html.Attrs::build().attribute(
-                  "aria-pressed",
-                  if editor.mode == Preview { "true" } else { "false" },
-                ),
-                on_click=emit(BodyModeChanged(Preview)),
-                "Preview",
-              ),
-            ],
-          ),
-        ]),
-        label(class="sr-only", for_="task-body-input", "Task body"),
-        if editor.mode == Write {
-          textarea(
-            class="composer-textarea task-body-textarea",
-            id="task-body-input",
-            placeholder="Add a body…",
-            value=editor.draft,
-            disabled=editor.busy,
-            attrs=@html.Attrs::build()
-              .attribute("rows", "8")
-              .attribute("data-body-editor", "")
-              .attribute(
-                "aria-invalid",
-                if editor.error.length() > 0 { "true" } else { "false" },
+            ]),
+            label(class="sr-only", for_="task-body-input", "Task body"),
+            if editor.mode == Write {
+              textarea(
+                class="composer-textarea task-body-textarea",
+                id="task-body-input",
+                placeholder="Add a body…",
+                value=editor.draft,
+                disabled=editor.busy,
+                attrs=@html.Attrs::build()
+                  .attribute("rows", "8")
+                  .attribute("data-body-editor", "")
+                  .attribute(
+                    "aria-invalid",
+                    if editor.error.length() > 0 {
+                      "true"
+                    } else {
+                      "false"
+                    },
+                  )
+                  .attribute(
+                    "aria-describedby",
+                    if editor.error.length() > 0 {
+                      "task-body-edit-error"
+                    } else {
+                      ""
+                    },
+                  ),
+                on_input=@cmd.Emit(fn(value) { emit(BodyDraftChanged(value)) }),
+                "",
               )
-              .attribute(
-                "aria-describedby",
-                if editor.error.length() > 0 {
-                  "task-body-edit-error"
-                } else {
-                  ""
-                },
-              ),
-            on_input=@cmd.Emit(fn(value) { emit(BodyDraftChanged(value)) }),
-            "",
-          )
-        } else {
-          div(class="markdown-preview-well task-body-preview", [
-            if editor.draft.trim().length() == 0 {
-              p(class="muted-small", "Nothing to preview yet.")
             } else {
-              markdown_html(editor.draft, false)
+              div(class="markdown-preview-well task-body-preview", [
+                if editor.draft.trim().length() == 0 {
+                  p(class="muted-small", "Nothing to preview yet.")
+                } else {
+                  markdown_html(editor.draft, false)
+                },
+              ])
             },
-          ])
-        },
-        div(class="composer-toolbar", [
-          span(class="composer-hint", "Markdown supported · ⌘↵ to save · Esc to cancel"),
-          div(class="action-group", [
-            button(
-              class="btn btn-ghost btn-sm",
-              type_="button",
-              on_click=emit(BodyDiscardRequested),
-              "Cancel",
-            ),
-            button(
-              class="btn btn-primary btn-sm",
-              type_="button",
-              on_click=emit(BodySaveRequested),
-              if editor.busy { "Saving…" } else { "Save" },
-            ),
-          ]),
-        ]),
-        if editor.error.length() > 0 {
-          p(
-            class="field-error",
-            attrs=@html.Attrs::build()
-              .attribute("id", "task-body-edit-error")
-              .attribute("role", "alert"),
-            editor.error,
-          )
-        } else {
-          text("")
-        },
-      ]),
-    ])
+            div(class="composer-toolbar", [
+              span(
+                class="composer-hint",
+                "Markdown supported · ⌘↵ to save · Esc to cancel",
+              ),
+              div(class="action-group", [
+                button(
+                  class="btn btn-ghost btn-sm",
+                  type_="button",
+                  on_click=emit(BodyDiscardRequested),
+                  "Cancel",
+                ),
+                button(
+                  class="btn btn-primary btn-sm",
+                  type_="button",
+                  on_click=emit(BodySaveRequested),
+                  if editor.busy {
+                    "Saving…"
+                  } else {
+                    "Save"
+                  },
+                ),
+              ]),
+            ]),
+            if editor.error.length() > 0 {
+              p(
+                class="field-error",
+                attrs=@html.Attrs::build()
+                  .attribute("id", "task-body-edit-error")
+                  .attribute("role", "alert"),
+                editor.error,
+              )
+            } else {
+              text("")
+            },
+          ],
+        ),
+      ],
+    )
   }
 }
 
@@ -923,7 +956,12 @@ fn is_action(busy : Action?, action : Action) -> Bool {
 }
 
 ///|
-fn busy_label(busy : Action?, action : Action, going : String, idle : String) -> String {
+fn busy_label(
+  busy : Action?,
+  action : Action,
+  going : String,
+  idle : String,
+) -> String {
   if is_action(busy, action) {
     going
   } else {
@@ -1013,21 +1051,18 @@ fn activity_item(
       None => ()
     }
   }
-  li(
-    class="activity-event tone-" + activity_tone(activity),
-    [
-      span(
-        class="activity-event-dot",
-        attrs=@html.Attrs::build().attribute("aria-hidden", "true"),
-        "",
-      ),
-      div(class="activity-event-body", [
-        span(class="activity-event-label", event_title(activity.kind)),
-        span(class="activity-event-summary", [activity_summary(activity)]),
-        span(class="activity-event-meta", activity.actor),
-      ]),
-    ],
-  )
+  li(class="activity-event tone-" + activity_tone(activity), [
+    span(
+      class="activity-event-dot",
+      attrs=@html.Attrs::build().attribute("aria-hidden", "true"),
+      "",
+    ),
+    div(class="activity-event-body", [
+      span(class="activity-event-label", event_title(activity.kind)),
+      span(class="activity-event-summary", [activity_summary(activity)]),
+      span(class="activity-event-meta", activity.actor),
+    ]),
+  ])
 }
 
 ///|
@@ -1128,7 +1163,11 @@ fn comment_item(
                 .attribute("data-comment-edit", id_text)
                 .attribute(
                   "aria-invalid",
-                  if error.length() > 0 { "true" } else { "false" },
+                  if error.length() > 0 {
+                    "true"
+                  } else {
+                    "false"
+                  },
                 )
                 .attribute(
                   "aria-describedby",
@@ -1157,7 +1196,10 @@ fn comment_item(
               "",
             ),
             div(class="composer-toolbar", [
-              span(class="composer-hint", "Markdown supported · ⌘↵ to save"),
+              span(
+                class="composer-hint",
+                "Markdown supported · ⌘↵ to save",
+              ),
               div(class="action-group", [
                 button(
                   class="btn btn-ghost btn-sm",
@@ -1170,7 +1212,11 @@ fn comment_item(
                   class="btn btn-primary btn-sm",
                   type_="submit",
                   disabled=busy || draft.trim().length() == 0,
-                  if busy { "Saving…" } else { "Save" },
+                  if busy {
+                    "Saving…"
+                  } else {
+                    "Save"
+                  },
                 ),
               ]),
             ]),
@@ -1203,8 +1249,7 @@ fn comment_item(
             type_="button",
             disabled=busy,
             attrs=@html.Attrs::build().attribute(
-              "data-comment-remove-cancel",
-              id_text,
+              "data-comment-remove-cancel", id_text,
             ),
             on_click=emit(CommentEditorClosed(comment.id)),
             "Cancel",
@@ -1214,7 +1259,11 @@ fn comment_item(
             type_="button",
             disabled=busy,
             on_click=emit(CommentRemoveConfirmed(comment.id)),
-            if busy { "Removing…" } else { "Confirm remove" },
+            if busy {
+              "Removing…"
+            } else {
+              "Confirm remove"
+            },
           ),
         ],
       )
@@ -1238,26 +1287,23 @@ fn comment_item(
 ///|
 /// main's close icon: a 14px X drawn as an SVG path.
 fn close_icon() -> Html {
-  span(
-    attrs=@html.Attrs::build().attribute("aria-hidden", "true"),
-    [
-      @svg.svg(
-        width=14,
-        height=14,
-        view_box="0 0 16 16",
-        attrs=@svg.Attrs::build().fill("none"),
-        [
-          @svg.path(
-            d="M4 4L12 12M12 4L4 12",
-            attrs=@svg.Attrs::build()
-              .stroke("currentColor")
-              .stroke_width("1.6")
-              .stroke_linecap("round"),
-          ),
-        ],
-      ),
-    ],
-  )
+  span(attrs=@html.Attrs::build().attribute("aria-hidden", "true"), [
+    @svg.svg(
+      width=14,
+      height=14,
+      view_box="0 0 16 16",
+      attrs=@svg.Attrs::build().fill("none"),
+      [
+        @svg.path(
+          d="M4 4L12 12M12 4L4 12",
+          attrs=@svg.Attrs::build()
+            .stroke("currentColor")
+            .stroke_width("1.6")
+            .stroke_linecap("round"),
+        ),
+      ],
+    ),
+  ])
 }
 
 ///|
@@ -1268,28 +1314,29 @@ fn detail_header(
   project_name : String,
   emit : @cmd.Emit[Msg],
 ) -> Html {
-  let title = if task.title.length() > 0 {
-    task.title
-  } else {
-    "Untitled task"
-  }
+  let title = if task.title.length() > 0 { task.title } else { "Untitled task" }
   let editor_attrs = @html.Attrs::build()
     .attribute(
       "contenteditable",
-      if model.title_busy { "false" } else { "plaintext-only" },
+      if model.title_busy {
+        "false"
+      } else {
+        "plaintext-only"
+      },
     )
     .attribute("data-title-editor", "")
     .attribute("data-placeholder", "Untitled task")
     .attribute("role", "textbox")
     .attribute("aria-label", "Task title")
     .attribute("aria-multiline", "false")
-    .attribute(
-      "aria-readonly",
-      if model.title_busy { "true" } else { "false" },
-    )
+    .attribute("aria-readonly", if model.title_busy { "true" } else { "false" })
     .attribute(
       "aria-describedby",
-      if model.title_error.length() > 0 { "task-title-error" } else { "" },
+      if model.title_error.length() > 0 {
+        "task-title-error"
+      } else {
+        ""
+      },
     )
     .on_input(fn(_event) { emit(TitleInput) })
     .on_keydown(fn(event) {
@@ -1413,7 +1460,11 @@ fn detail_header(
                 .attribute("data-confirm-delete", "")
                 .attribute("aria-label", "Confirm deletion of task " + key),
               on_click=emit(DeleteConfirmed),
-              if model.delete_busy { "Deleting…" } else { "Confirm delete" },
+              if model.delete_busy {
+                "Deleting…"
+              } else {
+                "Confirm delete"
+              },
             ),
             button(
               class="btn btn-ghost btn-sm",
@@ -1444,7 +1495,9 @@ fn detail_header(
 fn banner_sub(detail : TaskDetail, current : Banner) -> Array[Html] {
   let children : Array[Html] = []
   if detail.task.status_detail.length() > 0 {
-    children.push(span(class="composer-status-detail", detail.task.status_detail))
+    children.push(
+      span(class="composer-status-detail", detail.task.status_detail),
+    )
     children.push(text(" "))
   }
   children.push(text(current.sub))
@@ -1751,27 +1804,19 @@ fn activity_section(
   section(
     class="stream-section",
     attrs=@html.Attrs::build().attribute(
-      "aria-labelledby",
-      "stream-activity-heading",
+      "aria-labelledby", "stream-activity-heading",
     ),
     [
       div(class="stream-section-head", [
         h3(
           class="stream-heading",
-          attrs=@html.Attrs::build().attribute(
-            "id",
-            "stream-activity-heading",
-          ),
+          attrs=@html.Attrs::build().attribute("id", "stream-activity-heading"),
           "Activity & comments",
         ),
         span(
           class="muted-small",
           events.length().to_string() +
-          (if events.length() == 1 {
-            " event"
-          } else {
-            " events"
-          }),
+          (if events.length() == 1 { " event" } else { " events" }),
         ),
       ]),
       // Rows are keyed by activity id: polling replaces every event object and
@@ -1795,7 +1840,7 @@ fn detail_pane(model : Model, key : String, emit : @cmd.Emit[Msg]) -> Html {
     None => None
   }
   match current {
-    None => {
+    None =>
       // A task URL with no snapshot yet: the first detail request is in flight.
       section(
         class="center-panel",
@@ -1808,7 +1853,6 @@ fn detail_pane(model : Model, key : String, emit : @cmd.Emit[Msg]) -> Html {
           ),
         ],
       )
-    }
     Some(detail) => {
       let task = detail.task
       let project_name = match project_of(model.projects, task.project_id) {
@@ -1881,9 +1925,7 @@ fn new_task_pane(model : Model, emit : @cmd.Emit[Msg]) -> Html {
       div(class="center-header-inner", [
         div(class="center-head-main", [
           h2(class="center-title", "New task"),
-          div(class="center-meta", [
-            span("Queue work for OpenCode dispatch"),
-          ]),
+          div(class="center-meta", [span("Queue work for OpenCode dispatch")]),
         ]),
         button(
           class="btn btn-secondary btn-sm",
@@ -2011,13 +2053,10 @@ fn projects_view(model : Model) -> Html {
                 li(class="project-row", [
                   div(class="project-main", [
                     span(class="project-name", project.name),
-                    span(
-                      class="project-metric",
-                      [
-                        span(class="project-metric-label", "ID"),
-                        span(project.id.to_string()),
-                      ],
-                    ),
+                    span(class="project-metric", [
+                      span(class="project-metric-label", "ID"),
+                      span(project.id.to_string()),
+                    ]),
                   ]),
                 ])
               }),
@@ -2058,7 +2097,6 @@ fn projects_view(model : Model) -> Html {
   ])
 }
 
-
 ///|
 /// The app header: brand, service strip and the call to action. Split out so a
 /// test can check the CTA without the queue's own "New task" link matching.
@@ -2066,10 +2104,14 @@ fn view_header(model : Model, emit : @cmd.Emit[Msg]) -> Html {
   let state = if model.paused { "paused" } else { "running" }
   let state_label = if model.paused { "Paused" } else { "Running" }
   let slots : Array[Html] = []
-  for index in 0..<(model.max_concurrency) {
+  for index in 0..<model.max_concurrency {
     slots.push(
       span(
-        class=if index < model.slots_used() { "service-slot busy" } else { "service-slot" },
+        class=if index < model.slots_used() {
+          "service-slot busy"
+        } else {
+          "service-slot"
+        },
         attrs=@html.Attrs::build().attribute("aria-hidden", "true"),
         "",
       ),
@@ -2078,9 +2120,17 @@ fn view_header(model : Model, emit : @cmd.Emit[Msg]) -> Html {
   header(class="app-header", [
     div(class="header-inner", [
       div(class="header-left", [
-        span(class="header-divider", attrs=@html.Attrs::build().attribute("aria-hidden", "true"), ""),
+        span(
+          class="header-divider",
+          attrs=@html.Attrs::build().attribute("aria-hidden", "true"),
+          "",
+        ),
         div(class="brand", [
-          span(class="brand-mark", attrs=@html.Attrs::build().attribute("aria-hidden", "true"), ""),
+          span(
+            class="brand-mark",
+            attrs=@html.Attrs::build().attribute("aria-hidden", "true"),
+            "",
+          ),
           h1(class="brand-name", "Gilir"),
         ]),
       ]),
@@ -2127,19 +2177,25 @@ fn view_header(model : Model, emit : @cmd.Emit[Msg]) -> Html {
               [
                 button(
                   class="stepper-btn",
-                  attrs=@html.Attrs::build().attribute("aria-label", "Decrease max concurrency"),
-                  on_click=emit(ConcurrencyRequested(
-                    if model.max_concurrency > 1 {
-                      model.max_concurrency - 1
-                    } else {
-                      1
-                    },
-                  )),
+                  attrs=@html.Attrs::build().attribute(
+                    "aria-label", "Decrease max concurrency",
+                  ),
+                  on_click=emit(
+                    ConcurrencyRequested(
+                      if model.max_concurrency > 1 {
+                        model.max_concurrency - 1
+                      } else {
+                        1
+                      },
+                    ),
+                  ),
                   "−",
                 ),
                 button(
                   class="stepper-btn",
-                  attrs=@html.Attrs::build().attribute("aria-label", "Increase max concurrency"),
+                  attrs=@html.Attrs::build().attribute(
+                    "aria-label", "Increase max concurrency",
+                  ),
                   on_click=emit(ConcurrencyRequested(model.max_concurrency + 1)),
                   "+",
                 ),
@@ -2148,16 +2204,17 @@ fn view_header(model : Model, emit : @cmd.Emit[Msg]) -> Html {
             button(
               class="service-toggle-btn",
               on_click=emit(PauseRequested(!model.paused)),
-              (if model.paused { "Resume" } else { "Pause" }),
+              if model.paused {
+                "Resume"
+              } else {
+                "Pause"
+              },
             ),
           ],
         ),
-        route_link(
-          "btn btn-primary header-cta",
-          primary_href(model),
-          emit,
-          [text(primary_label(model))],
-        ),
+        route_link("btn btn-primary header-cta", primary_href(model), emit, [
+          text(primary_label(model)),
+        ]),
       ]),
     ]),
   ])
@@ -2175,12 +2232,7 @@ fn main_view(model : Model, emit : @cmd.Emit[Msg]) -> Html {
   div(class="app", [
     // A fragment link must reach the browser: the captured-link listener would
     // otherwise swallow it.
-    a(
-      class="skip-link",
-      href="#main",
-      escape=true,
-      "Skip to content",
-    ),
+    a(class="skip-link", href="#main", escape=true, "Skip to content"),
     view_header(model, emit),
     main_(
       class=if model.route == Queue {
@@ -2215,19 +2267,25 @@ fn main_view(model : Model, emit : @cmd.Emit[Msg]) -> Html {
                 ),
                 button(
                   class="filter-icon-btn",
-                  attrs=@html.Attrs::build().attribute("aria-label", "More filters"),
+                  attrs=@html.Attrs::build().attribute(
+                    "aria-label", "More filters",
+                  ),
                   "≡",
                 ),
               ]),
             ]),
             div(
               class="queue-scroll",
-              attrs=@html.Attrs::build().attribute("aria-labelledby", "tasks-title"),
+              attrs=@html.Attrs::build().attribute(
+                "aria-labelledby", "tasks-title",
+              ),
               [
                 if model.tasks.length() == 0 {
                   div(class="queue-empty", [
                     h3("Queue is clear"),
-                    p("Create a task to place work in the local dispatch queue."),
+                    p(
+                      "Create a task to place work in the local dispatch queue.",
+                    ),
                   ])
                 } else {
                   task_list(model, visible, emit)
@@ -2303,7 +2361,9 @@ fn queue_overview(model : Model, emit : @cmd.Emit[Msg]) -> Html {
               "Select a task from the queue panel to inspect its body, OpenCode sessions, and activity, or queue new work.",
             ),
             div(class="overview-actions", [
-              route_link("btn btn-primary", "/tasks/new", emit, [text("New task")]),
+              route_link("btn btn-primary", "/tasks/new", emit, [
+                text("New task"),
+              ]),
             ]),
           ]),
           if reviews.length() > 0 {
@@ -2316,26 +2376,33 @@ fn queue_overview(model : Model, emit : @cmd.Emit[Msg]) -> Html {
                 class="overview-list",
                 reviews.map(fn(task) {
                   li(class="overview-row", [
-                    route_link("overview-row-btn", task_path(task.id.to_string()), emit, [
-                      span(
-                        class="task-group-dot status-in-review",
-                        attrs=@html.Attrs::build().attribute("aria-hidden", "true"),
-                        "",
-                      ),
-                      span(class="task-id", task.id.to_string()),
-                      span(
-                        class="overview-row-title",
-                        if task.title.trim().length() > 0 {
-                          task.title
-                        } else {
-                          "Untitled task"
-                        },
-                      ),
-                      span(
-                        class="overview-row-meta",
-                        relative_time(task.updated_at),
-                      ),
-                    ]),
+                    route_link(
+                      "overview-row-btn",
+                      task_path(task.id.to_string()),
+                      emit,
+                      [
+                        span(
+                          class="task-group-dot status-in-review",
+                          attrs=@html.Attrs::build().attribute(
+                            "aria-hidden", "true",
+                          ),
+                          "",
+                        ),
+                        span(class="task-id", task.id.to_string()),
+                        span(
+                          class="overview-row-title",
+                          if task.title.trim().length() > 0 {
+                            task.title
+                          } else {
+                            "Untitled task"
+                          },
+                        ),
+                        span(
+                          class="overview-row-meta",
+                          relative_time(task.updated_at),
+                        ),
+                      ],
+                    ),
                   ])
                 }),
               ),
