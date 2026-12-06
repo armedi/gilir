@@ -536,6 +536,7 @@ async fn stage_binary(
   target_path : String,
   want : String,
   cap : Int64,
+  timeout_ms : Int,
 ) -> Staged raise @protocol.AppError {
   let url = base + "/" + asset
   let fetched = open(origin, url)
@@ -563,31 +564,36 @@ async fn stage_binary(
   // stop" must survive, and `protect_from_cancel` keeps the cleanup able to
   // run. `timed_out` distinguishes the download timeout from those cases.
   let mut timed_out = false
-  let copied = @async.with_timeout(DOWNLOAD_TIMEOUT_MS, async fn() {
-    let mut more = true
-    let mut ok = true
-    while more && ok {
-      let chunk = fetched.client.read_some(max_len=65536) catch {
-        _ => {
-          ok = false
-          None
-        }
-      }
-      match chunk {
-        Some(data) => {
-          total = total + data.length().to_int64()
-          if total > cap {
+  let timeout_message = "timed out after \{timeout_ms / 1000}s"
+  let copied = @async.with_timeout(
+    timeout_ms,
+    error=@protocol.Internal(timeout_message),
+    async fn() {
+      let mut more = true
+      let mut ok = true
+      while more && ok {
+        let chunk = fetched.client.read_some(max_len=65536) catch {
+          _ => {
             ok = false
-          } else {
-            file.write(data)
-            hasher.update(data)
+            None
           }
         }
-        None => more = false
+        match chunk {
+          Some(data) => {
+            total = total + data.length().to_int64()
+            if total > cap {
+              ok = false
+            } else {
+              file.write(data)
+              hasher.update(data)
+            }
+          }
+          None => more = false
+        }
       }
-    }
-    ok
-  }) catch {
+      ok
+    },
+  ) catch {
     error => {
       timed_out = error_message(error).contains("timed out")
       false
@@ -608,9 +614,7 @@ async fn stage_binary(
       )
     }
     if timed_out {
-      raise @protocol.Internal(
-        "download \{asset}: timed out after \{DOWNLOAD_TIMEOUT_MS / 1000}s",
-      )
+      raise @protocol.Internal("download \{asset}: \{timeout_message}")
     }
     raise @protocol.Internal("download \{asset}: download failed")
   }

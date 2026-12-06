@@ -15,6 +15,8 @@ struct Fixture {
   mut sums : String
   /// Status overrides for the refusal tests; 0 means "serve normally".
   asset_status : Int
+  /// Send the asset headers but never the body, so a download stalls.
+  mut stall_body : Bool
   mut sums_status : Int
   version_status : Int
   /// Set once any request arrives, so a read-only or gated command can prove
@@ -46,6 +48,7 @@ fn fixture_for(version : String, asset : String) -> Fixture {
     body,
     sums: checksum_line(body, asset),
     asset_status: 0,
+    stall_body: false,
     sums_status: 0,
     version_status: 0,
     requests: 0,
@@ -105,6 +108,16 @@ async fn with_release_server(
         if path == tag_prefix + fixture.asset {
           if fixture.asset_status != 0 {
             conn..send_response(fixture.asset_status, "Status").end_response()
+            return
+          }
+          if fixture.stall_body {
+            // Promise a body, send nothing, and keep the connection open so
+            // the client waits until its own timeout fires.
+            conn.send_response(200, "OK", extra_headers={
+              "Content-Length": "1048576",
+            })
+            conn.flush()
+            @async.sleep(30000)
             return
           }
           conn.send_response(200, "OK")
@@ -615,6 +628,7 @@ async test "the streamed download stops one byte past its cap" {
         origin, tag_base, fixture.asset, path,
         checksum_line(fixture.body, fixture.asset).split(" ").to_array()[0].to_owned(),
         body.length().to_int64(),
+        DOWNLOAD_TIMEOUT_MS,
       )
       @fs.rmdir(staged.dir, recursive=true, allow_missing=true) catch {
         _ => ()
@@ -629,6 +643,7 @@ async test "the streamed download stops one byte past its cap" {
       let _ = stage_binary(
         origin, tag_base, fixture.asset, path, "unused",
         body.length().to_int64() - 1L,
+        DOWNLOAD_TIMEOUT_MS,
       )
       ""
     } catch {
@@ -685,4 +700,31 @@ async test "the smoke test is bounded and keeps its reason" {
   }
   assert_true(status_message.contains("exit status 7"), msg=status_message)
   assert_false(status_message.contains("timed out"), msg=status_message)
+}
+
+///|
+/// A download that stalls mid-body is bounded by the download timeout and says
+/// so, instead of hanging. The timeout is an argument so the test uses a
+/// fraction of a second rather than five minutes.
+async test "a stalled download times out and cleans up" {
+  let (dir, path) = install_target("0.5.0")
+  defer @async.protect_from_cancel(async fn() { cleanup_dir(dir) })
+  let fixture = fixture_for("0.6.0", "gilir-linux-x64")
+  fixture.stall_body = true
+  with_release_server(fixture, async fn(base) {
+    let origin = { base, https_only: false, allow_http: true }
+    let tag_base = base[:base.length() - "/latest/download".length()].to_owned() +
+      "/download/v0.6.0"
+    let message = try {
+      let _ = stage_binary(
+        origin, tag_base, fixture.asset, path, "unused", MAX_ASSET_BYTES, 300,
+      )
+      ""
+    } catch {
+      error => message_of(error)
+    }
+    // The timeout names the reason, not a bare "download failed".
+    assert_true(message.contains("timed out"), msg=message)
+    assert_eq(staging_leftovers(dir).length(), 0)
+  })
 }
