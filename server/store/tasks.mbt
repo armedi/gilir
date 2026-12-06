@@ -101,7 +101,7 @@ pub fn Store::create_task(
   if params.repo_id <= 0L {
     raise @protocol.Invalid("repository must be a positive ID")
   }
-  let title = params.title.trim().to_owned()
+  let title = @domain.trim_unicode_space(params.title)
   if title.length() == 0 {
     raise @protocol.Invalid("task title is required")
   }
@@ -355,7 +355,7 @@ pub fn Store::update_task(
   // status and a message are all reported even for a missing task.
   let title = match patch.title {
     Some(value) => {
-      let title = value.trim().to_owned()
+      let title = @domain.trim_unicode_space(value)
       if title.length() == 0 {
         raise @protocol.Invalid("task title is required")
       }
@@ -364,11 +364,12 @@ pub fn Store::update_task(
     None => None
   }
   let message = match patch.message {
-    Some(value) => value.trim().to_owned()
+    Some(value) => @domain.trim_unicode_space(value)
     None => ""
   }
-  // Main validates the repository id in the same pre-flight block, before it
-  // reads the task, so a non-positive id is reported even for a missing task.
+  // Main validates the repository id in the same pre-flight block, after the
+  // title, before it reads the task, so a non-positive id is reported even for
+  // a missing task.
   match patch.repo_id {
     Some(repo_id) =>
       if repo_id <= 0L {
@@ -593,7 +594,7 @@ pub fn Store::block(
     Some(value) => value
     None => raise @protocol.Invalid("actor must be non-empty")
   }
-  let message = message.trim().to_owned()
+  let message = @domain.trim_unicode_space(message)
   if message.length() == 0 {
     raise @protocol.Invalid("message is required when blocking a task")
   }
@@ -660,8 +661,8 @@ pub fn Store::unblock(
     // `purpose: "unblock"` so the dispatch prompt can find it.
     let text = match message {
       Some(value) =>
-        if value.trim().length() > 0 {
-          Some(value.trim().to_owned())
+        if !@domain.is_blank(value) {
+          Some(@domain.trim_unicode_space(value))
         } else {
           None
         }
@@ -726,7 +727,7 @@ fn Store::insert_comment(
 /// appending an audit event.
 fn Store::require_comment(
   self : Store,
-  task : Task,
+  task_id : Int64,
   comment_id : Int64,
   actor : String,
 ) -> Comment raise AppError {
@@ -734,7 +735,7 @@ fn Store::require_comment(
     "SELECT id, actor, message, created_at, edited_at, removed_at FROM comments WHERE id = ? AND task_id = ? AND actor = ?",
   )
   bind_int(stmt, 1, comment_id)
-  bind_int(stmt, 2, task.id.value.to_int64())
+  bind_int(stmt, 2, task_id)
   bind_text(stmt, 3, actor)
   let result : (Comment, Bool)? = try {
     if stmt.step() {
@@ -742,7 +743,7 @@ fn Store::require_comment(
         (
           {
             id: column_int64(stmt, 0),
-            task_id: task.id,
+            task_id: @domain.TaskId::new(task_id.to_int()).unwrap(),
             actor: column_text(stmt, 1),
             message: column_text(stmt, 2),
             created_at: column_timestamp(stmt, 3),
@@ -782,7 +783,7 @@ pub fn Store::comment(
     Some(value) => value
     None => raise @protocol.Invalid("actor must be non-empty")
   }
-  let message = message.trim().to_owned()
+  let message = @domain.trim_unicode_space(message)
   if message.length() == 0 {
     raise @protocol.Invalid("message is required")
   }
@@ -813,7 +814,7 @@ pub fn Store::edit_comment(
     Some(value) => value
     None => raise @protocol.Invalid("actor must be non-empty")
   }
-  let message = message.trim().to_owned()
+  let message = @domain.trim_unicode_space(message)
   if message.length() == 0 {
     raise @protocol.Invalid("message is required")
   }
@@ -826,8 +827,10 @@ pub fn Store::edit_comment(
     edited_at: None,
   }
   self.with_tx(fn() raise AppError {
+    // Ownership is part of the lookup and comes before the task read: an
+    // unknown comment on a missing task reports the comment, as main does.
+    let existing = self.require_comment(id.value.to_int64(), comment_id, actor)
     let task = self.task_by_id(id)
-    let existing = self.require_comment(task, comment_id, actor)
     let now = Store::now()
     let stmt = self.prepare(
       "UPDATE comments SET message = ?, edited_at = ? WHERE id = ? AND removed_at IS NULL",
@@ -860,8 +863,10 @@ pub fn Store::remove_comment(
     None => raise @protocol.Invalid("actor must be non-empty")
   }
   self.with_tx(fn() raise AppError {
+    // Ownership is part of the lookup and comes before the task read, so an
+    // unknown comment on a missing task reports the comment, as main does.
+    let _ = self.require_comment(id.value.to_int64(), comment_id, actor)
     let task = self.task_by_id(id)
-    let _ = self.require_comment(task, comment_id, actor)
     let now = Store::now()
     let stmt = self.prepare(
       "UPDATE comments SET removed_at = ? WHERE id = ? AND removed_at IS NULL",
@@ -926,8 +931,8 @@ pub fn Store::review(
   }
   let text = match message {
     Some(value) =>
-      if value.trim().length() > 0 {
-        Some(value.trim().to_owned())
+      if !@domain.is_blank(value) {
+        Some(@domain.trim_unicode_space(value))
       } else {
         None
       }

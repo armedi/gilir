@@ -263,7 +263,7 @@ per-area reports also add detail to the IDs above. ✔ = re-checked by hand.
 | N18 | M | `CloseDeparted` accepts any departed status instead of the single observed one. Re-attach emits spurious `session.linked`, and one refusal aborts the batch. |
 | N19 | M | Unreadable `/api/info` is swallowed (`pid=0`) and the tick still settles/closes attempts. Main fails the tick. |
 | N20 | M | No occupancy revision/change detection; the initial “not yet polled” state is absent. |
-| N21 | M ✔ | State machine: `in-progress.starting` + TREE_ACTIVE → `running` (main refuses). Quiet/settle/input/timeout triggers there are ignored rather than refused. `blocked.manual` default detail is `""` instead of `Blocked`. |
+| N21 | M ✔ | State machine: `in-progress.starting` + TREE_ACTIVE → `running` (main refuses). Quiet/settle/input/timeout triggers there are ignored rather than refused. `blocked.manual` had a default detail of `Blocked` while main's default table leaves it empty. |
 
 ### OpenCode connection
 | # | Sev | Finding |

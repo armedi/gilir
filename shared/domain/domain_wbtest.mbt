@@ -1130,3 +1130,21 @@ test "a blank manual block has no detail" {
     _ => fail("a todo task must be blockable")
   }
 }
+
+///|
+/// Main's `hasMessage` guard refuses a request-changes with a blank or
+/// whitespace-only message, including Unicode spaces Go's `TrimSpace` strips.
+test "request changes needs a non-blank message in the machine" {
+  let ctx : StepContext = { has_open_attempt: false, }
+  for message in ["", "   ", "\u{00a0}", "\t\n"] {
+    let result = step(ctx, InReview, "", RequestChanges(message))
+    assert_false(result is Changed(_))
+  }
+  match step(ctx, InReview, "", RequestChanges("rework")) {
+    Changed(transition) => {
+      assert_eq(transition.status, Todo(ChangesRequested))
+      assert_eq(transition.reason, "changes_requested")
+    }
+    _ => fail("a non-blank request must move the task")
+  }
+}

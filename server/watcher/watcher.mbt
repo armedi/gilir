@@ -132,35 +132,6 @@ pub async fn tick(
       @domain.WaitFor(attempt_id~, trigger~) =>
         match find_attempt_task(attempts, attempt_id) {
           Some(task_id) => {
-            // Main accepts the prompt of a linked starting attempt before it
-            // reads the tree (watcher.go's PromptAccepted-first step): a tree
-            // that is already working means the bootstrap prompt landed, and
-            // `in-progress.starting` refuses every tree trigger on purpose.
-            // The `prompt_claimed` guard is stricter than main so an attempt
-            // that was linked but never prompted cannot be marked running.
-            // A conflict here means a person moved the task between the
-            // snapshot and this write; main's `transition` swallows that, so a
-            // racing move must not fail the whole tick.
-            let attempt = find_attempt(attempts, attempt_id)
-            match attempt {
-              Some(item) =>
-                if item.task_status == @domain.InProgress(@domain.Starting) &&
-                  item.prompt_claimed &&
-                  item.session_id is Some(_) {
-                  let _ = store.fire(
-                    "system",
-                    task_id,
-                    @domain.PromptAccepted,
-                  ) catch {
-                    (error : @protocol.AppError) =>
-                      match error {
-                        Conflict(_) => store.show(task_id).task
-                        _ => raise error
-                      }
-                  }
-                }
-              None => ()
-            }
             // A trigger the task's state rejects means the task already left
             // the run (a person moved it to review, blocked it, ...). That is a
             // normal end of the attempt, not a tick failure: close it once its
@@ -344,19 +315,6 @@ fn find_attempt_task(
   for attempt in attempts {
     if attempt.id == attempt_id {
       return Some(attempt.task_id)
-    }
-  }
-  None
-}
-
-///|
-fn find_attempt(
-  attempts : Array[DispatchAttempt],
-  attempt_id : String,
-) -> DispatchAttempt? {
-  for attempt in attempts {
-    if attempt.id == attempt_id {
-      return Some(attempt)
     }
   }
   None

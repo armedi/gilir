@@ -120,18 +120,19 @@ async test "in-review to backlog unqueues without a message" {
     }),
   )
   // A message on that move is refused and changes nothing.
-  let rejected = store.update_task(
-    "user",
-    task.id,
-    patch_status_only(Leaf(Backlog), Some("note")),
-  ) catch {
-    error => {
-      assert_eq(error.code(), "invalid")
-      assert_eq(error.message(), "a message is only valid when requesting changes")
-      moved
-    }
-  }
-  assert_eq(rejected.status, Backlog)
+  let rejected = mutation_error(fn() raise @protocol.AppError {
+    let _ = store.update_task(
+      "user",
+      task.id,
+      patch_status_only(Leaf(Backlog), Some("note")),
+    )
+  })
+  assert_eq(rejected.code(), "invalid")
+  assert_eq(
+    rejected.message(),
+    "a message is only valid when requesting changes",
+  )
+  assert_eq(store.task_by_id(task.id).status, Backlog)
 }
 
 ///|
@@ -232,8 +233,14 @@ async test "a superstate the task already holds is a silent no-op" {
     priority: None,
   })
   let _ = store.review("user", task.id, false, Some("rework"))
+  // Pin an unmistakably old timestamp so a same-millisecond write cannot hide:
+  // a real write would move it forward.
+  store.exec(
+    "UPDATE tasks SET updated_at = 1000 WHERE seq = \{task.id.value}",
+  )
   let before = task_activity_kinds(store, task.id)
   let updated_at = store.task_by_id(task.id).updated_at
+  assert_eq(updated_at, 1000L)
   // The task is todo.changes_requested; `todo` names its whole group, so the
   // request is a no-op with no event and no clock bump.
   let same = store.update_task(
@@ -563,12 +570,20 @@ async test "review refuses a task that is not in review" {
   )
   assert_eq(task_activity_kinds(store, backlog.id), before)
   // A blank request-changes message is invalid before the task lookup, as main
-  // validates it first.
+  // validates it first. A missing task proves the order: the message wins.
+  let missing = @domain.TaskId::new(99999).unwrap()
   let blank = mutation_error(fn() raise @protocol.AppError {
-    let _ = store.review("user", backlog.id, false, Some("  "))
+    let _ = store.review("user", missing, false, Some("  "))
   })
   assert_eq(blank.code(), "invalid")
   assert_eq(blank.message(), "message is required when requesting changes")
+  // Unicode whitespace is blank too; a non-breaking space must not slip
+  // through the guard and create an empty-looking comment.
+  let nbsp = mutation_error(fn() raise @protocol.AppError {
+    let _ = store.review("user", missing, false, Some("\u{00a0}"))
+  })
+  assert_eq(nbsp.code(), "invalid")
+  assert_eq(nbsp.message(), "message is required when requesting changes")
   // An approval with a message records a comment and one status change.
   let review = store.create_task("user", {
     project_id: None,
@@ -621,4 +636,67 @@ async test "update validates a non-positive repository id before the task" {
     assert_eq(caught.message(), "repository must be a positive ID")
   }
   assert_eq(store.task_by_id(task.id).repo_id, repo.id)
+}
+
+///|
+/// A comment mutation reports the comment, not the task, whether the owner
+/// mismatch, the removal or a missing task makes it unknown: main looks the
+/// `(comment, task, actor)` tuple up before anything else.
+async test "comment mutations report the comment before the task" {
+  let dir = @fs.tmpdir(prefix="gilir-comment-lookup-test-")
+  defer @fs.rmdir(dir, recursive=true)
+  let store = Store::open(dir + "/store.sqlite")
+  defer store.close()
+  let project = store.create_project("user", "L")
+  let repo = store.add_repo("user", Some(project.id), "/tmp/opencode/l1")
+  let task = store.create_task("user", {
+    project_id: None,
+    repo_id: repo.id,
+    title: "commented",
+    body: "",
+    status: None,
+    priority: None,
+  })
+  let missing_task = @domain.TaskId::new(99999).unwrap()
+  // Editing or removing an unknown comment on a missing task names the comment.
+  for call in [
+    fn() raise @protocol.AppError {
+      let _ = store.edit_comment("user", missing_task, 4242L, "x")
+    },
+    fn() raise @protocol.AppError {
+      store.remove_comment("user", missing_task, 4242L)
+    },
+  ] {
+    let caught = mutation_error(call)
+    assert_eq(caught.code(), "not_found")
+    assert_eq(caught.message(), "comment 4242")
+  }
+  // A foreign actor is reported exactly as an unknown comment, in both verbs.
+  let comment = store.comment("user", task.id, "mine")
+  for call in [
+    fn() raise @protocol.AppError {
+      let _ = store.edit_comment("bob", task.id, comment.id, "hijack")
+    },
+    fn() raise @protocol.AppError {
+      store.remove_comment("bob", task.id, comment.id)
+    },
+  ] {
+    let caught = mutation_error(call)
+    assert_eq(caught.code(), "not_found")
+    assert_eq(caught.message(), "comment \{comment.id}")
+  }
+  // A removed comment is a conflict, from the owner.
+  store.remove_comment("user", task.id, comment.id)
+  for call in [
+    fn() raise @protocol.AppError {
+      let _ = store.edit_comment("user", task.id, comment.id, "again")
+    },
+    fn() raise @protocol.AppError {
+      store.remove_comment("user", task.id, comment.id)
+    },
+  ] {
+    let caught = mutation_error(call)
+    assert_eq(caught.code(), "conflict")
+    assert_eq(caught.message(), "comment \{comment.id} has been removed")
+  }
 }

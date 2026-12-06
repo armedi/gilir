@@ -312,6 +312,30 @@ pub const DETAIL_TIMEOUT_IDLE : String = "OpenCode session stayed idle without m
 pub const DETAIL_FAILED : String = "OpenCode session failed"
 
 ///|
+/// Trim leading and trailing Unicode white space, like Go's `strings.TrimSpace`
+/// which main uses before validating a message or a title. Every guard that
+/// decides "is this blank?" must agree with it, including the domain's
+/// request-changes guard, or a non-breaking space would slip through one layer
+/// while the other rejects it.
+pub fn trim_unicode_space(text : String) -> String {
+  let mut start = 0
+  let mut end = text.length()
+  while start < end && text.get_char(start).unwrap().is_whitespace() {
+    start = start + 1
+  }
+  while end > start && text.get_char(end - 1).unwrap().is_whitespace() {
+    end = end - 1
+  }
+  text[start:end].to_owned()
+}
+
+///|
+/// Whether `text` is empty once Unicode white space is removed.
+pub fn is_blank(text : String) -> Bool {
+  trim_unicode_space(text).length() == 0
+}
+
+///|
 /// Triggers that only the scheduler/watcher may fire from an OpenCode
 /// observation. Humans and agents control review and block transitions.
 #derive(Eq, @debug.Debug)
@@ -381,32 +405,32 @@ pub fn Trigger::reason(self : Trigger) -> String {
 pub fn Trigger::detail(self : Trigger) -> String? {
   match self {
     Block(message) =>
-      if message.trim().length() > 0 {
-        Some(message.trim().to_owned())
+      if !is_blank(message) {
+        Some(trim_unicode_space(message))
       } else {
         None
       }
     Unblock(message) =>
       match message {
         Some(text) =>
-          if text.trim().length() > 0 {
-            Some(text.trim().to_owned())
+          if !is_blank(text) {
+            Some(trim_unicode_space(text))
           } else {
             None
           }
         None => None
       }
     RequestChanges(message) =>
-      if message.trim().length() > 0 {
-        Some(message.trim().to_owned())
+      if !is_blank(message) {
+        Some(trim_unicode_space(message))
       } else {
         None
       }
     PendingInput(detail) =>
       match detail {
         Some(text) =>
-          if text.trim().length() > 0 {
-            Some(text.trim().to_owned())
+          if !is_blank(text) {
+            Some(trim_unicode_space(text))
           } else {
             None
           }
@@ -415,8 +439,8 @@ pub fn Trigger::detail(self : Trigger) -> String? {
     SessionFailed(detail) =>
       match detail {
         Some(text) =>
-          if text.trim().length() > 0 {
-            Some(text.trim().to_owned())
+          if !is_blank(text) {
+            Some(trim_unicode_space(text))
           } else {
             None
           }
@@ -915,7 +939,7 @@ pub fn step(
         Approve => transition(ctx, current, current_detail, trigger, Done)
         // Main guards request-changes on a non-blank message (`hasMessage`), so
         // a blank request is refused by the machine, not only by the caller.
-        RequestChanges(message) if message.trim().length() > 0 =>
+        RequestChanges(message) if !is_blank(message) =>
           transition(
             ctx,
             current,

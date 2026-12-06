@@ -257,40 +257,63 @@ pub fn Command::from_wire(
         priority=optional_priority(fields, "priority"),
       )
     "task.create" => {
-      // Main's command layer trims the title and rejects a blank one before the
-      // store runs, with its own wording ("title is required").
+      // Main's command layer validates the ids before the title, and the title
+      // before the store sees the status.
+      let project_id = optional_id(fields, "project_id")
+      let repo_id = required_id(fields, "repo_id")
       let title = required_string(fields, "title")
-      if title.trim().length() == 0 {
+      if @domain.is_blank(title) {
         raise Invalid("title is required")
       }
       TaskCreate(
-        project_id=optional_id(fields, "project_id"),
-        repo_id=required_id(fields, "repo_id"),
+        project_id~,
+        repo_id~,
         title~,
         body=optional_string(fields, "body").unwrap_or(""),
         status=creation_status(fields, "status"),
-        priority=optional_priority(fields, "priority"),
+        priority=create_priority(fields, "priority"),
       )
+    }
+    "task.block" => {
+      let id = required_task_id(fields, "id")
+      // Main checks the block message at the command layer with this wording.
+      let message = required_string(fields, "message")
+      if @domain.is_blank(message) {
+        raise Invalid("message is required when blocking a task")
+      }
+      TaskBlock(id~, message~)
     }
     "task.show" => TaskShow(id=required_task_id(fields, "id"))
     "task.delete" => TaskDelete(id=required_task_id(fields, "id"))
-    "task.update" =>
-      // Priority and status are decoded in main's store order, so a request
-      // that is invalid in both reports the priority first.
+    "task.update" => {
+      // Main validates a patch in this order: title, priority, status, then the
+      // repository id. Doing the value checks here keeps that order; the store
+      // re-checks each one before it writes.
+      let id = required_task_id(fields, "id")
+      let title = match optional_string(fields, "title") {
+        Some(value) => {
+          if @domain.is_blank(value) {
+            raise Invalid("task title is required")
+          }
+          Some(@domain.trim_unicode_space(value))
+        }
+        None => None
+      }
+      let priority = patch_priority(fields, "priority")
+      let status = patch_status(fields, "status")
+      // The repository id is type-checked here but its sign is validated last,
+      // in the store, so a bad status still wins as it does in main.
+      let repo_id = optional_int64(fields, "repo_id")
       TaskUpdate(
-        id=required_task_id(fields, "id"),
-        title=optional_string(fields, "title"),
+        id~,
+        title~,
         body=optional_string(fields, "body"),
-        priority=patch_priority(fields, "priority"),
-        repo_id=optional_id(fields, "repo_id"),
-        status=patch_status(fields, "status"),
+        priority~,
+        repo_id~,
+        status~,
         message=optional_string(fields, "message"),
       )
-    "task.block" =>
-      TaskBlock(
-        id=required_task_id(fields, "id"),
-        message=required_string(fields, "message"),
-      )
+    }
     "task.unblock" =>
       TaskUnblock(
         id=required_task_id(fields, "id"),
@@ -690,6 +713,8 @@ pub fn quote(text : String) -> String {
       '\n' => buf.write_string("\\n")
       '\r' => buf.write_string("\\r")
       '\t' => buf.write_string("\\t")
+      '\u{08}' => buf.write_string("\\b")
+      '\u{0c}' => buf.write_string("\\f")
       _ => buf.write_char(ch)
     }
   }
@@ -721,6 +746,23 @@ pub fn creation_status(
             None => raise uncreatable_status(text)
           }
         None => raise uncreatable_status(text)
+      }
+  }
+}
+
+///|
+/// `task.create` priority: empty means the default, and an invalid value is
+/// quoted the way main's store reports it.
+pub fn create_priority(
+  fields : Map[String, @json.Json],
+  key : String,
+) -> Priority? raise AppError {
+  match optional_string(fields, key) {
+    None | Some("") => None
+    Some(text) =>
+      match Priority::parse(text) {
+        Some(priority) => Some(priority)
+        None => raise Invalid("unsupported task priority \{quote(text)}")
       }
   }
 }
