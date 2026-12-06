@@ -701,3 +701,15 @@ test "the phone layer switches between the task and its inspector" {
     _ => fail("expected the task route to survive")
   }
 }
+
+///|
+test "a blocker picker reply for another project is ignored" {
+  let task2 = { ..action_task(2, @domain.Todo(@domain.Queued)), title: "Beta" }
+  // The open task is in project 1.
+  let model = inspector_detail_model(@domain.Blocked(@domain.Manual))
+  let (stale, _) = update(model, BlockerTasksLoaded(9L, [task2]), no_emit())
+  assert_eq(stale.blocker_tasks.length(), 0)
+  let (fresh, _) = update(model, BlockerTasksLoaded(1L, [task2]), no_emit())
+  assert_eq(fresh.blocker_tasks.length(), 1)
+  assert_eq(fresh.blocker_loaded_for, Some(1L))
+}

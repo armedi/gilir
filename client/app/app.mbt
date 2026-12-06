@@ -2250,8 +2250,14 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
         { ..model, blocker_busy: "", blocker_error: error_text(message), },
         @rabbita.none,
       )
-    BlockerTasksLoaded(project_id, tasks) =>
-      if model.blocker_loaded_for == Some(project_id) {
+    BlockerTasksLoaded(project_id, tasks) => {
+      // A reply for a project the open task has since left is stale: applying it
+      // would fill the picker with another project's tasks.
+      let current_project = match model.detail {
+        Some(detail) => Some(detail.task.project_id)
+        None => None
+      }
+      if current_project != Some(project_id) {
         (model, @rabbita.none)
       } else {
         (
@@ -2264,19 +2270,29 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
           @rabbita.none,
         )
       }
+    }
     OpenMobileInspector => ({ ..model, mobile_inspector: true }, @rabbita.none)
     CloseMobileInspector => ({ ..model, mobile_inspector: false }, @rabbita.none)
     BlockerTasksFailed(project_id, message) => {
       let _ = message
-      (
-        {
-          ..model,
-          blocker_loading: false,
-          blocker_loaded_for: Some(project_id),
-          blocker_tasks: [],
-        },
-        @rabbita.none,
-      )
+      // Only the project still open owns the load state.
+      let current_project = match model.detail {
+        Some(detail) => Some(detail.task.project_id)
+        None => None
+      }
+      if current_project != Some(project_id) {
+        (model, @rabbita.none)
+      } else {
+        (
+          {
+            ..model,
+            blocker_loading: false,
+            blocker_loaded_for: Some(project_id),
+            blocker_tasks: [],
+          },
+          @rabbita.none,
+        )
+      }
     }
     DependRequested =>
       match (model.selected(), TaskId::parse(model.blocker_text)) {
