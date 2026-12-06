@@ -8,9 +8,20 @@
 ///|
 /// Install the fake browser and reset its state. `timers` holds pending
 /// `setTimeout` callbacks so a test can fire the backoff explicitly instead of
-/// waiting real time.
+/// waiting real time. The originals are saved on first install so
+/// `js_fake_browser_restore` can put them back and leave later tests
+/// unaffected.
 extern "js" fn js_fake_browser_install() -> Unit =
   #|() => {
+  #|  if (!globalThis.__fakeOriginals) {
+  #|    globalThis.__fakeOriginals = {
+  #|      window: globalThis.window,
+  #|      document: globalThis.document,
+  #|      EventSource: globalThis.EventSource,
+  #|      setTimeout: globalThis.setTimeout,
+  #|      clearTimeout: globalThis.clearTimeout,
+  #|    }
+  #|  }
   #|  const sources = []
   #|  const timers = []
   #|  let nextTimer = 1
@@ -45,6 +56,22 @@ extern "js" fn js_fake_browser_install() -> Unit =
   #|}
 
 ///|
+/// Put the real browser globals back so a later test in the same JS process
+/// does not run against the fakes.
+extern "js" fn js_fake_browser_restore() -> Unit =
+  #|() => {
+  #|  const originals = globalThis.__fakeOriginals
+  #|  if (!originals) return
+  #|  globalThis.window = originals.window
+  #|  globalThis.document = originals.document
+  #|  globalThis.EventSource = originals.EventSource
+  #|  globalThis.setTimeout = originals.setTimeout
+  #|  globalThis.clearTimeout = originals.clearTimeout
+  #|  delete globalThis.__fakeOriginals
+  #|  delete globalThis.__fake
+  #|}
+
+///|
 extern "js" fn js_fake_source_count() -> Int32 =
   #|() => globalThis.__fake.sources.length
 
@@ -63,6 +90,17 @@ extern "js" fn js_fake_deliver_service(index : Int32) -> Unit =
   #|  const source = globalThis.__fake.sources[index]
   #|  const fns = source.listeners['service'] || []
   #|  for (const fn of fns) fn({ data: '{"paused":false}' })
+  #|}
+
+///|
+/// Deliver a domain event frame carrying `id`, the field the bridge remembers
+/// for the next attempt's resume cursor.
+extern "js" fn js_fake_deliver_event(index : Int32, id : Int32) -> Unit =
+  #|(index, id) => {
+  #|  const source = globalThis.__fake.sources[index]
+  #|  if (source.onmessage) {
+  #|    source.onmessage({ data: '{"id":' + id + '}', lastEventId: String(id) })
+  #|  }
   #|}
 
 ///|
@@ -143,6 +181,7 @@ test "the bridge signals recovery on the first frame, not on open" {
   assert_eq(recorder.services, 1)
   assert_eq(recorder.last_service, "{\"paused\":false}")
   unsubscribe_events()
+  js_fake_browser_restore()
 }
 
 ///|
@@ -167,6 +206,7 @@ test "an open that never sends a frame keeps backing off" {
   // Recovery was never signalled, because no frame ever arrived.
   assert_eq(recorder.opens, 0)
   unsubscribe_events()
+  js_fake_browser_restore()
 }
 
 ///|
@@ -192,6 +232,7 @@ test "a hidden tab pauses and the resume signals recovery again" {
   js_fake_deliver_service(1)
   assert_eq(recorder.opens, 2)
   unsubscribe_events()
+  js_fake_browser_restore()
 }
 
 ///|
@@ -205,12 +246,25 @@ test "a reconnect resumes from the last event id" {
     fn(_message) { recorder.errors = recorder.errors + 1 },
   )
   js_fake_deliver_service(0)
-  // A domain event with an id must be remembered for the next attempt.
+  // A domain event carries an id; the next attempt must resume after it.
+  js_fake_deliver_event(0, 7)
   js_fake_error(0)
   js_fake_fire_timer()
-  // No event arrived, so the reconnect starts at the live edge.
+  assert_eq(js_fake_source_url(1), "/api/v1/events?last_event_id=7")
+  // Without an event the reconnect starts at the live edge.
+  js_fake_browser_install()
+  subscribe_events(
+    fn(_text) { () },
+    fn(_text) { () },
+    fn() { () },
+    fn(_message) { () },
+  )
+  js_fake_deliver_service(0)
+  js_fake_error(0)
+  js_fake_fire_timer()
   assert_eq(js_fake_source_url(1), "/api/v1/events")
   unsubscribe_events()
+  js_fake_browser_restore()
 }
 
 ///|
@@ -231,6 +285,7 @@ test "Retry opens a fresh connection immediately" {
   js_fake_deliver_service(1)
   assert_eq(recorder.opens, 2)
   unsubscribe_events()
+  js_fake_browser_restore()
 }
 
 ///|
@@ -243,4 +298,5 @@ test "stop closes the stream and detaches visibility" {
   js_fake_set_visibility(true)
   js_fake_set_visibility(false)
   assert_eq(js_fake_source_count(), 1)
+  js_fake_browser_restore()
 }
