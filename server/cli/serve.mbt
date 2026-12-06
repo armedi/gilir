@@ -11,6 +11,11 @@
 pub const SERVICE_WORKER_COMMAND : String = "__service-worker"
 
 ///|
+/// How long a requested stop lets in-flight requests finish before the
+/// listener and store close, as main's `shutdownTimeout`.
+const SHUTDOWN_GRACE_MS : Int32 = 10_000
+
+///|
 /// How the startup line describes where OpenCode is found. It is the
 /// configured URL, never a password.
 fn opencode_endpoint(configured : String?) -> String {
@@ -28,6 +33,7 @@ priv struct ServeResources {
   mut store : @store.Store?
   mut published : (ServicePaths, String)?
   mut serving : Bool
+  mut bound : @httpd.BoundServer?
 }
 
 ///|
@@ -119,6 +125,7 @@ async fn serve_until_stopped(
     store: None,
     published: None,
     serving: false,
+    bound: None,
   }
   let failure : @protocol.AppError? = try {
     let _ = @async.handle_cancellation(async fn() {
@@ -137,8 +144,15 @@ async fn serve_until_stopped(
     error => Some(as_app_error(error))
   }
   @async.protect_from_cancel(async fn() noraise {
+    // Announce first, as main does, so the line is present even if draining a
+    // slow client has to be cut short.
     if resources.serving {
       eprintln("gilir: service shutting down")
+    }
+    // Stop accepting and give requests that already arrived a bounded drain;
+    // a client whose request was in flight still gets its response.
+    if resources.bound is Some(bound) {
+      bound.shutdown(SHUTDOWN_GRACE_MS) catch { _ => () }
     }
     if resources.published is Some((paths, instance)) {
       remove_record_if(paths, instance)
@@ -216,6 +230,7 @@ async fn serve_body(
     }
   }
   let bound = @httpd.bind(app, store, listen.host, listen.port, allowed_hosts~)
+  resources.bound = Some(bound)
   let bound_addr = bound.addr()
   // Hooks and the watcher are local clients and need a dialable URL even on
   // a wildcard bind or an ephemeral port.
@@ -325,10 +340,12 @@ async fn handle_control(
   request : @http.Request,
   conn : @http.ServerConnection,
 ) -> Bool noraise {
-  let path = match request.path.find("?") {
+  // The request path arrives percent-encoded; Go routes on the decoded
+  // `URL.Path`, so `/%73top` reaches the same handler as `/stop`.
+  let path = percent_decode(match request.path.find("?") {
     Some(at) => request.path[:at].to_owned()
     None => request.path
-  }
+  })
   let (status, reason, headers, body, stop) = if path != "/v1/stop" {
     (
       404,
@@ -343,9 +360,14 @@ async fn handle_control(
   } else if request.meth != @http.RequestMethod::Post {
     (405, "Method Not Allowed", [("allow", "POST")], "", false)
   } else {
-    let presented = request.headers
+    // Go compares the parsed header value, which has its surrounding optional
+    // whitespace removed; an exact raw compare would reject a valid client
+    // that pads the field.
+    let presented = go_trim_space(
+      request.headers
       .get(@http.CaseInsensitiveString("authorization"))
-      .unwrap_or("")
+      .unwrap_or(""),
+    )
     if constant_time_equal(presented, "Bearer " + token) {
       (
         200,
@@ -373,6 +395,47 @@ async fn handle_control(
     _ => ()
   }
   stop
+}
+
+///|
+/// Decode `%XX` escapes, leaving invalid sequences literal. The control
+/// listener has one fixed route, so this only needs to accept the spellings a
+/// conforming client could send for it.
+fn percent_decode(text : String) -> String {
+  if !text.contains_char('%') {
+    return text
+  }
+  let bytes = @utf8.encode(text)
+  let out = StringBuilder()
+  let mut i = 0
+  while i < bytes.length() {
+    let byte = bytes[i].to_int()
+    if byte == '%' && i + 2 < bytes.length() {
+      let high = hex_value(bytes[i + 1].to_int())
+      let low = hex_value(bytes[i + 2].to_int())
+      if high >= 0 && low >= 0 {
+        out.write_char((high * 16 + low).unsafe_to_char())
+        i = i + 3
+        continue
+      }
+    }
+    out.write_char(bytes[i].to_int().unsafe_to_char())
+    i = i + 1
+  }
+  out.to_string()
+}
+
+///|
+fn hex_value(byte : Int) -> Int {
+  if byte >= '0' && byte <= '9' {
+    byte - '0'
+  } else if byte >= 'a' && byte <= 'f' {
+    byte - 'a' + 10
+  } else if byte >= 'A' && byte <= 'F' {
+    byte - 'A' + 10
+  } else {
+    -1
+  }
 }
 
 ///|

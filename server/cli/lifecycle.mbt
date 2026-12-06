@@ -197,7 +197,48 @@ async fn launch_worker(
       raise @protocol.Internal("start gilir service: \{error_text(error)}")
     }
   }
-  wait_until_ready(paths, pid, instance, offset)
+  let child = ChildProcess::of(pid)
+  wait_until_ready(paths, child, instance, offset)
+}
+
+///|
+/// A pid plus the OS start time captured at spawn. Signalling compares the
+/// start time first, so a pid that was reaped and reused by another process is
+/// never signalled; the identity check is what makes the kill safe even when
+/// the child has already exited.
+priv struct ChildProcess {
+  pid : Int32
+  start_time : Int64?
+}
+
+///|
+/// Capture the child's identity right after spawn, while it is certainly alive
+/// (an unreaped zombie still reports its original start time).
+fn ChildProcess::of(pid : Int32) -> ChildProcess {
+  { pid, start_time: @sys.start_time(pid) }
+}
+
+///|
+/// Whether this pid is still the process that was spawned: the same start
+/// time, or an unreadable one on a platform without /proc, in which case the
+/// caller falls back to the unreaped-zombie guarantee.
+fn ChildProcess::is_original(self : ChildProcess) -> Bool {
+  match self.start_time {
+    None => true
+    Some(expected) =>
+      match @sys.start_time(self.pid) {
+        Some(actual) => actual == expected
+        None => false
+      }
+  }
+}
+
+///|
+/// Kill the spawned child, but only while it is still that child.
+fn ChildProcess::kill(self : ChildProcess) -> Unit {
+  if self.is_original() {
+    let _ = @sys.signal_process(self.pid, @sys.SIGKILL)
+  }
 }
 
 ///|
@@ -206,47 +247,69 @@ async fn launch_worker(
 /// so the live identity is required, not just a reachable URL.
 async fn wait_until_ready(
   paths : ServicePaths,
-  pid : Int,
+  child : ChildProcess,
   instance : String,
   offset : Int64,
 ) -> @json.Json raise @protocol.AppError {
   let exit_code : Ref[Int?] = { val: None }
-  @async.with_task_group(async fn(group) {
-    group.spawn_bg(no_wait=true, async fn() {
-      let code = @process.wait_pid(pid) catch { _ => return }
-      exit_code.val = Some(code)
+  let ready : @json.Json? = try {
+    // A signal during the wait cancels the launch. The worker we spawned must
+    // not be left running to bind later, so its own deadline is not the only
+    // path that kills it.
+    @async.handle_cancellation(async fn() {
+      @async.with_task_group(async fn(group) {
+        group.spawn_bg(no_wait=true, async fn() {
+          let code = @process.wait_pid(child.pid) catch { _ => return }
+          exit_code.val = Some(code)
+        })
+        let deadline = @sys.monotonic_ms() + START_TIMEOUT_MS
+        while true {
+          @async.sleep(POLL_INTERVAL_MS)
+          let exited = exit_code.val
+          if read_record(paths) is Some(record) && record.instance == instance {
+            let live = try_probe(record.url)
+            // The launched worker's own identity is required on every success
+            // path: a stale record may name a port another database's service
+            // now answers on, so a mere successful probe is not enough.
+            match live {
+              Some(live) if live.instance == instance =>
+                return running_status(record, live)
+              _ => ()
+            }
+          }
+          if exited is Some(code) {
+            let detail = if code == 0 {
+              "gilir service exited before becoming ready"
+            } else {
+              "gilir service failed to start: \{exit_description(code)}"
+            }
+            raise @protocol.Internal(
+              "\{detail} (see \{paths.log})\{log_tail(paths.log, offset)}",
+            )
+          }
+          if @sys.monotonic_ms() >= deadline {
+            child.kill()
+            raise @protocol.Internal(
+              "gilir service did not become ready within \{START_TIMEOUT_TEXT} (see \{paths.log})\{log_tail(paths.log, offset)}",
+            )
+          }
+        }
+        @json.Json::null()
+      })
     })
-    let deadline = @async.now() + START_TIMEOUT_MS
-    while true {
-      @async.sleep(POLL_INTERVAL_MS)
-      let exited = exit_code.val
-      if read_record(paths) is Some(record) && record.instance == instance {
-        let live = try_probe(record.url)
-        if live is Some(live) && (exited is Some(_) || live.instance == instance) {
-          return running_status(record, live)
-        }
-      }
-      if exited is Some(code) {
-        let detail = if code == 0 {
-          "gilir service exited before becoming ready"
-        } else {
-          "gilir service failed to start: \{exit_description(code)}"
-        }
-        raise @protocol.Internal(
-          "\{detail} (see \{paths.log})\{log_tail(paths.log, offset)}",
-        )
-      }
-      if @async.now() >= deadline {
-        // Our own child, by the pid spawn returned: never a recorded pid.
-        let _ = @sys.signal_process(pid, @sys.SIGKILL)
-        raise @protocol.Internal(
-          "gilir service did not become ready within \{START_TIMEOUT_TEXT} (see \{paths.log})\{log_tail(paths.log, offset)}",
-        )
-      }
-    }
-    @json.Json::null()
-  }) catch {
+  } catch {
     error => raise as_app_error(error)
+  }
+  match ready {
+    Some(value) => value
+    None => {
+      // A requested stop arrived while waiting: kill the worker we launched so
+      // it cannot bind later, then report the cancelled launch the way main
+      // does (`context canceled`, exit 1). Raising is synchronous, so it is
+      // not swallowed by the cancellation.
+      child.kill()
+      raise @protocol.Internal("context canceled")
+    }
   }
 }
 
@@ -318,9 +381,9 @@ async fn stop_locked(paths : ServicePaths) -> @json.Json raise @protocol.AppErro
   }
   // The listener closes before the watcher, hooks and store finish, so wait
   // for the database lock rather than for HTTP to fail.
-  let deadline = @async.now() + STOP_TIMEOUT_MS
+  let deadline = @sys.monotonic_ms() + STOP_TIMEOUT_MS
   while database_lock_held(record.db_path) {
-    if @async.now() >= deadline {
+    if @sys.monotonic_ms() >= deadline {
       match control_error {
         Some(cause) =>
           raise @protocol.Internal(
@@ -434,7 +497,65 @@ async fn update_service_queue(
         "gilir service at \{record.url} is not the one recorded in \{paths.state}; run \"gilir service status\"",
       )
   }
-  call_service(record.url, "service.update", actor, args)
+  let result = call_service(record.url, "service.update", actor, args)
+  // Queue settings are stored as epoch milliseconds, but main prints
+  // `updated_at` as RFC 3339 text, so the CLI boundary formats it.
+  format_queue_result(result)
+}
+
+///|
+/// Replace a queue result's numeric `updated_at` with main's RFC 3339 text.
+/// A result of any other shape is passed through unchanged.
+fn format_queue_result(value : @json.Json) -> @json.Json {
+  guard value is @json.Json::Object(fields) else { return value }
+  guard fields.get("updated_at") is Some(@json.Json::Number(ms, ..)) else {
+    return value
+  }
+  let formatted : Map[String, @json.Json] = Map([])
+  for key, field in fields {
+    if key == "updated_at" {
+      formatted[key] = @json.Json::string(@domain.format_time(ms.to_int64()))
+    } else {
+      formatted[key] = field
+    }
+  }
+  @json.Json::object(formatted)
+}
+
+///|
+/// Largest reply a lifecycle probe reads. Commands return small objects; a
+/// larger body is not Gilir's and must not be buffered.
+const MAX_RESPONSE_BYTES : Int32 = 1 << 20
+
+///|
+/// Most bytes a stop request drains from the control reply.
+const MAX_CONTROL_BYTES : Int32 = 1 << 10
+
+///|
+/// The first `limit` bytes of a reader, decoded as UTF-8. Truncated text is
+/// still decoded lossily so a malformed envelope reports a parse failure
+/// instead of a codec error.
+async fn read_bounded(body : &@io.Reader, limit : Int32) -> String {
+  let chunks : Array[Bytes] = []
+  let mut total = 0
+  while total < limit {
+    let chunk = body.read_some(max_len=limit - total)
+    match chunk {
+      None => break
+      Some(bytes) => {
+        if bytes.length() == 0 {
+          break
+        }
+        total = total + bytes.length()
+        chunks.push(bytes)
+      }
+    }
+  }
+  let buffer = StringBuilder()
+  for chunk in chunks {
+    buffer.write_string(@utf8.decode_lossy(chunk[:]))
+  }
+  buffer.to_string()
 }
 
 ///|
@@ -478,12 +599,14 @@ async fn call_service(
   }
   let answer = try {
     @async.with_timeout_opt(REQUEST_TIMEOUT_MS, async fn() {
-      let (response, body) = @http.post(
-        url + "/api/v1/rpc",
-        request.stringify(),
-        headers~,
-      )
-      (response.code, body.text())
+      // Read at most `MAX_RESPONSE_BYTES`, not the whole body: a stale record
+      // may name a port another process reused, and an unrelated server's
+      // large response must not be buffered here.
+      let client = @http.post_stream(url + "/api/v1/rpc", headers~)
+      defer client.close()
+      client.write(request.stringify())
+      let response = client.end_request()
+      (response.code, read_bounded(client, MAX_RESPONSE_BYTES))
     })
   } catch {
     error => raise not_running(error_text(error))
@@ -537,7 +660,12 @@ async fn request_stop(record : ServiceRecord) -> String? noraise {
   let url = "http://127.0.0.1:\{record.control_port}/v1/stop"
   let answer = try {
     @async.with_timeout_opt(REQUEST_TIMEOUT_MS, async fn() {
-      let (response, _) = @http.post(url, "", headers~)
+      let client = @http.post_stream(url, headers~)
+      defer client.close()
+      let response = client.end_request()
+      // The status is the whole answer; draining the reply is bounded and a
+      // drain failure does not change what the worker decided.
+      let _ = read_bounded(client, MAX_CONTROL_BYTES)
       response.code
     })
   } catch {

@@ -243,3 +243,45 @@ test "identities are lowercase hex" {
   let instance = random_hex(16)
   inspect(instance.length(), content="32")
 }
+
+///|
+test "a launch identity is the pid plus its captured start time" {
+  let own = ChildProcess::of(@sys.getpid())
+  // Whether `/proc` is readable varies by platform; either way the captured
+  // identity describes this process, so a timeout may signal it.
+  assert_true(own.is_original())
+  // A captured start time that no process can have means the pid was reused:
+  // the timeout must not signal it.
+  let stale : ChildProcess = { pid: own.pid, start_time: Some(-1L) }
+  assert_false(stale.is_original())
+}
+
+///|
+test "queue results print updated_at as RFC 3339, other shapes pass through" {
+  let value = @json.parse(
+    "{\"paused\":true,\"max_concurrency\":3,\"updated_at\":1796564824060}",
+  )
+  inspect(
+    format_queue_result(value).stringify(),
+    content=(
+      #|{"paused":true,"max_concurrency":3,"updated_at":"2026-12-06T13:47:04.060Z"}
+    ),
+  )
+  // A result without that field is unchanged.
+  let other = @json.parse("{\"ok\":true}")
+  inspect(format_queue_result(other).stringify(), content="{\"ok\":true}")
+  inspect(format_queue_result(@json.null).stringify(), content="null")
+}
+
+///|
+test "the control path is compared after percent-decoding" {
+  inspect(percent_decode("/v1/stop"), content="/v1/stop")
+  inspect(percent_decode("/v1/%73top"), content="/v1/stop")
+  inspect(percent_decode("/v1/%73%74op"), content="/v1/stop")
+  // An invalid escape stays literal instead of vanishing.
+  inspect(percent_decode("/v1/%zz"), content="/v1/%zz")
+  inspect(percent_decode("/v1/%7"), content="/v1/%7")
+  inspect(hex_value('0'.to_int()), content="0")
+  inspect(hex_value('F'.to_int()), content="15")
+  inspect(hex_value('g'.to_int()), content="-1")
+}

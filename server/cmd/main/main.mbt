@@ -23,12 +23,18 @@ async fn main {
     None => ""
   }
   let result = @cli.run(rest, default_actor~, execute=@cli.execute)
-  if result.stdout.length() > 0 {
-    @stdio.stdout.write(result.stdout)
-  }
-  if result.stderr.length() > 0 {
-    @stdio.stderr.write(result.stderr)
-  }
+  // A requested stop can cancel the run while a command is still reporting.
+  // Deliver the outcome anyway: `serve` returns a clean 0, and an interrupted
+  // `service start` reports its cancelled launch like main, instead of
+  // vanishing with an empty stderr and a misleading status.
+  @async.protect_from_cancel(async fn() noraise {
+    if result.stdout.length() > 0 {
+      @stdio.stdout.write(result.stdout) catch { _ => () }
+    }
+    if result.stderr.length() > 0 {
+      @stdio.stderr.write(result.stderr) catch { _ => () }
+    }
+  })
   // Exit explicitly rather than returning: `serve` was interrupted by a
   // requested signal, and returning through the runtime's normal teardown let
   // a pending SIGTERM be re-delivered, so the process reported 143 instead of

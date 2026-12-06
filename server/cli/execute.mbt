@@ -27,17 +27,21 @@ pub async fn execute(
       @json.Json::null()
     }
     "service.start" =>
-      start_service(
-        string_argument(fields, "host"),
-        int_argument(fields, "port"),
-        string_argument(fields, "db"),
-      )
+      launch_lifecycle(async fn() {
+        start_service(
+          string_argument(fields, "host"),
+          int_argument(fields, "port"),
+          string_argument(fields, "db"),
+        )
+      })
     "service.restart" =>
-      restart_service(
-        string_argument(fields, "host"),
-        int_argument(fields, "port"),
-        string_argument(fields, "db"),
-      )
+      launch_lifecycle(async fn() {
+        restart_service(
+          string_argument(fields, "host"),
+          int_argument(fields, "port"),
+          string_argument(fields, "db"),
+        )
+      })
     "service.stop" => stop_service()
     "service.status" => query_service_status()
     "service.pause" =>
@@ -67,6 +71,32 @@ pub async fn execute(
       @updater.self_update(check, probe_service=managed_service_running)
     }
     _ => rpc(actor, command, args)
+  }
+}
+
+///|
+/// Run a `service start`/`restart`. A requested stop of the launcher is a
+/// cancelled attempt, not a usage failure: main reports `context canceled`
+/// and exits 1, and the worker the attempt spawned is killed by its own
+/// launch path before it can bind.
+async fn launch_lifecycle(
+  run : async () -> @json.Json raise,
+) -> @json.Json raise {
+  let result : Ref[@json.Json?] = { val: None }
+  let completed = @async.handle_cancellation(async fn() {
+    let value = run()
+    result.val = Some(value)
+    true
+  })
+  match result.val {
+    Some(value) => value
+    None =>
+      if completed is Some(_) {
+        @json.Json::null()
+      } else {
+        // The launcher was stopped before the worker became ready.
+        raise @protocol.Internal("context canceled")
+      }
   }
 }
 

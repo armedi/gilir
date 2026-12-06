@@ -132,11 +132,26 @@ async fn prepare_database(requested : String) -> String raise @protocol.AppError
     Some(slash) => path[:slash].to_owned()
     None => "."
   }
-  @fs.mkdir(parent, permission=0o700, recursive=true, allow_exist=true) catch {
-    error =>
-      raise @protocol.Internal(
-        "create database directory: \{os_cause("mkdir", parent, error)}",
-      )
+  let mkdir_error : Error? = try {
+    @fs.mkdir(parent, permission=0o700, recursive=true, allow_exist=true)
+    None
+  } catch {
+    error => Some(error)
+  }
+  match mkdir_error {
+    None => ()
+    Some(error) => {
+      // `MkdirAll` reports an existing non-directory component as ENOTDIR
+      // ("not a directory"); the recursive mkdir here sees EEXIST. Name the
+      // real cause when the OS says the path exists for that reason.
+      let blocked = block_existing_path(parent) catch { _ => "" }
+      let detail = if blocked.length() > 0 {
+        "mkdir \{blocked}: not a directory"
+      } else {
+        os_cause("mkdir", parent, error)
+      }
+      raise @protocol.Internal("create database directory: \{detail}")
+    }
   }
   let created = try {
     Some(
@@ -246,7 +261,33 @@ async fn read_record(paths : ServicePaths) -> ServiceRecord? noraise {
 /// Publish the record atomically: a 0600 temporary file in the same
 /// directory, renamed over `service.json`, so a concurrent reader sees the old
 /// record or the new one and never a partial file.
+///
+/// The whole publication runs protected from cancellation. A signal can arrive
+/// between opening the temporary file and renaming it, and the record is the
+/// worker's only identity: an interrupted write must either finish or leave no
+/// file behind, never a partial `service.json` or a stray temp file.
 async fn write_record(
+  paths : ServicePaths,
+  record : ServiceRecord,
+) -> Unit raise @protocol.AppError {
+  let failure : Error? = try {
+    @async.protect_from_cancel(async fn() {
+      write_record_unsafe(paths, record)
+    })
+    None
+  } catch {
+    error => Some(error)
+  }
+  match failure {
+    None => ()
+    Some(error) => raise as_app_error(error)
+  }
+}
+
+///|
+/// The publication body. It runs only inside `protect_from_cancel`, so a
+/// cancellation cannot abandon it between the operations below.
+async fn write_record_unsafe(
   paths : ServicePaths,
   record : ServiceRecord,
 ) -> Unit raise @protocol.AppError {
@@ -267,6 +308,7 @@ async fn write_record(
         "create service state: \{os_cause("open", temp, error)}",
       )
   }
+  // From here on the temp file exists, so every exit path removes it.
   let written : @protocol.AppError? = try {
     @fs.chmod(temp, 0o600) catch {
       error =>
@@ -312,6 +354,31 @@ async fn write_record(
 }
 
 ///|
+/// The first existing component of `path` that is not a directory, or empty
+/// when every component is usable. Go's `MkdirAll` names this ENOTDIR.
+async fn block_existing_path(path : String) -> String {
+  let mut prefix = ""
+  let mut blocked = ""
+  for part in path.split("/") {
+    let segment = part.to_owned()
+    if segment.length() == 0 {
+      continue
+    }
+    prefix = prefix + "/" + segment
+    let kind = @fs.kind(prefix) catch { _ => break }
+    match kind {
+      @fs.FileKind::Directory => ()
+      @fs.FileKind::Unknown => break
+      _ => {
+        blocked = prefix
+        break
+      }
+    }
+  }
+  blocked
+}
+
+///|
 fn is_exists_error(error : Error) -> Bool {
   match error {
     @os_error.OSError(errno, ..) =>
@@ -330,18 +397,32 @@ async fn remove_record(paths : ServicePaths) -> Unit noraise {
 
 ///|
 /// Remove `service.json` only when it still records `instance`, or when it is
-/// unreadable. An exiting worker must never discard the record another
-/// worker published after its own was lost.
+/// unreadable. An exiting worker must never discard the record another worker
+/// published after its own was lost.
+///
+/// The check and the removal are one atomic claim: `service.json` is renamed to
+/// a private name first, so only one claimant can ever act on a given record
+/// and a concurrent publication renames a *new* file into place instead of
+/// being deleted. A record that belongs to someone else is restored without
+/// ever overwriting a newer publication.
 async fn remove_record_if(paths : ServicePaths, instance : String) -> Unit noraise {
-  let text = @fs.read_file(paths.state).text() catch {
-    _ => {
-      // Unreadable: nothing to protect. A missing file stays missing.
-      remove_record(paths)
-      return
-    }
+  let claim = paths.dir + "/.gilir-service-claim-" + instance
+  @fs.rename(paths.state, claim, replace=true) catch {
+    _ => return
   }
+  let text = @fs.read_file(claim).text() catch { _ => "" }
   if record_owned_by(text, instance) {
-    remove_record(paths)
+    @fs.remove(claim, allow_missing=true) catch {
+      _ => ()
+    }
+    return
+  }
+  // Not ours: put it back unless a newer record took the name meanwhile.
+  @fs.rename(claim, paths.state) catch {
+    _ =>
+      @fs.remove(claim, allow_missing=true) catch {
+        _ => ()
+      }
   }
 }
 

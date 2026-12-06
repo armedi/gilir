@@ -139,10 +139,40 @@ for host in localhost ::1 '[::0]' 0.0.0.0; do
   esac
   echo "$url" | grep -q "^$expect" || fail "$host local URL $url"
   status_at "$url" | grep -q '"running":true' || fail "$host local URL $url does not answer"
+  if [ "$host" = 0.0.0.0 ]; then
+    # Go's `net.Listen("tcp", "0.0.0.0:p")` binds a dual-stack [::] socket, so
+    # an IPv4 wildcard accepts IPv6 clients and reports `[::]:p`.
+    serve_port="$(printf '%s' "$url" | sed 's#.*:##')"
+    grep -q 'listening on \[::\]:'"$serve_port"',' "$work/$name.err" ||
+      fail "0.0.0.0 bound address: $(cat "$work/$name.err")"
+    curl -fsS -g "http://[::1]:$serve_port/api/v1/health" >/dev/null ||
+      fail "0.0.0.0 did not accept an IPv6 client"
+  fi
   kill -TERM "$pid"
   wait "$pid"
 done
 grep -q 'listening on \[::\]:' "$work/___0_.err" || fail "IPv6 wildcard bound address: $(cat "$work/___0_.err")"
+
+# Interrupting `service start` while its worker is still discovering OpenCode
+# reports the cancelled launch like main and must not leave a worker behind.
+mkdir -p "$work/startbin"
+printf '#!/bin/sh\nif [ "$1" = service ] && [ "$2" = status ]; then sleep 4; fi\n' \
+  >"$work/startbin/opencode"
+chmod +x "$work/startbin/opencode"
+env -u GILIR_OPENCODE_URL PATH="$work/startbin:$PATH" XDG_DATA_HOME="$work/cancelled" \
+  "$bin" service start >"$work/cancel.out" 2>"$work/cancel.err" &
+cancelled=$!
+sleep 1
+kill -INT "$cancelled"
+code=0
+wait "$cancelled" || code=$?
+test "$code" = 1 || fail "interrupted start exited $code"
+grep -q 'context canceled' "$work/cancel.err" || fail "interrupted start: $(cat "$work/cancel.err")"
+sleep 5
+if pgrep -f 'GILIR_SERVICE_LISTEN' >/dev/null 2>&1 &&
+  pgrep -af 'service-worker' | grep -q "$work/cancelled"; then
+  fail "an interrupted start left its worker running"
+fi
 
 # A signal during slow OpenCode discovery is still a clean stop.
 mkdir -p "$work/bin"
@@ -224,7 +254,19 @@ done
 
 "$bin" service pause >/dev/null
 "$bin" service status --json | grep -q '"paused": true'
-"$bin" service resume >/dev/null
+# A queue result prints updated_at as RFC 3339 text, like main.
+"$bin" service resume --json >"$work/queue.json"
+python3 - "$work/queue.json" <<'PY'
+import json, re, sys
+result = json.load(open(sys.argv[1]))
+assert re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z",
+                    result["updated_at"]), result
+PY
+# Repeating an already-applied setting is not a write: updated_at stays put.
+before="$(json_field "$work/queue.json" updated_at)"
+"$bin" service resume --json >"$work/queue2.json"
+after="$(json_field "$work/queue2.json" updated_at)"
+test "$before" = "$after" || fail "a no-op queue control moved updated_at"
 "$bin" service concurrency 3 >/dev/null
 "$bin" service status --json | grep -q '"max_concurrency": 3'
 

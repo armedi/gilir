@@ -174,3 +174,69 @@ test "OS error text keeps Go's op path: reason form" {
   )
   inspect(error_text(Failure("plain")), content="plain")
 }
+
+///|
+async test "a database under a regular file reports Go's ENOTDIR" {
+  let dir = @fs.tmpdir(prefix="gilir-enotdir-test-")
+  defer @fs.rmdir(dir, recursive=true)
+  let blocker = dir + "/blocker"
+  @fs.write_file(blocker, "")
+  let got = try {
+    let _ = prepare_database(blocker + "/sub/x.sqlite")
+    "<no error>"
+  } catch {
+    @protocol.Internal(message)
+    | @protocol.Invalid(message)
+    | @protocol.Conflict(message)
+    | @protocol.NotFound(message) => message
+  }
+  inspect(got, content="create database directory: mkdir \{blocker}: not a directory")
+}
+
+///|
+async test "prepare_database canonicalizes and keeps an existing mode" {
+  let dir = @fs.tmpdir(prefix="gilir-prepare-test-")
+  defer @fs.rmdir(dir, recursive=true)
+  let real = dir + "/real/db.sqlite"
+  @fs.mkdir(dir + "/real", permission=0o700, recursive=true)
+  @fs.write_file(real, "")
+  @fs.chmod(real, 0o640)
+  @fs.symlink(target=real, dir + "/link.sqlite")
+  let canonical = prepare_database(dir + "/link.sqlite")
+  // The symlink resolves to its target, so the lock and record name one file.
+  inspect(canonical, content=real)
+  assert_true(@fs.can_read(real))
+}
+
+///|
+async test "an exiting worker cannot claim another instance's record" {
+  let dir = @fs.tmpdir(prefix="gilir-claim-test-")
+  defer @fs.rmdir(dir, recursive=true)
+  let paths : ServicePaths = {
+    dir,
+    state: dir + "/service.json",
+    log: dir + "/service.log",
+    op_lock: dir + "/service.lock",
+  }
+  let write = async fn(instance : String) {
+    @fs.write_file(
+      paths.state,
+      encode_record({ ..sample_record(), instance }),
+    )
+  }
+  // A worker that lost its record must leave the replacement's file alone.
+  write("worker-b")
+  remove_record_if(paths, "worker-a")
+  let survivor = @fs.read_file(paths.state).text() catch { _ => "" }
+  guard decode_record(survivor) is Some(record) else {
+    fail("foreign record was deleted")
+  }
+  inspect(record.instance, content="worker-b")
+  // Its own record is removed.
+  remove_record_if(paths, "worker-b")
+  inspect(@fs.exists(paths.state), content="false")
+  // An unreadable record is not protected.
+  @fs.write_file(paths.state, "{garbage")
+  remove_record_if(paths, "anyone")
+  inspect(@fs.exists(paths.state), content="false")
+}

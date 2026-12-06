@@ -239,6 +239,27 @@ async test "queue settings and events are durable" {
 }
 
 ///|
+async test "a no-op queue update writes nothing" {
+  let dir = @fs.tmpdir(prefix="gilir-queue-noop-test-")
+  defer @fs.rmdir(dir, recursive=true)
+  let store = Store::open(dir + "/store.sqlite")
+  defer store.close()
+  let first = store.update_queue_settings("user", Some(true), Some(2))
+  let cursor = store.latest_event_id()
+  // Repeating the same settings returns the existing record: `updated_at`
+  // does not move and no queue event is appended, as main does.
+  let again = store.update_queue_settings("user", Some(true), Some(2))
+  assert_eq(again.updated_at, first.updated_at)
+  assert_eq(again.paused, first.paused)
+  assert_eq(again.max_concurrency, first.max_concurrency)
+  assert_eq(store.latest_event_id(), cursor)
+  // A real change still writes and moves the timestamp.
+  let changed = store.update_queue_settings("user", None, Some(5))
+  assert_eq(changed.max_concurrency, 5)
+  assert_true(store.latest_event_id() > cursor)
+}
+
+///|
 async test "reserve only claims the planned task" {
   let dir = @fs.tmpdir(prefix="gilir-reserve-test-")
   defer @fs.rmdir(dir, recursive=true)

@@ -3,6 +3,7 @@ import {
   "gilir/shared/protocol",
   "gilir/server/store",
   "gilir/server/embedded",
+  "gilir/server/sys",
   "moonbitlang/async",
   "moonbitlang/async/http",
   "moonbitlang/async/socket",
@@ -13,3 +14,7 @@ import {
 }
 
 supported_targets = "native"
+
+import {
+  "moonbitlang/async/fs",
+} for "wbtest"

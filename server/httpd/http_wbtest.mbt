@@ -49,3 +49,31 @@ test "forwarded HTTPS is trusted only from loopback" {
   headers[@http.CaseInsensitiveString("x-forwarded-proto")] = "https,https"
   assert_false(valid_origin(req, @socket.Addr::parse("127.0.0.1:1234")))
 }
+
+///|
+async test "an IPv4 wildcard binds a dual-stack listener like Go" {
+  let store_dir = @fs.tmpdir(prefix="gilir-wildcard-test-")
+  defer @fs.rmdir(store_dir, recursive=true)
+  let store = @store.Store::open(store_dir + "/store.sqlite")
+  defer store.close()
+  let app = App::new(store)
+  let listener = bind(app, store, "0.0.0.0", 0)
+  defer listener.server.close()
+  let addr = listener.addr().to_string()
+  let dual = try {
+    ipv6_available()
+  } catch {
+    _ => false
+  }
+  if dual {
+    // Go's `net.Listen("tcp", "0.0.0.0:p")` reports and serves `[::]:p`.
+    assert_true(addr.has_prefix("[::]:"))
+  } else {
+    assert_true(addr.has_prefix("0.0.0.0:"))
+  }
+  // The allow-list always names the port the kernel chose.
+  let port = listener.addr().port().to_string()
+  let loopback = listener.authorities.contains("[::1]:" + port) ||
+    listener.authorities.contains("127.0.0.1:" + port)
+  assert_true(loopback)
+}

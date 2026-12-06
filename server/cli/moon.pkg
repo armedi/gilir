@@ -12,6 +12,7 @@ import {
   "gilir/server/sys",
   "moonbitlang/async",
   "moonbitlang/async/http",
+  "moonbitlang/async/io",
   "moonbitlang/async/fs",
   "moonbitlang/async/process",
   "moonbitlang/async/socket",

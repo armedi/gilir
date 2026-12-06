@@ -677,8 +677,10 @@ pub fn Store::update_queue_settings(
       None => current.max_concurrency
     }
     if next_paused == current.paused && next_max == current.max_concurrency {
+      // Nothing changed: return the existing settings without rewriting
+      // `updated_at` or appending a queue event, as main does.
       result = current
-      result = current
+      return
     }
     let now = Store::now()
     let stmt = self.prepare(
