@@ -1,10 +1,10 @@
 ///|
 /// Minimal POSIX process helpers. File locking, atomic rename and chmod use
-/// `moonbitlang/async/fs`; only process-group signalling needs C.
+/// `moonbitlang/async/fs`; only the session, pid and signal calls need C.
 extern "C" fn gilir_setsid() -> Int32 = "gilir_setsid"
 
 ///|
-extern "C" fn gilir_kill_group(pid : Int32, sig : Int32) -> Int32 = "gilir_kill_group"
+extern "C" fn gilir_getpid() -> Int32 = "gilir_getpid"
 
 ///|
 extern "C" fn gilir_signal_process(pid : Int32, sig : Int32) -> Int32 = "gilir_signal_process"
@@ -25,9 +25,9 @@ pub fn setsid() -> Bool {
 }
 
 ///|
-/// Send a signal to a whole process group. Returns true when delivered.
-pub fn kill_group(pid : Int32, signal : Int32) -> Bool {
-  gilir_kill_group(pid, signal) == 0
+/// The process id of the calling process.
+pub fn getpid() -> Int32 {
+  gilir_getpid()
 }
 
 ///|

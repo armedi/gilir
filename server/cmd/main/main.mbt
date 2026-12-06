@@ -7,6 +7,12 @@
 /// the runtime's default disposition.
 async fn main {
   let args = @env.args()
+  // `service start` re-execs this binary as the detached worker. The marker
+  // is checked before CLI parsing, so the worker path is private: it is not
+  // a command, is not in help, and cannot recurse into another launcher.
+  if args.length() == 2 && args[1] == @cli.SERVICE_WORKER_COMMAND {
+    @env.exit(@cli.service_worker())
+  }
   let rest : Array[String] = if args.length() > 0 {
     args[1:].to_owned()
   } else {

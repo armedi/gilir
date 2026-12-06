@@ -1,44 +1,213 @@
 ///|
-/// Foreground server bootstrap: SQLite store, HTTP RPC/SSE, passive watcher
-/// and hooks, all cancelled together on SIGINT/SIGTERM.
-///
-/// The flags arrive already validated by the command table, so this only
-/// resolves defaults and binds. A clean signal shutdown returns normally; a
-/// failed bind or component raises, and the caller turns that into exit 1.
-async fn serve_run(
-  host? : String? = None,
-  port? : Int? = None,
-  db? : String? = None,
+/// The service process: SQLite store, HTTP RPC/SSE, passive watcher and
+/// hooks. `gilir serve` runs it in the foreground; the managed worker runs the
+/// same code detached, publishes `service.json` and serves a private stop
+/// endpoint.
+
+///|
+/// The private argv marker `service start` re-execs this binary with. The
+/// executable checks it before CLI parsing, so it never reaches the command
+/// table, never appears in help and cannot collide with a command.
+pub const SERVICE_WORKER_COMMAND : String = "__service-worker"
+
+///|
+/// How the startup line describes where OpenCode is found. It is the
+/// configured URL, never a password.
+fn opencode_endpoint(configured : String?) -> String {
+  match configured {
+    Some(url) => url
+    None => "auto-discovered from the managed opencode service"
+  }
+}
+
+///|
+/// The resources a serve run acquired, released in reverse order on every
+/// exit path: a clean stop, a signal during startup, or a failure.
+priv struct ServeResources {
+  mut lock : @fs.File?
+  mut store : @store.Store?
+  mut published : (ServicePaths, String)?
+  mut serving : Bool
+}
+
+///|
+/// SIGINT and SIGTERM are a requested stop: the runtime turns them into a
+/// cancellation of the whole program, which the serve path treats as a clean
+/// exit. They are installed before any slow startup work, so a signal during
+/// OpenCode discovery or store open still exits 0.
+fn install_stop_signals() -> Unit {
+  let signals : ReadOnlyArray[@signal.Signal] = [
+    @signal.SIGINT,
+    @signal.SIGTERM,
+  ]
+  @signal.set_global_cancellation_signals(signals)
+}
+
+///|
+/// Run the foreground server. Nothing is printed on stdout; the startup and
+/// shutdown lines go to stderr. A signal is a clean return; a failure raises
+/// and becomes exit 1.
+async fn serve_foreground(
+  host : String?,
+  port : Int?,
+  db : String?,
 ) -> Unit raise @protocol.AppError {
-  let host = host.unwrap_or("127.0.0.1")
-  let port = match port {
-    Some(value) => value
-    None => 44547
-  }
-  let db = match db {
-    Some(value) => value
-    None => default_db()
-  }
-  ensure_parent_dir(db)
-  let lock = acquire_lock(db + ".lock")
-  let store = {
-    errdefer lock.close()
-    @store.Store::open(db)
-  }
-  let app = @httpd.App::new(store)
-  let discovery = @opencode.discover() catch { _ => { url: "", password: "", } }
-  let client = @opencode.Client::new(discovery)
-  let hooks_configs = match @env.get_env_var("GILIR_HOOKS") {
-    Some(path) if path.trim().length() > 0 => {
-      let configs = @hooks.load_configs(path)
-      for config in configs {
-        @hooks.initialize_cursor(store, config)
-      }
-      configs
+  install_stop_signals()
+  serve_until_stopped(managed=false, async fn() {
+    let listen = resolve_listen(host, port.map(fn(value) { value.to_string() })) catch {
+      Failure(message) => raise @protocol.Invalid(message)
     }
+    (listen, prepare_database(db.unwrap_or("")))
+  })
+}
+
+///|
+/// The detached managed worker, entered through `SERVICE_WORKER_COMMAND`.
+/// Its bind address and database arrive through the launcher's private
+/// environment, so no inherited client setting can retarget it. Returns the
+/// process exit code.
+pub async fn service_worker() -> Int {
+  // The launcher cannot ask the runtime's spawn for a new session, so the
+  // worker leaves the launcher's session itself, before anything else, and
+  // a terminal's process-group signals no longer reach it.
+  let _ = @sys.setsid()
+  install_stop_signals()
+  let outcome = try {
+    serve_until_stopped(managed=true, async fn() {
+      let listen = match @env.get_env_var("GILIR_SERVICE_LISTEN") {
+        Some(value) if value.length() > 0 =>
+          try {
+            let (host, port) = split_host_port(value)
+            resolve_listen(Some(host), Some(port))
+          } catch {
+            Failure(message) =>
+              raise @protocol.Invalid(
+                "GILIR_SERVICE_LISTEN \{go_quote(value)}: \{message}",
+              )
+          }
+        _ =>
+          resolve_listen(None, None) catch {
+            Failure(message) => raise @protocol.Invalid(message)
+          }
+      }
+      (listen, prepare_database(""))
+    })
+    None
+  } catch {
+    error => Some(error)
+  }
+  match outcome {
+    None => 0
+    Some(error) => {
+      eprintln("gilir: " + error_text(error))
+      1
+    }
+  }
+}
+
+///|
+/// Run one service until a signal, a control stop or a failure, and release
+/// everything it acquired on every path. `prepare` resolves the bind address
+/// and database inside the cancellable region, so a signal that arrives while
+/// it runs is also a clean stop.
+async fn serve_until_stopped(
+  managed~ : Bool,
+  prepare : async () -> (Listen, String),
+) -> Unit raise @protocol.AppError {
+  let resources : ServeResources = {
+    lock: None,
+    store: None,
+    published: None,
+    serving: false,
+  }
+  let failure : @protocol.AppError? = try {
+    let _ = @async.handle_cancellation(async fn() {
+      try {
+        let (listen, db_path) = prepare()
+        serve_body(resources, listen, db_path, managed)
+      } catch {
+        // A requested stop can surface as a component's own error (a
+        // cancelled discovery or file open reports a failure of its own);
+        // it is still a requested stop.
+        error => if !@async.is_being_cancelled() { raise error }
+      }
+    })
+    None
+  } catch {
+    error => Some(as_app_error(error))
+  }
+  @async.protect_from_cancel(async fn() noraise {
+    if resources.serving {
+      eprintln("gilir: service shutting down")
+    }
+    if resources.published is Some((paths, instance)) {
+      remove_record_if(paths, instance)
+    }
+    if resources.store is Some(store) {
+      store.close()
+    }
+    if resources.lock is Some(lock) {
+      lock.close()
+    }
+  }) catch {
+    _ => ()
+  }
+  if failure is Some(error) {
+    raise error
+  }
+}
+
+///|
+/// Startup in main's order: OpenCode, hooks, database lock, store, hook
+/// cursors, bind, then (managed only) the private control listener and the
+/// published record, and finally the announcement.
+async fn serve_body(
+  resources : ServeResources,
+  listen : Listen,
+  db_path : String,
+  managed : Bool,
+) -> Unit raise @protocol.AppError {
+  let configured_opencode = @env.get_env_var("GILIR_OPENCODE_URL")
+  // Resolve once at startup so a stopped OpenCode is reported now. A failure
+  // never stops the service: the watcher keeps reporting it until OpenCode
+  // is reachable.
+  let discovery = @opencode.discover() catch {
+    error => {
+      eprintln("gilir: warning: " + redact_password(error_text(error)))
+      { url: "", password: "" }
+    }
+  }
+  let hook_configs = match @env.get_env_var("GILIR_HOOKS") {
+    Some(path) if path.length() > 0 => @hooks.load_configs(path)
     _ => []
   }
-  let service_url = service_url(host, port)
+  match lock_file(db_path + ".lock") {
+    Acquired(file) => resources.lock = Some(file)
+    Held =>
+      raise @protocol.Conflict(
+        "another gilir service is already running for \{db_path}",
+      )
+    Failed(cause) => raise @protocol.Internal("acquire service lock: \{cause}")
+  }
+  let store = @store.Store::open(db_path)
+  resources.store = Some(store)
+  for config in hook_configs {
+    @hooks.initialize_cursor(store, config)
+  }
+  let web_note = "embedded web UI"
+  let instance = if managed {
+    match @env.get_env_var("GILIR_SERVICE_INSTANCE") {
+      Some(value) if value.length() > 0 => value
+      _ =>
+        random_hex(16) catch {
+          Failure(message) =>
+            raise @protocol.Internal("generate service identity: \{message}")
+        }
+    }
+  } else {
+    ""
+  }
+  let app = @httpd.App::new(store, instance~)
   let allowed_hosts = []
   for value in @env.get_env_var("GILIR_ALLOWED_HOSTS").unwrap_or("").split(",") {
     let authority = value.trim()
@@ -46,77 +215,184 @@ async fn serve_run(
       allowed_hosts.push(authority.to_owned())
     }
   }
-  // Bind before announcing: a port conflict must fail loudly instead of
-  // printing "listening" and exiting 0 with no server.
-  let bound = @httpd.bind(app, store, host, port, allowed_hosts~) catch {
-    (error : @protocol.AppError) => {
-      store.close()
-      lock.close()
-      raise error
-    }
-  }
-  eprintln(
-    "gilir: service listening on \{host}:\{port}, local URL \{service_url} (database \{db}, OpenCode \{client.url()}, \{hooks_configs.length()} hooks)",
+  let bound = @httpd.bind(app, store, listen.host, listen.port, allowed_hosts~)
+  let bound_addr = bound.addr()
+  // Hooks and the watcher are local clients and need a dialable URL even on
+  // a wildcard bind or an ephemeral port.
+  let url = dialable_url(
+    listen.host,
+    bound_ip(bound_addr.to_string()),
+    bound_addr.port(),
   )
-  // SIGINT and SIGTERM are a *requested* stop. The runtime turns them into a
-  // cancellation of the async main, so the group is wrapped in
-  // `handle_cancellation` and a cancellation is a normal return instead of an
-  // error.
-  let signals : ReadOnlyArray[@signal.Signal] = [
-    @signal.SIGINT,
-    @signal.SIGTERM,
-  ]
-  @signal.set_global_cancellation_signals(signals)
-  let result : Int32? = @async.handle_cancellation(async fn() -> Int32 {
-    @async.with_task_group(fn(group) {
-      group.spawn_bg(async fn() { bound.serve(app, store) })
+  let control = if managed {
+    errdefer bound.server.close()
+    Some(
+      start_control(resources, listen, bound_addr.port(), url, db_path, instance),
+    )
+  } else {
+    None
+  }
+  let client = @opencode.Client::new(discovery)
+  @async.with_task_group(fn(group) {
+    group.spawn_bg(async fn() { bound.serve(app, store) })
+    if control is Some((server, token)) {
       group.spawn_bg(async fn() {
-        // The watcher owns the published `occupied` count: it is the number the
-        // scheduler actually compares with `max_concurrency`, and only its own
-        // tick can tell whether the count is known.
-        @watcher.run(store, client, service_url, 500, fn(status) {
-          app.set_runtime(status.occupied, status.error)
-        })
+        server.run_forever((request, _body, conn) => {
+          if handle_control(token, request, conn) {
+            group.return_immediately(())
+          }
+        }) catch {
+          _ => ()
+        }
       })
-      group.spawn_bg(async fn() {
-        @hooks.run(store, hooks_configs, service_url)
+    }
+    group.spawn_bg(async fn() {
+      // The watcher owns the published `occupied` count: it is the number
+      // the scheduler compares with `max_concurrency`.
+      @watcher.run(store, client, url, 500, fn(status) {
+        app.set_runtime(status.occupied, status.error)
       })
     })
-    0
+    group.spawn_bg(async fn() { @hooks.run(store, hook_configs, url) })
+    eprintln(
+      "gilir: service listening on \{bound_addr}, local URL \{url} (database \{db_path}, OpenCode \{opencode_endpoint(configured_opencode)}, \{web_note}, \{hook_configs.length()} hooks)",
+    )
+    resources.serving = true
   }) catch {
-    _ => {
-      // A component failed before shutdown; report it as an error exit.
-      store.close()
-      lock.close()
-      raise @protocol.Internal("the service stopped unexpectedly")
+    error => {
+      resources.serving = true
+      raise @protocol.Internal("http server: \{error_text(error)}")
     }
-  }
-  // Cleanup must run outside the cancelled context.
-  @async.protect_from_cancel(fn() -> Unit {
-    store.close()
-    lock.close()
-  }) catch {
-    _ => ()
-  }
-  match result {
-    // Cancelled by a requested signal: clean shutdown.
-    None => ()
-    Some(_) => ()
   }
 }
 
 ///|
-async fn ensure_parent_dir(path : String) -> Unit raise @protocol.AppError {
-  // The last `/` before the file name; its result slices `path`, so it must be
-  // a code-unit offset, which `rev_find` reports.
-  match path.rev_find("/") {
-    Some(slash) if slash > 0 =>
-      {
-        let dir = path[:slash].to_owned()
-        @fs.mkdir(dir, permission=0o755, recursive=true, allow_exist=true) catch {
-          _ => raise @protocol.Internal("cannot create database directory \{dir}")
-        }
-      }
+/// Bind the private loopback control listener and publish the record that
+/// names it. The control listener is separate from the public API, so a
+/// public bind never exposes process shutdown.
+async fn start_control(
+  resources : ServeResources,
+  listen : Listen,
+  bound_port : Int,
+  url : String,
+  db_path : String,
+  instance : String,
+) -> (@http.Server, String) raise @protocol.AppError {
+  let paths = service_paths()
+  let loopback = @socket.Addr::parse("127.0.0.1:0") catch {
+    _ => raise @protocol.Internal("listen for service control: invalid address")
+  }
+  let server = @http.Server::Server(loopback) catch {
+    error =>
+      raise @protocol.Internal(
+        "listen for service control: \{error_text(error)}",
+      )
+  }
+  let published = {
+    errdefer server.close()
+    let token = random_hex(32) catch {
+      Failure(message) =>
+        raise @protocol.Internal("generate service token: \{message}")
+    }
+    let record : ServiceRecord = {
+      version: SERVICE_VERSION,
+      instance,
+      pid: current_pid(),
+      requested_host: listen.host,
+      requested_port: listen.port,
+      host: listen.host,
+      port: bound_port,
+      url,
+      control_port: server.addr.port(),
+      token,
+      db_path,
+      log_path: paths.log,
+      started_at: @store.Store::now(),
+    }
+    write_record(paths, record)
+    token
+  }
+  resources.published = Some((paths, instance))
+  (server, published)
+}
+
+///|
+/// Serve one control request. Only `POST /v1/stop` with the record's bearer
+/// token stops the service; the token is compared in constant time. Returns
+/// whether the caller should stop.
+async fn handle_control(
+  token : String,
+  request : @http.Request,
+  conn : @http.ServerConnection,
+) -> Bool noraise {
+  let path = match request.path.find("?") {
+    Some(at) => request.path[:at].to_owned()
+    None => request.path
+  }
+  let (status, reason, headers, body, stop) = if path != "/v1/stop" {
+    (
+      404,
+      "Not Found",
+      [
+        ("content-type", "text/plain; charset=utf-8"),
+        ("x-content-type-options", "nosniff"),
+      ],
+      "404 page not found\n",
+      false,
+    )
+  } else if request.meth != @http.RequestMethod::Post {
+    (405, "Method Not Allowed", [("allow", "POST")], "", false)
+  } else {
+    let presented = request.headers
+      .get(@http.CaseInsensitiveString("authorization"))
+      .unwrap_or("")
+    if constant_time_equal(presented, "Bearer " + token) {
+      (
+        200,
+        "OK",
+        [("content-type", "application/json")],
+        "{\"stopping\":true}\n",
+        true,
+      )
+    } else {
+      (403, "Forbidden", [], "", false)
+    }
+  }
+  let extra : Map[@http.CaseInsensitiveString, String] = Map([])
+  for header in headers {
+    extra[@http.CaseInsensitiveString(header.0)] = header.1
+  }
+  try {
+    conn.skip_request_body()
+    conn.send_response(status, reason, extra_headers=extra)
+    if body.length() > 0 {
+      conn.write_string(body)
+    }
+    conn.end_response()
+  } catch {
     _ => ()
+  }
+  stop
+}
+
+///|
+/// Remove the configured OpenCode password from a message before printing.
+fn redact_password(message : String) -> String {
+  match @env.get_env_var("OPENCODE_PASSWORD") {
+    Some(password) if password.length() > 0 =>
+      message.replace_all(old=password, new="[redacted]")
+    _ => message
+  }
+}
+
+///|
+/// Any raised error as a protocol error, keeping its class and message.
+fn as_app_error(error : Error) -> @protocol.AppError {
+  match error {
+    @protocol.NotFound(message) => @protocol.NotFound(message)
+    @protocol.Invalid(message) => @protocol.Invalid(message)
+    @protocol.Conflict(message) => @protocol.Conflict(message)
+    @protocol.Internal(message) => @protocol.Internal(message)
+    other => @protocol.Internal(error_text(other))
   }
 }

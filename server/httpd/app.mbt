@@ -12,10 +12,16 @@ pub struct App {
 }
 
 ///|
-pub fn App::new(store : @store.Store) -> App raise @protocol.AppError {
+/// `instance` is what `service.status` reports as this process's identity: the
+/// managed worker's per-launch token, or empty for a foreground `serve`, which
+/// nothing identifies by instance.
+pub fn App::new(
+  store : @store.Store,
+  instance? : String = "",
+) -> App {
   {
     store,
-    instance: store.database_id(),
+    instance,
     started_at: @store.Store::now(),
     occupied: None,
     watcher_error: "",

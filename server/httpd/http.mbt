@@ -540,6 +540,12 @@ pub struct BoundServer {
 }
 
 ///|
+/// The listener's actual address, with the kernel-chosen port for port 0.
+pub fn BoundServer::addr(self : BoundServer) -> @socket.Addr {
+  self.server.addr
+}
+
+///|
 pub async fn listen_address(
   host : String,
   port : Int32,
@@ -556,7 +562,9 @@ pub async fn listen_address(
     @socket.Addr::parse(literal)
   } catch {
     _ => {
-      let resolved = @socket.Addr::resolve(host, port~) catch {
+      // Like Go's `net.Listen`, a name binds one of its addresses, IPv4
+      // first: `localhost` listens on 127.0.0.1.
+      let resolved = @socket.Addr::resolve(host, port~, protocol=FavorV4) catch {
         _ =>
           raise @protocol.Invalid(
             "invalid listen address \{host}:\{port}; the address must be an IP literal or resolve",
@@ -582,7 +590,21 @@ pub async fn bind(
   let server = @http.Server::Server(addr, reuse_addr=true) catch {
     _ => raise @protocol.Internal("cannot bind \{host}:\{port}")
   }
-  { server, authorities: allowed_authorities(host, port, allowed_hosts), }
+  // The allow-list names the port actually bound, so `--port 0` accepts its
+  // own clients; an IPv6 literal is spelled as a `Host` header brackets it.
+  let authority = if host.contains_char(':') && !host.has_prefix("[") {
+    "[\{host}]"
+  } else {
+    host
+  }
+  {
+    server,
+    authorities: allowed_authorities(
+      authority,
+      server.addr.port(),
+      allowed_hosts,
+    ),
+  }
 }
 
 ///|

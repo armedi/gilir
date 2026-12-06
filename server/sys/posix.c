@@ -10,16 +10,6 @@ int gilir_setsid(void) {
   return 0;
 }
 
-int gilir_kill_group(long pid, int sig) {
-  if (pid <= 0) {
-    return -EINVAL;
-  }
-  if (kill(-(pid_t)pid, sig) != 0) {
-    return -errno;
-  }
-  return 0;
-}
-
 int gilir_signal_process(long pid, int sig) {
   if (pid <= 0) {
     return -EINVAL;
@@ -28,4 +18,8 @@ int gilir_signal_process(long pid, int sig) {
     return -errno;
   }
   return 0;
+}
+
+int gilir_getpid(void) {
+  return (int)getpid();
 }

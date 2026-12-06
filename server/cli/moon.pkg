@@ -14,10 +14,13 @@ import {
   "moonbitlang/async/http",
   "moonbitlang/async/fs",
   "moonbitlang/async/process",
+  "moonbitlang/async/socket",
+  "moonbitlang/async/os_error",
   "moonbitlang/core/async/signal",
   "moonbitlang/core/json",
   "moonbitlang/core/env",
   "moonbitlang/core/string",
+  "moonbitlang/core/encoding/utf8",
 }
 
 supported_targets = "native"

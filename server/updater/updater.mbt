@@ -257,11 +257,16 @@ fn release_base_for(configured : String, version : @domain.SemVer) -> String {
 /// `SelfUpdateResult`: what this binary is, what it could become, and what it
 /// did. A build that cannot replace itself still returns a result and raises
 /// `Refused` with the hint, so a caller can show the outcome and fail.
+///
+/// `probe_service` reports whether the managed service is running; the CLI
+/// passes its own `service status`, so the reminder follows the same identity
+/// checks. Without it no service is reported.
 pub async fn self_update(
   check_only : Bool,
+  probe_service? : async () -> Bool noraise,
 ) -> @json.Json raise {
   let state = classify_install()
-  run_self_update(state, check_only)
+  run_self_update(state, check_only, probe_service?)
 }
 
 ///|
@@ -273,6 +278,7 @@ pub async fn self_update(
 pub async fn run_self_update(
   state : InstallState,
   check_only : Bool,
+  probe_service? : async () -> Bool noraise,
 ) -> @json.Json raise {
   let current_display = @version.VERSION
   let args : Map[String, @json.Json] = Map([
@@ -422,7 +428,11 @@ pub async fn run_self_update(
       raise @protocol.Internal("cannot replace \{exe}")
     }
   }
-  updated_result(result, exe, service_running())
+  let service_running = match probe_service {
+    Some(probe) => probe()
+    None => false
+  }
+  updated_result(result, exe, service_running)
 }
 
 ///|
@@ -608,32 +618,5 @@ fn random_suffix() -> String {
       out.to_string()
     }
     None => @async.now().to_string()
-  }
-}
-
-///|
-/// Whether a managed service is running the binary that was just replaced.
-/// It reads the same singleton record `service status` uses, so the reminder
-/// is about this install's service, not an arbitrary `GILIR_URL`.
-async fn service_running() -> Bool {
-  let dir = match @env.get_env_var("XDG_DATA_HOME") {
-    Some(value) if value.length() > 0 => value
-    _ =>
-      match @env.get_env_var("HOME") {
-        Some(home) if home.length() > 0 => home + "/.local/share"
-        _ => return false
-      }
-  }
-  let path = dir + "/gilir/service.json"
-  let text = @fs.read_file(path).text() catch { _ => return false }
-  let value = @json.parse(text) catch { _ => return false }
-  let fields = match value {
-    @json.Json::Object(fields) => fields
-    _ => return false
-  }
-  // A stale record with a dead pid must not trigger the reminder.
-  match fields.get("pid") {
-    Some(@json.Json::Number(pid, ..)) => @sys.signal_process(pid.to_int(), 0)
-    _ => false
   }
 }

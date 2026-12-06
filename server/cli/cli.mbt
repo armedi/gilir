@@ -89,18 +89,6 @@ async fn rpc_at(
 }
 
 ///|
-/// The managed instance's URL from the recorded service, if one is alive. The
-/// queue belongs to that singleton, so `GILIR_URL` must not redirect
-/// `service pause`/`concurrency` at an unrelated foreground server.
-async fn managed_service_url() -> String? noraise {
-  let record = read_service_record() catch { _ => return None }
-  match record {
-    Some(record) => if is_service(record) { Some(record.url) } else { None }
-    None => None
-  }
-}
-
-///|
 /// The trimmed default actor for `GILIR_ACTOR`. The executable reads the
 /// environment; keeping the trim here means the run loop and a test see one
 /// rule.
