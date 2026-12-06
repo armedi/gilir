@@ -396,7 +396,75 @@ fn protocol_error_response(error : @protocol.AppError) -> Response {
 }
 
 ///|
+/// The longest a stream stays silent before a keepalive comment. Wakeups from a
+/// new event or a service change cut this short, so the interval only bounds
+/// idle latency for a dead connection.
+const SSE_KEEPALIVE_MS : Int32 = 15000
+
+///|
+/// Wait for the next thing a stream cares about: a new event row, a service
+/// state change, or the keepalive deadline. `@async.any` cancels the branches
+/// that did not win, so nothing is left suspended.
+async fn wait_for_activity(
+  store : @store.Store,
+  app : App,
+  event_generation : Int64,
+  service_generation : Int64,
+) -> Unit {
+  @async.any([
+    async fn() { store.wait_for_event_after(event_generation) },
+    async fn() { app.wait_service_change_after(service_generation) },
+    async fn() { @async.sleep(SSE_KEEPALIVE_MS) },
+  ])
+}
+
+///|
+/// Encode a `service.changed` frame. It carries no `id`: the stream's event
+/// cursor is the domain event id, and a service frame must not move it.
+/// `started_at` lets a reconnecting client tell a restarted service from a
+/// normal reconnect, which is main's `webRevision.started_at` reset signal.
+fn service_frame(view : ServiceView) -> String {
+  let data = @json.Json::object({
+    "instance": @json.Json::string(view.instance),
+    "started_at": @json.Json::number(view.started_at.to_double()),
+    "revision": @json.Json::number(view.revision.to_double()),
+    "occupied": match view.occupied {
+      Some(n) => @json.Json::number(n.to_double())
+      None => @json.Json::null()
+    },
+    "watcher_error": @json.Json::string(view.watcher_error),
+    "paused": @json.Json::boolean(view.paused),
+    "max_concurrency": @json.Json::number(view.max_concurrency.to_double()),
+  })
+  // A named event, so a client can register `addEventListener('service')`
+  // without confusing it with a domain event.
+  "event: service\ndata: " + data.stringify() + "\n\n"
+}
+
+///|
+/// Read one query parameter from a raw request target (`/path?a=1&b=2`).
+/// Percent escapes are not decoded: the only parameter read here is a decimal
+/// event id.
+fn query_param(target : String, name : String) -> String? {
+  let query = match target.find("?") {
+    Some(at) => target[at + 1:].to_owned()
+    None => return None
+  }
+  for pair in query.split("&") {
+    match pair.find("=") {
+      Some(at) =>
+        if pair[:at] == name {
+          return Some(pair[at + 1:].to_owned())
+        }
+      None => ()
+    }
+  }
+  None
+}
+
+///|
 async fn handle_events(
+  app : App,
   store : @store.Store,
   req : @http.Request,
   conn : @http.ServerConnection,
@@ -421,8 +489,15 @@ async fn handle_events(
     return
   }
   // A reconnecting client resumes exactly after Last-Event-ID. A fresh client
-  // starts at the live edge instead of replaying the whole event history.
-  let mut cursor = match header(req.headers, "last-event-id") {
+  // starts at the live edge instead of replaying the whole event history. The
+  // header is the browser's own resume channel; a client that owns its
+  // reconnect policy (it must, to back off and pause while hidden) passes the
+  // same cursor as `?last_event_id=`, and the header wins when both arrive.
+  let resume_at = match header(req.headers, "last-event-id") {
+    Some(value) => Some(value)
+    None => query_param(req.path, "last_event_id")
+  }
+  let mut cursor = match resume_at {
     Some(value) =>
       @string.parse_int64(value.trim()) catch {
         // A malformed cursor is rejected rather than silently replaying.
@@ -444,14 +519,37 @@ async fn handle_events(
   headers["connection"] = "keep-alive"
   headers["x-accel-buffering"] = "no"
   let headers = response_headers(headers)
+  let mut last_service : ServiceView? = None
+  async fn send(frame : String) -> Bool {
+    try {
+      conn.write_string(frame)
+      conn.flush()
+      true
+    } catch {
+      _ => false
+    }
+  }
   try {
     conn.send_response(200, "OK", extra_headers=headers)
     conn.write_string("retry: 1000\n\n")
-    conn.flush()
   } catch {
     _ => return
   }
+  // The current service state goes out first, so a freshly loaded dashboard
+  // has the header (pause, occupancy, watcher health) without a poll. It also
+  // tells a reconnecting client whether the service restarted.
+  let current = app.service_view() catch { _ => return }
+  if !send(service_frame(current)) {
+    return
+  }
+  last_service = Some(current)
   while true {
+    let mut wrote = false
+    // Read the generation before draining: an append that lands while this
+    // batch is being written bumps it, so the loop immediately drains again
+    // instead of waiting on a wakeup that already fired.
+    let generation = store.event_generation()
+    let service_generation = app.service_generation()
     let events = store.event_envelopes(cursor, 200) catch { _ => [] }
     for value in events {
       match @domain.WireEvent::from_json(value) {
@@ -464,27 +562,45 @@ async fn handle_events(
             "\ndata: " +
             value.stringify() +
             "\n\n"
-          try {
-            conn.write_string(frame)
-            conn.flush()
-          } catch {
-            _ => return
+          if !send(frame) {
+            return
           }
+          wrote = true
         }
         None => ()
       }
     }
-    let alive = try {
-      conn.write_string(": keepalive\n\n")
-      conn.flush()
-      true
-    } catch {
-      _ => false
+    // Re-read the service state on every wake: a tick that observed the same
+    // values emits nothing, and a pause or concurrency edit arrives here too.
+    let next = app.service_view() catch { _ => return }
+    match last_service {
+      Some(previous) =>
+        if previous != next {
+          if !send(service_frame(next)) {
+            return
+          }
+          last_service = Some(next)
+          wrote = true
+        }
+      None => ()
     }
-    if !alive {
-      return
+    // A keepalive rides the same interval as the idle wakeup, so an event
+    // does not produce a redundant comment frame.
+    if !wrote {
+      let alive = send(": keepalive\n\n")
+      if !alive {
+        return
+      }
     }
-    @async.sleep(500)
+    if store.event_generation() != generation ||
+      app.service_generation() != service_generation {
+      continue
+    }
+    // Suspends until an event is appended, the service changes, or the
+    // keepalive deadline passes. No fixed 500 ms poll and no write needed to
+    // notice a closed connection: a failed write ends the stream promptly, and
+    // cancellation on shutdown releases it without waiting for a tick.
+    wait_for_activity(store, app, generation, service_generation)
   }
 }
 
@@ -698,7 +814,7 @@ async fn handle(
     return
   }
   if path == "/api/v1/events" {
-    handle_events(store, req, conn)
+    handle_events(app, store, req, conn)
     return
   }
   if path == "/api/v1/health" {

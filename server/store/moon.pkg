@@ -4,6 +4,7 @@ import {
   "moonbit-community/sqlite3",
   "moonbitlang/core/json",
   "moonbitlang/async",
+  "moonbitlang/async/cond_var",
 }
 
 supported_targets = "native"

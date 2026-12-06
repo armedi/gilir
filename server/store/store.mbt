@@ -43,6 +43,12 @@ pub struct Store {
   conn : @sqlite3.Connection
   path : String
   mut attempt_counter : Int32
+  /// Wakes open SSE streams as soon as an event row is appended, so a live
+  /// update reaches the dashboard immediately instead of at the next poll.
+  changed : @cond_var.Cond
+  /// Advances on every append. A stream compares it with the value it saw
+  /// before reading, so an append that lands mid-loop is never missed.
+  mut event_generation : Int64
 }
 
 ///|
@@ -50,7 +56,13 @@ pub fn Store::open(path : String) -> Store raise AppError {
   let conn = @sqlite3.Connection::open(path) catch {
     _ => raise @protocol.Internal("cannot open database \{path}")
   }
-  let store = { conn, path, attempt_counter: 0, }
+  let store = {
+    conn,
+    path,
+    attempt_counter: 0,
+    changed: @cond_var.Cond::Cond(),
+    event_generation: 0L,
+  }
   {
     errdefer store.close()
     store.reject_legacy_schema()
@@ -413,7 +425,37 @@ pub fn Store::append_event(
     }
   }
   Store::finalize(events)
+  // Waking here means a live dashboard sees the change immediately. A
+  // broadcast is a no-op when nothing is waiting, so this costs nothing when
+  // no stream is open. The generation lets a stream notice an append that
+  // landed while it was writing the previous batch.
+  self.event_generation = self.event_generation + 1L
+  self.changed.broadcast()
   activity_id
+}
+
+///|
+/// Wait until an event newer than `seen` is appended.
+///
+/// The generation is re-checked inside the waiter, and the check and the
+/// condition registration happen with no suspension between them (the runtime
+/// is single-threaded and `Cond::wait` registers before it suspends), so an
+/// append that raced the caller's own read can never be missed.
+pub async fn Store::wait_for_event_after(
+  self : Store,
+  seen : Int64,
+) -> Unit noraise {
+  while self.event_generation() == seen {
+    self.changed.wait()
+  }
+}
+
+///|
+/// A counter that changes on every appended event. A stream reads it before
+/// writing and compares afterwards, so an event appended while it was flushing
+/// is drained on the next iteration instead of waiting for the keepalive.
+pub fn Store::event_generation(self : Store) -> Int64 {
+  self.event_generation
 }
 
 ///|

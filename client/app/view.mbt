@@ -1434,6 +1434,34 @@ fn view_header(model : Model, emit : @cmd.Emit[Msg]) -> Html {
 }
 
 ///|
+/// main's warning banner: the highest-precedence failure with a Retry. A live
+/// stream failure retries the stream; a watcher error refreshes the queue
+/// status, which is what the header's warning state comes from.
+fn view_warning_banner(model : Model, emit : @cmd.Emit[Msg]) -> Html {
+  match model.warning() {
+    None => text("")
+    Some((title, body)) =>
+      div(class="watcher-banner", attrs=@html.Attrs::build().attribute("role", "alert"), [
+        span(
+          class="watcher-banner-dot",
+          attrs=@html.Attrs::build().attribute("aria-hidden", "true"),
+          "",
+        ),
+        span(class="watcher-banner-text", [strong(title), text(" " + body)]),
+        button(
+          class="btn btn-ghost btn-sm",
+          attrs=@html.Attrs::build().attribute("type", "button"),
+          on_click=emit(match model.live_error {
+            Some(_) => RetryLiveRequested
+            None => Refresh
+          }),
+          "Retry",
+        ),
+      ])
+  }
+}
+
+///|
 fn main_view(model : Model, emit : @cmd.Emit[Msg]) -> Html {
   let visible = match model.filter {
     None => model.tasks
@@ -1452,6 +1480,7 @@ fn main_view(model : Model, emit : @cmd.Emit[Msg]) -> Html {
       "Skip to content",
     ),
     view_header(model, emit),
+    view_warning_banner(model, emit),
     main_(
       class=if model.route == Queue {
         "workbench"

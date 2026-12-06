@@ -34,13 +34,14 @@ test "a URL change and a navigation request differ" {
 }
 
 ///|
-test "a tick leaves an in-flight detail request to finish" {
+test "a plain event leaves an in-flight detail request to finish" {
   let (model, _) = update(initial(), UrlChanged("/tasks/GILIR-1"), no_emit())
   let seq = model.detail_seq
   assert_true(model.detail_pending)
-  // The periodic tick must not abort the read: a server slower than the tick
-  // would otherwise never answer.
-  let (model, _) = update(model, EventTick, no_emit())
+  // A refresh that is not tied to a live event must not abort the read: a
+  // server slower than the refresh would otherwise never answer. A live event
+  // (ServerEvent) is different and forces a fresh read.
+  let (model, _) = update(model, TasksLoaded([]), no_emit())
   assert_eq(model.detail_seq, seq)
   // The reply that was in flight still applies.
   let detail = body_detail(body_task(1, "new", 20L))

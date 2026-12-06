@@ -66,7 +66,7 @@ async fn serve_run(options : Options) -> Unit raise @protocol.AppError {
         // scheduler actually compares with `max_concurrency`, and only its own
         // tick can tell whether the count is known.
         @watcher.run(store, client, service_url, 500, fn(status) {
-          app.set_runtime(status.occupied, status.error)
+          app.set_runtime(status.occupied, status.error, status.revision)
         })
       })
       group.spawn_bg(async fn() {

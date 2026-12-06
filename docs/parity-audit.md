@@ -262,7 +262,7 @@ per-area reports also add detail to the IDs above. ✔ = re-checked by hand.
 | N17 | M | `pending_input` is evaluated before `busy`, so a tree still working elsewhere is recorded as waiting on a person. |
 | N18 | M | `CloseDeparted` accepts any departed status instead of the single observed one. Re-attach emits spurious `session.linked`, and one refusal aborts the batch. |
 | N19 | M | Unreadable `/api/info` is swallowed (`pid=0`) and the tick still settles/closes attempts. Main fails the tick. |
-| N20 | M | No occupancy revision/change detection; the initial “not yet polled” state is absent. |
+| N20 | M ✔ | No occupancy revision/change detection; the initial “not yet polled” state is absent. **Fixed by GILIR-7:** `RuntimeTracker`/`App` bump a revision only on an `occupied`/`error` change and stream a `service` frame; both start at `not yet polled`. |
 | N21 | M | State machine: `in-progress.starting` + TREE_ACTIVE → `running` (main refuses). Quiet/settle/input/timeout triggers there are ignored rather than refused. `blocked.manual` default detail is `""` instead of `Blocked`. |
 
 ### OpenCode connection

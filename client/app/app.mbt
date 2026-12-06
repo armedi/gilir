@@ -12,7 +12,6 @@ using @domain {
   type Session,
   type Comment,
   type Priority,
-  type QueueSettings,
   format_time,
 }
 
@@ -140,6 +139,16 @@ pub struct Model {
   busy : Bool
   paused : Bool
   max_concurrency : Int32
+  /// The service process's start time, from the live stream. A different value
+  /// on a later frame means the server restarted, which main treats as a reset:
+  /// every cursor is stale and all data must be reloaded.
+  started_at : Int64
+  /// The watcher's last error, from the live stream. main shows it in the
+  /// header's warning state and its banner.
+  watcher_error : String
+  /// The live stream is down. main shows this ahead of a watcher warning, with a
+  /// Retry that reconnects immediately instead of waiting out the backoff.
+  live_error : String?
   last_event : Int64
   drafts : String
   comment : String
@@ -156,7 +165,8 @@ pub(all) enum Msg {
   TasksLoaded(Array[Task])
   ProjectsLoaded(Array[Project])
   ReposLoaded(Array[Repo])
-  ServiceLoaded(QueueSettings, occupied~ : Int32?)
+  /// A service state arrived: from `service.status` or a live `service` frame.
+  ServiceLoaded(LiveService)
   DetailLoaded(Int32, TaskDetail)
   DetailFailed(Int32, RpcError)
   /// The URL changed (a push/replace we made, or Back/Forward): apply the route.
@@ -179,9 +189,16 @@ pub(all) enum Msg {
   PauseRequested(Bool)
   ConcurrencyRequested(Int32)
   Failed(String)
-  EventTick
-  EventsSeen(Int64)
+  /// The live stream's connection opened.
+  LiveOpened
+  /// The live stream failed and will retry on its own backoff.
+  LiveFailed(String)
+  /// The user asked to reconnect now.
+  RetryLiveRequested
   ServerEvent(String)
+  /// A `service` frame: watcher state and queue settings, sent on the same
+  /// stream so the header never waits for a poll.
+  ServiceEvent(String)
   CommentChanged(String)
   CommentRequested
   CommentRemoveRequested(Int64)
@@ -198,6 +215,93 @@ pub(all) enum Msg {
   BodySaveRequested
   BodySaved(Int32, TaskId, String, Task)
   BodySaveFailed(Int32, TaskId, String)
+}
+
+///|
+/// The header's whole service state: queue settings plus watcher health, which
+/// main's feed carried in one `webRevision` poll and the port carries on the
+/// live stream. `started_at` is the service process's start time, the signal a
+/// reconnecting dashboard uses to notice a restart.
+#derive(Eq, @debug.Debug)
+pub(all) struct LiveService {
+  paused : Bool
+  max_concurrency : Int32
+  occupied : Int32?
+  watcher_error : String
+  started_at : Int64
+}
+
+///|
+/// Decode a `service` frame (or a `service.status` result, which carries the
+/// same fields). `None` means the payload was not an object, so the header keeps
+/// whatever it had rather than flashing a bogus zero.
+pub fn decode_live_service(value : @json.Json) -> LiveService? {
+  let fields = match value {
+    @json.Json::Object(fields) => fields
+    _ => return None
+  }
+  let paused = match fields.get("paused") {
+    Some(@json.Json::True) => true
+    _ => false
+  }
+  let max_concurrency = match fields.get("max_concurrency") {
+    Some(@json.Json::Number(n, ..)) => n.to_int()
+    _ => 1
+  }
+  let occupied = match fields.get("occupied") {
+    Some(@json.Json::Number(n, ..)) => Some(n.to_int())
+    _ => None
+  }
+  let watcher_error = match fields.get("watcher_error") {
+    Some(@json.Json::String(text)) => text
+    _ => ""
+  }
+  let started_at = match fields.get("started_at") {
+    Some(@json.Json::Number(n, ..)) => n.to_int64()
+    _ => 0L
+  }
+  Some({ paused, max_concurrency, occupied, watcher_error, started_at })
+}
+
+///|
+/// main's warning precedence: a live-update failure first, then the watcher's
+/// own error, then a failed queue-status read. `None` means no banner.
+pub fn Model::warning(self : Model) -> (String, String)? {
+  match self.live_error {
+    Some(error) => Some(("Live updates unavailable.", error))
+    None =>
+      if self.watcher_error.length() > 0 {
+        Some(("OpenCode warning.", self.watcher_error))
+      } else {
+        None
+      }
+  }
+}
+
+///|
+/// Apply a service snapshot to the model. A changed `started_at` means the
+/// server restarted: every cursor is stale, so the event cursor resets and the
+/// data reloads (main's `reset` branch when `started_at` changes). A snapshot
+/// without a start time (`service.status` does not carry one) keeps the one a
+/// `service` frame already established, so a poll cannot erase the restart
+/// baseline.
+pub fn Model::apply_service(self : Model, view : LiveService) -> Model {
+  let restarted = self.started_at != 0L &&
+    view.started_at != 0L &&
+    view.started_at != self.started_at
+  {
+    ..self,
+    paused: view.paused,
+    max_concurrency: view.max_concurrency,
+    occupied: view.occupied,
+    watcher_error: view.watcher_error,
+    started_at: if view.started_at != 0L {
+      view.started_at
+    } else {
+      self.started_at
+    },
+    last_event: if restarted { 0L } else { self.last_event },
+  }
 }
 
 ///|
@@ -229,6 +333,9 @@ fn initial() -> Model {
     busy: false,
     paused: false,
     max_concurrency: 1,
+    started_at: 0L,
+    watcher_error: "",
+    live_error: None,
     last_event: 0L,
     drafts: storage_get("gilir.draft.body"),
     comment: "",
@@ -456,25 +563,9 @@ fn cmd_load(emit : @cmd.Emit[Msg]) -> @cmd.Cmd {
     fn(result) {
       match result {
         Ok(value) =>
-          match value {
-            @json.Json::Object(fields) => {
-              let paused = match fields.get("paused") {
-                Some(@json.Json::True) => true
-                _ => false
-              }
-              let max = match fields.get("max_concurrency") {
-                Some(@json.Json::Number(n, ..)) => n.to_int()
-                _ => 1
-              }
-              let occupied = match fields.get("occupied") {
-                Some(@json.Json::Number(n, ..)) => Some(n.to_int())
-                _ => None
-              }
-              emit(
-                ServiceLoaded({ paused, max_concurrency: max, updated_at: 0L }, occupied=occupied),
-              )
-            }
-            _ => @rabbita.none
+          match decode_live_service(value) {
+            Some(view) => emit(ServiceLoaded(view))
+            None => @rabbita.none
           }
         Err(error) => emit(Failed(error.message))
       }
@@ -772,16 +863,7 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
     }
     ProjectsLoaded(projects) => ({ ..model, projects, }, @rabbita.none)
     ReposLoaded(repos) => ({ ..model, repos, }, @rabbita.none)
-    ServiceLoaded(settings, occupied~) =>
-      (
-        {
-          ..model,
-          paused: settings.paused,
-          max_concurrency: settings.max_concurrency,
-          occupied,
-        },
-        @rabbita.none,
-      )
+    ServiceLoaded(view) => (model.apply_service(view), @rabbita.none)
     DetailLoaded(seq, detail) => {
       // A response is stale when a newer route or request has moved on, or when
       // it describes a different task than the URL. Either way it is dropped. A
@@ -1051,17 +1133,42 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
       )
     Failed(message) =>
       ({ ..model, busy: false, error: error_text(message), }, @rabbita.none)
-    // The SSE stream is the primary signal. If it is unavailable (a proxy that
-    // buffers it), this fallback must still refresh real data; the previous
-    // version scanned task-list rows for a numeric id they never carry.
-    EventTick => {
-      // Polling must refresh the open detail too, or blockers and comments go
-      // stale whenever SSE is unavailable. It does not force: a request still in
-      // flight is left to finish, so a server slower than the tick can answer.
-      let (model, detail) = request_detail(model, emit)
-      (model, @rabbita.batch([cmd_load(emit), detail]))
+    LiveOpened => (
+      // A successful connection clears the live error; the data reload comes
+      // from the service and event frames the stream delivers next.
+      { ..model, live_error: None },
+      @rabbita.none,
+    )
+    LiveFailed(message) => (
+      // The stream reconnects on its own 1 s -> 15 s backoff. The banner offers
+      // an immediate Retry rather than waiting out the delay.
+      { ..model, live_error: Some(error_text(message)) },
+      @rabbita.none,
+    )
+    RetryLiveRequested => {
+      retry_events()
+      (model, @rabbita.none)
     }
-    EventsSeen(id) => ({ ..model, last_event: id, }, cmd_load(emit))
+    ServiceEvent(text) => {
+      let parsed = @json.parse(text) catch { _ => @json.null }
+      match decode_live_service(parsed) {
+        Some(view) => {
+          // A restart invalidates every cursor, so reload lists and the open
+          // detail even when no event id advances.
+          let restarted = model.started_at != 0L &&
+            view.started_at != 0L &&
+            view.started_at != model.started_at
+          let base = model.apply_service(view)
+          if restarted {
+            let (base, detail) = request_detail(base, emit, force=true)
+            (base, @rabbita.batch([cmd_load(emit), detail]))
+          } else {
+            (base, @rabbita.none)
+          }
+        }
+        None => (model, @rabbita.none)
+      }
+    }
     CommentChanged(value) => ({ ..model, comment: value, }, @rabbita.none)
     DependencyChanged(value) =>
       ({ ..model, blocker_text: value, }, @rabbita.none)
@@ -1340,10 +1447,10 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
 ///|
 fn subscriptions(model : Model, emit : @cmd.Emit[Msg]) -> @sub.Sub {
   let _ = model
-  // The SSE stream is the primary signal; the timer is a safety net for
-  // environments where EventSource is blocked.
+  // The live stream is the only refresh signal: it carries domain events and
+  // the service state, reconnects with main's backoff and pauses while the tab
+  // is hidden. There is no fallback timer to paper over a broken stream.
   @sub.batch([
-    @sub.every(5000, emit(EventTick)),
     start_events(emit),
     start_history(emit),
     start_body_clicks(emit),
@@ -1414,8 +1521,13 @@ fn start_events(emit : @cmd.Emit[Msg]) -> @sub.Sub {
     @sub.SubLoader(fn(_payload, scheduler) {
       // `emit` only builds a Cmd; a subscription must schedule it, otherwise
       // the message is dropped and the dashboard never refreshes.
-      subscribe_events(fn(text) { scheduler.add(emit(ServerEvent(text))) })
-      Some({ unload: fn(_scheduler) { () }, update_tagger: fn(_error) { () }, })
+      subscribe_events(
+        fn(text) { scheduler.add(emit(ServerEvent(text))) },
+        fn(text) { scheduler.add(emit(ServiceEvent(text))) },
+        fn() { scheduler.add(emit(LiveOpened)) },
+        fn(message) { scheduler.add(emit(LiveFailed(message))) },
+      )
+      Some({ unload: fn(_scheduler) { unsubscribe_events() }, update_tagger: fn(_error) { () }, })
     }),
   )
 }

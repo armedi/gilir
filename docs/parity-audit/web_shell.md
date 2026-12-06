@@ -97,8 +97,8 @@ Evidence: `GET /nope` → main `404 not found`, port `200` + SPA shell.
 
 | sev | main:line | port | what differs | ID |
 |---|---|---|---|---|
-| H | 276-358 | `app.mbt:1185-1195`, `events.mbt:5-14` | live updates are a `web.changes` long-poll chain (35 s timeout, `{started_at,activity,watcher}` cursor validation, 1 s→15 s exponential backoff, `visibilitychange` pause/resume, `retryLiveUpdates`); port uses SSE (`EventSource('/api/v1/events')`, port-only) plus a 5 s `EventTick` timer, with no cursor validation, no backoff, no visibility pause | NEW (D18 partly) |
-| H | 184-192,815-831 | absent | `watcherWarning()` precedence (`liveError` → `service.watcher_error` → `serviceError`) with the `watcher-banner` + **Retry**; port shows no warning at all (verified: port says `Running` with `watcher_error:"cannot read OpenCode sessions"`) | U5/D18 |
+| H ✔ | 276-358 | `app.mbt`, `events.mbt:5-14` | **Fixed (GILIR-7).** Live updates keep the port's SSE transport but restore main's change loop: `EventSource` recreated per attempt, 1 s→15 s exponential backoff with a reset on open, `visibilitychange` pause/resume, Retry (`RetryLiveRequested`), `started_at` restart detection (reset the cursor and reload), and the 5 s `EventTick` timer is gone. The stream also carries main's `{started_at, watcher, activity}` cursor data as a `service` frame. | NEW (D18 partly) |
+| H ✔ | 184-192,815-831 | `app.mbt` `Model::warning`, `view.mbt` `view_warning_banner` | **Fixed (GILIR-7).** The banner follows main's precedence: `Live updates unavailable.` (stream down) → `OpenCode warning.` (watcher error), each with a **Retry** that reconnects the stream or refreshes the queue status. | U5/D18 |
 | H | 654,802-813,861-890 | `view.mbt:1330-1337` | `primaryHref` = `/tasks/new` or `/projects/repos/new` when no repos, plus the "Add repository" CTA label | U8/D19 |
 | H | 682-689,157,159-166,528-533 | `app.mbt:144-186` | `task.delete`, the `deletedTaskIds` tombstone set, `forgetTask` eviction and "Task deleted" toast | D6 |
 | H | 638-665,72-74,234-274 | absent | `setAddingRepo`/`handleRepoAdded` (history-aware add-repo open/close, repo+project reload, "Repository added") | D3 |
@@ -232,7 +232,7 @@ Evidence: `GET /nope` → main `404 not found`, port `200` + SPA shell.
 
 | sev | port | what it does | note |
 |---|---|---|---|
-| M | `app.mbt:1185-1195`, `events.mbt:5-14` | SSE `EventSource('/api/v1/events')` as the primary refresh signal (`ServerEvent` parses `id` and refetches lists+detail when it advances), with a 5 s `EventTick` fallback | main has no SSE endpoint use at all — it only long-polls `web.changes`. Divergent refresh mechanism (timing, ordering, duplicate refetch behaviour). |
+| M | `app.mbt`, `events.mbt` | SSE `EventSource('/api/v1/events')` as the only refresh signal: main's change loop (backoff, visibility pause, Retry) over the port's streaming transport, plus a named `service` frame for the header. The 5 s `EventTick` fallback is gone. | Deliberate: the port keeps SSE over `web.changes` (see the task decisions); the observable updates and recovery match main's. |
 | L | `app.mbt:900-903` | `EventsSeen` → `cmd_load` unconditional refetch on every event id | extra requests |
 | L | `assets.mbt:7` | `<noscript>Gilir needs JavaScript.</noscript>` and `#app` mount id | document structure |
 | M | `app.mbt:239` | actor `web` for all dashboard commands (main: `user`) | changes event attribution and comment ownership (see api.js row) |

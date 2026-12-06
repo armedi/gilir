@@ -4,6 +4,7 @@ import {
   "gilir/server/store",
   "gilir/server/opencode",
   "moonbitlang/async",
+  "moonbitlang/core/debug",
 }
 
 supported_targets = "native"
