@@ -228,8 +228,8 @@ Resume: `Last-Event-ID` (browser) and `?last_event_id=` (a client that owns its
 reconnect policy and cannot use `EventSource`'s automatic resume) both resume
 exactly after the cursor; a malformed value is still 400. A cursor above the
 newest event (a restart on a different database) starts at the live edge
-instead of silencing the stream, and an unreadable newest-id read is a 500, not
-a replay from zero. A full 200-row batch drains again immediately, so a long
+instead of silencing the stream, a negative cursor is 400, and an unreadable
+newest-id read is a 500, not a replay from zero. A full 200-row batch drains again immediately, so a long
 resume catches up in seconds rather than one batch per keepalive.
 
 Deliberate deviations:
@@ -257,9 +257,12 @@ Banners follow main's three levels: `Live updates unavailable.` (stream down) �
 `OpenCode warning.` (watcher error) → `Queue status unavailable.` (status read
 failed), each with a Retry. A failed task read is main's pane banner
 (`Could not load this task.` with no snapshot, `Live updates paused.` with one)
-with an in-pane Retry, not a header notice. A read that failed recovers on the
-next reconnect or keepalive, and a 5 s retry timer runs only while a read is
-broken — main retried a failed pane on every change response, and the keepalive
-is that signal. A rejected `service.update` puts the optimistic pause/concurrency
-back. A changed `started_at` resets the event cursor (model and bridge) and
-reloads, main's restart reset.
+with an in-pane Retry, not a header notice. A failed *read* (`list_error`,
+`service_error`, `detail_error`) recovers on the next reconnect and on a 5 s
+client timer that exists only while a read is broken; an action notice in
+`error` ("select a task first") is never retried and never starts that timer.
+A rejected `service.update` puts the optimistic pause/concurrency back. A
+changed `started_at` resets the event cursor (model and bridge) and reloads,
+main's restart reset. The bridge resets its backoff on the first frame rather
+than on open, so a connection that opens and drops before sending anything
+keeps backing off.

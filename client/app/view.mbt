@@ -849,7 +849,6 @@ fn can_block(status : TaskStatus) -> Bool {
 }
 
 ///|
-///|
 /// main's detail-pane error banner (`TaskDetailPane.jsx`): "Live updates
 /// paused." when a snapshot is already shown and a refresh failed, "Could not
 /// load this task." when nothing loaded, each with a Retry.
@@ -1390,17 +1389,30 @@ fn view_header(model : Model, emit : @cmd.Emit[Msg]) -> Html {
         ]),
       ]),
       div(class="header-actions", [
-        if model.error.length() > 0 {
-          div(class="header-notice", [
-            span(
-              class="header-notice-dot",
-              attrs=@html.Attrs::build().attribute("aria-hidden", "true"),
-              "",
-            ),
-            span(model.error),
-          ])
-        } else {
-          text("")
+        {
+          // A broken list read outranks an action notice: it says the queue may
+          // be stale, not just that one action was rejected.
+          let notice = match model.list_error {
+            Some(message) => Some(message)
+            None =>
+              if model.error.length() > 0 {
+                Some(model.error)
+              } else {
+                None
+              }
+          }
+          match notice {
+            Some(message) =>
+              div(class="header-notice", [
+                span(
+                  class="header-notice-dot",
+                  attrs=@html.Attrs::build().attribute("aria-hidden", "true"),
+                  "",
+                ),
+                span(message),
+              ])
+            None => text("")
+          }
         },
         div(
           class="service-strip " + state,

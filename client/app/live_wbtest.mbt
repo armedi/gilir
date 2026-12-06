@@ -94,8 +94,7 @@ test "a watcher error shows the warning banner" {
 }
 
 ///|
-/// A stream failure shows `Live updates unavailable.` ahead of any watcher
-/// error, with a Retry that reconnects the stream.
+/// A reconnect starts at the live edge, so it reloads to close the gap.
 test "a reconnect reloads to close the missed-change gap" {
   // A reconnect starts at the live edge, so anything that changed while the
   // stream was down must be reloaded instead of waiting for the next event.
@@ -336,4 +335,58 @@ test "a restart resets the cursor even with higher ids" {
   )), no_emit())
   assert_eq(model.last_event, 2L)
   assert_false(@debug.to_string(cmd) == "[]")
+}
+
+///|
+/// Only a broken *read* starts the retry timer. An action notice ("select a
+/// task first") is not a read failure and must never keep the 5 s timer alive.
+test "an action notice does not start the retry timer" {
+  let model = live_apply(initial(), Failed("select a task first"))
+  assert_eq(model.list_error, None)
+  let (_, cmd) = update(model, LiveIdle, no_emit())
+  assert_eq(@debug.to_string(cmd), "[]")
+  // The notice is still shown as the header notice.
+  assert_true(live_render(model).contains("select a task first"))
+}
+
+///|
+/// A failed list read starts the retry, and a successful reload clears it, so
+/// the timer stops once the read recovers.
+test "a list failure retries and clears on success" {
+  let model = live_apply(initial(), ListFailed("offline"))
+  assert_eq(model.list_error, Some("offline"))
+  let (_, cmd) = update(model, LiveIdle, no_emit())
+  assert_false(@debug.to_string(cmd) == "[]")
+  assert_true(live_render(model).contains("offline"))
+  // A successful list read clears the failure; the next idle does nothing.
+  let recovered = live_apply(model, TasksLoaded([]))
+  assert_eq(recovered.list_error, None)
+  let (_, cmd) = update(recovered, LiveIdle, no_emit())
+  assert_eq(@debug.to_string(cmd), "[]")
+  // Projects or repos recovering also clears it.
+  let model = live_apply(initial(), ListFailed("offline"))
+  assert_eq(live_apply(model, ProjectsLoaded([])).list_error, None)
+  assert_eq(live_apply(model, ReposLoaded([])).list_error, None)
+}
+
+///|
+/// A pane failure does not survive navigation. Leaving the task clears it, so
+/// it cannot show under another task or keep the timer alive on the queue.
+test "a detail failure does not survive navigation" {
+  let (model, _) = update(initial(), UrlChanged("/tasks/GILIR-1"), no_emit())
+  let (model, _) = update(model, DetailFailed(model.detail_seq, {
+    code: "internal_error",
+    message: "boom",
+    status: 500,
+  }), no_emit())
+  assert_eq(model.detail_error, Some("boom"))
+  // Moving to another task clears it before that task's own read resolves.
+  let (other, _) = update(model, UrlChanged("/tasks/GILIR-2"), no_emit())
+  assert_eq(other.detail_error, None)
+  assert_false(live_render(other).contains("boom"))
+  // Leaving for the queue clears it and stops the retry timer.
+  let (queue, _) = update(model, UrlChanged("/"), no_emit())
+  assert_eq(queue.detail_error, None)
+  let (_, cmd) = update(queue, LiveIdle, no_emit())
+  assert_eq(@debug.to_string(cmd), "[]")
 }

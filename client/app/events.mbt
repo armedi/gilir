@@ -24,7 +24,7 @@ extern "js" fn js_start_events(
   #|  if (typeof window === 'undefined') return
   #|  const key = '__gilirLive'
   #|  if (window[key] && window[key].destroy) window[key].destroy()
-  #|  const state = { source: null, timer: 0, delay: 1000, lastId: 0, active: false }
+  #|  const state = { source: null, timer: 0, delay: 1000, lastId: 0, active: false, ready: false }
   #|  const clearTimer = () => {
   #|    if (state.timer) { clearTimeout(state.timer); state.timer = 0 }
   #|  }
@@ -52,20 +52,33 @@ extern "js" fn js_start_events(
   #|      return
   #|    }
   #|    state.source = source
+  #|    // The delay resets on the first frame, not on open: a connection that
+  #|    // opens and drops before sending anything must keep backing off instead
+  #|    // of retrying (and reloading) once a second forever.
+  #|    const ready = () => {
+  #|      if (!state.ready) {
+  #|        state.ready = true
+  #|        state.delay = 1000
+  #|        onOpen()
+  #|      }
+  #|    }
   #|    source.onopen = () => {
-  #|      state.delay = 1000
-  #|      onOpen()
+  #|      // A placeholder connection is not proof the stream works; wait for a
+  #|      // frame before telling the app it recovered.
   #|    }
   #|    source.onerror = () => {
   #|      if (state.source !== source) return
+  #|      state.ready = false
   #|      closeSource()
   #|      onError('Cannot reach the Gilir API.')
   #|      schedule()
   #|    }
   #|    source.addEventListener('service', (message) => {
+  #|      ready()
   #|      onService(message.data)
   #|    })
   #|    source.onmessage = (message) => {
+  #|      ready()
   #|      const id = Number(message.lastEventId)
   #|      if (Number.isFinite(id) && id > state.lastId) state.lastId = id
   #|      onEvent(message.data)
