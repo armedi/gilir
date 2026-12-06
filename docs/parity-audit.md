@@ -155,19 +155,19 @@ showed errors.
 | S2 | H ✔ | Projects with any repo link can't be deleted (FK RESTRICT); main removes links when repos stay linked elsewhere. | `projects.go:118-140` | `projects.mbt:103-125` |
 | S3 | H | Human update/block/unblock don't settle open attempts (see W3). | `tasks.go:482-490,572-591,642-650,720-724` | `tasks.mbt:444-550` |
 | S4 | H | No explanatory comment on WAIT_TIMEOUT (session, URL, how to resume). | `queue.go:1062-1107` | absent |
-| S5 | M | `in-review → backlog` treated as request-changes (requires message). | `tasks.go:510-517` | `tasks.mbt:464-483` |
-| S6 | M | Stray `message` on `task.update` silently ignored (main rejects). | `tasks.go:361-367` | `tasks.mbt:444-490` |
+| S5 | M ✔ | `in-review → backlog` treated as request-changes (requires message). | `tasks.go:510-517` | `tasks.mbt:464-483` |
+| S6 | M ✔ | Stray `message` on `task.update` silently ignored (main rejects). | `tasks.go:361-367` | `tasks.mbt:444-490` |
 | S7 | M ✔ | Duplicate depend/undepend still logs events; no `updated_at` bump on real change. | `tasks.go:838-895` | `tasks.mbt:873-927` |
 | S8 | M ✔ | No-op `service.update` still bumps `updated_at` + emits `queue.updated`. | `queue.go:48-51` | `store.mbt:679-710` |
 | S9 | M | Dispatch tie-break “fewer blockers in review” dropped. | `queue.go:172-188` | `planner.mbt:261-267` |
 | S10 | M | List orders differ (tasks by creation, projects/repos by id on main). | `tasks.go:1215`, `projects.go:153`, `repos.go:281` | `tasks.mbt:999-1006`, `projects.mbt:130`, `repos.mbt:229-234` |
-| S11 | M | Repo change allowed after a worktree was recorded (main refuses). | `tasks.go:391-396` | `tasks.mbt:389-410` |
+| S11 | M ✔ | Repo change allowed after a worktree was recorded (main refuses). | `tasks.go:391-396` | `tasks.mbt:389-410` |
 | S12 | M ✔ | Approval message dropped (main records a comment). | `tasks.go:1150-1161` | `tasks.mbt:832-834` |
 | S13 | M | Duplicate `repo add` returns existing instead of Conflict; auto-project names not disambiguated (`parent/base`, `-2`). | `repos.go:46-65,366-401` | `repos.mbt:39-54,395-433` |
 | S14 | M | `link_session` lacks validation/idempotency; duplicate emits event. | `queue.go:709-786` | `attempts.mbt:591-650` |
 | S15 | M ✔ (project_id) | `task.created`/`task.updated` payloads differ (main: fields / `{old,new}` deltas; port: full task incl. body); activity `project_id` lost. The activity rows and hook feed keep `project_id`; payload deltas stay port-shaped. | `tasks.go:184-196,435-462` | `events.mbt:119-120`, `store.mbt:530-579` |
-| S16 | M | `block` allowed from `blocked.timeout_*`. | `statemachine.go:191-283` | `status.mbt:832-898` |
-| S17 | M | `--status todo` / `in-progress` on a task already in that superstate is no longer a no-op. | `tasks.go:506-509` | `tasks.mbt:447-462` |
+| S16 | M ✔ | `block` allowed from `blocked.timeout_*`. | `statemachine.go:191-283` | `status.mbt:832-898` |
+| S17 | M ✔ | `--status todo` / `in-progress` on a task already in that superstate is no longer a no-op. | `tasks.go:506-509` | `tasks.mbt:447-462` |
 | S18 | M | Hook cursor / activity paging not validated or clamped (default 100, max 1000). | `activity.go:19-110` | `store.mbt:530-626` |
 | S19 | L | `auto_unblocked` reason; session state `linked` vs `active`; actor `scheduler` vs `system`; id formats; missing schema CHECKs and foreign-DB refusal; comment error codes and edit/remove projection on `show`; lost actionable error hints. | various | various |
 
@@ -263,7 +263,7 @@ per-area reports also add detail to the IDs above. ✔ = re-checked by hand.
 | N18 | M | `CloseDeparted` accepts any departed status instead of the single observed one. Re-attach emits spurious `session.linked`, and one refusal aborts the batch. |
 | N19 | M | Unreadable `/api/info` is swallowed (`pid=0`) and the tick still settles/closes attempts. Main fails the tick. |
 | N20 | M | No occupancy revision/change detection; the initial “not yet polled” state is absent. |
-| N21 | M | State machine: `in-progress.starting` + TREE_ACTIVE → `running` (main refuses). Quiet/settle/input/timeout triggers there are ignored rather than refused. `blocked.manual` default detail is `""` instead of `Blocked`. |
+| N21 | M ✔ | State machine: `in-progress.starting` + TREE_ACTIVE → `running` (main refuses). Quiet/settle/input/timeout triggers there are ignored rather than refused. `blocked.manual` default detail is `""` instead of `Blocked`. |
 
 ### OpenCode connection
 | # | Sev | Finding |

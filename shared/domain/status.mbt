@@ -122,6 +122,7 @@ pub fn TaskStatus::is_leaf(self : TaskStatus) -> Bool {
 /// A status filter, which the protocol must preserve exactly: `--status todo`
 /// means the whole todo group, while `--status todo.queued` means one leaf.
 /// `TaskStatus` alone cannot express that, because both parse to the same leaf.
+#derive(Eq, @debug.Debug)
 pub(all) enum StatusFilter {
   Group(TaskStatus)
   Leaf(TaskStatus)
