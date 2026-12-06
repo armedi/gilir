@@ -152,7 +152,7 @@ test "an empty comment clears its stored draft" {
 }
 
 ///|
-test "a successful comment clears the draft without losing text typed meanwhile" {
+test "a comment success clears the draft and text while still on the task" {
   let emit = no_emit()
   let (model, _) = update(
     memory_model(),
@@ -165,10 +165,39 @@ test "a successful comment clears the draft without losing text typed meanwhile"
   let (model, _) = update(model, CommentRequested, emit)
   assert_eq(model.comment, "first")
   assert_true(model.store.read(key) is Some(_))
-  // Success clears both, but the command refresh is a separate step.
-  let (model, _) = update(model, CommentConsumed(@domain.TaskId::new(1).unwrap()), emit)
+  // The textarea and button are disabled while the request runs, which is
+  // main's guard against a second note being typed and then cleared. The
+  // success clears both the draft and the visible text, as main does.
+  let (model, _) = update(
+    model,
+    CommentConsumed(@domain.TaskId::new(1).unwrap()),
+    emit,
+  )
   assert_eq(model.comment, "")
   assert_true(model.store.read(key) is None)
+  assert_false(model.comment_busy)
+}
+
+///|
+test "a successful comment clears the draft and the visible text" {
+  let emit = no_emit()
+  let (model, _) = update(
+    memory_model(),
+    DetailLoaded(body_detail(body_task(1, "one", 10L))),
+    emit,
+  )
+  let (model, _) = update(model, CommentChanged("only note"), emit)
+  let key = comment_draft_key(@domain.TaskId::new(1).unwrap())
+  let (model, _) = update(model, CommentRequested, emit)
+  assert_true(model.store.read(key) is Some(_))
+  let (model, _) = update(
+    model,
+    CommentConsumed(@domain.TaskId::new(1).unwrap()),
+    emit,
+  )
+  assert_eq(model.comment, "")
+  assert_true(model.store.read(key) is None)
+  assert_false(model.comment_busy)
 }
 
 ///|
@@ -233,7 +262,7 @@ test "reopening a closed task restores its stored drafts" {
 }
 
 ///|
-test "a failed comment request keeps the stored draft" {
+test "a failed comment request keeps the stored draft and re-enables the box" {
   let emit = no_emit()
   let (model, _) = update(
     memory_model(),
@@ -242,7 +271,11 @@ test "a failed comment request keeps the stored draft" {
   )
   let (model, _) = update(model, CommentChanged("keep me"), emit)
   let key = comment_draft_key(@domain.TaskId::new(1).unwrap())
+  // The request is issued, then the server refuses it.
+  let (model, _) = update(model, CommentRequested, emit)
+  assert_true(model.comment_busy)
   let (model, _) = update(model, Failed("offline"), emit)
+  assert_false(model.comment_busy)
   assert_eq(model.comment, "keep me")
   assert_true(model.store.read(key) is Some(_))
 }

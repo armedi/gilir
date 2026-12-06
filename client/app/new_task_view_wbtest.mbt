@@ -48,25 +48,42 @@ test "the composer renders main's fields, hints and actions" {
 }
 
 ///|
-test "the selects are bound to the form state, matching D10" {
+/// The rendered opening tag of the element carrying `id="<id>"`, so an
+/// assertion talks about the control rather than any attribute anywhere.
+fn tag_with_id(html : String, id : String) -> String {
+  let needle = "id=\"" + id + "\""
+  let index = html.find(needle).unwrap_or(0)
+  let mut start = index
+  while start > 0 && html.unsafe_get(start) != '<' {
+    start = start - 1
+  }
+  let rest = html[start:]
+  rest[:rest.find(">").unwrap() + 1].to_owned()
+}
+
+///|
+test "the repository select is bound to the form state, matching D10" {
   let (model, _) = update(composer_model(), SetView(NewTask), no_emit())
-  // Rabbita writes a controlled `value` property on the select itself, so the
-  // bound repository is selected even before the user touches the control.
   let html = render_composer(model)
-  assert_true(html.contains("value=\"1\""))
-  // Every option is also marked selected for the bound values.
-  assert_true(html.contains("selected"))
-  // A project chosen from the multi-project select is the bound value.
-  let (model2, _) = update(
-    memory_model(),
-    ReposLoaded(multi_project_repos()),
-    no_emit(),
-  )
-  let (model2, _) = update(model2, ProjectsLoaded(multi_project_projects()), no_emit())
-  let (model2, _) = update(model2, SetView(NewTask), no_emit())
-  let html2 = render_composer(model2)
-  assert_true(html2.contains("id=\"new-task-project\""))
-  assert_true(html2.contains("value=\"1\""))
+  // Rabbita writes a controlled `value` property on the select itself, so the
+  // bound repository is selected before the user touches the control; this is
+  // the bug that made a single-repository create fail.
+  let select = tag_with_id(html, "new-task-repository")
+  assert_true(select.contains("value=\"1\""))
+  // The matching option is selected too, so a SSR/hydrated first paint agrees.
+  assert_true(html.contains("<option title=\"/srv/alpha\" value=\"1\" selected>"))
+}
+
+///|
+test "the project select is bound to the auto-selected project" {
+  let (model, _) = update(memory_model(), ReposLoaded(multi_project_repos()), no_emit())
+  let (model, _) = update(model, ProjectsLoaded(multi_project_projects()), no_emit())
+  let (model, _) = update(model, SetView(NewTask), no_emit())
+  let html = render_composer(model)
+  let select = tag_with_id(html, "new-task-project")
+  assert_true(select.contains("value=\"1\""))
+  // The placeholder is not selected when a project is chosen.
+  assert_false(html.contains("value=\"\" selected"))
 }
 
 ///|

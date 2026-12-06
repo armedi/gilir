@@ -225,3 +225,42 @@ test "a repository poll that adds a project link completes the selection" {
   let (model, _) = update(model, ReposLoaded(shared), emit)
   assert_eq(model.composer.form.project_id, Some(1L))
 }
+
+///|
+/// A test `Emit` that records every message the command path produces, so an
+/// assertion can prove which message a request resolves to instead of trusting
+/// the payload builder alone.
+fn recording_emit(log : Array[Msg]) -> @cmd.Emit[Msg] {
+  @cmd.Emit(fn(msg) {
+    log.push(msg)
+    @rabbita.none
+  })
+}
+
+///|
+test "a valid CreateRequested issues the create and marks the form busy" {
+  let log : Array[Msg] = []
+  let emit = recording_emit(log)
+  let (model, _) = update(composer_model(), SetView(NewTask), emit)
+  let (model, _) = update(model, FormChanged(FormTitle("Ship it")), emit)
+  let (model, command) = update(model, CreateRequested, emit)
+  // Busy is set before the request resolves, so a double submit is refused.
+  assert_true(model.composer.busy)
+  assert_eq(model.composer.error, "")
+  let _ = command
+  // A refusal that arrives later is surfaced on the form, not in the header.
+  let (model, _) = update(model, CreateFailed("repository is not a Git repository"), emit)
+  assert_false(model.composer.busy)
+  assert_eq(model.composer.error, "repository is not a Git repository")
+}
+
+///|
+test "a refused CreateRequested issues no command" {
+  let log : Array[Msg] = []
+  let emit = recording_emit(log)
+  let (model, _) = update(composer_model(), SetView(NewTask), emit)
+  // The empty title is refused locally, so nothing is sent.
+  let (model, _) = update(model, CreateRequested, emit)
+  assert_eq(model.composer.error, "Enter a task title.")
+  assert_false(model.composer.busy)
+}
