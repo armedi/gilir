@@ -121,3 +121,247 @@ test "the new-task Write toggle cannot submit the form" {
   let button_tag = before[last_button:tag_end]
   assert_true(button_tag.contains("type=\"button\""))
 }
+
+// ---------------------------------------------------------------------------
+// Task detail actions (GILIR-26) rendered against main's markup. Server-side
+// rendering spells a true Boolean property as a bare ` disabled`.
+
+///|
+fn button_tag(html : String, label : String) -> String {
+  let needle = ">" + label + "</button>"
+  match html.find(needle) {
+    Some(index) => {
+      let before = html[:index].to_owned()
+      match before.rev_find("<button") {
+        Some(start) => before[start:].to_owned()
+        None => ""
+      }
+    }
+    None => ""
+  }
+}
+
+///|
+fn detail_model(
+  status : @domain.TaskStatus,
+  comments~ : Array[@domain.Comment] = [],
+  activity~ : Array[@domain.Activity] = [],
+  sessions~ : Array[@domain.Session] = [],
+  status_detail~ : String = "",
+  comment~ : String = "",
+) -> Model {
+  let task = action_task(1, status)
+  let model = loaded(
+    opened(1),
+    action_detail(
+      task,
+      comments~,
+      activity~,
+      sessions~,
+      status_detail~,
+    ),
+  )
+  if comment.length() > 0 {
+    update(model, CommentChanged(comment), no_emit()).0
+  } else {
+    model
+  }
+}
+
+///|
+test "only the comment button submits the composer form" {
+  let html = render(detail_model(@domain.InReview))
+  assert_true(html.contains("class=\"composer-form\""))
+  assert_true(button_tag(html, "Comment").contains("type=\"submit\""))
+  assert_true(button_tag(html, "Request changes").contains("type=\"button\""))
+  assert_true(button_tag(html, "Approve").contains("type=\"button\""))
+  assert_false(button_tag(html, "Approve").contains("type=\"submit\""))
+  let blockable = render(detail_model(@domain.Todo(@domain.Queued)))
+  assert_true(button_tag(blockable, "Block").contains("type=\"button\""))
+}
+
+///|
+test "composer buttons wait for text and render main's labels" {
+  let empty = render(detail_model(@domain.InReview))
+  assert_true(button_tag(empty, "Comment").contains(" disabled"))
+  assert_true(button_tag(empty, "Request changes").contains(" disabled"))
+  assert_true(button_tag(render(detail_model(@domain.Todo(@domain.Queued))), "Block").contains(" disabled"))
+  // Approve never needs a message.
+  assert_false(button_tag(empty, "Approve").contains(" disabled"))
+  assert_true(empty.contains("Add a comment to request changes"))
+  let typed = render(detail_model(@domain.InReview, comment="looks good"))
+  assert_false(button_tag(typed, "Comment").contains(" disabled"))
+  assert_false(button_tag(typed, "Request changes").contains(" disabled"))
+  let typed_block = render(detail_model(@domain.Todo(@domain.Queued), comment="because"))
+  assert_false(button_tag(typed_block, "Block").contains(" disabled"))
+  assert_true(typed.contains("Markdown supported · ⌘↵ to comment"))
+  let blockable = render(detail_model(@domain.Todo(@domain.Queued)))
+  assert_true(blockable.contains("Explain why it is blocked"))
+}
+
+///|
+test "a timeout on input cannot be unblocked from the composer" {
+  let html = render(detail_model(@domain.Blocked(@domain.Timeout(@domain.Input))))
+  assert_true(button_tag(html, "Unblock &amp; re-queue").contains(" disabled"))
+  let manual = render(detail_model(@domain.Blocked(@domain.Manual)))
+  assert_false(button_tag(manual, "Unblock &amp; re-queue").contains(" disabled"))
+}
+
+///|
+test "the timed-out idle and failed states offer their moves" {
+  let idle = render(detail_model(@domain.Blocked(@domain.Timeout(@domain.Idle))))
+  assert_true(idle.contains("Move to in-review"))
+  let failed = render(detail_model(@domain.Failed))
+  assert_true(button_tag(failed, "Retry").contains("type=\"button\""))
+  assert_false(failed.contains("Move to in-review"))
+}
+
+///|
+test "the composer carries its sr-only label, aria and inline error" {
+  let html = render(detail_model(@domain.InReview))
+  assert_true(html.contains("for=\"task-comment-input\""))
+  assert_true(html.contains(">Review comment</label>"))
+  assert_true(html.contains("id=\"task-comment-input\""))
+  assert_true(html.contains("data-comment-input"))
+  assert_true(html.contains("aria-label=\"Review and comment\""))
+  assert_true(html.contains("aria-label=\"Task stream\""))
+  assert_true(html.contains("aria-label=\"Task body\""))
+  assert_true(html.contains("id=\"stream-activity-heading\""))
+  let (model, _) = update(detail_model(@domain.InReview), CommentRequested, no_emit())
+  let html = render(model)
+  assert_true(html.contains(">Enter a comment.</p>"))
+  assert_true(html.contains("id=\"task-comment-error\""))
+  assert_true(html.contains("role=\"alert\""))
+}
+
+///|
+test "the blocked banner shows the block reason" {
+  let html = render(
+    detail_model(
+      @domain.Blocked(@domain.Manual),
+      status_detail="waiting on the ledger migration",
+    ),
+  )
+  assert_true(html.contains(">Blocked</span>"))
+  assert_true(html.contains("composer-status-detail"))
+  assert_true(html.contains("waiting on the ledger migration"))
+  assert_true(html.contains("This task is not dispatched until it is unblocked."))
+}
+
+///|
+test "only an http session offers the OpenCode link" {
+  let session : @domain.Session = {
+    id: "s1",
+    url: "http://127.0.0.1:4096/session/s1",
+    state: "running",
+    attempt_id: "a1",
+    worktree: None,
+    created_at: 0L,
+  }
+  let waiting = render(
+    detail_model(@domain.Waiting(@domain.Idle), sessions=[session]),
+  )
+  assert_true(waiting.contains("Open in OpenCode ↗"))
+  assert_true(waiting.contains("href=\"http://127.0.0.1:4096/session/s1\""))
+  let hostile : @domain.Session = { ..session, url: "javascript:alert(1)" }
+  let hostile_render = render(
+    detail_model(@domain.Waiting(@domain.Idle), sessions=[hostile]),
+  )
+  assert_false(hostile_render.contains("Open in OpenCode ↗"))
+}
+
+///|
+test "delete shows main's confirmation and close icon" {
+  let html = render(detail_model(@domain.Todo(@domain.Queued)))
+  assert_true(html.contains("aria-label=\"Delete task GILIR-1\""))
+  assert_false(html.contains("Delete task GILIR-1?"))
+  // The close button draws main's X path instead of a glyph.
+  assert_true(html.contains("<svg"))
+  assert_true(html.contains("M4 4L12 12M12 4L4 12"))
+  assert_true(html.contains("aria-label=\"Close task\""))
+  let (confirming, _) = update(detail_model(@domain.Todo(@domain.Queued)), DeleteStarted, no_emit())
+  let html = render(confirming)
+  assert_true(html.contains("task-delete-confirm"))
+  assert_true(html.contains(">Delete task GILIR-1?</span>"))
+  assert_true(html.contains("aria-label=\"Confirm deletion of task GILIR-1\""))
+  assert_true(html.contains(">Confirm delete</button>"))
+}
+
+///|
+test "the title becomes a click-to-edit control" {
+  let html = render(detail_model(@domain.Todo(@domain.Queued)))
+  assert_true(html.contains("inline-title-trigger"))
+  assert_true(html.contains("title=\"Click to edit title\""))
+  assert_true(html.contains(">Work</button>"))
+  let (editing, _) = update(detail_model(@domain.Todo(@domain.Queued)), TitleEditStarted, no_emit())
+  let html = render(editing)
+  assert_true(html.contains("inline-title-textbox"))
+  assert_true(html.contains("contenteditable=\"plaintext-only\""))
+  assert_true(html.contains("role=\"textbox\""))
+  assert_true(html.contains("aria-label=\"Task title\""))
+  assert_true(html.contains("aria-multiline=\"false\""))
+  assert_true(html.contains("data-placeholder=\"Untitled task\""))
+}
+
+///|
+test "only the dashboard actor's own comments can be edited" {
+  let comments = [action_comment(1, "mine"), action_comment(2, "theirs", actor="agent:x")]
+  let detail = action_detail(
+    action_task(1, @domain.Todo(@domain.Queued)),
+    comments=comments,
+    activity=[
+      action_activity(3, "task.commented", "{\"comment\":{\"id\":1,\"message\":\"mine\"}}"),
+      action_activity(4, "task.commented", "{\"comment\":{\"id\":2,\"message\":\"theirs\"}}", actor="agent:x"),
+    ],
+  )
+  let model = loaded(opened(1), detail)
+  let html = render(model)
+  assert_true(html.contains("aria-label=\"Edit comment\""))
+  assert_true(html.contains("aria-label=\"Remove comment\""))
+  assert_true(html.contains("<p>mine</p>"))
+  assert_true(html.contains("<p>theirs</p>"))
+  // Exactly one row offers the controls.
+  let needle = "aria-label=\"Edit comment\""
+  let first = html.find(needle).unwrap()
+  let tail = html[first + needle.length():].to_owned()
+  assert_false(tail.contains(needle))
+  // The edited marker comes from the live comment row.
+  let edited : @domain.Comment = { ..comments[0], edited_at: Some(9L) }
+  let detail = action_detail(
+    action_task(1, @domain.Todo(@domain.Queued)),
+    comments=[edited],
+    activity=[action_activity(3, "task.commented", "{\"comment\":{\"id\":1,\"message\":\"mine\"}}")],
+  )
+  assert_true(render(loaded(opened(1), detail)).contains("· edited"))
+  // A removed comment disappears.
+  let gone = action_detail(
+    action_task(1, @domain.Todo(@domain.Queued)),
+    comments=[],
+    activity=[action_activity(3, "task.commented", "{\"comment\":{\"id\":1,\"message\":\"mine\"}}")],
+  )
+  assert_false(render(loaded(opened(1), gone)).contains("<p>mine</p>"))
+}
+
+///|
+test "an open comment editor renders its draft and controls" {
+  let model = loaded(
+    opened(1),
+    action_detail(
+      action_task(1, @domain.Todo(@domain.Queued)),
+      comments=[action_comment(1, "original")],
+      activity=[action_activity(3, "task.commented", "{\"comment\":{\"id\":1,\"message\":\"original\"}}")],
+    ),
+  )
+  let (editing, _) = update(model, CommentEditStarted(1L, "original"), no_emit())
+  let html = render(editing)
+  assert_true(html.contains("activity-comment-edit"))
+  assert_true(html.contains("for=\"comment-edit-1\""))
+  assert_true(html.contains("Markdown supported · ⌘↵ to save"))
+  assert_false(html.contains("<p>original</p>"))
+  let (removing, _) = update(model, CommentRemoveStarted(1L), no_emit())
+  let html = render(removing)
+  assert_true(html.contains("role=\"group\""))
+  assert_true(html.contains("aria-label=\"Confirm comment removal\""))
+  assert_true(html.contains(">Remove this comment?</span>"))
+  assert_true(html.contains(">Confirm remove</button>"))
+}

@@ -321,3 +321,77 @@ pub fn bind_body_keys(
 ) -> (() -> Unit) {
   js_bind_body_keys(on_save, on_discard)
 }
+
+///|
+/// Focus the element a selector names once Rabbita has rendered it. Used for the
+/// delete confirmation, comment rows and title errors, where main moves focus.
+extern "js" fn js_focus_selector(selector : String) -> Unit =
+  #|(selector) => {
+  #|  if (typeof document === 'undefined' || typeof requestAnimationFrame === 'undefined') return
+  #|  requestAnimationFrame(() => {
+  #|    let element = null
+  #|    try { element = document.querySelector(selector) } catch (_) { return }
+  #|    if (element && typeof element.focus === 'function') element.focus()
+  #|  })
+  #|}
+
+///|
+/// Seed, focus and select-all the inline title editor. Rabbita owns no children
+/// of that element, so a poll can never overwrite what the user types.
+extern "js" fn js_open_title_editor(value : String) -> Unit =
+  #|(value) => {
+  #|  if (typeof document === 'undefined' || typeof requestAnimationFrame === 'undefined') return
+  #|  requestAnimationFrame(() => {
+  #|    const editor = document.querySelector('[data-title-editor]')
+  #|    if (!editor) return
+  #|    editor.textContent = value
+  #|    editor.focus()
+  #|    const range = document.createRange()
+  #|    range.selectNodeContents(editor)
+  #|    const selection = window.getSelection()
+  #|    if (!selection) return
+  #|    selection.removeAllRanges()
+  #|    selection.addRange(range)
+  #|  })
+  #|}
+
+///|
+/// The title editor's current text, read at save time (main reads `innerText`).
+extern "js" fn js_title_text() -> String =
+  #|() => {
+  #|  const editor = document.querySelector('[data-title-editor]')
+  #|  if (!editor) return ''
+  #|  return editor.innerText || editor.textContent || ''
+  #|}
+
+///|
+/// Classify a keydown for the task detail: `"mod-enter"`, `"enter"`, `"escape"`
+/// or `""`. An IME owns the keyboard until it commits (`isComposing`/229), so
+/// those events are ignored, exactly as main does.
+extern "js" fn js_key_intent(event : @dom.KeyboardEvent) -> String =
+  #|(event) => {
+  #|  if (!event || event.isComposing || event.keyCode === 229) return ''
+  #|  if (event.key === 'Enter') return event.metaKey || event.ctrlKey ? 'mod-enter' : 'enter'
+  #|  if (event.key === 'Escape') return 'escape'
+  #|  return ''
+  #|}
+
+///|
+pub fn focus_selector(selector : String) -> Unit {
+  js_focus_selector(selector)
+}
+
+///|
+pub fn open_title_editor(value : String) -> Unit {
+  js_open_title_editor(value)
+}
+
+///|
+pub fn title_text() -> String {
+  js_title_text()
+}
+
+///|
+pub fn key_intent(event : @dom.KeyboardEvent) -> String {
+  js_key_intent(event)
+}

@@ -109,3 +109,51 @@ test "service status reports occupied as the only slot count" {
     _ => fail("status must encode as an object")
   }
 }
+
+///|
+test "sessions and the open attempt decode from task.show" {
+  let session : @domain.Session = {
+    id: "ses_gilir_abc",
+    url: "http://127.0.0.1:4096/session/ses_gilir_abc",
+    state: "running",
+    attempt_id: "attempt-1",
+    worktree: Some("/tmp/worktree"),
+    created_at: 1700L,
+  }
+  let decoded = session_from_json(session_json(session)) catch {
+    _ => fail("session decode")
+  }
+  assert_eq(decoded.id, "ses_gilir_abc")
+  assert_eq(decoded.url, session.url)
+  assert_eq(decoded.state, "running")
+  assert_eq(decoded.attempt_id, "attempt-1")
+  assert_eq(decoded.worktree, Some("/tmp/worktree"))
+  assert_eq(decoded.created_at, 1700L)
+  let attempt : @domain.DispatchAttempt = {
+    id: "attempt-1",
+    task_id: @domain.TaskId::new(7).unwrap(),
+    repo_path: "/repo",
+    worktree: Some("/tmp/worktree"),
+    server_url: "http://127.0.0.1:4096",
+    server_pid: 42L,
+    state: @domain.Reserved,
+    outcome: None,
+    detail: "",
+    session_id: Some("ses_gilir_abc"),
+    created_at: 1700L,
+    finished_at: None,
+    prompt_claimed: true,
+    task_status: @domain.InProgress(@domain.Running),
+    task_status_detail: "",
+    task_status_since: 1700L,
+  }
+  let decoded = attempt_from_json(attempt_json(attempt)) catch {
+    _ => fail("attempt decode")
+  }
+  assert_eq(decoded.id, "attempt-1")
+  assert_eq(decoded.task_id.to_string(), "GILIR-7")
+  assert_eq(decoded.state, @domain.Reserved)
+  assert_eq(decoded.session_id, Some("ses_gilir_abc"))
+  assert_eq(decoded.task_status, @domain.InProgress(@domain.Running))
+  assert_true(decoded.prompt_claimed)
+}

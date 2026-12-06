@@ -444,12 +444,16 @@ fn body_block(model : Model, emit : @cmd.Emit[Msg]) -> Html {
   let editor = model.body_editor
   let unsaved = editor.dirty()
   if !editor.editing {
-    section(class="task-body-block", [
+    section(
+      class="task-body-block",
+      attrs=@html.Attrs::build().attribute("aria-label", "Task body"),
+      [
       div(class="task-body-view-wrap", [
         div(class="task-body-head", [
           if !unsaved {
             button(
               class="btn btn-ghost btn-sm",
+              type_="button",
               attrs=@html.Attrs::build().attribute(
                 "aria-label",
                 "Edit task body",
@@ -472,16 +476,19 @@ fn body_block(model : Model, emit : @cmd.Emit[Msg]) -> Html {
               div(class="action-group", [
                 button(
                   class="btn btn-primary btn-sm",
+                  type_="button",
                   on_click=emit(BodySaveRequested),
                   if editor.busy { "Saving…" } else { "Save" },
                 ),
                 button(
                   class="btn btn-secondary btn-sm",
+                  type_="button",
                   on_click=emit(BodyEditRequested),
                   "Edit",
                 ),
                 button(
                   class="btn btn-ghost btn-sm",
+                  type_="button",
                   on_click=emit(BodyDiscardRequested),
                   "Discard",
                 ),
@@ -494,6 +501,7 @@ fn body_block(model : Model, emit : @cmd.Emit[Msg]) -> Html {
         if editor.draft.trim().length() == 0 {
           button(
             class="task-body-placeholder",
+            type_="button",
             on_click=emit(BodyEditRequested),
             "Add a body…",
           )
@@ -507,7 +515,9 @@ fn body_block(model : Model, emit : @cmd.Emit[Msg]) -> Html {
         if editor.error.length() > 0 {
           p(
             class="field-error",
-            attrs=@html.Attrs::build().attribute("role", "alert"),
+            attrs=@html.Attrs::build()
+              .attribute("id", "task-body-error")
+              .attribute("role", "alert"),
             editor.error,
           )
         } else {
@@ -516,7 +526,10 @@ fn body_block(model : Model, emit : @cmd.Emit[Msg]) -> Html {
       ]),
     ])
   } else {
-    section(class="task-body-block", [
+    section(
+      class="task-body-block",
+      attrs=@html.Attrs::build().attribute("aria-label", "Task body"),
+      [
       div(class="composer-box task-body-editor", [
         div(class="task-body-editor-tabs", [
           div(
@@ -531,6 +544,7 @@ fn body_block(model : Model, emit : @cmd.Emit[Msg]) -> Html {
                 } else {
                   "segmented-item"
                 },
+                type_="button",
                 attrs=@html.Attrs::build().attribute(
                   "aria-pressed",
                   if editor.mode == Write { "true" } else { "false" },
@@ -544,6 +558,7 @@ fn body_block(model : Model, emit : @cmd.Emit[Msg]) -> Html {
                 } else {
                   "segmented-item"
                 },
+                type_="button",
                 attrs=@html.Attrs::build().attribute(
                   "aria-pressed",
                   if editor.mode == Preview { "true" } else { "false" },
@@ -554,15 +569,29 @@ fn body_block(model : Model, emit : @cmd.Emit[Msg]) -> Html {
             ],
           ),
         ]),
+        label(class="sr-only", for_="task-body-input", "Task body"),
         if editor.mode == Write {
           textarea(
             class="composer-textarea task-body-textarea",
+            id="task-body-input",
             placeholder="Add a body…",
             value=editor.draft,
             disabled=editor.busy,
             attrs=@html.Attrs::build()
               .attribute("rows", "8")
-              .attribute("data-body-editor", ""),
+              .attribute("data-body-editor", "")
+              .attribute(
+                "aria-invalid",
+                if editor.error.length() > 0 { "true" } else { "false" },
+              )
+              .attribute(
+                "aria-describedby",
+                if editor.error.length() > 0 {
+                  "task-body-edit-error"
+                } else {
+                  ""
+                },
+              ),
             on_input=@cmd.Emit(fn(value) { emit(BodyDraftChanged(value)) }),
             "",
           )
@@ -580,11 +609,13 @@ fn body_block(model : Model, emit : @cmd.Emit[Msg]) -> Html {
           div(class="action-group", [
             button(
               class="btn btn-ghost btn-sm",
+              type_="button",
               on_click=emit(BodyDiscardRequested),
               "Cancel",
             ),
             button(
               class="btn btn-primary btn-sm",
+              type_="button",
               on_click=emit(BodySaveRequested),
               if editor.busy { "Saving…" } else { "Save" },
             ),
@@ -593,7 +624,9 @@ fn body_block(model : Model, emit : @cmd.Emit[Msg]) -> Html {
         if editor.error.length() > 0 {
           p(
             class="field-error",
-            attrs=@html.Attrs::build().attribute("role", "alert"),
+            attrs=@html.Attrs::build()
+              .attribute("id", "task-body-edit-error")
+              .attribute("role", "alert"),
             editor.error,
           )
         } else {
@@ -759,84 +792,91 @@ fn activity_summary(activity : Activity) -> Html {
 }
 
 ///|
-fn activity_item(activity : Activity) -> Html {
-  let message = json_text(activity.data, "message")
-  if activity.kind == "task.commented" && message.length() > 0 {
-    li(class="activity-comment-item", [
-      div(class="activity-comment-head", [
-        span(class="activity-comment-actor", activity.actor),
-        span(class="activity-comment-meta", [
-          time(
-            class="activity-comment-time",
-            format_datetime(activity.timestamp),
-          ),
-        ]),
-      ]),
-      comment_text(message),
-    ])
-  } else {
-    li(
-      class="activity-event tone-" + activity_tone(activity),
-      [
-        span(
-          class="activity-event-dot",
-          attrs=@html.Attrs::build().attribute("aria-hidden", "true"),
-          "",
-        ),
-        div(class="activity-event-body", [
-          span(class="activity-event-label", event_title(activity.kind)),
-          span(class="activity-event-summary", [activity_summary(activity)]),
-          span(class="activity-event-meta", activity.actor),
-        ]),
-      ],
-    )
+/// A banner explains a state that needs a person. `blocked` selects main's red
+/// title tone; `link` offers the last OpenCode session when there is one.
+pub struct Banner {
+  title : String
+  sub : String
+  blocked : Bool
+  link : Bool
+}
+
+///|
+/// The banner main's `banner()` derives from the status: manual blocks and
+/// reviews carry their own wording, and `blocked.timeout_*`/`waiting.*`/
+/// `failed` come from main's BANNERS table.
+fn banner(detail : TaskDetail) -> Banner? {
+  let task = detail.task
+  match task.status {
+    @domain.Blocked(@domain.Manual) =>
+      Some({
+        title: "Blocked",
+        sub: if detail.attempt is Some(_) {
+          "Unblock it to let the running session continue, or add a comment."
+        } else {
+          "This task is not dispatched until it is unblocked. Add a comment or unblock it."
+        },
+        blocked: true,
+        link: false,
+      })
+    @domain.InReview =>
+      Some({
+        title: "Ready for review",
+        sub: "Approve as-is, or describe what needs to change to re-queue for dispatch.",
+        blocked: false,
+        link: false,
+      })
+    @domain.Waiting(@domain.Input) =>
+      Some({
+        title: "Waiting for input",
+        sub: "The OpenCode session is waiting for an answer. After 15 minutes Gilir frees its slot; answering resumes it.",
+        blocked: false,
+        link: true,
+      })
+    @domain.Waiting(@domain.Idle) =>
+      Some({
+        title: "Idle",
+        sub: "The session stopped without moving the task to review. After 15 minutes Gilir frees its slot.",
+        blocked: false,
+        link: true,
+      })
+    @domain.Blocked(@domain.Timeout(@domain.Input)) =>
+      Some({
+        title: "Timed out waiting for input",
+        sub: "Answer it in OpenCode and the task resumes by itself. It cannot be unblocked or reviewed meanwhile.",
+        blocked: true,
+        link: true,
+      })
+    @domain.Blocked(@domain.Timeout(@domain.Idle)) =>
+      Some({
+        title: "Timed out idle",
+        sub: "Move it to review if the work is done, or unblock it for a fresh attempt.",
+        blocked: true,
+        link: true,
+      })
+    @domain.Failed =>
+      Some({
+        title: "Failed",
+        sub: "Retry to queue a fresh attempt in the same worktree.",
+        blocked: true,
+        link: false,
+      })
+    _ => None
   }
 }
 
 ///|
-fn banner_for(task : Task) -> (String, String, String)? {
-  match task.status {
-    @domain.Waiting(@domain.Input) =>
-      Some(
-        (
-          "Waiting for input",
-          "The OpenCode session is waiting for an answer. After 15 minutes Gilir frees its slot; answering resumes it.",
-          "",
-        ),
-      )
-    @domain.Waiting(@domain.Idle) =>
-      Some(
-        (
-          "Idle",
-          "The session stopped without moving the task to review. After 15 minutes Gilir frees its slot.",
-          "",
-        ),
-      )
-    @domain.Blocked(@domain.Timeout(@domain.Input)) =>
-      Some(
-        (
-          "Timed out waiting for input",
-          "Answer it in OpenCode and the task resumes by itself. It cannot be unblocked or reviewed meanwhile.",
-          "blocked",
-        ),
-      )
-    @domain.Blocked(@domain.Timeout(@domain.Idle)) =>
-      Some(
-        (
-          "Timed out idle",
-          "Move it to review if the work is done, or unblock it for a fresh attempt.",
-          "blocked",
-        ),
-      )
-    @domain.Failed =>
-      Some(
-        (
-          "Failed",
-          "Retry to queue a fresh attempt in the same worktree.",
-          "blocked",
-        ),
-      )
-    _ => None
+/// The URL of the last OpenCode session, when it is safe to link (main's
+/// `safeHttpUrl`).
+fn session_url(detail : TaskDetail) -> String? {
+  if detail.sessions.length() == 0 {
+    return None
+  }
+  let url = detail.sessions[detail.sessions.length() - 1].url
+  if url.has_prefix("http://") || url.has_prefix("https://") {
+    Some(url)
+  } else {
+    None
   }
 }
 
@@ -846,6 +886,858 @@ fn can_block(status : TaskStatus) -> Bool {
     @domain.Todo(_) | @domain.InProgress(_) | @domain.Waiting(_) => true
     _ => false
   }
+}
+
+///|
+fn is_timeout_input(status : TaskStatus) -> Bool {
+  status == @domain.Blocked(@domain.Timeout(@domain.Input))
+}
+
+///|
+fn is_timeout_idle(status : TaskStatus) -> Bool {
+  status == @domain.Blocked(@domain.Timeout(@domain.Idle))
+}
+
+///|
+/// main's `commentOnly`: nothing else claims the composer, so Comment is primary.
+fn comment_only(status : TaskStatus) -> Bool {
+  !can_block(status) &&
+  status != @domain.InReview &&
+  !is_blocked(status) &&
+  status != @domain.Failed
+}
+
+///|
+fn is_action(busy : Action?, action : Action) -> Bool {
+  match busy {
+    Some(current) => current == action
+    None => false
+  }
+}
+
+///|
+fn busy_label(busy : Action?, action : Action, going : String, idle : String) -> String {
+  if is_action(busy, action) {
+    going
+  } else {
+    idle
+  }
+}
+
+///|
+fn composer_hint(status : TaskStatus, has_comment : Bool) -> String {
+  if (status == @domain.InReview || can_block(status)) && !has_comment {
+    if status == @domain.InReview {
+      "Add a comment to request changes"
+    } else {
+      "Explain why it is blocked"
+    }
+  } else {
+    "Markdown supported · ⌘↵ to comment"
+  }
+}
+
+///|
+fn comment_id_of(activity : Activity) -> Int64? {
+  match activity.data {
+    @json.Json::Object(fields) =>
+      match fields.get("comment") {
+        Some(@json.Json::Object(comment)) =>
+          match comment.get("id") {
+            Some(@json.Json::Number(n, ..)) => Some(n.to_int64())
+            _ => None
+          }
+        _ => None
+      }
+    _ => None
+  }
+}
+
+///|
+fn live_comment(detail : TaskDetail, id : Int64) -> Comment? {
+  for comment in detail.comments {
+    if comment.id == id {
+      return Some(comment)
+    }
+  }
+  None
+}
+
+///|
+/// main's `projectTaskActivity`: comment mutations are folded into the live
+/// comment row they belong to. A removed comment disappears from the feed.
+fn project_activity(detail : TaskDetail) -> Array[Activity] {
+  let projected : Array[Activity] = []
+  for activity in detail.activity {
+    if activity.kind == "task.comment_edited" ||
+      activity.kind == "task.comment_removed" {
+      continue
+    }
+    if activity.kind == "task.commented" {
+      match comment_id_of(activity) {
+        Some(id) =>
+          match live_comment(detail, id) {
+            Some(_) => projected.push(activity)
+            None => continue
+          }
+        None => projected.push(activity)
+      }
+    } else {
+      projected.push(activity)
+    }
+  }
+  projected
+}
+
+///|
+fn activity_item(
+  model : Model,
+  detail : TaskDetail,
+  activity : Activity,
+  emit : @cmd.Emit[Msg],
+) -> Html {
+  if activity.kind == "task.commented" {
+    match comment_id_of(activity) {
+      Some(id) =>
+        match live_comment(detail, id) {
+          Some(comment) => return comment_item(model, activity, comment, emit)
+          None => ()
+        }
+      None => ()
+    }
+  }
+  li(
+    class="activity-event tone-" + activity_tone(activity),
+    [
+      span(
+        class="activity-event-dot",
+        attrs=@html.Attrs::build().attribute("aria-hidden", "true"),
+        "",
+      ),
+      div(class="activity-event-body", [
+        span(class="activity-event-label", event_title(activity.kind)),
+        span(class="activity-event-summary", [activity_summary(activity)]),
+        span(class="activity-event-meta", activity.actor),
+      ]),
+    ],
+  )
+}
+
+///|
+fn comment_item(
+  model : Model,
+  activity : Activity,
+  comment : Comment,
+  emit : @cmd.Emit[Msg],
+) -> Html {
+  let editor = model.comment_editor(comment.id)
+  let mode = match editor {
+    Some(current) => Some(current.mode)
+    None => None
+  }
+  let busy = match editor {
+    Some(current) => current.busy
+    None => false
+  }
+  let draft = match editor {
+    Some(current) => current.draft
+    None => ""
+  }
+  let error = match editor {
+    Some(current) => current.error
+    None => ""
+  }
+  let id_text = comment.id.to_string()
+  let manageable = activity.actor == DASHBOARD_ACTOR && mode is None
+  li(class="activity-comment-item", [
+    div(class="activity-comment-head", [
+      span(class="activity-comment-actor", comment.actor),
+      span(class="activity-comment-meta", [
+        time(
+          class="activity-comment-time",
+          attrs=@html.Attrs::build()
+            .attribute("datetime", format_time(activity.timestamp))
+            .attribute("title", format_full_datetime(activity.timestamp)),
+          format_datetime(activity.timestamp),
+        ),
+        match comment.edited_at {
+          Some(edited) =>
+            span(
+              class="activity-comment-edited",
+              attrs=@html.Attrs::build().attribute(
+                "title",
+                "Edited " + format_full_datetime(edited),
+              ),
+              "· edited",
+            )
+          None => text("")
+        },
+        if manageable {
+          span(class="activity-comment-actions", [
+            button(
+              class="btn btn-ghost btn-sm",
+              type_="button",
+              attrs=@html.Attrs::build()
+                .attribute("data-comment-edit-button", id_text)
+                .attribute("aria-label", "Edit comment"),
+              on_click=emit(CommentEditStarted(comment.id, comment.message)),
+              "Edit",
+            ),
+            button(
+              class="btn btn-ghost btn-sm",
+              type_="button",
+              attrs=@html.Attrs::build()
+                .attribute("data-comment-remove-button", id_text)
+                .attribute("aria-label", "Remove comment"),
+              on_click=emit(CommentRemoveStarted(comment.id)),
+              "Remove",
+            ),
+          ])
+        } else {
+          text("")
+        },
+      ]),
+    ]),
+    if mode == Some(EditComment) {
+      form(
+        class="activity-comment-edit",
+        on_submit=emit(CommentEditSaveRequested(comment.id)),
+        [
+          label(class="sr-only", for_="comment-edit-" + id_text, "Edit comment"),
+          div(class="composer-box", [
+            textarea(
+              class="composer-textarea",
+              id="comment-edit-" + id_text,
+              rows=3,
+              value=draft,
+              disabled=busy,
+              attrs=@html.Attrs::build()
+                .attribute("data-comment-edit", id_text)
+                .attribute(
+                  "aria-invalid",
+                  if error.length() > 0 { "true" } else { "false" },
+                )
+                .attribute(
+                  "aria-describedby",
+                  if error.length() > 0 {
+                    "comment-edit-error-" + id_text
+                  } else {
+                    ""
+                  },
+                )
+                .on_keydown(fn(event) {
+                  match key_intent(event) {
+                    "mod-enter" => {
+                      event.prevent_default()
+                      emit(CommentEditSaveRequested(comment.id))
+                    }
+                    "escape" => {
+                      event.prevent_default()
+                      emit(CommentEditorClosed(comment.id))
+                    }
+                    _ => @rabbita.none
+                  }
+                }),
+              on_input=@cmd.Emit(fn(value) {
+                emit(CommentDraftChanged(comment.id, value))
+              }),
+              "",
+            ),
+            div(class="composer-toolbar", [
+              span(class="composer-hint", "Markdown supported · ⌘↵ to save"),
+              div(class="action-group", [
+                button(
+                  class="btn btn-ghost btn-sm",
+                  type_="button",
+                  disabled=busy,
+                  on_click=emit(CommentEditorClosed(comment.id)),
+                  "Cancel",
+                ),
+                button(
+                  class="btn btn-primary btn-sm",
+                  type_="submit",
+                  disabled=busy || draft.trim().length() == 0,
+                  if busy { "Saving…" } else { "Save" },
+                ),
+              ]),
+            ]),
+          ]),
+        ],
+      )
+    } else {
+      comment_text(comment.message)
+    },
+    if mode == Some(RemoveComment) {
+      div(
+        class="confirm-inline activity-comment-confirm",
+        attrs=@html.Attrs::build()
+          .attribute("role", "group")
+          .attribute("aria-label", "Confirm comment removal")
+          .attribute("data-comment-remove", id_text)
+          .on_keydown(fn(event) {
+            match key_intent(event) {
+              "escape" => {
+                event.prevent_default()
+                emit(CommentEditorClosed(comment.id))
+              }
+              _ => @rabbita.none
+            }
+          }),
+        [
+          span(class="confirm-text", "Remove this comment?"),
+          button(
+            class="btn btn-ghost btn-sm",
+            type_="button",
+            disabled=busy,
+            attrs=@html.Attrs::build().attribute(
+              "data-comment-remove-cancel",
+              id_text,
+            ),
+            on_click=emit(CommentEditorClosed(comment.id)),
+            "Cancel",
+          ),
+          button(
+            class="btn btn-danger btn-sm",
+            type_="button",
+            disabled=busy,
+            on_click=emit(CommentRemoveConfirmed(comment.id)),
+            if busy { "Removing…" } else { "Confirm remove" },
+          ),
+        ],
+      )
+    } else {
+      text("")
+    },
+    if error.length() > 0 {
+      p(
+        class="field-error activity-comment-error",
+        attrs=@html.Attrs::build()
+          .attribute("id", "comment-edit-error-" + id_text)
+          .attribute("role", "alert"),
+        error,
+      )
+    } else {
+      text("")
+    },
+  ])
+}
+
+///|
+/// main's close icon: a 14px X drawn as an SVG path.
+fn close_icon() -> Html {
+  span(
+    attrs=@html.Attrs::build().attribute("aria-hidden", "true"),
+    [
+      @svg.svg(
+        width=14,
+        height=14,
+        view_box="0 0 16 16",
+        attrs=@svg.Attrs::build().fill("none"),
+        [
+          @svg.path(
+            d="M4 4L12 12M12 4L4 12",
+            attrs=@svg.Attrs::build()
+              .stroke("currentColor")
+              .stroke_width("1.6")
+              .stroke_linecap("round"),
+          ),
+        ],
+      ),
+    ],
+  )
+}
+
+///|
+fn detail_header(
+  model : Model,
+  task : Task,
+  key : String,
+  project_name : String,
+  emit : @cmd.Emit[Msg],
+) -> Html {
+  let title = if task.title.length() > 0 {
+    task.title
+  } else {
+    "Untitled task"
+  }
+  let editor_attrs = @html.Attrs::build()
+    .attribute(
+      "contenteditable",
+      if model.title_busy { "false" } else { "plaintext-only" },
+    )
+    .attribute("data-title-editor", "")
+    .attribute("data-placeholder", "Untitled task")
+    .attribute("role", "textbox")
+    .attribute("aria-label", "Task title")
+    .attribute("aria-multiline", "false")
+    .attribute(
+      "aria-readonly",
+      if model.title_busy { "true" } else { "false" },
+    )
+    .attribute(
+      "aria-describedby",
+      if model.title_error.length() > 0 { "task-title-error" } else { "" },
+    )
+    .on_input(fn(_event) { emit(TitleInput) })
+    .on_keydown(fn(event) {
+      match key_intent(event) {
+        "enter" => {
+          event.prevent_default()
+          emit(TitleSaveRequested(title_text()))
+        }
+        "escape" => {
+          event.prevent_default()
+          emit(TitleCancelled)
+        }
+        _ => @rabbita.none
+      }
+    })
+    .on_blur(fn(_event) { emit(TitleSaveRequested(title_text())) })
+  header(class="center-header", [
+    div(class="center-header-inner", [
+      div(class="center-head-main", [
+        if model.editing_title {
+          div(class="inline-title-edit", [
+            div(
+              class="center-title inline-title-textbox",
+              attrs=editor_attrs,
+              "",
+            ),
+            if model.title_error.length() > 0 {
+              p(
+                class="field-error",
+                attrs=@html.Attrs::build()
+                  .attribute("id", "task-title-error")
+                  .attribute("role", "alert"),
+                model.title_error,
+              )
+            } else {
+              text("")
+            },
+          ])
+        } else {
+          button(
+            class="center-title inline-title-trigger",
+            type_="button",
+            title="Click to edit title",
+            on_click=emit(TitleEditStarted),
+            title,
+          )
+        },
+        div(class="center-meta", [
+          span(class="center-id", task.id.to_string()),
+          status_badge(task.status),
+          priority_badge(task.priority),
+          if project_name.length() > 0 {
+            span(class="center-project", project_name)
+          } else {
+            text("")
+          },
+          span([
+            text("Updated "),
+            time(
+              attrs=@html.Attrs::build()
+                .attribute("datetime", format_time(task.updated_at))
+                .attribute("title", format_full_datetime(task.updated_at)),
+              format_datetime(task.updated_at),
+            ),
+          ]),
+        ]),
+      ]),
+      div(class="center-head-actions", [
+        if !model.confirming_delete {
+          button(
+            class="btn btn-ghost btn-sm",
+            type_="button",
+            disabled=model.delete_busy,
+            attrs=@html.Attrs::build()
+              .attribute("data-delete-button", "")
+              .attribute("aria-label", "Delete task " + key),
+            on_click=emit(DeleteStarted),
+            "Delete",
+          )
+        } else {
+          text("")
+        },
+        button(
+          class="panel-icon-btn",
+          type_="button",
+          attrs=@html.Attrs::build()
+            .attribute("aria-label", "Close task")
+            .attribute("title", "Close task"),
+          on_click=emit(CloseTask),
+          [close_icon()],
+        ),
+      ]),
+    ]),
+    if model.confirming_delete {
+      div(class="center-header-inner task-delete-confirm", [
+        div(
+          class="confirm-inline",
+          attrs=@html.Attrs::build()
+            .attribute("role", "group")
+            .attribute("aria-label", "Confirm deletion of task " + key)
+            .on_keydown(fn(event) {
+              match key_intent(event) {
+                "escape" => {
+                  event.prevent_default()
+                  emit(DeleteCancelled)
+                }
+                _ => @rabbita.none
+              }
+            }),
+          [
+            span(class="confirm-text", "Delete task " + key + "?"),
+            button(
+              class="btn btn-danger btn-sm",
+              type_="button",
+              disabled=model.delete_busy,
+              attrs=@html.Attrs::build()
+                .attribute("data-confirm-delete", "")
+                .attribute("aria-label", "Confirm deletion of task " + key),
+              on_click=emit(DeleteConfirmed),
+              if model.delete_busy { "Deleting…" } else { "Confirm delete" },
+            ),
+            button(
+              class="btn btn-ghost btn-sm",
+              type_="button",
+              disabled=model.delete_busy,
+              on_click=emit(DeleteCancelled),
+              "Cancel",
+            ),
+          ],
+        ),
+      ])
+    } else {
+      text("")
+    },
+    if model.delete_error.length() > 0 {
+      div(
+        class="inline-alert task-delete-error",
+        attrs=@html.Attrs::build().attribute("role", "alert"),
+        [span(model.delete_error)],
+      )
+    } else {
+      text("")
+    },
+  ])
+}
+
+///|
+fn banner_sub(detail : TaskDetail, current : Banner) -> Array[Html] {
+  let children : Array[Html] = []
+  if detail.task.status_detail.length() > 0 {
+    children.push(span(class="composer-status-detail", detail.task.status_detail))
+    children.push(text(" "))
+  }
+  children.push(text(current.sub))
+  if current.link {
+    match session_url(detail) {
+      Some(url) => {
+        children.push(text(" "))
+        children.push(
+          a(
+            href=url,
+            target=Blank,
+            rel="noopener noreferrer",
+            escape=true,
+            "Open in OpenCode ↗",
+          ),
+        )
+      }
+      None => ()
+    }
+  }
+  children
+}
+
+///|
+fn composer_section(
+  model : Model,
+  detail : TaskDetail,
+  emit : @cmd.Emit[Msg],
+) -> Html {
+  let status = detail.task.status
+  let in_review = status == @domain.InReview
+  let blocked = is_blocked(status)
+  let failed = status == @domain.Failed
+  let blockable = can_block(status)
+  let timed_out_input = is_timeout_input(status)
+  let timed_out_idle = is_timeout_idle(status)
+  let resumes = status == @domain.Blocked(@domain.Manual) &&
+    detail.attempt is Some(_)
+  let has_comment = model.comment.trim().length() > 0
+  let busy = model.action_busy
+  let any_busy = busy is Some(_)
+  section(
+    class=if blocked || failed {
+      "composer-section is-blocked"
+    } else if in_review {
+      "composer-section is-review"
+    } else {
+      "composer-section"
+    },
+    attrs=@html.Attrs::build().attribute(
+      "aria-label",
+      if blocked {
+        "Blocked task"
+      } else if in_review {
+        "Review and comment"
+      } else {
+        "Add comment"
+      },
+    ),
+    [
+      match banner(detail) {
+        Some(current) =>
+          div(class="composer-review-head", [
+            span(
+              class=if current.blocked {
+                "composer-review-title is-blocked"
+              } else {
+                "composer-review-title"
+              },
+              current.title,
+            ),
+            span(class="composer-review-sub", banner_sub(detail, current)),
+          ])
+        None => text("")
+      },
+      form(class="composer-form", on_submit=emit(CommentRequested), [
+        label(
+          class="sr-only",
+          for_="task-comment-input",
+          if blocked {
+            "Block comment"
+          } else if in_review {
+            "Review comment"
+          } else {
+            "Add a comment"
+          },
+        ),
+        div(
+          class=if in_review {
+            "composer-box is-review"
+          } else if blocked {
+            "composer-box is-blocked"
+          } else {
+            "composer-box"
+          },
+          [
+            textarea(
+              class="composer-textarea",
+              id="task-comment-input",
+              rows=3,
+              value=model.comment,
+              disabled=any_busy,
+              placeholder=if blocked {
+                "Explain what is blocked, or what unblocked this task…"
+              } else if in_review {
+                "Write review notes or explain what needs to change…"
+              } else {
+                "Add a comment or instructions for the next agent run…"
+              },
+              attrs=@html.Attrs::build()
+                .attribute("data-comment-input", "")
+                .attribute(
+                  "aria-invalid",
+                  if model.composer_error.length() > 0 {
+                    "true"
+                  } else {
+                    "false"
+                  },
+                )
+                .attribute(
+                  "aria-describedby",
+                  if model.composer_error.length() > 0 {
+                    "task-comment-error"
+                  } else {
+                    ""
+                  },
+                )
+                .on_keydown(fn(event) {
+                  match key_intent(event) {
+                    "mod-enter" =>
+                      if has_comment && !any_busy {
+                        event.prevent_default()
+                        emit(CommentRequested)
+                      } else {
+                        @rabbita.none
+                      }
+                    _ => @rabbita.none
+                  }
+                }),
+              on_input=@cmd.Emit(fn(value) { emit(CommentChanged(value)) }),
+              "",
+            ),
+            div(class="composer-toolbar", [
+              span(class="composer-hint", composer_hint(status, has_comment)),
+              div(class="action-group", [
+                button(
+                  class=if comment_only(status) {
+                    "btn btn-primary btn-sm"
+                  } else {
+                    "btn btn-ghost btn-sm"
+                  },
+                  type_="submit",
+                  disabled=any_busy || !has_comment,
+                  busy_label(busy, SendComment, "Sending…", "Comment"),
+                ),
+                if blockable {
+                  button(
+                    class="btn btn-secondary btn-sm",
+                    type_="button",
+                    disabled=any_busy || !has_comment,
+                    title=if has_comment {
+                      "Block this task"
+                    } else {
+                      "Explain the block first"
+                    },
+                    on_click=emit(BlockRequested),
+                    busy_label(busy, BlockTask, "Blocking…", "Block"),
+                  )
+                } else {
+                  text("")
+                },
+                if in_review {
+                  button(
+                    class="btn btn-secondary btn-sm",
+                    type_="button",
+                    disabled=any_busy || !has_comment,
+                    title=if has_comment {
+                      "Send comment and re-queue task"
+                    } else {
+                      "Write what needs to change first"
+                    },
+                    on_click=emit(ChangesRequested),
+                    busy_label(
+                      busy,
+                      AskChanges,
+                      "Requesting…",
+                      "Request changes",
+                    ),
+                  )
+                } else {
+                  text("")
+                },
+                if in_review {
+                  button(
+                    class="btn btn-primary btn-sm",
+                    type_="button",
+                    disabled=any_busy,
+                    on_click=emit(ApproveRequested),
+                    busy_label(busy, ApproveTask, "Approving…", "Approve"),
+                  )
+                } else {
+                  text("")
+                },
+                if timed_out_idle {
+                  button(
+                    class="btn btn-secondary btn-sm",
+                    type_="button",
+                    disabled=any_busy,
+                    title="The work is done: close the idle session and review it",
+                    on_click=emit(MoveRequested("in-review")),
+                    busy_label(busy, MoveTask, "Moving…", "Move to in-review"),
+                  )
+                } else {
+                  text("")
+                },
+                if failed {
+                  button(
+                    class="btn btn-primary btn-sm",
+                    type_="button",
+                    disabled=any_busy,
+                    title="Queue this task for a fresh attempt",
+                    on_click=emit(MoveRequested("todo")),
+                    busy_label(busy, MoveTask, "Re-queueing…", "Retry"),
+                  )
+                } else {
+                  text("")
+                },
+                if blocked {
+                  button(
+                    class="btn btn-primary btn-sm",
+                    type_="button",
+                    disabled=any_busy || timed_out_input,
+                    title=if timed_out_input {
+                      "Answer the pending question or permission in OpenCode instead"
+                    } else if resumes {
+                      "Clear the block and let the running session continue"
+                    } else {
+                      "Clear the block and re-queue this task"
+                    },
+                    on_click=emit(UnblockRequested),
+                    if is_action(busy, UnblockTask) {
+                      "Unblocking…"
+                    } else if resumes {
+                      "Unblock"
+                    } else {
+                      "Unblock & re-queue"
+                    },
+                  )
+                } else {
+                  text("")
+                },
+              ]),
+            ]),
+          ],
+        ),
+        if model.composer_error.length() > 0 {
+          p(
+            class="field-error",
+            attrs=@html.Attrs::build()
+              .attribute("id", "task-comment-error")
+              .attribute("role", "alert"),
+            model.composer_error,
+          )
+        } else {
+          text("")
+        },
+      ]),
+    ],
+  )
+}
+
+///|
+fn activity_section(
+  model : Model,
+  detail : TaskDetail,
+  emit : @cmd.Emit[Msg],
+) -> Html {
+  let events = project_activity(detail)
+  section(
+    class="stream-section",
+    attrs=@html.Attrs::build().attribute(
+      "aria-labelledby",
+      "stream-activity-heading",
+    ),
+    [
+      div(class="stream-section-head", [
+        h3(
+          class="stream-heading",
+          attrs=@html.Attrs::build().attribute(
+            "id",
+            "stream-activity-heading",
+          ),
+          "Activity & comments",
+        ),
+        span(
+          class="muted-small",
+          events.length().to_string() +
+          (if events.length() == 1 {
+            " event"
+          } else {
+            " events"
+          }),
+        ),
+      ]),
+      ul(
+        class="activity-list",
+        events.map(fn(item) { activity_item(model, detail, item, emit) }),
+      ),
+    ],
+  )
 }
 
 ///|
@@ -864,241 +1756,38 @@ fn detail_pane(model : Model, key : String, emit : @cmd.Emit[Msg]) -> Html {
   match current {
     None => {
       // A task URL with no snapshot yet: the first detail request is in flight.
-      section(class="center-panel", [
-        div(
-          class="pane-empty",
-          attrs=@html.Attrs::build().attribute("role", "status"),
-          [p("Loading task…")],
-        ),
-      ])
+      section(
+        class="center-panel",
+        attrs=@html.Attrs::build().attribute("aria-label", "Task stream"),
+        [
+          div(
+            class="pane-empty",
+            attrs=@html.Attrs::build().attribute("role", "status"),
+            [p("Loading task…")],
+          ),
+        ],
+      )
     }
     Some(detail) => {
       let task = detail.task
-      let in_review = task.status == @domain.InReview
-      let blocked = is_blocked(task.status)
-      let failed = task.status == @domain.Failed
       let project_name = match project_of(model.projects, task.project_id) {
         Some(project) => project.name
         None => ""
       }
-      let banner = banner_for(task)
-      section(class="center-panel", [
-        header(class="center-header", [
-          div(class="center-header-inner", [
-            div(class="center-head-main", [
-              h2(class="center-title", task.title),
-              div(class="center-meta", [
-                span(class="center-id", task.id.to_string()),
-                status_badge(task.status),
-                priority_badge(task.priority),
-                if project_name.length() > 0 {
-                  span(class="center-project", project_name)
-                } else {
-                  text("")
-                },
-                span([
-                  text("Updated "),
-                  time(
-                    attrs=@html.Attrs::build()
-                      .attribute(
-                        "datetime",
-                        format_time(task.updated_at),
-                      )
-                      .attribute(
-                        "title",
-                        format_full_datetime(task.updated_at),
-                      ),
-                    format_datetime(task.updated_at),
-                  ),
-                ]),
-              ]),
-            ]),
-            div(class="center-head-actions", [
-              button(
-                class="panel-icon-btn",
-                attrs=@html.Attrs::build().attribute(
-                  "aria-label",
-                  "Close task",
-                ),
-                on_click=emit(CloseTask),
-                "×",
-              ),
+      section(
+        class="center-panel",
+        attrs=@html.Attrs::build().attribute("aria-label", "Task stream"),
+        [
+          detail_header(model, task, key, project_name, emit),
+          div(class="center-scroll", [
+            div(class="stream-column", [
+              body_block(model, emit),
+              composer_section(model, detail, emit),
+              activity_section(model, detail, emit),
             ]),
           ]),
-        ]),
-        div(class="center-scroll", [
-          div(class="stream-column", [
-            body_block(model, emit),
-            section(
-              class=if blocked || failed {
-                "composer-section is-blocked"
-              } else if in_review {
-                "composer-section is-review"
-              } else {
-                "composer-section"
-              },
-              [
-                match banner {
-                  Some((title, sub, tone)) =>
-                    div(class="composer-review-head", [
-                      span(
-                        class=if tone == "blocked" {
-                          "composer-review-title is-blocked"
-                        } else {
-                          "composer-review-title"
-                        },
-                        title,
-                      ),
-                      span(class="composer-review-sub", [
-                        if task.status_detail.length() > 0 {
-                          span(
-                            class="composer-status-detail",
-                            task.status_detail,
-                          )
-                        } else {
-                          text("")
-                        },
-                        text(sub),
-                      ]),
-                    ])
-                  None =>
-                    if blocked {
-                      div(class="composer-review-head", [
-                        span(
-                          class="composer-review-title is-blocked",
-                          "Blocked",
-                        ),
-                        span(
-                          class="composer-review-sub",
-                          if detail.attempt is Some(_) {
-                            "Unblock it to let the running session continue, or add a comment."
-                          } else {
-                            "This task is not dispatched until it is unblocked. Add a comment or unblock it."
-                          },
-                        ),
-                      ])
-                    } else if in_review {
-                      div(class="composer-review-head", [
-                        span(class="composer-review-title", "Ready for review"),
-                        span(
-                          class="composer-review-sub",
-                          "Approve as-is, or describe what needs to change to re-queue for dispatch.",
-                        ),
-                      ])
-                    } else {
-                      text("")
-                    }
-                },
-                form(class="composer-form", [
-                  div(
-                    class=if in_review {
-                      "composer-box is-review"
-                    } else if blocked {
-                      "composer-box is-blocked"
-                    } else {
-                      "composer-box"
-                    },
-                    [
-                      textarea(
-                        class="composer-textarea",
-                        placeholder=if blocked {
-                          "Explain what is blocked, or what unblocked this task…"
-                        } else if in_review {
-                          "Write review notes or explain what needs to change…"
-                        } else {
-                          "Add a comment or instructions for the next agent run…"
-                        },
-                        value=model.comment,
-                        on_input=@cmd.Emit(fn(value) {
-                          emit(CommentChanged(value))
-                        }),
-                        "",
-                      ),
-                      div(class="composer-toolbar", [
-                        span(class="composer-hint", "Markdown supported · ⌘↵ to comment"),
-                        div(class="action-group", [
-                          button(
-                            class="btn btn-ghost btn-sm",
-                            on_click=emit(CommentRequested),
-                            "Comment",
-                          ),
-                          if can_block(task.status) {
-                            button(
-                              class="btn btn-secondary btn-sm",
-                              on_click=emit(BlockRequested),
-                              "Block",
-                            )
-                          } else {
-                            text("")
-                          },
-                          if in_review {
-                            button(
-                              class="btn btn-secondary btn-sm",
-                              on_click=emit(ChangesRequested),
-                              "Request changes",
-                            )
-                          } else {
-                            text("")
-                          },
-                          if in_review {
-                            button(
-                              class="btn btn-primary btn-sm",
-                              on_click=emit(ApproveRequested),
-                              "Approve",
-                            )
-                          } else {
-                            text("")
-                          },
-                          if failed {
-                            button(
-                              class="btn btn-primary btn-sm",
-                              on_click=emit(RetryRequested),
-                              "Retry",
-                            )
-                          } else {
-                            text("")
-                          },
-                          if blocked {
-                            button(
-                              class="btn btn-primary btn-sm",
-                              on_click=emit(UnblockRequested),
-                              if detail.attempt is Some(_) {
-                                "Unblock"
-                              } else {
-                                "Unblock & re-queue"
-                              },
-                            )
-                          } else {
-                            text("")
-                          },
-                        ]),
-                      ]),
-                    ],
-                  ),
-                ]),
-              ],
-            ),
-            section(class="stream-section", [
-              div(class="stream-section-head", [
-                h3(class="stream-heading", "Activity & comments"),
-                span(
-                  class="muted-small",
-                  detail.activity.length().to_string() +
-                  (if detail.activity.length() == 1 {
-                    " event"
-                  } else {
-                    " events"
-                  }),
-                ),
-              ]),
-              ul(
-                class="activity-list",
-                detail.activity.map(fn(item) { activity_item(item) }),
-              ),
-            ]),
-          ]),
-        ]),
-      ])
+        ],
+      )
     }
   }
 }

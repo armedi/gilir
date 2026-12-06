@@ -6,6 +6,7 @@ using @domain {
   type TaskId,
   type TaskStatus,
   type TaskDetail,
+  type DispatchAttempt,
   type Project,
   type Repo,
   type Activity,
@@ -107,6 +108,37 @@ pub fn BodyEditor::dirty(self : BodyEditor) -> Bool {
 }
 
 ///|
+/// Which composer action is in flight. main keeps one `actionBusy` signal for
+/// all of them so labels and disabled states stay mutually exclusive.
+#derive(Eq, @debug.Debug)
+pub(all) enum Action {
+  SendComment
+  BlockTask
+  AskChanges
+  ApproveTask
+  UnblockTask
+  MoveTask
+}
+
+///|
+/// The two modes a comment row can be in. main keeps them in a per-row signal;
+/// the port keeps one editor per comment id in the model.
+#derive(Eq, @debug.Debug)
+pub(all) enum CommentMode {
+  EditComment
+  RemoveComment
+}
+
+///|
+pub struct CommentEditor {
+  comment_id : Int64
+  mode : CommentMode
+  draft : String
+  busy : Bool
+  error : String
+}
+
+///|
 pub struct Model {
   tasks : Array[Task]
   projects : Array[Project]
@@ -135,7 +167,6 @@ pub struct Model {
   title : String
   body : String
   repo_text : String
-  message : String
   error : String
   busy : Bool
   paused : Bool
@@ -143,6 +174,21 @@ pub struct Model {
   last_event : Int64
   drafts : String
   comment : String
+  /// The composer action in flight; `None` when the composer is idle.
+  action_busy : Action?
+  /// main's `commentError`: the composer's own error, shown under the form.
+  composer_error : String
+  /// Delete confirmation state, main's `confirmingDelete`/`deleteBusy`/
+  /// `deleteError`.
+  confirming_delete : Bool
+  delete_busy : Bool
+  delete_error : String
+  /// Inline title editing, main's `editingTitle`/`titleBusy`/`titleError`.
+  editing_title : Bool
+  title_busy : Bool
+  title_error : String
+  /// Open comment row editors, keyed by comment id.
+  comment_editors : Array[CommentEditor]
   blocker_text : String
   body_editor : BodyEditor
   /// Dispatch slots currently in use, from `service.status`. `None` while the
@@ -168,14 +214,46 @@ pub(all) enum Msg {
   TitleChanged(String)
   BodyChanged(String)
   RepoChanged(String)
-  MessageChanged(String)
   CreateRequested
   /// Task creation finished; carries the created id when the reply was usable.
   Created(String?)
+  /// Composer actions. Every one of them reads `model.comment` as its message.
+  CommentRequested
   BlockRequested
   UnblockRequested
   ApproveRequested
   ChangesRequested
+  /// `task.update {status}`: "in-review" for a timed-out idle task, "todo" to
+  /// retry a failed one.
+  MoveRequested(String)
+  /// A composer write finished. `sent` records whether a message was included,
+  /// so only a submitted message is cleared from the composer.
+  ActionDone(String, Action, sent~ : Bool)
+  ActionFailed(String, Action, String)
+  /// Delete confirmation and the delete request itself.
+  DeleteStarted
+  DeleteCancelled
+  DeleteConfirmed
+  DeleteDone(String)
+  DeleteFailed(String, String)
+  /// Inline title editing. The raw editor text is read from the DOM.
+  TitleEditStarted
+  TitleInput
+  TitleSaveRequested(String)
+  TitleCancelled
+  TitleSaved(String, Task)
+  TitleSaveFailed(String, String)
+  /// Comment row editors.
+  CommentEditStarted(Int64, String)
+  CommentRemoveStarted(Int64)
+  CommentDraftChanged(Int64, String)
+  CommentEditSaveRequested(Int64)
+  CommentRemoveConfirmed(Int64)
+  CommentEditorClosed(Int64)
+  /// A comment mutation finished; `comment` is the edited row, or none after a
+  /// removal.
+  CommentMutated(String, Int64, Comment?)
+  CommentMutationFailed(String, Int64, String)
   PauseRequested(Bool)
   ConcurrencyRequested(Int32)
   Failed(String)
@@ -183,13 +261,10 @@ pub(all) enum Msg {
   EventsSeen(Int64)
   ServerEvent(String)
   CommentChanged(String)
-  CommentRequested
-  CommentRemoveRequested(Int64)
   DependencyChanged(String)
   DependRequested
   UndependRequested
   CloseTask
-  RetryRequested
   BodyEditRequested
   BodyDraftChanged(String)
   BodyModeChanged(BodyMode)
@@ -224,7 +299,6 @@ fn initial() -> Model {
     title: "",
     body: "",
     repo_text: storage_get("gilir.draft.repo"),
-    message: "",
     error: "",
     busy: false,
     paused: false,
@@ -232,6 +306,15 @@ fn initial() -> Model {
     last_event: 0L,
     drafts: storage_get("gilir.draft.body"),
     comment: "",
+    action_busy: None,
+    composer_error: "",
+    confirming_delete: false,
+    delete_busy: false,
+    delete_error: "",
+    editing_title: false,
+    title_busy: false,
+    title_error: "",
+    comment_editors: [],
     blocker_text: "",
     body_editor: empty_body_editor(),
     occupied: None,
@@ -317,6 +400,19 @@ fn apply_route(
     detail: None,
     missing: None,
     detail_pending: false,
+    // Every per-task editor belongs to the task that was open; the URL is the
+    // source of truth, so a route change drops all of it. GILIR-29 restores the
+    // stored comment draft from this same spot.
+    comment: "",
+    action_busy: None,
+    composer_error: "",
+    confirming_delete: false,
+    delete_busy: false,
+    delete_error: "",
+    editing_title: false,
+    title_busy: false,
+    title_error: "",
+    comment_editors: [],
     body_editor: {
       ..empty_body_editor(),
       generation: model.body_editor.generation + 1,
@@ -507,6 +603,29 @@ fn decode_detail(value : @json.Json) -> TaskDetail? {
       _ => ()
     }
     let sessions : Array[Session] = []
+    match field(value, "sessions") {
+      Some(@json.Json::Array(items)) =>
+        for item in items {
+          let entry = @protocol.session_from_json(item) catch {
+            _ => continue
+          }
+          sessions.push(entry)
+        }
+      _ => ()
+    }
+    let attempt : DispatchAttempt? = match field(value, "attempt") {
+      Some(json) =>
+        if json is @json.Json::Object(_) {
+          try {
+            Some(@protocol.attempt_from_json(json))
+          } catch {
+            _ => None
+          }
+        } else {
+          None
+        }
+      None => None
+    }
     let activity : Array[Activity] = []
     match field(value, "activity") {
       Some(@json.Json::Array(items)) =>
@@ -529,7 +648,7 @@ fn decode_detail(value : @json.Json) -> TaskDetail? {
       task,
       blockers,
       sessions,
-      attempt: None,
+      attempt,
       activity,
       comments,
     }
@@ -753,6 +872,384 @@ fn body_save_cmd(
 }
 
 ///|
+/// Build the RPC for a composer action. `Err("")` means "no task is open", which
+/// main treats as a silent no-op; any other error is main's validation text.
+fn composer_request(
+  model : Model,
+  action : Action,
+) -> Result[(String, @json.Json), String] {
+  let task = match model.detail {
+    Some(detail) => detail.task
+    None => return Err("")
+  }
+  let id = @json.Json::string(task.id.to_string())
+  let message = model.comment.trim().to_owned()
+  match action {
+    SendComment =>
+      if message.length() == 0 {
+        Err("Enter a comment.")
+      } else {
+        Ok(
+          (
+            "task.comment",
+            @json.Json::object({
+              "id": id,
+              "message": @json.Json::string(message),
+            }),
+          ),
+        )
+      }
+    BlockTask =>
+      if message.length() == 0 {
+        Err("Explain why this task is blocked.")
+      } else {
+        Ok(
+          (
+            "task.block",
+            @json.Json::object({
+              "id": id,
+              "message": @json.Json::string(message),
+            }),
+          ),
+        )
+      }
+    AskChanges =>
+      if message.length() == 0 {
+        Err("Explain what needs to change before requesting changes.")
+      } else {
+        Ok(
+          (
+            "task.review",
+            @json.Json::object({
+              "id": id,
+              "approve": @json.Json::boolean(false),
+              "message": @json.Json::string(message),
+            }),
+          ),
+        )
+      }
+    ApproveTask => {
+      let fields = { "id": id, "approve": @json.Json::boolean(true) }
+      if message.length() > 0 {
+        fields["message"] = @json.Json::string(message)
+      }
+      Ok(("task.review", @json.Json::object(fields)))
+    }
+    UnblockTask => {
+      let fields = { "id": id }
+      if message.length() > 0 {
+        fields["message"] = @json.Json::string(message)
+      }
+      Ok(("task.unblock", @json.Json::object(fields)))
+    }
+    // Moves carry their target status and never consume the composer text.
+    MoveTask => Err("")
+  }
+}
+
+///|
+fn action_cmd(
+  emit : @cmd.Emit[Msg],
+  key : String,
+  action : Action,
+  command : String,
+  args : @json.Json,
+  sent : Bool,
+) -> @cmd.Cmd {
+  rpc_cmd(
+    command,
+    args,
+    fn(result) {
+      match result {
+        Ok(_) => emit(ActionDone(key, action, sent~))
+        Err(error) => emit(ActionFailed(key, action, error_text(error.message)))
+      }
+    },
+  )
+}
+
+///|
+fn delete_cmd(
+  emit : @cmd.Emit[Msg],
+  id : TaskId,
+  key : String,
+) -> @cmd.Cmd {
+  rpc_cmd(
+    "task.delete",
+    @json.Json::object({ "id": @json.Json::string(id.to_string()) }),
+    fn(result) {
+      match result {
+        Ok(_) => emit(DeleteDone(key))
+        Err(error) => emit(DeleteFailed(key, error_text(error.message)))
+      }
+    },
+  )
+}
+
+///|
+fn title_cmd(
+  emit : @cmd.Emit[Msg],
+  id : TaskId,
+  key : String,
+  title : String,
+) -> @cmd.Cmd {
+  rpc_cmd(
+    "task.update",
+    @json.Json::object({
+      "id": @json.Json::string(id.to_string()),
+      "title": @json.Json::string(title),
+    }),
+    fn(result) {
+      match result {
+        Ok(value) => {
+          let task = @protocol.task_from_json(value) catch {
+            _ => return emit(TitleSaveFailed(key, "cannot decode the saved task"))
+          }
+          emit(TitleSaved(key, task))
+        }
+        Err(error) => emit(TitleSaveFailed(key, error_text(error.message)))
+      }
+    },
+  )
+}
+
+///|
+fn comment_cmd(
+  emit : @cmd.Emit[Msg],
+  key : String,
+  comment_id : Int64,
+  command : String,
+  args : @json.Json,
+) -> @cmd.Cmd {
+  rpc_cmd(
+    command,
+    args,
+    fn(result) {
+      match result {
+        Ok(value) =>
+          match command {
+            "task.comment.remove" => emit(CommentMutated(key, comment_id, None))
+            _ => {
+              let comment = @protocol.comment_from_json(value) catch {
+                _ =>
+                  return emit(
+                    CommentMutationFailed(
+                      key,
+                      comment_id,
+                      "cannot decode the saved comment",
+                    ),
+                  )
+              }
+              emit(CommentMutated(key, comment_id, Some(comment)))
+            }
+          }
+        Err(error) =>
+          emit(CommentMutationFailed(key, comment_id, error_text(error.message)))
+      }
+    },
+  )
+}
+
+///|
+/// A CSS selector for one comment row's control.
+pub fn comment_selector(comment_id : Int64, kind : String) -> String {
+  let id = comment_id.to_string()
+  let attr = match kind {
+    "edit" => "data-comment-edit"
+    "edit-button" => "data-comment-edit-button"
+    "remove-cancel" => "data-comment-remove-cancel"
+    _ => "data-comment-remove-button"
+  }
+  "[" + attr + "=\"" + id + "\"]"
+}
+
+///|
+/// Focus an element after the frame that renders it.
+fn focus_cmd(selector : String) -> @cmd.Cmd {
+  @cmd.custom_cmd(fn(_scheduler) { focus_selector(selector) })
+}
+
+///|
+fn open_title_cmd(title : String) -> @cmd.Cmd {
+  @cmd.custom_cmd(fn(_scheduler) { open_title_editor(title) })
+}
+
+///|
+/// What saving the title editor should do, after main's `saveTitle` rules.
+#derive(Eq, @debug.Debug)
+pub(all) enum TitlePlan {
+  CancelTitle
+  CloseTitle
+  SendTitle(String)
+}
+
+///|
+pub fn title_plan(current : String, next : String) -> TitlePlan {
+  if next.length() == 0 {
+    CancelTitle
+  } else if next == current {
+    CloseTitle
+  } else {
+    SendTitle(next)
+  }
+}
+
+///|
+/// main reads `innerText` and collapses every newline run into one space before
+/// trimming; a single-line title never keeps a line break.
+pub fn normalize_title(raw : String) -> String {
+  let mut out = ""
+  let mut pending_space = false
+  for i = 0; i < raw.length(); i = i + 1 {
+    let ch = raw.get_char(i).unwrap()
+    if ch == '\r' || ch == '\n' {
+      pending_space = true
+    } else {
+      if pending_space && out.length() > 0 {
+        out = out + " "
+      }
+      pending_space = false
+      out = out + raw[i:i + 1].to_owned()
+    }
+  }
+  out.trim().to_owned()
+}
+
+///|
+/// What saving a comment edit should do, after main's `save` rules.
+#derive(Eq, @debug.Debug)
+pub(all) enum CommentPlan {
+  CommentInvalid(String)
+  CommentClose
+  CommentSend(String)
+}
+
+///|
+pub fn comment_edit_plan(original : String?, draft : String) -> CommentPlan {
+  let message = draft.trim().to_owned()
+  if message.length() == 0 {
+    CommentInvalid("Enter a comment.")
+  } else {
+    match original {
+      Some(text) =>
+        if text.trim() == message {
+          CommentClose
+        } else {
+          CommentSend(message)
+        }
+      None => CommentSend(message)
+    }
+  }
+}
+
+///|
+/// Apply a comment mutation to the detail's live comment list, so the feed shows
+/// the accepted text before the next fetch lands.
+fn apply_comment_change(
+  detail : TaskDetail,
+  comment_id : Int64,
+  comment : Comment?,
+) -> TaskDetail {
+  match comment {
+    Some(updated) =>
+      {
+        ..detail,
+        comments: detail.comments.map(fn(existing) {
+          if existing.id == comment_id {
+            updated
+          } else {
+            existing
+          }
+        }),
+      }
+    None =>
+      {
+        ..detail,
+        comments: detail.comments.filter(fn(existing) {
+          existing.id != comment_id
+        }),
+      }
+  }
+}
+
+///|
+pub fn Model::comment_editor(self : Model, comment_id : Int64) -> CommentEditor? {
+  for editor in self.comment_editors {
+    if editor.comment_id == comment_id {
+      return Some(editor)
+    }
+  }
+  None
+}
+
+///|
+pub fn Model::with_comment_editor(self : Model, editor : CommentEditor) -> Model {
+  let next : Array[CommentEditor] = []
+  for existing in self.comment_editors {
+    if existing.comment_id != editor.comment_id {
+      next.push(existing)
+    }
+  }
+  next.push(editor)
+  { ..self, comment_editors: next }
+}
+
+///|
+pub fn Model::close_comment_editor(self : Model, comment_id : Int64) -> Model {
+  {
+    ..self,
+    comment_editors: self.comment_editors.filter(fn(editor) {
+      editor.comment_id != comment_id
+    }),
+  }
+}
+
+///|
+/// The comment's accepted text, if the detail still carries it.
+pub fn Model::original_comment(self : Model, comment_id : Int64) -> String? {
+  match self.detail {
+    Some(detail) =>
+      for comment in detail.comments {
+        if comment.id == comment_id {
+          return Some(comment.message)
+        }
+      }
+    None => ()
+  }
+  None
+}
+
+///|
+fn request_action(
+  model : Model,
+  emit : @cmd.Emit[Msg],
+  action : Action,
+) -> (Model, @cmd.Cmd) {
+  if model.action_busy is Some(_) {
+    return (model, @rabbita.none)
+  }
+  match (composer_request(model, action), model.selected_key()) {
+    (Ok((command, args)), Some(key)) => {
+      let sent = model.comment.trim().length() > 0
+      (
+        { ..model, action_busy: Some(action), composer_error: "", },
+        action_cmd(emit, key, action, command, args, sent),
+      )
+    }
+    (Err(message), _) =>
+      if message.length() == 0 {
+        (model, @rabbita.none)
+      } else {
+        (
+          { ..model, composer_error: message, },
+          focus_cmd("[data-comment-input]"),
+        )
+      }
+    (Ok(_), None) => (model, @rabbita.none)
+  }
+}
+
+///|
 fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) {
   match msg {
     Refresh => {
@@ -815,6 +1312,15 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
           }
         None => load_body_editor(model.body_editor, detail.task)
       }
+      // An editor whose comment left the feed (removed elsewhere) is stale.
+      let editors = model.comment_editors.filter(fn(open_editor) {
+        for comment in detail.comments {
+          if comment.id == open_editor.comment_id {
+            return true
+          }
+        }
+        false
+      })
       (
         {
           ..model,
@@ -823,6 +1329,7 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
           detail_pending: false,
           busy: false,
           body_editor: editor,
+          comment_editors: editors,
         },
         @rabbita.none,
       )
@@ -872,23 +1379,6 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
       }
     SetFilter(filter) => ({ ..model, filter, }, @rabbita.none)
     CloseTask => update(model, Navigate("/"), emit)
-    RetryRequested =>
-      match model.selected() {
-        Some(id) =>
-          (
-            { ..model, busy: true, },
-            cmd_action(
-              emit,
-              "task.update",
-              @json.Json::object({
-                "id": @json.Json::string(id.to_string()),
-                "status": @json.Json::string("todo"),
-              }),
-              Refresh,
-            ),
-          )
-        None => ({ ..model, error: "select a task first" }, @rabbita.none)
-      }
     TitleChanged(value) => ({ ..model, title: value, }, @rabbita.none)
     BodyChanged(value) => {
       storage_set("gilir.draft.body", value)
@@ -898,7 +1388,6 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
       storage_set("gilir.draft.repo", value)
       ({ ..model, repo_text: value, }, @rabbita.none)
     }
-    MessageChanged(value) => ({ ..model, message: value, }, @rabbita.none)
     CreateRequested => {
       let repo_id = @string.parse_int(model.repo_text) catch { _ => 0 }
       if model.title.trim().length() == 0 || repo_id <= 0 {
@@ -953,79 +1442,369 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
         (cleared, @rabbita.batch([cmd_load(emit), history_cmd(emit, path, replace=true)]))
       }
     }
-    BlockRequested =>
-      match (model.selected(), model.message.trim().length()) {
-        (Some(id), n) if n > 0 =>
-          (
-            { ..model, busy: true, },
-            cmd_action(
-              emit,
-              "task.block",
-              @json.Json::object({
-                "id": @json.Json::string(id.to_string()),
-                "message": @json.Json::string(model.message),
-              }),
-              Refresh,
-            ),
-          )
-        _ =>
-          (
-            { ..model, error: "select a task and enter a block message", },
-            @rabbita.none,
-          )
+    CommentRequested => request_action(model, emit, SendComment)
+    BlockRequested => request_action(model, emit, BlockTask)
+    UnblockRequested => request_action(model, emit, UnblockTask)
+    ApproveRequested => request_action(model, emit, ApproveTask)
+    ChangesRequested => request_action(model, emit, AskChanges)
+    MoveRequested(next) =>
+      if model.action_busy is Some(_) {
+        (model, @rabbita.none)
+      } else {
+        match (model.detail, model.selected_key()) {
+          (Some(detail), Some(key)) =>
+            (
+              { ..model, action_busy: Some(MoveTask), composer_error: "", },
+              action_cmd(
+                emit,
+                key,
+                MoveTask,
+                "task.update",
+                @json.Json::object({
+                  "id": @json.Json::string(detail.task.id.to_string()),
+                  "status": @json.Json::string(next),
+                }),
+                false,
+              ),
+            )
+          _ => (model, @rabbita.none)
+        }
       }
-    UnblockRequested =>
-      match model.selected() {
-        Some(id) =>
-          (
-            { ..model, busy: true, },
-            cmd_action(
-              emit,
-              "task.unblock",
-              @json.Json::object({ "id": @json.Json::string(id.to_string()) }),
-              Refresh,
-            ),
-          )
-        None => ({ ..model, error: "select a task first", }, @rabbita.none)
+    ActionDone(key, _action, sent~) =>
+      // A reply for a task the URL no longer shows says nothing about this one.
+      if model.selected_key() != Some(key) {
+        (model, @rabbita.none)
+      } else {
+        let base = {
+          ..model,
+          action_busy: None,
+          composer_error: "",
+          comment: if sent { "" } else { model.comment },
+        }
+        update(base, Refresh, emit)
       }
-    ApproveRequested =>
-      match model.selected() {
-        Some(id) =>
-          (
-            { ..model, busy: true, },
-            cmd_action(
-              emit,
-              "task.review",
-              @json.Json::object({
-                "id": @json.Json::string(id.to_string()),
-                "approve": @json.Json::boolean(true),
-              }),
-              Refresh,
-            ),
-          )
-        None => ({ ..model, error: "select a task first", }, @rabbita.none)
+    ActionFailed(key, _action, message) =>
+      if model.selected_key() != Some(key) {
+        (model, @rabbita.none)
+      } else {
+        (
+          {
+            ..model,
+            action_busy: None,
+            composer_error: error_text(message),
+          },
+          focus_cmd("[data-comment-input]"),
+        )
       }
-    ChangesRequested =>
-      match model.selected() {
-        Some(id) =>
-          if model.message.trim().length() == 0 {
-            ({ ..model, error: "a review message is required", }, @rabbita.none)
+    DeleteStarted =>
+      match model.detail {
+        Some(_) =>
+          if model.delete_busy || model.confirming_delete {
+            (model, @rabbita.none)
           } else {
             (
-              { ..model, busy: true, },
-              cmd_action(
+              {
+                ..model,
+                confirming_delete: true,
+                delete_error: "",
+                delete_busy: false,
+              },
+              focus_cmd("[data-confirm-delete]"),
+            )
+          }
+        None => (model, @rabbita.none)
+      }
+    DeleteCancelled =>
+      if model.delete_busy {
+        (model, @rabbita.none)
+      } else {
+        (
+          { ..model, confirming_delete: false, delete_error: "", },
+          focus_cmd("[data-delete-button]"),
+        )
+      }
+    DeleteConfirmed =>
+      match (model.detail, model.selected_key()) {
+        (Some(detail), Some(key)) =>
+          if model.delete_busy {
+            (model, @rabbita.none)
+          } else {
+            (
+              { ..model, delete_busy: true, delete_error: "", },
+              delete_cmd(emit, detail.task.id, key),
+            )
+          }
+        _ => (model, @rabbita.none)
+      }
+    DeleteDone(key) => {
+      // Evict first so the row disappears at once; the tombstone keeps an
+      // in-flight list reply from putting it back.
+      let base = model.forget_task(key)
+      let base = {
+        ..base,
+        confirming_delete: false,
+        delete_busy: false,
+        delete_error: "",
+      }
+      if base.selected_key() == Some(key) {
+        let (base, detail) = apply_route(base, Queue, emit)
+        (
+          base,
+          @rabbita.batch([
+            cmd_load(emit),
+            detail,
+            history_cmd(emit, "/", replace=true),
+          ]),
+        )
+      } else {
+        (base, cmd_load(emit))
+      }
+    }
+    DeleteFailed(key, message) =>
+      if model.selected_key() != Some(key) {
+        (model, @rabbita.none)
+      } else {
+        (
+          { ..model, delete_busy: false, delete_error: error_text(message), },
+          focus_cmd("[data-confirm-delete]"),
+        )
+      }
+    TitleEditStarted =>
+      match model.detail {
+        Some(detail) =>
+          if model.title_busy {
+            (model, @rabbita.none)
+          } else {
+            (
+              {
+                ..model,
+                editing_title: true,
+                title_busy: false,
+                title_error: "",
+              },
+              open_title_cmd(detail.task.title),
+            )
+          }
+        None => (model, @rabbita.none)
+      }
+    TitleInput => ({ ..model, title_error: "", }, @rabbita.none)
+    TitleSaveRequested(raw) =>
+      match (model.detail, model.selected_key()) {
+        (Some(detail), Some(key)) =>
+          if !model.editing_title || model.title_busy {
+            // Also absorbs the blur fired when the editor is removed or made
+            // read-only by a successful save.
+            (model, @rabbita.none)
+          } else {
+            match title_plan(detail.task.title, normalize_title(raw)) {
+              CancelTitle | CloseTitle =>
+                (
+                  {
+                    ..model,
+                    editing_title: false,
+                    title_busy: false,
+                    title_error: "",
+                  },
+                  @rabbita.none,
+                )
+              SendTitle(next) =>
+                (
+                  { ..model, title_busy: true, title_error: "", },
+                  title_cmd(emit, detail.task.id, key, next),
+                )
+            }
+          }
+        _ => (model, @rabbita.none)
+      }
+    TitleCancelled =>
+      if model.title_busy {
+        (model, @rabbita.none)
+      } else {
+        (
+          { ..model, editing_title: false, title_error: "", },
+          @rabbita.none,
+        )
+      }
+    TitleSaved(key, task) =>
+      if model.selected_key() != Some(key) {
+        (model, @rabbita.none)
+      } else {
+        (
+          {
+            ..model,
+            editing_title: false,
+            title_busy: false,
+            title_error: "",
+            detail: match model.detail {
+              Some(detail) =>
+                if detail.task.id == task.id {
+                  Some({ ..detail, task, })
+                } else {
+                  Some(detail)
+                }
+              None => None
+            },
+          },
+          cmd_load(emit),
+        )
+      }
+    TitleSaveFailed(key, message) =>
+      if model.selected_key() != Some(key) {
+        (model, @rabbita.none)
+      } else {
+        (
+          {
+            ..model,
+            title_busy: false,
+            title_error: error_text(message),
+          },
+          focus_cmd("[data-title-editor]"),
+        )
+      }
+    CommentEditStarted(comment_id, message) =>
+      match model.comment_editor(comment_id) {
+        Some(_) => (model, @rabbita.none)
+        None =>
+          (
+            model.with_comment_editor({
+              comment_id,
+              mode: EditComment,
+              draft: message,
+              busy: false,
+              error: "",
+            }),
+            focus_cmd(comment_selector(comment_id, "edit")),
+          )
+      }
+    CommentRemoveStarted(comment_id) =>
+      (
+        model.with_comment_editor({
+          comment_id,
+          mode: RemoveComment,
+          draft: "",
+          busy: false,
+          error: "",
+        }),
+        focus_cmd(comment_selector(comment_id, "remove-cancel")),
+      )
+    CommentDraftChanged(comment_id, value) =>
+      match model.comment_editor(comment_id) {
+        Some(editor) =>
+          (
+            model.with_comment_editor({ ..editor, draft: value, error: "", }),
+            @rabbita.none,
+          )
+        None => (model, @rabbita.none)
+      }
+    CommentEditSaveRequested(comment_id) =>
+      match (model.comment_editor(comment_id), model.detail, model.selected_key()) {
+        (Some(editor), Some(detail), Some(key)) =>
+          if editor.busy || editor.mode != EditComment {
+            (model, @rabbita.none)
+          } else {
+            match comment_edit_plan(model.original_comment(comment_id), editor.draft) {
+              CommentInvalid(message) =>
+                (
+                  model.with_comment_editor({ ..editor, error: message, }),
+                  focus_cmd(comment_selector(comment_id, "edit")),
+                )
+              CommentClose => (model.close_comment_editor(comment_id), @rabbita.none)
+              CommentSend(message) =>
+                (
+                  model.with_comment_editor({ ..editor, busy: true, error: "", }),
+                  comment_cmd(
+                    emit,
+                    key,
+                    comment_id,
+                    "task.comment.edit",
+                    @json.Json::object({
+                      "id": @json.Json::string(detail.task.id.to_string()),
+                      "comment_id": @json.Json::number(comment_id.to_double()),
+                      "message": @json.Json::string(message),
+                    }),
+                  ),
+                )
+            }
+          }
+        _ => (model, @rabbita.none)
+      }
+    CommentRemoveConfirmed(comment_id) =>
+      match (model.comment_editor(comment_id), model.detail, model.selected_key()) {
+        (Some(editor), Some(detail), Some(key)) =>
+          if editor.busy || editor.mode != RemoveComment {
+            (model, @rabbita.none)
+          } else {
+            (
+              model.with_comment_editor({ ..editor, busy: true, error: "", }),
+              comment_cmd(
                 emit,
-                "task.review",
+                key,
+                comment_id,
+                "task.comment.remove",
                 @json.Json::object({
-                  "id": @json.Json::string(id.to_string()),
-                  "approve": @json.Json::boolean(false),
-                  "message": @json.Json::string(model.message),
+                  "id": @json.Json::string(detail.task.id.to_string()),
+                  "comment_id": @json.Json::number(comment_id.to_double()),
                 }),
-                Refresh,
               ),
             )
           }
-        None => ({ ..model, error: "select a task first", }, @rabbita.none)
+        _ => (model, @rabbita.none)
+      }
+    CommentEditorClosed(comment_id) =>
+      match model.comment_editor(comment_id) {
+        Some(editor) =>
+          if editor.busy {
+            (model, @rabbita.none)
+          } else {
+            (
+              model.close_comment_editor(comment_id),
+              focus_cmd(
+                comment_selector(
+                  comment_id,
+                  if editor.mode == EditComment {
+                    "edit-button"
+                  } else {
+                    "remove-button"
+                  },
+                ),
+              ),
+            )
+          }
+        None => (model, @rabbita.none)
+      }
+    CommentMutated(key, comment_id, comment) =>
+      if model.selected_key() != Some(key) {
+        (model, @rabbita.none)
+      } else {
+        let base = model.close_comment_editor(comment_id)
+        let detail = match base.detail {
+          Some(detail) => Some(apply_comment_change(detail, comment_id, comment))
+          None => None
+        }
+        update({ ..base, detail, }, Refresh, emit)
+      }
+    CommentMutationFailed(key, comment_id, message) =>
+      if model.selected_key() != Some(key) {
+        (model, @rabbita.none)
+      } else {
+        match model.comment_editor(comment_id) {
+          Some(editor) =>
+            (
+              model.with_comment_editor({
+                ..editor,
+                busy: false,
+                error: error_text(message),
+              }),
+              focus_cmd(
+                if editor.mode == EditComment {
+                  comment_selector(comment_id, "edit")
+                } else {
+                  comment_selector(comment_id, "remove-cancel")
+                },
+              ),
+            )
+          None => (model, @rabbita.none)
+        }
       }
     PauseRequested(paused) =>
       (
@@ -1062,47 +1841,10 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
       (model, @rabbita.batch([cmd_load(emit), detail]))
     }
     EventsSeen(id) => ({ ..model, last_event: id, }, cmd_load(emit))
-    CommentChanged(value) => ({ ..model, comment: value, }, @rabbita.none)
+    CommentChanged(value) =>
+      ({ ..model, comment: value, composer_error: "", }, @rabbita.none)
     DependencyChanged(value) =>
       ({ ..model, blocker_text: value, }, @rabbita.none)
-    CommentRequested =>
-      match (model.selected(), model.comment.trim().length()) {
-        (Some(id), n) if n > 0 =>
-          (
-            { ..model, comment: "", },
-            cmd_action(
-              emit,
-              "task.comment",
-              @json.Json::object({
-                "id": @json.Json::string(id.to_string()),
-                "message": @json.Json::string(model.comment),
-              }),
-              Refresh,
-            ),
-          )
-        _ =>
-          (
-            { ..model, error: "select a task and write a comment", },
-            @rabbita.none,
-          )
-      }
-    CommentRemoveRequested(comment_id) =>
-      match model.selected() {
-        Some(id) =>
-          (
-            model,
-            cmd_action(
-              emit,
-              "task.comment.remove",
-              @json.Json::object({
-                "id": @json.Json::string(id.to_string()),
-                "comment_id": @json.Json::number(comment_id.to_double()),
-              }),
-              Refresh,
-            ),
-          )
-        None => ({ ..model, error: "select a task first", }, @rabbita.none)
-      }
     DependRequested =>
       match (model.selected(), TaskId::parse(model.blocker_text)) {
         (Some(id), Some(blocker)) =>
