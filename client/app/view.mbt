@@ -849,6 +849,34 @@ fn can_block(status : TaskStatus) -> Bool {
 }
 
 ///|
+///|
+/// main's detail-pane error banner (`TaskDetailPane.jsx`): "Live updates
+/// paused." when a snapshot is already shown and a refresh failed, "Could not
+/// load this task." when nothing loaded, each with a Retry.
+fn detail_error_banner(model : Model, has_detail : Bool, emit : @cmd.Emit[Msg]) -> Html {
+  match model.detail_error {
+    None => text("")
+    Some(message) =>
+      div(class="banner warning", attrs=@html.Attrs::build().attribute("role", "alert"), [
+        span(
+          (if has_detail {
+            "Live updates paused. "
+          } else {
+            "Could not load this task. "
+          }) +
+          message,
+        ),
+        button(
+          class="btn btn-ghost btn-sm",
+          attrs=@html.Attrs::build().attribute("type", "button"),
+          on_click=emit(Refresh),
+          "Retry",
+        ),
+      ])
+  }
+}
+
+///|
 fn detail_pane(model : Model, key : String, emit : @cmd.Emit[Msg]) -> Html {
   // A detail is only rendered for the task the URL names; a snapshot for another
   // task (or none yet) shows the loading state instead.
@@ -863,13 +891,19 @@ fn detail_pane(model : Model, key : String, emit : @cmd.Emit[Msg]) -> Html {
   }
   match current {
     None => {
-      // A task URL with no snapshot yet: the first detail request is in flight.
+      // A task URL with no snapshot yet: the first detail request is in flight,
+      // or it failed and the pane has to offer a way back.
       section(class="center-panel", [
-        div(
-          class="pane-empty",
-          attrs=@html.Attrs::build().attribute("role", "status"),
-          [p("Loading task…")],
-        ),
+        detail_error_banner(model, false, emit),
+        if model.detail_error is None && model.missing is None {
+          div(
+            class="pane-empty",
+            attrs=@html.Attrs::build().attribute("role", "status"),
+            [p("Loading task…")],
+          )
+        } else {
+          text("")
+        },
       ])
     }
     Some(detail) => {
@@ -928,6 +962,7 @@ fn detail_pane(model : Model, key : String, emit : @cmd.Emit[Msg]) -> Html {
         ]),
         div(class="center-scroll", [
           div(class="stream-column", [
+            detail_error_banner(model, true, emit),
             body_block(model, emit),
             section(
               class=if blocked || failed {

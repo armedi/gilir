@@ -223,10 +223,12 @@ async test "Last-Event-ID resumes after the cursor" {
     ) catch {
       _ => fail("get stream")
     }
-    let replay = read_until(stream, fn(frame) { frame.contains("\"id\":2,") }, 5).unwrap()
-    assert_true(replay.contains("id: 2"))
-    assert_true(replay.contains("second"))
-    assert_false(replay.contains("\"id\":1,"))
+    // The first domain event frame must be id 2. Matching a later frame would
+    // let a wrong replay of event 1 slip through.
+    let first = read_until(stream, fn(frame) { frame.contains("project.created") }, 5).unwrap()
+    assert_true(first.contains("id: 2"))
+    assert_true(first.contains("second"))
+    assert_false(first.contains("\"id\":1,"))
   })
 }
 
@@ -408,5 +410,70 @@ async test "two streams both receive the same event" {
     let b = read_until(second, fn(frame) { frame.contains("project.created") }, 5)
     assert_true(a is Some(_))
     assert_true(b is Some(_))
+  })
+}
+
+///|
+/// A resume cursor above this database's newest event (a restart on a different
+/// database) would silence the stream forever. It starts at the live edge
+/// instead, and the client reloads from the changed `started_at`.
+async test "a cursor above the newest event resumes at the live edge" {
+  with_event_server(async fn(port, store, _app) {
+    rpc_call(port, "project.create", @json.Json::object({
+      "name": @json.Json::string("one"),
+    }))
+    assert_eq(store.latest_event_id(), 1L)
+    let headers : Map[@http.CaseInsensitiveString, String] = Map([])
+    headers[@http.CaseInsensitiveString("last-event-id")] = "999"
+    let (response, stream) = @http.get_stream(
+      "http://127.0.0.1:\{port}/api/v1/events",
+      headers~,
+    ) catch {
+      _ => fail("get stream")
+    }
+    assert_eq(response.code, 200)
+    let _ = read_until(stream, fn(frame) { frame.contains("event: service") }, 5)
+    rpc_call(port, "project.create", @json.Json::object({
+      "name": @json.Json::string("two"),
+    }))
+    let event = read_until(stream, fn(frame) { frame.contains("project.created") }, 5).unwrap()
+    // Only the new event arrives; the pre-cursor history does not replay.
+    assert_true(event.contains("two"))
+    assert_false(event.contains("one"))
+  })
+}
+
+///|
+/// A backlog over one batch drains without waiting for the keepalive: resuming
+/// from zero with 250 events must reach the newest one promptly.
+async test "a long backlog drains in one idle stream" {
+  with_event_server(async fn(port, store, _app) {
+    // Each create appends one event; 250 crosses the 200-row batch size.
+    for index in 0..<250 {
+      rpc_call(port, "project.create", @json.Json::object({
+        "name": @json.Json::string("p" + index.to_string()),
+      }))
+    }
+    let latest = store.latest_event_id()
+    assert_eq(latest, 250L)
+    let (_, stream) = @http.get_stream(
+      "http://127.0.0.1:\{port}/api/v1/events?last_event_id=0",
+    ) catch {
+      _ => fail("get stream")
+    }
+    // Read up to the newest id without any new mutation: the drain loop must
+    // not wait 15 s between batches.
+    let mut seen_newest = false
+    for _ in 0..<400 {
+      match read_frame(stream) {
+        Some(frame) =>
+          if frame.contains("id: 250") {
+            seen_newest = true
+            break
+          }
+        None => break
+      }
+    }
+    assert_true(seen_newest)
   })
 }

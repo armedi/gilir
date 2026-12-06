@@ -2,8 +2,8 @@
 /// The live-update stream: main's change loop expressed in the port's SSE
 /// transport. These drive the pure `update` and the rendered HTML, so they
 /// assert observable behaviour: what the header shows, when a frame refreshes,
-/// how a restart resets the cursors, and how the paused banner appears and
-/// retries.
+/// how a restart resets the cursors and the bridge cursor, how the stream and
+/// detail banners appear and retry, and how a failed read recovers.
 
 ///|
 fn live_render(model : Model) -> String {
@@ -96,6 +96,94 @@ test "a watcher error shows the warning banner" {
 ///|
 /// A stream failure shows `Live updates unavailable.` ahead of any watcher
 /// error, with a Retry that reconnects the stream.
+test "a reconnect reloads to close the missed-change gap" {
+  // A reconnect starts at the live edge, so anything that changed while the
+  // stream was down must be reloaded instead of waiting for the next event.
+  let (_, cmd) = update(initial(), LiveOpened, no_emit())
+  assert_false(@debug.to_string(cmd) == "[]")
+  let opened = live_apply(initial(), LiveOpened)
+  assert_eq(opened.live_error, None)
+  assert_eq(opened.service_error, None)
+}
+
+///|
+test "a queue-status failure is the last banner level" {
+  let model = live_apply(initial(), ServiceFailed("status down"))
+  assert_eq(model.warning(), Some(("Queue status unavailable.", "status down")))
+  let html = live_render(model)
+  assert_true(html.contains("<strong>Queue status unavailable.</strong>"))
+  // A watcher error outranks it.
+  let watcher = live_apply(model, ServiceEvent(service_frame(
+    false, 1, Some(0), "cannot read OpenCode sessions", 1000L,
+  )))
+  assert_eq(
+    watcher.warning(),
+    Some(("OpenCode warning.", "cannot read OpenCode sessions")),
+  )
+  // A successful status read clears it.
+  let cleared = live_apply(model, ServiceLoaded(
+    decode_live_service(@json.Json::object({
+      "paused": @json.Json::boolean(false),
+      "max_concurrency": @json.Json::number(1.0),
+    })).unwrap(),
+  ))
+  assert_eq(cleared.warning(), None)
+}
+
+///|
+test "a detail failure shows the pane banner and retries in place" {
+  let (model, _) = update(initial(), UrlChanged("/tasks/GILIR-1"), no_emit())
+  let seq = model.detail_seq
+  let (model, _) = update(model, DetailFailed(seq, {
+    code: "internal_error",
+    message: "boom",
+    status: 500,
+  }), no_emit())
+  assert_eq(model.detail_error, Some("boom"))
+  // No snapshot loaded yet: main's "Could not load this task." wording.
+  let html = live_render(model)
+  assert_true(html.contains("Could not load this task. boom"))
+  assert_true(html.contains("Retry"))
+  // With a snapshot present it is a paused refresh instead.
+  let detail = body_detail(body_task(1, "body", 10L))
+  let (model, _) = update(model, DetailLoaded(model.detail_seq, detail), no_emit())
+  assert_eq(model.detail_error, None)
+  let (model, _) = update(model, DetailFailed(model.detail_seq, {
+    code: "internal_error",
+    message: "again",
+    status: 500,
+  }), no_emit())
+  let html = live_render(model)
+  assert_true(html.contains("Live updates paused. again"))
+}
+
+///|
+test "an idle tick retries a failed read only" {
+  // Nothing failed: the idle signal does nothing.
+  let (_, cmd) = update(initial(), LiveIdle, no_emit())
+  assert_eq(@debug.to_string(cmd), "[]")
+  // A status failure alone triggers a retry.
+  let model = live_apply(initial(), ServiceFailed("down"))
+  let (_, cmd) = update(model, LiveIdle, no_emit())
+  assert_false(@debug.to_string(cmd) == "[]")
+}
+
+///|
+test "a rejected pause reverts the header" {
+  let model = live_apply(initial(), ServiceEvent(service_frame(
+    false, 2, Some(0), "", 1000L,
+  )))
+  let (optimistic, _) = update(model, PauseRequested(true), no_emit())
+  assert_true(optimistic.paused)
+  let (reverted, _) = update(optimistic, ServiceUpdateFailed(
+    "rejected", false, 2,
+  ), no_emit())
+  assert_false(reverted.paused)
+  assert_eq(reverted.max_concurrency, 2)
+  assert_eq(reverted.error, "rejected")
+}
+
+///|
 test "a stream failure outranks the watcher warning" {
   let model = live_apply(initial(), ServiceEvent(service_frame(
     false, 1, None, "cannot read OpenCode sessions", 1000L,

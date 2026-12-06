@@ -21,6 +21,7 @@ extern "js" fn js_start_events(
   on_error : (String) -> Unit,
 ) -> Unit =
   #|(onEvent, onService, onOpen, onError) => {
+  #|  if (typeof window === 'undefined') return
   #|  const key = '__gilirLive'
   #|  if (window[key] && window[key].destroy) window[key].destroy()
   #|  const state = { source: null, timer: 0, delay: 1000, lastId: 0, active: false }
@@ -105,6 +106,7 @@ extern "js" fn js_start_events(
 /// the live edge rather than resuming a cursor from a previous app instance.
 extern "js" fn js_stop_events() -> Unit =
   #|() => {
+  #|  if (typeof window === 'undefined') return
   #|  const state = window.__gilirLive
   #|  if (state && state.destroy) state.destroy()
   #|}
@@ -113,8 +115,20 @@ extern "js" fn js_stop_events() -> Unit =
 /// Retry now, without waiting out the current backoff delay.
 extern "js" fn js_retry_events() -> Unit =
   #|() => {
+  #|  if (typeof window === 'undefined') return
   #|  const state = window.__gilirLive
   #|  if (state && state.retry) state.retry()
+  #|}
+
+///|
+/// Forget the resume cursor. A restart on a different database has lower event
+/// ids, so the old cursor must not suppress them; the app calls this when
+/// `started_at` changes and reconnects at the live edge.
+extern "js" fn js_reset_events_cursor() -> Unit =
+  #|() => {
+  #|  if (typeof window === 'undefined') return
+  #|  const state = window.__gilirLive
+  #|  if (state) state.lastId = 0
   #|}
 
 ///|
@@ -140,4 +154,10 @@ pub fn unsubscribe_events() -> Unit {
 ///|
 pub fn retry_events() -> Unit {
   js_retry_events()
+}
+
+///|
+/// Forget the resume cursor, used when the app detects a service restart.
+pub fn reset_events_cursor() -> Unit {
+  js_reset_events_cursor()
 }

@@ -34,14 +34,14 @@ test "a URL change and a navigation request differ" {
 }
 
 ///|
-test "a plain event leaves an in-flight detail request to finish" {
+test "a service frame leaves an in-flight detail request to finish" {
   let (model, _) = update(initial(), UrlChanged("/tasks/GILIR-1"), no_emit())
   let seq = model.detail_seq
   assert_true(model.detail_pending)
-  // A refresh that is not tied to a live event must not abort the read: a
-  // server slower than the refresh would otherwise never answer. A live event
-  // (ServerEvent) is different and forces a fresh read.
-  let (model, _) = update(model, TasksLoaded([]), no_emit())
+  // A non-restart service frame updates the header only. It must not abort the
+  // detail read: a server slower than the frame would otherwise never answer.
+  // A live domain event (ServerEvent) is different and forces a fresh read.
+  let (model, _) = update(model, ServiceEvent("not json"), no_emit())
   assert_eq(model.detail_seq, seq)
   // The reply that was in flight still applies.
   let detail = body_detail(body_task(1, "new", 20L))
@@ -82,7 +82,7 @@ test "a not-found or invalid reply shows Task not found and keeps the URL" {
 }
 
 ///|
-test "another failure is a notice, not a missing task" {
+test "another failure is a pane banner, not a missing task" {
   let (model, _) = update(initial(), UrlChanged("/tasks/GILIR-9"), no_emit())
   let (model, _) = update(
     model,
@@ -94,7 +94,8 @@ test "another failure is a notice, not a missing task" {
     no_emit(),
   )
   assert_eq(model.missing, None)
-  assert_eq(model.error, "boom")
+  // main shows this in the pane with a Retry, not as a header notice.
+  assert_eq(model.detail_error, Some("boom"))
 }
 
 ///|

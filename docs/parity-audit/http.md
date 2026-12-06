@@ -226,7 +226,11 @@ once: an open stream no longer costs a 500 ms write to notice (measured: a
 
 Resume: `Last-Event-ID` (browser) and `?last_event_id=` (a client that owns its
 reconnect policy and cannot use `EventSource`'s automatic resume) both resume
-exactly after the cursor; a malformed value is still 400.
+exactly after the cursor; a malformed value is still 400. A cursor above the
+newest event (a restart on a different database) starts at the live edge
+instead of silencing the stream, and an unreadable newest-id read is a 500, not
+a replay from zero. A full 200-row batch drains again immediately, so a long
+resume catches up in seconds rather than one batch per keepalive.
 
 Deliberate deviations:
 
@@ -245,7 +249,17 @@ Client (`client/app/events.mbt`, `app.mbt`, `view.mbt`): main's change loop —
 `EventSource` recreated per attempt, 1 s doubling to 15 s backoff, a successful
 open resets it, `visibilitychange` pauses while hidden and reopens when visible,
 Retry reconnects immediately — replaces the browser's built-in retry and the
-fixed 5 s `EventTick` fallback (removed). The banner follows main's precedence
-(`Live updates unavailable.` → `OpenCode warning.`) with a Retry that reconnects
-the stream or refreshes the queue status. A changed `started_at` resets the
-event cursor and reloads lists and detail, main's restart reset.
+fixed 5 s `EventTick` fallback (removed). Because a reconnect starts at the live
+edge, every open reloads lists and detail: main closed the same gap by comparing
+`after` with the fresh revision, and this is the streaming equivalent.
+
+Banners follow main's three levels: `Live updates unavailable.` (stream down) →
+`OpenCode warning.` (watcher error) → `Queue status unavailable.` (status read
+failed), each with a Retry. A failed task read is main's pane banner
+(`Could not load this task.` with no snapshot, `Live updates paused.` with one)
+with an in-pane Retry, not a header notice. A read that failed recovers on the
+next reconnect or keepalive, and a 5 s retry timer runs only while a read is
+broken — main retried a failed pane on every change response, and the keepalive
+is that signal. A rejected `service.update` puts the optimistic pause/concurrency
+back. A changed `started_at` resets the event cursor (model and bridge) and
+reloads, main's restart reset.

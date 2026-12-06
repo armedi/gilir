@@ -149,6 +149,13 @@ pub struct Model {
   /// The live stream is down. main shows this ahead of a watcher warning, with a
   /// Retry that reconnects immediately instead of waiting out the backoff.
   live_error : String?
+  /// The queue-status read failed. main shows it as the last banner level.
+  service_error : String?
+  /// The open task's read failed. main shows "Live updates paused."/"Could not
+  /// load this task." inside the pane, with a Retry.
+  detail_error : String?
+  /// The last service revision or watcher state a live event refreshed, so a
+  /// stream failure cannot silently leave a failed read unrecovered forever.
   last_event : Int64
   drafts : String
   comment : String
@@ -167,6 +174,10 @@ pub(all) enum Msg {
   ReposLoaded(Array[Repo])
   /// A service state arrived: from `service.status` or a live `service` frame.
   ServiceLoaded(LiveService)
+  /// The `service.status` read failed.
+  ServiceFailed(String)
+  /// A `service.update` was rejected; revert the optimistic header values.
+  ServiceUpdateFailed(String, Bool, Int32)
   DetailLoaded(Int32, TaskDetail)
   DetailFailed(Int32, RpcError)
   /// The URL changed (a push/replace we made, or Back/Forward): apply the route.
@@ -199,6 +210,9 @@ pub(all) enum Msg {
   /// A `service` frame: watcher state and queue settings, sent on the same
   /// stream so the header never waits for a poll.
   ServiceEvent(String)
+  /// The stream's idle keepalive: a chance for a failed read to retry while no
+  /// domain event is arriving.
+  LiveIdle
   CommentChanged(String)
   CommentRequested
   CommentRemoveRequested(Int64)
@@ -273,7 +287,10 @@ pub fn Model::warning(self : Model) -> (String, String)? {
       if self.watcher_error.length() > 0 {
         Some(("OpenCode warning.", self.watcher_error))
       } else {
-        None
+        match self.service_error {
+          Some(error) => Some(("Queue status unavailable.", error))
+          None => None
+        }
       }
   }
 }
@@ -336,6 +353,8 @@ fn initial() -> Model {
     started_at: 0L,
     watcher_error: "",
     live_error: None,
+    service_error: None,
+    detail_error: None,
     last_event: 0L,
     drafts: storage_get("gilir.draft.body"),
     comment: "",
@@ -567,7 +586,9 @@ fn cmd_load(emit : @cmd.Emit[Msg]) -> @cmd.Cmd {
             Some(view) => emit(ServiceLoaded(view))
             None => @rabbita.none
           }
-        Err(error) => emit(Failed(error.message))
+        // main keeps a failed queue-status read separate from the header
+        // notice so it can show "Queue status unavailable." ahead of nothing.
+        Err(error) => emit(ServiceFailed(error.message))
       }
     },
   )
@@ -683,6 +704,52 @@ fn cmd_action(
       }
     },
   )
+}
+
+///|
+/// A `service.update` that puts the header strip back when the request fails.
+/// The optimistic pause/concurrency value is only a preview: a rejection must
+/// not leave a pause or limit on screen that the server never accepted.
+fn service_update_cmd(
+  emit : @cmd.Emit[Msg],
+  args : @json.Json,
+  previous_paused : Bool,
+  previous_max : Int32,
+) -> @cmd.Cmd {
+  rpc_cmd(
+    "service.update",
+    args,
+    fn(result) {
+      match result {
+        Ok(_) => emit(Refresh)
+        Err(error) => emit(ServiceUpdateFailed(
+          error.message,
+          previous_paused,
+          previous_max,
+        ))
+      }
+    },
+  )
+}
+
+///|
+/// Retry the reads that failed, so a transient failure recovers on the next
+/// idle or reconnect without waiting for an unrelated mutation. main retried a
+/// failed pane on every change response; the keepalive is that periodic signal
+/// here. Nothing is forced: an outstanding read is left to finish.
+fn reload_failed(model : Model, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) {
+  // The port keeps one header notice for a failed list read (`error`), plus the
+  // service and detail failures this change adds. Any of them means a read is
+  // broken and worth retrying; nothing is forced, so an outstanding read still
+  // finishes.
+  let failures = model.error.length() > 0 ||
+    model.service_error is Some(_) ||
+    model.detail_error is Some(_)
+  if !failures {
+    return (model, @rabbita.none)
+  }
+  let (base, detail) = request_detail(model, emit)
+  (base, @rabbita.batch([cmd_load(emit), detail]))
 }
 
 ///|
@@ -863,7 +930,23 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
     }
     ProjectsLoaded(projects) => ({ ..model, projects, }, @rabbita.none)
     ReposLoaded(repos) => ({ ..model, repos, }, @rabbita.none)
-    ServiceLoaded(view) => (model.apply_service(view), @rabbita.none)
+    ServiceLoaded(view) => (
+      { ..model.apply_service(view), service_error: None },
+      @rabbita.none,
+    )
+    ServiceFailed(message) => (
+      { ..model, service_error: Some(error_text(message)) },
+      @rabbita.none,
+    )
+    ServiceUpdateFailed(message, previous_paused, previous_max) => (
+      {
+        ..model,
+        paused: previous_paused,
+        max_concurrency: previous_max,
+        error: error_text(message),
+      },
+      @rabbita.none,
+    )
     DetailLoaded(seq, detail) => {
       // A response is stale when a newer route or request has moved on, or when
       // it describes a different task than the URL. Either way it is dropped. A
@@ -903,6 +986,7 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
           detail: Some(detail),
           missing: None,
           detail_pending: false,
+          detail_error: None,
           busy: false,
           body_editor: editor,
         },
@@ -923,16 +1007,23 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
             detail: None,
             missing: Some(key),
             error: "",
+            detail_error: None,
             busy: false,
             detail_pending: false,
           },
           @rabbita.none,
         )
       } else {
-        // Other failures leave any detail in place and surface a notice; main's
-        // "Could not load this task." banner with Retry is a separate finding.
+        // Other failures leave any detail in place and show main's pane banner
+        // ("Live updates paused."/"Could not load this task.") with a Retry,
+        // rather than a header notice the pane cannot retry.
         (
-          { ..model, error: error_text(error.message), busy: false, detail_pending: false },
+          {
+            ..model,
+            detail_error: Some(error_text(error.message)),
+            busy: false,
+            detail_pending: false,
+          },
           @rabbita.none,
         )
       }
@@ -1110,35 +1201,39 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
         None => ({ ..model, error: "select a task first", }, @rabbita.none)
       }
     PauseRequested(paused) =>
+      // Carry the previous state so a rejected change can put the strip back
+      // instead of leaving it showing a pause that never happened.
       (
-        { ..model, paused, },
-        cmd_action(
+        { ..model, paused },
+        service_update_cmd(
           emit,
-          "service.update",
           @json.Json::object({ "paused": @json.Json::boolean(paused) }),
-          Refresh,
+          model.paused,
+          model.max_concurrency,
         ),
       )
     ConcurrencyRequested(value) =>
       (
-        { ..model, max_concurrency: value, },
-        cmd_action(
+        { ..model, max_concurrency: value },
+        service_update_cmd(
           emit,
-          "service.update",
           @json.Json::object({
             "max_concurrency": @json.Json::number(value.to_double()),
           }),
-          Refresh,
+          model.paused,
+          model.max_concurrency,
         ),
       )
     Failed(message) =>
       ({ ..model, busy: false, error: error_text(message), }, @rabbita.none)
-    LiveOpened => (
-      // A successful connection clears the live error; the data reload comes
-      // from the service and event frames the stream delivers next.
-      { ..model, live_error: None },
-      @rabbita.none,
-    )
+    LiveOpened => {
+      // A (re)connected stream starts at the live edge, so changes that landed
+      // while it was down would never be delivered. Reload once on every open:
+      // the server fixes the cursor before it sends headers, so this closes the
+      // gap main closed by comparing `after` with the fresh revision.
+      let (base, detail) = request_detail({ ..model, live_error: None }, emit, force=true)
+      ({ ..base, service_error: None }, @rabbita.batch([cmd_load(emit), detail]))
+    }
     LiveFailed(message) => (
       // The stream reconnects on its own 1 s -> 15 s backoff. The banner offers
       // an immediate Retry rather than waiting out the delay.
@@ -1148,6 +1243,12 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
     RetryLiveRequested => {
       retry_events()
       (model, @rabbita.none)
+    }
+    LiveIdle => {
+      // A keepalive is main's 25 s poll tick: retry whatever failed while the
+      // stream had nothing new to deliver, so a single failed read does not
+      // stay broken until the next mutation.
+      reload_failed(model, emit)
     }
     ServiceEvent(text) => {
       let parsed = @json.parse(text) catch { _ => @json.null }
@@ -1160,6 +1261,9 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
             view.started_at != model.started_at
           let base = model.apply_service(view)
           if restarted {
+            // A restart on a different database has lower event ids, so drop
+            // the bridge's cursor too or the stream would stay silent.
+            reset_events_cursor()
             let (base, detail) = request_detail(base, emit, force=true)
             (base, @rabbita.batch([cmd_load(emit), detail]))
           } else {
@@ -1446,17 +1550,33 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
 
 ///|
 fn subscriptions(model : Model, emit : @cmd.Emit[Msg]) -> @sub.Sub {
-  let _ = model
-  // The live stream is the only refresh signal: it carries domain events and
-  // the service state, reconnects with main's backoff and pauses while the tab
-  // is hidden. There is no fallback timer to paper over a broken stream.
+  // The live stream carries domain events and the service state, reconnects
+  // with main's backoff and pauses while the tab is hidden. There is no
+  // unconditional polling timer: the only timer exists while a read has
+  // failed, and it retries that read on the same cadence as main's poll, so a
+  // transient error recovers without waiting for the next mutation.
+  let failed = model.error.length() > 0 ||
+    model.service_error is Some(_) ||
+    model.detail_error is Some(_)
+  let retry : Array[@sub.Sub] = if failed {
+    [@sub.every(RETRY_FAILED_MS, emit(LiveIdle))]
+  } else {
+    []
+  }
   @sub.batch([
     start_events(emit),
     start_history(emit),
     start_body_clicks(emit),
     start_body_keys(emit),
+    @sub.batch(retry),
   ])
 }
+
+///|
+/// Cadence for retrying a failed read while the stream has nothing to deliver.
+/// main's dashboard retried a failed pane on every `web.changes` response, at
+/// least every 25 s; the keepalive is that signal here.
+const RETRY_FAILED_MS : Int32 = 5000
 
 ///|
 /// Back/Forward. Rabbita's own `on_url_changed` is not used because it parses

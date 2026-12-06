@@ -497,21 +497,49 @@ async fn handle_events(
     Some(value) => Some(value)
     None => query_param(req.path, "last_event_id")
   }
+  // An unreadable cursor is the only thing standing between the client and the
+  // event log, so fail closed rather than replaying history from zero.
+  let latest = store.latest_event_id() catch {
+    _ => {
+      let headers = static_headers()
+      write_response(
+        conn,
+        req.meth,
+        text_response(500, "internal server error", headers~),
+      )
+      return
+    }
+  }
   let mut cursor = match resume_at {
     Some(value) =>
-      @string.parse_int64(value.trim()) catch {
-        // A malformed cursor is rejected rather than silently replaying.
-        _ => {
-          let headers = static_headers()
-          write_response(
-            conn,
-            req.meth,
-            text_response(400, "invalid Last-Event-ID", headers~),
-          )
-          return
-        }
+      match (try {
+        Some(@string.parse_int64(value.trim()))
+      } catch {
+        _ => None
+      }) {
+        Some(after) =>
+          // A cursor above this database's newest event belongs to another
+          // instance (a restart on a different database). Resuming there would
+          // silence the stream, so start at the live edge; the client detects
+          // the restart from `started_at` and reloads.
+          if after > latest {
+            latest
+          } else {
+            after
+          }
+        None => -1L
       }
-    None => store.latest_event_id() catch { _ => 0L }
+    None => latest
+  }
+  if cursor < 0L {
+    // A malformed cursor is rejected rather than silently replaying.
+    let headers = static_headers()
+    write_response(
+      conn,
+      req.meth,
+      text_response(400, "invalid Last-Event-ID", headers~),
+    )
+    return
   }
   let headers : Map[String, String] = Map([])
   headers["content-type"] = "text/event-stream; charset=utf-8"
@@ -592,8 +620,12 @@ async fn handle_events(
         return
       }
     }
+    // A full batch means more may be waiting: drain immediately instead of
+    // idling until the keepalive, so a long resume catches up in seconds.
+    let batch_full = events.length() >= 200
     if store.event_generation() != generation ||
-      app.service_generation() != service_generation {
+      app.service_generation() != service_generation ||
+      batch_full {
       continue
     }
     // Suspends until an event is appended, the service changes, or the

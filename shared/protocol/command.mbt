@@ -145,6 +145,12 @@ pub fn Command::name(self : Command) -> String {
 }
 
 ///|
+/// The service state before the first watcher tick. main's watcher starts with
+/// `Error: "not yet polled"`, so the header (and the banner) show unknown health
+/// rather than a healthy service that simply has no data yet.
+pub const NOT_YET_POLLED : String = "not yet polled"
+
+///|
 pub(all) struct ServiceStatus {
   running : Bool
   paused : Bool

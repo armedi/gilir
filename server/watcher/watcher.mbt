@@ -505,14 +505,10 @@ pub(all) struct RuntimeStatus {
 }
 
 ///|
-/// The snapshot before the first tick: health is unknown. main starts its
-/// watcher with `Error: "not yet polled"`, so the header shows the unknown
-/// occupancy and the warning state until the first tick proves otherwise.
-pub const NOT_YET_POLLED : String = "not yet polled"
-
-///|
+/// The snapshot before the first tick: health is unknown until a tick proves
+/// otherwise, matching main's watcher start state.
 pub fn initial_status() -> RuntimeStatus {
-  { occupied: None, error: NOT_YET_POLLED, revision: 0L }
+  { occupied: None, error: @protocol.NOT_YET_POLLED, revision: 0L }
 }
 
 ///|

@@ -58,7 +58,7 @@ test "the initial snapshot reports unknown health" {
   let tracker = RuntimeTracker::new()
   let initial = tracker.latest()
   assert_eq(initial.occupied, None)
-  assert_eq(initial.error, NOT_YET_POLLED)
+  assert_eq(initial.error, @protocol.NOT_YET_POLLED)
   assert_eq(initial.revision, 0L)
   // The first tick is a change from "not yet polled" even when it finds nothing
   // running, so a listener learns the watcher is alive.

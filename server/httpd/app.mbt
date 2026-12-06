@@ -3,12 +3,6 @@
 /// dynamic service state alongside persisted queue settings.
 
 ///|
-/// The snapshot before the first watcher tick. main's watcher starts with
-/// `Error: "not yet polled"`, so the header shows the unknown state, not a
-/// healthy service that simply has no data yet.
-pub const NOT_YET_POLLED : String = "not yet polled"
-
-///|
 /// One observable service state, the port's counterpart of main's
 /// `commands.Snapshot` plus the queue settings that ride with it. Two
 /// snapshots are equal exactly when a dashboard would render them the same,
@@ -53,7 +47,7 @@ pub fn App::new(store : @store.Store) -> App raise @protocol.AppError {
     instance: store.database_id(),
     started_at: @store.Store::now(),
     occupied: None,
-    watcher_error: NOT_YET_POLLED,
+    watcher_error: @protocol.NOT_YET_POLLED,
     revision: 0L,
     wake_generation: 0L,
     changed: @cond_var.Cond::Cond(),
