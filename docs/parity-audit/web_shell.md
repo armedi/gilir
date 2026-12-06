@@ -68,9 +68,9 @@ Evidence: `GET /nope` → main `404 not found`, port `200` + SPA shell.
 | sev | main:line | port | what differs | ID |
 |---|---|---|---|---|
 | M | 65-79 | `ffi.mbt:123-135` | relative time uses `Intl.RelativeTimeFormat` (`numeric:'auto'` → "yesterday", "last week"); port always emits `"<n> <unit>(s) ago"`, so thresholds read differently and locale is ignored | D26 |
-| M | 195-216 | `app.mbt:662`, `view.mbt:330-373` | `mergeTasks` keeps row identity when title/status/priority/repo/project/updated_at/status_detail/status_since are unchanged so polls don't tear down focused rows; port replaces the array on every load/event, so focus and row identity are lost on refresh | NEW |
-| M | 218-228 | `view.mbt:313-327`, `server/store/tasks.mbt:1001-1009` | group sort is priority → `updated_at` desc → id **descending numeric**; port sorts priority → id ascending (server-side), so equal-priority rows order differently (verified: main Backlog `GILIR-8,GILIR-7`, port `GILIR-7,GILIR-8`) | D14 |
-| M | 171-191 | absent | `repoGroups` (per-project optgroups + `Unlinked repositories`) powers the repo filter; no equivalent | D9 |
+| M ✔ | 195-216 | `view.mbt` (`task_list`, `task_list_panel`) | rows and status sections are keyed (`Map[String, Html]`), so a refresh cannot tear down an unchanged row; the Rabbita-native equivalent of `mergeTasks` | NEW |
+| M ✔ | 218-228 | `queue.mbt` (`compare_queue_tasks`) | the client sorts priority → `updated_at` desc → id descending numeric; the store keeps main's creation order | D14 |
+| M ✔ | 171-191 | `queue.mbt` (`repo_groups`) | per-project optgroups and `Unlinked repositories` ported | D9 |
 | M | 154-166 | absent | `repoProjectIds`/`repoLinkedTo`/`reposForProject` drive filter scoping and per-project repo lists; no equivalent | D9/D4 |
 | M | 254-263 | absent | `safeHttpUrl` (http/https only, resolved against `location.href`) is the gate for session/activity links; port instead prefixes-checks and renders raw hrefs in `activity_summary` | D26/W12 |
 | L | 55-63 | `ffi.mbt:149-177` | `formatDateTime` prints `-` for invalid; port passes epoch ms only (decode defaults `0`) so an absent timestamp renders 1970 instead of `-` | NEW |
@@ -82,7 +82,7 @@ Evidence: `GET /nope` → main `404 not found`, port `200` + SPA shell.
 
 | sev | main:line | port | what differs | ID |
 |---|---|---|---|---|
-| M | 5-12 | `view.mbt:89-112` | unknown status/priority map to the `neutral` tone class and a humanised label; port's enums make that unreachable, but a task whose status/priority does not parse is dropped from the list entirely instead of rendering a neutral badge | NEW |
+| M ✔ | 5-12 | `queue.mbt` (`known_status`, `known_priority`) | queue rows are decoded leniently, so an unknown status or priority renders a neutral tone and a humanised label instead of being dropped | N58 |
 | L | 16-18 | `view.mbt:59-64` | same `isBlocked` intent | — |
 
 ## 9. web/src/constants.js
@@ -168,17 +168,17 @@ Evidence: `GET /nope` → main `404 not found`, port `200` + SPA shell.
 
 | sev | main:line | port | what differs | ID |
 |---|---|---|---|---|
-| H | 19-72,99-157 | `view.mbt:1349-1373` | only one status `<select>`; the Project select ("All projects" + project names, scoped repo behaviour) and the more-filters panel (repo optgroups by project with `title=path` + `basename`, priority, **Reset**) are absent | D9/U10 |
-| M | 42-43,92-96,99-100 | `view.mbt:1349` | region `aria-label="Queue filters"`, sr-only `Project`/`Status`/`Repository`/`Priority` labels, `task-refresh` spinner while loading with rows, `aria-expanded`/`aria-label` "More filters (n active)" and the count badge; port's `≡` button has only `aria-label="More filters"` and no handler | D9/U10 |
-| M | 106-112 | `view.mbt:1349-1373` | repo select `disabled` + `title="No repositories match this project"` when the scope has no repos (no repo select at all in the port) | D9 |
+| H ✔ | 19-72,99-157 | `view.mbt` (`queue_filters`) | Project and Status selects, repo optgroups with `title=path` + `basename`, priority and **Reset** ported | D9/U10 |
+| M ✔ | 42-43,92-96,99-100 | `view.mbt` (`queue_filters`) | region `aria-label="Queue filters"`, all four sr-only labels, the refresh spinner, `aria-expanded`, "More filters (n active)" and the count badge ported | D9/U10 |
+| M ✔ | 106-112 | `view.mbt` (`repo_select`) | repo select is disabled with the explanatory title when the scope has no repos | D9 |
 | L | 51,66,110,149 | `view.mbt:1351-1367` | main binds each select to the current filter value; port's status select has no value binding, so a programmatic reset cannot be reflected | NEW |
 
 ## 18. components/TaskList.jsx
 
 | sev | main:line | port | what differs | ID |
 |---|---|---|---|---|
-| H | 164-189 | `view.mbt:330-373` | collapsible groups: `isCollapsed` overrides, **Done collapsed by default** unless the status filter is `done` (then it auto-expands), chevron rotation, `hidden` panel, `aria-expanded`/`aria-controls`/`aria-labelledby`; port always expands every group with a static `aria-expanded="true"` | D15/U12 |
-| M | 72-87 | `view.mbt:252-275` | project/repo breadcrumb: repo is hidden when its name equals the project name, and only shown at all when a project exists; port always renders the repo name, so rows read `alpha alpha` / `beta beta` | U11 |
+| H ✔ | 164-189 | `queue.mbt` (`group_collapsed`), `view.mbt` (`group_section`) | collapsible groups with overrides, Done collapsed by default, chevron rotation, `hidden` panel and the aria wiring ported | D15/U12 |
+| M ✔ | 72-87 | `view.mbt` (`queue_task_row`) | the repo is hidden when its name equals the project name, and only shown when a project exists | U11 |
 | M | 88-95 | `view.mbt:275-283` | substate tag only for `SUBSTATE_TONES` leaves and only when it has a label; port keys the tag on `substate_tone`, same set — parity here; but the `title` is `status_detail || undefined` vs port's `""` attr | L |
 | M | 51-52,64 | `view.mbt:216-226` | row link gets `aria-current="page"` when selected; port omits it | U22 |
 | M | 97-103 | `view.mbt:285-291` | `<time datetime=ISO title=full-date-time>`; port sets `datetime` and `title` to the *same* ISO string (main's tooltip is the Intl medium/medium form) | D26 |
@@ -189,9 +189,9 @@ Evidence: `GET /nope` → main `404 not found`, port `200` + SPA shell.
 
 | sev | main:line | port | what differs | ID |
 |---|---|---|---|---|
-| M | 16-26 | `view.mbt:1379-1387` | error banner: "Live updates paused. "/"Could not load tasks. " + message + **Retry**; port never shows a task-list error (it only has the single header error) | D16/D25 |
-| M | 28-32 | `view.mbt:1379-1387` | "Loading tasks…" status while loading with no rows | D16 |
-| M | 44-77 | `view.mbt:1379-1387` | empty states: no repos → "No repositories connected" + copy + Add repository link; no filters → "Queue is clear" + New task; filters → "No matching tasks" + **Clear filters** (port only has "Queue is clear") | D16/U13 |
+| M ✔ | 16-26 | `view.mbt` (`task_list_panel`) | error banner with both wordings and **Retry**, kept apart from the header error | D16/D25 |
+| M ✔ | 28-32 | `view.mbt` (`task_list_panel`) | "Loading tasks…" status while loading with no rows | D16 |
+| M ✔ | 44-77 | `view.mbt` (`task_list_panel`) | all three empty states ported | D16 |
 | L | 10-15 | `view.mbt:1375-1377` | `id="tasks"`, `aria-busy` on the scroll container | NEW |
 
 ## 20. components/Badges.jsx
