@@ -664,13 +664,25 @@ pub async fn BoundServer::serve(
   store : @store.Store,
 ) -> Unit raise @protocol.AppError {
   self.server.run_forever(async fn(req, body, conn) {
+    // A live-update stream is meant to end with the process: it never returns
+    // on its own, so shielding it would keep shutdown waiting forever.
+    let streaming = strip_query(req.path).has_prefix("/api/v1/events")
+    if streaming {
+      handle(app, store, self.authorities, req, body, conn)
+      return
+    }
     // Count the request while it is handled, so shutdown knows whether a
-    // client is still being served.
+    // client is still being served, and finish an ordinary request once it
+    // starts: a stop that arrives while the client is still sending must not
+    // cut off a response main would have delivered. RPC handlers are short,
+    // so the shield ends well inside the drain deadline.
     self.active.val = self.active.val + 1
     defer {
       self.active.val = self.active.val - 1
     }
-    handle(app, store, self.authorities, req, body, conn)
+    @async.protect_from_cancel(async fn() {
+      handle(app, store, self.authorities, req, body, conn)
+    })
   }) catch {
     _ => raise @protocol.Internal("HTTP server stopped")
   }

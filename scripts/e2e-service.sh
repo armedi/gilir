@@ -107,6 +107,36 @@ test ! -s "$work/fg.out" || fail "serve wrote to stdout: $(cat "$work/fg.out")"
 grep -q 'gilir: service shutting down' "$work/fg.err" || fail "no shutdown line: $(cat "$work/fg.err")"
 lock_free "$fg_db" || fail "serve left the database lock held"
 
+# A request that is still in flight when the stop arrives finishes: main
+# answers it from its shutdown grace rather than cutting the connection.
+drain_db="$work/drain/db.sqlite"
+drain_port="$(port)"
+"$bin" serve --port "$drain_port" --db "$drain_db" >/dev/null 2>"$work/drain.err" &
+drain=$!
+background+=("$drain")
+wait_line "$work/drain.err"
+python3 - "$drain_port" >"$work/drain.out" 2>&1 <<'PY2' &
+import socket, sys, time
+port = int(sys.argv[1])
+s = socket.create_connection(("127.0.0.1", port))
+s.sendall(("POST /api/v1/rpc HTTP/1.1\r\nHost: 127.0.0.1:%d\r\n"
+           "content-type: application/json\r\ncontent-length: 60\r\n\r\n"
+           % port).encode())
+time.sleep(1.5)
+s.sendall(b'{"id":"x","command":"service.status","args":{}}'.ljust(60, b" "))
+s.settimeout(10)
+print(s.recv(300).split(b"\r\n")[0].decode())
+PY2
+slow_client=$!
+sleep 0.7
+kill -TERM "$drain"
+code=0
+wait "$drain" || code=$?
+test "$code" = 0 || fail "drain serve exited $code"
+wait "$slow_client" 2>/dev/null || true
+grep -q 'HTTP/1.1 200 OK' "$work/drain.out" ||
+  fail "an in-flight request was cut during shutdown: $(cat "$work/drain.out")"
+
 # An existing database keeps its mode.
 chmod 640 "$fg_db"
 "$bin" serve --port "$fg_port" --db "$fg_db" >/dev/null 2>"$work/fg2.err" &
