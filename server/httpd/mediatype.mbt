@@ -7,23 +7,32 @@
 ///|
 /// Parse a media type the way Go's `mime.ParseMediaType` does for the shapes a
 /// client sends: `type/subtype` with optional `; name=value` parameters, where
-/// values are tokens or quoted strings. Returns the lowercased
-/// `type/subtype`, or `None` when the value is malformed.
+/// values are tokens or quoted strings and a quoted value may contain `;`.
+/// Returns the lowercased `type/subtype`, or `None` when the value is
+/// malformed. The parameter list is validated but not returned; the caller only
+/// needs the media type.
 pub fn parse_media_type(value : String) -> String? {
   let text = value.trim()
   guard text.length() > 0 else { return None }
-  let mut end = text.length()
-  // A trailing semicolon is allowed and means "no parameters".
+  // Split the media type from the parameter list at the first `;` outside a
+  // quoted string.
   let mut semicolon = -1
-  for i = 0; i < text.length(); i = i + 1 {
-    if text.get_char(i).unwrap() == ';' {
-      semicolon = i
-      break
+  let mut quoted = false
+  let mut i = 0
+  while i < text.length() {
+    let ch = text.get_char(i)
+    match ch {
+      Some('"') => quoted = !quoted
+      Some(';') =>
+        if !quoted {
+          semicolon = i
+          break
+        }
+      _ => ()
     }
+    i = i + 1
   }
-  if semicolon >= 0 {
-    end = semicolon
-  }
+  let end = if semicolon >= 0 { semicolon } else { text.length() }
   let media = text[:end].trim().to_owned()
   let slash = match media.find("/") {
     Some(index) => index
@@ -35,10 +44,8 @@ pub fn parse_media_type(value : String) -> String? {
     return None
   }
   if semicolon >= 0 {
-    let parameters = text[semicolon + 1:].to_owned().trim()
-    if parameters.length() > 0 {
-      guard parse_parameters(parameters) else { return None }
-    }
+    let parameters = text[semicolon + 1:].to_owned()
+    guard parse_parameters(parameters) else { return None }
   }
   Some(main_type.to_lower() + "/" + sub_type.to_lower())
 }
@@ -49,7 +56,10 @@ fn is_token(text : String) -> Bool {
     return false
   }
   for i = 0; i < text.length(); i = i + 1 {
-    guard is_token_char(text.get_char(i).unwrap()) else { return false }
+    match text.get_char(i) {
+      Some(ch) => if !is_token_char(ch) { return false }
+      None => return false
+    }
   }
   true
 }
@@ -67,62 +77,113 @@ fn is_token_char(ch : Char) -> Bool {
 }
 
 ///|
-/// Parse a `; name=value; name2=value2` parameter list. Duplicate parameter
-/// names are rejected, which is what makes a duplicated `charset` invalid.
+/// Parse a `; name=value; name2=value2` parameter list, splitting on `;` that
+/// is not inside a quoted value. Go rejects a stray empty segment between two
+/// separators (`;;`) but accepts a single trailing `;`, allows a repeated
+/// parameter when the values agree, and rejects a conflicting repeat.
 fn parse_parameters(text : StringView) -> Bool {
   let names : Array[String] = []
-  let parts = text.split(";")
-  for part in parts {
-    let parameter = part.trim()
-    if parameter.length() == 0 {
-      continue
+  let values : Array[String] = []
+  // peel_begin strips one leading `;` (or whitespace) per iteration.
+  let mut rest = text
+  let mut first = true
+  while true {
+    let (parameter, remainder) = split_parameter(rest)
+    let trimmed = parameter.trim()
+    if trimmed.length() == 0 {
+      // A trailing empty segment is fine; an empty segment between two
+      // separators is not, unless this is the very first pass and all that is
+      // left is trailing whitespace.
+      if remainder.length() > 0 {
+        // There is more after an empty segment, so a `;;` appeared.
+        return false
+      }
+      break
     }
-    let equals = match parameter.find("=") {
+    let equals = match trimmed.find("=") {
       Some(index) => index
       None => return false
     }
-    let name = parameter[:equals].trim().to_owned()
+    let name = trimmed[:equals].trim().to_owned()
     if !is_token(name) {
       return false
     }
-    for existing in names {
-      if existing == name.to_lower() {
-        return false
-      }
-    }
-    names.push(name.to_lower())
-    let raw = parameter[equals + 1:].to_owned().trim()
+    let raw = trimmed[equals + 1:].to_owned().trim()
     if raw.length() == 0 {
       return false
     }
-    if raw.get_char(0).unwrap() == '"' {
-      if !is_quoted_string(raw.to_owned()) {
+    let raw_string = raw.to_owned()
+    let value = if raw.get_char(0) is Some('"') {
+      if !is_quoted_string(raw_string) {
         return false
       }
-    } else if !is_token(raw.to_owned()) {
-      return false
+      raw_string
+    } else {
+      if !is_token(raw_string) {
+        return false
+      }
+      raw_string
     }
+    let key = name.to_lower()
+    let mut found = false
+    for index = 0; index < names.length(); index = index + 1 {
+      if names[index] == key {
+        if values[index] != value {
+          return false
+        }
+        found = true
+      }
+    }
+    if !found {
+      names.push(key)
+      values.push(value)
+    }
+    first = false
+    if remainder.length() == 0 {
+      break
+    }
+    // Consume the separator and continue.
+    rest = remainder[1:]
   }
+  let _ = first
   true
 }
 
 ///|
+/// Split at the first `;` outside a quoted string, returning the segment before
+/// it and the text from the `;` onward (or the whole text and empty when no
+/// separator remains).
+fn split_parameter(text : StringView) -> (StringView, StringView) {
+  let mut quoted = false
+  let mut i = 0
+  while i < text.length() {
+    match text.get_char(i) {
+      Some('"') => quoted = !quoted
+      Some(';') =>
+        if !quoted {
+          return (text[:i], text[i:])
+        }
+      _ => ()
+    }
+    i = i + 1
+  }
+  (text, "")
+}
+
+///|
 fn is_quoted_string(text : String) -> Bool {
-  guard text.length() >= 2 && text.get_char(0).unwrap() == '"' &&
-    text.get_char(text.length() - 1).unwrap() == '"' else {
+  guard text.length() >= 2 && text.get_char(0) is Some('"') &&
+    text.get_char(text.length() - 1) is Some('"') else {
     return false
   }
   let mut i = 1
   while i < text.length() - 1 {
-    let ch = text.get_char(i).unwrap()
-    if ch == '\\' {
-      i = i + 2
-      continue
+    match text.get_char(i) {
+      Some('\\') => i = i + 2
+      Some('"') | Some('\r') | Some('\n') => return false
+      Some(_) => i = i + 1
+      None => return false
     }
-    if ch == '"' || ch == '\r' || ch == '\n' {
-      return false
-    }
-    i = i + 1
   }
   true
 }

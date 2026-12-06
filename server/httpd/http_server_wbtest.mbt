@@ -70,21 +70,19 @@ async fn with_server(
     _ => fail("bind")
   }
   let port = server.addr.port()
+  // Run the server as an explicit task so the body's failure propagates and the
+  // server can be cancelled afterwards. A `return_immediately` in the body's
+  // catch would mark the group successful and swallow an assertion failure.
   @async.with_task_group(async fn(group) {
-    group.spawn_bg(async fn() {
+    let serving = group.spawn(async fn() {
       server.run_forever((req, body, conn) => {
         handle(app, store, web, req, body, conn)
       }) catch {
         _ => ()
       }
     })
-    f(port) catch {
-      (error : Error) => {
-        group.return_immediately(())
-        raise error
-      }
-    }
-    group.return_immediately(())
+    f(port)
+    serving.cancel()
   })
 }
 
@@ -224,7 +222,8 @@ async test "static serving follows main's page fallback and headers" {
     let post = http_request(port, Post, "/", Map([]), b"")
     assert_eq(post.status, 405)
     header_eq(post, "allow", "GET, HEAD")
-    // A real file wins over the page fallback.
+    // A real file wins over the page fallback: /projects is a page path, but a
+    // real "projects" file in the bundle answers instead of index.html.
     let asset = http_request(port, Get, "/app.js", Map([]), b"")
     assert_eq(asset.status, 200)
     assert_true(asset.body.contains("gilir"))
@@ -243,7 +242,7 @@ async test "HEAD carries no body and the right length" {
     let head = http_request(port, Head, "/", Map([]), b"")
     assert_eq(head.status, 200)
     assert_eq(head.body, "")
-    header_eq(head, "content-length", "30")
+    header_eq(head, "content-length", "39")
     let missing = http_request(port, Head, "/nope", Map([]), b"")
     assert_eq(missing.status, 404)
     assert_eq(missing.body, "")
@@ -360,5 +359,41 @@ async test "binary static assets are served byte-for-byte" {
     assert_eq(bytes[0].to_int(), 255)
     assert_eq(bytes[1].to_int(), 254)
     assert_eq(bytes[3].to_int(), 128)
+  })
+}
+
+///|
+/// A regular file at a page path beats the entry point (main's
+/// TestStaticPageFallbackPrefersRealFile).
+async test "a real file at a page path wins over the entry point" {
+  let files : Map[String, Bytes] = Map([])
+  files["index.html"] = @utf8.encode("entry point")
+  files["projects"] = @utf8.encode("real projects file")
+  let web = Web::from_files(files)
+  with_server(Some(web), async fn(port) {
+    let result = http_request(port, Get, "/projects", Map([]), b"")
+    assert_eq(result.status, 200)
+    assert_eq(result.body, "real projects file")
+  })
+}
+
+///|
+/// A duplicated Origin header arrives comma-joined from the async server and is
+/// rejected, as main rejects more than one Origin value.
+async test "a duplicate Origin header is rejected" {
+  let web : Web = Web::from_files(index_files())
+  with_server(Some(web), async fn(port) {
+    let headers : Map[@http.CaseInsensitiveString, String] = Map([])
+    headers[@http.CaseInsensitiveString("origin")] =
+      "http://127.0.0.1:\{port},http://127.0.0.1:\{port}"
+    headers[@http.CaseInsensitiveString("content-type")] = "application/json"
+    let result = http_request(
+      port,
+      Post,
+      "/api/v1/rpc",
+      headers,
+      b"{\"command\":\"project.list\"}",
+    )
+    assert_eq(result.status, 403)
   })
 }

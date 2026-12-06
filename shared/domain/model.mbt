@@ -30,11 +30,12 @@ pub fn TaskId::parse(text : String) -> TaskId? {
   let suffix = upper[6:].to_owned()
   guard suffix.length() > 0 else { return None }
   for i = 0; i < suffix.length(); i = i + 1 {
-    let ch = suffix.get_char(i).unwrap()
-    guard ch >= '0' && ch <= '9' else { return None }
+    let ch = suffix.get_char(i)
+    // `get_char` is `None` at a surrogate half, which is not a digit.
+    guard ch is Some(ch) && ch >= '0' && ch <= '9' else { return None }
   }
   // Reject leading zeros so GILIR-01 and GILIR-1 cannot alias two rows.
-  if suffix.length() > 1 && suffix.get_char(0).unwrap() == '0' {
+  if suffix.length() > 1 && suffix.get_char(0) is Some('0') {
     return None
   }
   let value = @string.parse_int(suffix) catch { _ => return None }
@@ -534,11 +535,15 @@ fn port_is_numeric(port : StringView) -> Bool {
   }
   let mut value = 0
   for i = 0; i < port.length(); i = i + 1 {
-    let ch = port.get_char(i).unwrap()
-    if ch < '0' || ch > '9' {
-      return false
+    match port.get_char(i) {
+      Some(ch) =>
+        if ch < '0' || ch > '9' {
+          return false
+        } else {
+          value = value * 10 + (ch.to_int() - '0'.to_int())
+        }
+      None => return false
     }
-    value = value * 10 + (ch.to_int() - '0'.to_int())
   }
   value >= 1 && value <= 65535
 }
@@ -611,11 +616,15 @@ fn civil_from_days(days_since_epoch : Int32) -> (Int32, Int32, Int32) {
 fn ascii_lower(text : String) -> String {
   let buffer = StringBuilder()
   for i = 0; i < text.length(); i = i + 1 {
-    let ch = text.get_char(i).unwrap()
-    if ch >= 'A' && ch <= 'Z' {
-      buffer.write_char((ch.to_int() + 32).unsafe_to_char())
-    } else {
-      buffer.write_char(ch)
+    match text.get_char(i) {
+      Some(ch) =>
+        if ch >= 'A' && ch <= 'Z' {
+          buffer.write_char((ch.to_int() + 32).unsafe_to_char())
+        } else {
+          buffer.write_char(ch)
+        }
+      // A surrogate half is not an ASCII letter; copy it unchanged.
+      None => buffer.write_char('\u{FFFD}')
     }
   }
   buffer.to_string()
@@ -624,7 +633,7 @@ fn ascii_lower(text : String) -> String {
 ///|
 fn find_char(text : String, needle : Char) -> Int32? {
   for i = 0; i < text.length(); i = i + 1 {
-    if text.get_char(i).unwrap() == needle {
+    if text.get_char(i) is Some(ch) && ch == needle {
       return Some(i)
     }
   }
@@ -632,11 +641,54 @@ fn find_char(text : String, needle : Char) -> Int32? {
 }
 
 ///|
+/// Trim Unicode whitespace the way Go's `strings.TrimSpace` does. MoonBit's
+/// `String::trim` only strips ASCII space, tab, CR and LF, so an actor or
+/// command made only of a nonbreaking space would otherwise be accepted.
+pub fn trim_space(text : String) -> String {
+  let mut start = 0
+  let mut end = text.length()
+  while start < end && is_unicode_space(text.get_char(start)) {
+    start = start + 1
+  }
+  while end > start && is_unicode_space(text.get_char(end - 1)) {
+    end = end - 1
+  }
+  text[start:end].to_owned()
+}
+
+///|
+fn is_unicode_space(ch : Char?) -> Bool {
+  match ch {
+    None => false
+    Some(ch) =>
+      match ch {
+        ' ' | '\t' | '\n' | '\r' | '\u{0B}' | '\u{0C}' | '\u{85}' => true
+        // Unicode Zs (space separators) and line/paragraph separators, plus a
+        // leading BOM, mirroring `unicode.IsSpace`.
+        '\u{00A0}' | '\u{1680}' | '\u{2000}'
+        | '\u{2001}'
+        | '\u{2002}'
+        | '\u{2003}'
+        | '\u{2004}'
+        | '\u{2005}'
+        | '\u{2006}'
+        | '\u{2007}'
+        | '\u{2008}'
+        | '\u{2009}'
+        | '\u{200A}' => true
+        '\u{2028}' | '\u{2029}' | '\u{202F}' | '\u{205F}' | '\u{3000}' => true
+        '\u{FEFF}' => true
+        _ => false
+      }
+  }
+}
+
+///|
 /// Trim an actor and reject a blank one. Any non-blank actor is kept as-is:
 /// main stores exactly what the caller sent (apart from surrounding space), so
 /// a long `agent:<session>` name is never truncated or replaced.
 pub fn normalize_actor(actor : String) -> String? {
-  let trimmed = actor.trim().to_owned()
+  let trimmed = trim_space(actor)
   if trimmed.length() == 0 {
     None
   } else {
@@ -660,10 +712,10 @@ pub fn parse_task_seq(text : String) -> Int64? {
   }
   let digits = trimmed[prefix_len:]
   guard digits.length() <= 19 else { return None }
-  guard digits.get_char(0).unwrap() != '0' else { return None }
+  guard digits.get_char(0) is Some(ch) && ch != '0' else { return None }
   for i = 0; i < digits.length(); i = i + 1 {
-    let ch = digits.get_char(i).unwrap()
-    guard ch >= '0' && ch <= '9' else { return None }
+    let ch = digits.get_char(i)
+    guard ch is Some(ch) && ch >= '0' && ch <= '9' else { return None }
   }
   let value = @string.parse_int64(digits) catch { _ => return None }
   if value <= 0L {

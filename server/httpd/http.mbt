@@ -222,9 +222,16 @@ fn valid_origin(req : @http.Request, peer : @socket.Addr) -> Bool {
   match header(req.headers, "origin") {
     None => true
     Some(origin) => {
+      // Go's HTTP parser strips optional whitespace around a header value; the
+      // async parser only strips the space after the colon, so trim here.
+      let origin = @domain.trim_space(origin)
       let host = match header(req.headers, "host") {
-        Some(value) if value.length() > 0 => value
-        _ => return false
+        Some(value) =>
+          match @domain.trim_space(value) {
+            value if value.length() > 0 => value
+            _ => return false
+          }
+        None => return false
       }
       let https = header(req.headers, "x-forwarded-proto") == Some("https") &&
         (if peer.is_ipv6() {
@@ -244,7 +251,7 @@ fn valid_origin(req : @http.Request, peer : @socket.Addr) -> Bool {
 fn strip_query(path : String) -> String {
   let mut end = path.length()
   for i = 0; i < path.length(); i = i + 1 {
-    if path.get_char(i).unwrap() == '?' {
+    if path.get_char(i) is Some('?') {
       end = i
       break
     }
@@ -584,23 +591,34 @@ async fn static_response(
     None => ()
   }
   match check_preconditions(request_method, headers, file.mtime) {
-    Failed =>
-      {
-        status: 412,
-        headers: response_headers,
-        body: @utf8.encode("precondition failed\n"),
-      }
+    Failed => {
+      // A failed precondition is bodyless, like ServeContent's 412.
+      let headers = base.copy()
+      { status: 412, headers, body: empty_bytes() }
+    }
     NotModified => {
-      // A 304 carries no body and, like Go's writeNotModified, no
-      // Content-Type or Content-Length.
-      { status: 304, headers: response_headers, body: empty_bytes() }
+      // A 304 carries no body and, like Go's writeNotModified, no Content-Type
+      // or Content-Length; the selected representation's validators stay.
+      let headers = base.copy()
+      match file.mtime {
+        Some(seconds) =>
+          headers["last-modified"] = format_http_date(seconds)
+        None => ()
+      }
+      { status: 304, headers, body: empty_bytes() }
     }
     Proceed(range~) =>
       match plan_range(range, file.size) {
         Full => {
           response_headers["content-length"] = file.size.to_string()
-          let body = file.read(0L, file.size) catch {
-            _ => empty_bytes()
+          // HEAD keeps the headers but never reads the body. A read failure on
+          // GET is a generic 500, not a silently empty 200.
+          let body = match request_method {
+            @http.RequestMethod::Head => empty_bytes()
+            _ =>
+              file.read(0L, file.size) catch {
+                _ => return internal_error_response()
+              }
           }
           { status: 200, headers: response_headers, body: body, }
         }
@@ -612,20 +630,34 @@ async fn static_response(
             "/" +
             file.size.to_string()
           response_headers["content-length"] = length.to_string()
-          let body = file.read(start, length) catch { _ => empty_bytes() }
+          let body = match request_method {
+            @http.RequestMethod::Head => empty_bytes()
+            _ =>
+              file.read(start, length) catch {
+                _ => return internal_error_response()
+              }
+          }
           { status: 206, headers: response_headers, body: body, }
         }
         Unsatisfiable => {
-          response_headers["content-range"] = "bytes */" + file.size.to_string()
-          response_headers["content-length"] = "0"
-          {
-            status: 416,
-            headers: response_headers,
-            body: @utf8.encode("requested range not satisfiable\n"),
-          }
+          // A plain-text 416 that advertises the size, dropping the asset's
+          // Content-Type and any range framing.
+          let headers = base.copy()
+          headers["content-type"] = "text/plain; charset=utf-8"
+          headers["content-range"] = "bytes */" + file.size.to_string()
+          let body = @utf8.encode("requested range not satisfiable\n")
+          headers["content-length"] = body.length().to_string()
+          { status: 416, headers, body, }
         }
       }
   }
+}
+
+///|
+/// A generic 500 that never exposes the cause, with main's static headers
+/// because the failure happens while serving a static file.
+fn internal_error_response() -> Response {
+  text_response(500, "internal server error", headers=static_headers())
 }
 
 ///|
@@ -685,39 +717,54 @@ async fn handle(
 }
 
 ///|
-/// Percent-decode a request target's path. Returns `None` for a malformed
-/// escape so the caller can answer 400.
+/// Percent-decode a request target's path. Escapes decode to raw bytes that are
+/// then interpreted as UTF-8, so an escaped non-ASCII file name resolves.
+/// Returns `None` for a malformed escape (or an invalid UTF-8 result) so the
+/// caller can answer 400.
 fn decode_path(path : String) -> String? {
   if !path.contains("%") {
     return Some(path)
   }
-  let buffer = StringBuilder()
+  let bytes : Array[Byte] = []
   let mut i = 0
   while i < path.length() {
-    let ch = path.get_char(i).unwrap()
+    let ch = match path.get_char(i) {
+      Some(ch) => ch
+      None => return None
+    }
     if ch == '%' {
       if i + 2 >= path.length() {
         return None
       }
-      let high = hex_value(path.get_char(i + 1).unwrap())
-      let low = hex_value(path.get_char(i + 2).unwrap())
+      let high = match path.get_char(i + 1) {
+        Some(ch) => hex_value(ch)
+        None => return None
+      }
+      let low = match path.get_char(i + 2) {
+        Some(ch) => hex_value(ch)
+        None => return None
+      }
       match (high, low) {
         (Some(high), Some(low)) => {
-          let byte = high * 16 + low
-          if byte == 0 {
+          let byte = (high * 16 + low).to_byte()
+          if byte == b'\x00' {
             return None
           }
-          buffer.write_char(byte.unsafe_to_char())
+          bytes.push(byte)
           i = i + 3
         }
         _ => return None
       }
     } else {
-      buffer.write_char(ch)
+      // Copy the char's UTF-8 bytes unchanged.
+      for byte in @utf8.encode(ch.to_string()) {
+        bytes.push(byte)
+      }
       i = i + 1
     }
   }
-  Some(buffer.to_string())
+  let decoded = @utf8.decode(Bytes::from_array(bytes)[:]) catch { _ => return None }
+  Some(decoded)
 }
 
 ///|

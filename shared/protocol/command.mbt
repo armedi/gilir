@@ -244,7 +244,7 @@ fn RpcRequest::from_fields(
   let command = match fields.get("command") {
     None | Some(@json.Json::Null) => raise Invalid("command is required")
     Some(@json.Json::String(value)) =>
-      if value.trim().length() == 0 {
+      if @domain.trim_space(value).length() == 0 {
         raise Invalid("command must be a non-empty string")
       } else {
         value
@@ -254,7 +254,7 @@ fn RpcRequest::from_fields(
   let actor = match fields.get("actor") {
     None => "user"
     Some(@json.Json::String(value)) =>
-      if value.trim().length() == 0 {
+      if @domain.trim_space(value).length() == 0 {
         raise Invalid("actor must be a non-empty string")
       } else {
         value
@@ -277,12 +277,18 @@ fn compare_ascii(left : String, right : String) -> Int32 {
     right.length()
   }
   for i = 0; i < length; i = i + 1 {
-    let l = left.get_char(i).unwrap()
-    let r = right.get_char(i).unwrap()
-    if l < r {
-      return -1
-    } else if l > r {
-      return 1
+    let l = left.get_char(i)
+    let r = right.get_char(i)
+    // A surrogate half yields `None`; compare those as equal so the code point
+    // they belong to is judged by its lead half.
+    match (l, r) {
+      (Some(l), Some(r)) =>
+        if l < r {
+          return -1
+        } else if l > r {
+          return 1
+        }
+      _ => ()
     }
   }
   left.length() - right.length()
@@ -406,7 +412,7 @@ pub fn Command::from_wire(
       let message = reader.opt_string("message")
       if !approve {
         let blank = match message {
-          Some(value) => value.trim().length() == 0
+          Some(value) => @domain.trim_space(value).length() == 0
           None => true
         }
         if blank {

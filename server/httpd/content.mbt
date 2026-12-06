@@ -23,7 +23,8 @@ pub fn plan_range(range : String?, size : Int64) -> RangePlan {
     None => return Full
     Some(text) => text.trim()
   }
-  guard value.has_prefix("bytes=") || value.has_prefix("Bytes=") else {
+  // Go's parseRange only accepts the lowercase unit.
+  guard value.has_prefix("bytes=") else {
     return Unsatisfiable
   }
   let spec = value[6:].to_owned().trim()
@@ -89,15 +90,23 @@ fn span_decimal(text : StringView) -> Int64? {
   }
   let mut value = 0L
   for i = 0; i < text.length(); i = i + 1 {
-    let ch = text.get_char(i).unwrap()
+    let ch = match text.get_char(i) {
+      Some(ch) => ch
+      None => return None
+    }
     if ch < '0' || ch > '9' {
       return None
     }
-    // Saturate rather than overflow on an absurd range bound.
-    if value > 9007199254740991L {
-      return Some(9007199254740991L)
+    // Reject a bound that cannot fit rather than saturating: Go parses to an
+    // int64 and reports an overflow as a malformed range.
+    if value > 922337203685477580L {
+      return None
     }
-    value = value * 10L + (ch.to_int() - '0').to_int64()
+    let next = value * 10L + (ch.to_int() - '0').to_int64()
+    if next < value {
+      return None
+    }
+    value = next
   }
   Some(value)
 }
@@ -132,6 +141,19 @@ pub fn check_preconditions(
       }
     None => ()
   }
+  // `If-None-Match: *` matches any existing representation, whether or not it
+  // has a modification time (the embedded bundle has none).
+  let skip_modified_since = match header("if-none-match") {
+    Some(value) => {
+      if value.trim() == "*" {
+        return NotModified
+      }
+      // A present, non-`*` ETag can never match, but its presence still
+      // suppresses If-Modified-Since per RFC 9110.
+      true
+    }
+    None => false
+  }
   match mtime {
     Some(modified) => {
       match header("if-unmodified-since") {
@@ -144,17 +166,6 @@ pub fn check_preconditions(
             None => ()
           }
         None => ()
-      }
-      // A present, non-`*` ETag can never match, but its presence still
-      // suppresses If-Modified-Since per RFC 9110.
-      let skip_modified_since = match header("if-none-match") {
-        Some(value) => {
-          if value.trim() == "*" {
-            return NotModified
-          }
-          true
-        }
-        None => false
       }
       if !skip_modified_since {
         match header("if-modified-since") {
@@ -173,14 +184,20 @@ pub fn check_preconditions(
     None => ()
   }
   // If-Range: honor the range only when it names this exact modification time.
+  // An empty If-Range is not a validator, so the range stays in effect.
   let range = match header("range") {
     None => None
     Some(value) =>
       match header("if-range") {
         Some(condition) =>
-          match (mtime, parse_http_date(condition)) {
-            (Some(modified), Some(expected)) if modified == expected => Some(value)
-            _ => None
+          if condition.trim().length() == 0 {
+            Some(value)
+          } else {
+            match (mtime, parse_http_date(condition)) {
+              (Some(modified), Some(expected)) if modified == expected =>
+                Some(value)
+              _ => None
+            }
           }
         None => Some(value)
       }

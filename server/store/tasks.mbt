@@ -122,12 +122,17 @@ pub fn Store::create_task(
     Some(value) => value
     None => Medium
   }
+  // main loads an explicit project before the repository, so when both are
+  // missing the error names the project.
+  match params.project_id {
+    Some(id) => {
+      let _ = self.project_by_id(id)
+    }
+    None => ()
+  }
   let repo = self.repo_by_id(params.repo_id)
   let project_id = match params.project_id {
     Some(id) => {
-      // main resolves an explicit project first, so an unknown one is a
-      // not-found rather than an unlinked-repository invalid.
-      let _ = self.project_by_id(id)
       if !self.repo_linked(id, params.repo_id) {
         raise @protocol.Invalid("repository is not linked to project \{id}")
       }
@@ -371,16 +376,35 @@ pub fn Store::update_task(
     Some(value) => value
     None => raise @protocol.Invalid("actor must be non-empty")
   }
+  // main validates the patch fields before loading the task, so a bad title or
+  // repository on a missing task is `invalid`, not `not_found`.
+  let title = match patch.title {
+    Some(value) => {
+      let trimmed = value.trim().to_owned()
+      if trimmed.length() == 0 {
+        raise @protocol.Invalid("title cannot be empty")
+      }
+      Some(trimmed)
+    }
+    None => None
+  }
+  match patch.repo_id {
+    Some(repo_id) =>
+      if repo_id <= 0L {
+        raise @protocol.Invalid("repo_id must be a positive ID")
+      }
+    None => ()
+  }
   let mut result = self.task_by_id(id)
   self.with_tx(fn() raise AppError {
     let task = self.task_by_id(id)
     // A message is only meaningful for a request-changes move (in-review to
-    // backlog or todo). Anything else rejects it, so a stray `message` cannot
-    // be silently dropped.
+    // todo, or todo.queued). Anything else rejects it, so a stray `message`
+    // cannot be silently dropped. In-review to backlog is an unqueue, which
+    // main accepts without a message.
     let request_changes = match patch.status {
       Some(requested) =>
-        task.status == InReview &&
-        (requested == Backlog || requested == Todo(Queued))
+        task.status == InReview && requested == Todo(Queued)
       None => false
     }
     if !request_changes {
@@ -395,14 +419,8 @@ pub fn Store::update_task(
       }
     }
     let mut next = task
-    match patch.title {
-      Some(value) => {
-        let title = value.trim().to_owned()
-        if title.length() == 0 {
-          raise @protocol.Invalid("title cannot be empty")
-        }
-        next = { ..next, title, }
-      }
+    match title {
+      Some(title) => next = { ..next, title, }
       None => ()
     }
     match patch.body {
@@ -488,8 +506,7 @@ pub fn Store::update_task(
               "status \{requested.to_string()} is owned by the scheduler",
             )
         }
-        if next.status == InReview &&
-          (requested == Backlog || requested == Todo(Queued)) {
+        if next.status == InReview && requested == Todo(Queued) {
           let message = match patch.message {
             Some(value) =>
               if value.trim().length() > 0 {

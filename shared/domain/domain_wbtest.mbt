@@ -1109,3 +1109,23 @@ test "task sequence parsing matches main's taskid rules" {
   // Twenty digits cannot fit an int64 even when it starts below the max.
   assert_eq(parse_task_seq("GILIR-00000000000000000001"), None)
 }
+
+///|
+test "actors and ids survive Unicode input without panicking" {
+  // A nonbreaking-space-only actor is blank, as Go's strings.TrimSpace sees it.
+  assert_eq(normalize_actor("\u{00A0}"), None)
+  assert_eq(normalize_actor("\u{3000}"), None)
+  assert_eq(normalize_actor(" \u{00A0} alice \u{00A0} "), Some("alice"))
+  // A surrogate pair in a task id is not a digit; it must be rejected, not crash.
+  assert_eq(parse_task_seq("GILIR-\u{1F600}"), None)
+  assert_eq(TaskId::parse("GILIR-\u{1F600}"), None)
+  // A long non-ASCII actor is kept verbatim.
+  let actor = "\u{1F600}" + "x".repeat(200)
+  assert_eq(normalize_actor(actor), Some(actor))
+}
+
+///|
+test "task ids parse across the int64 boundary" {
+  assert_eq(parse_task_seq("GILIR-9223372036854775807"), Some(9223372036854775807L))
+  assert_eq(parse_task_seq("GILIR-9223372036854775808"), None)
+}

@@ -76,6 +76,12 @@ test "JSON content type matches main's media type gate" {
   assert_false(
     is_json_content_type(Some("application/json,application/json")),
   )
+  // Go accepts a quoted parameter containing a semicolon, a repeated parameter
+  // whose values agree, and a trailing `;`, but rejects `;;` and a conflicting
+  // repeat.
+  assert_true(is_json_content_type(Some("application/json; note=\"a;b\"")))
+  assert_true(is_json_content_type(Some("application/json; a=1; a=1")))
+  assert_false(is_json_content_type(Some("application/json;;charset=utf-8")))
   assert_false(is_json_content_type(Some("application/json; a=1; a=2")))
 }
 
@@ -260,4 +266,11 @@ test "percent escapes decode and reject malformed input" {
   assert_eq(decode_path("/%zz"), None)
   assert_eq(decode_path("/%2"), None)
   assert_eq(decode_path("/%00"), None)
+}
+
+///|
+test "percent escapes decode to UTF-8 bytes" {
+  // A UTF-8 escaped path round-trips to the same string.
+  assert_eq(decode_path("/a%20b"), Some("/a b"))
+  assert_eq(decode_path("/caf%C3%A9"), Some("/café"))
 }

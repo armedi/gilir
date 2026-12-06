@@ -692,13 +692,15 @@ fn closed_session_task(
       })
     }
     Backlog => {
+      // in-review -> backlog is an unqueue, which main accepts without a
+      // message (a message is only valid when requesting changes).
       let _ = store.update_task("user", task.id, {
         title: None,
         body: None,
         priority: None,
         repo_id: None,
         status: Some(Backlog),
-        message: Some("archive it"),
+        message: None,
       })
     }
     Todo(ChangesRequested) => {
@@ -1278,4 +1280,65 @@ async test "a long actor is stored verbatim" {
     priority: None,
   })
   assert_eq(task.id.value > 0, true)
+}
+
+///|
+/// in-review -> backlog is an unqueue, so it needs no message; in-review -> todo
+/// is a request-changes move, so it requires one. A message on any other move is
+/// rejected.
+async test "task.update distinguishes unqueue from request-changes" {
+  let dir = @fs.tmpdir(prefix="gilir-unqueue-test-")
+  defer @fs.rmdir(dir, recursive=true)
+  let store = Store::open(dir + "/store.sqlite")
+  defer store.close()
+  let project = store.create_project("user", "Q")
+  let repo = store.add_repo("user", Some(project.id), "/tmp/opencode/repo-unqueue")
+  let make = fn(status : @domain.TaskStatus) raise @protocol.AppError {
+    store.create_task("user", {
+      project_id: None,
+      repo_id: repo.id,
+      title: "q",
+      body: "",
+      status: Some(status),
+      priority: None,
+    })
+  }
+  // in-review -> backlog: unqueue, no message.
+  let a = make(InReview)
+  let unqueued = store.update_task("user", a.id, {
+    title: None, body: None, priority: None, repo_id: None,
+    status: Some(Backlog), message: None,
+  })
+  assert_eq(unqueued.status, Backlog)
+  // in-review -> backlog with a message is rejected.
+  let b = make(InReview)
+  let refused = try {
+    let _ = store.update_task("user", b.id, {
+      title: None, body: None, priority: None, repo_id: None,
+      status: Some(Backlog), message: Some("now"),
+    })
+    false
+  } catch {
+    @protocol.Invalid(_) => true
+    _ => false
+  }
+  assert_true(refused)
+  // in-review -> todo requires a message and records it.
+  let c = make(InReview)
+  let missing = try {
+    let _ = store.update_task("user", c.id, {
+      title: None, body: None, priority: None, repo_id: None,
+      status: Some(Todo(Queued)), message: None,
+    })
+    false
+  } catch {
+    @protocol.Invalid(_) => true
+    _ => false
+  }
+  assert_true(missing)
+  let changes = store.update_task("user", c.id, {
+    title: None, body: None, priority: None, repo_id: None,
+    status: Some(Todo(Queued)), message: Some("fix"),
+  })
+  assert_eq(changes.status, Todo(ChangesRequested))
 }

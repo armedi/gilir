@@ -127,7 +127,7 @@ fn ArgReader::nonblank(
   message : String,
 ) -> String {
   let value = self.string(key)
-  if value.trim().length() == 0 {
+  if @domain.trim_space(value).length() == 0 {
     self.fail_value(message)
   }
   value
@@ -301,7 +301,7 @@ fn ArgReader::opt_int32(self : ArgReader, key : String) -> Int32? {
 /// task, which is what a client sees for any id without a row.
 fn ArgReader::task_id(self : ArgReader, key : String) -> @domain.TaskId {
   let text = self.string(key)
-  if text.trim().length() == 0 {
+  if @domain.trim_space(text).length() == 0 {
     self.fail_type("\{key} is required")
     return @domain.TaskId::new(1).unwrap()
   }

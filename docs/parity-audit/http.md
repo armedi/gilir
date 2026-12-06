@@ -187,3 +187,10 @@ Deliberate deviations (technical, not user-visible as a capability):
   main's own tests never exercise.
 - The port's task ids are `Int32`; a `GILIR-<n>` above that range answers
   `not_found`, matching what a client sees for an id without a row.
+- The async HTTP dependency rejects an unknown request method (e.g. `PROPFIND`)
+  while parsing and closes the connection, where Go answers `405`. Fixing it
+  needs a change in the vendored parser, which is out of scope here.
+- A `GILIR_WEB_DIR` bundle's symlink is resolved and re-checked on each request
+  but not opened with `openat`-style no-follow; a component swapped between the
+  check and the open could escape. The directory is operator-controlled, so
+  the risk is accepted and documented in `server/httpd/static.mbt`.
