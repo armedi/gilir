@@ -206,6 +206,16 @@ fn ArgReader::opt_int64(self : ArgReader, key : String) -> Int64? {
 }
 
 ///|
+/// A Go `*int64` used as an id: absent or `null` is `None`, but a present
+/// zero or negative value is invalid (`validateID` after the pointer decode).
+fn ArgReader::opt_positive_int(self : ArgReader, key : String) -> Int64? {
+  match self.opt_int64(key) {
+    Some(value) => Some(self.positive(key, value))
+    None => None
+  }
+}
+
+///|
 fn ArgReader::positive(
   self : ArgReader,
   key : String,

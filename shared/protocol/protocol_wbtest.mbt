@@ -456,3 +456,20 @@ test "a type error beats a semantic error from another field" {
     "project_id must be a positive ID",
   )
 }
+
+///|
+/// `task.update`'s optional fields are Go pointers: `null` clears them to
+/// absent rather than erroring, unlike the `optionalIDValue` fields.
+test "task.update optional fields treat null as absent" {
+  for args in [
+    "{\"id\":\"GILIR-1\",\"title\":null,\"body\":null,\"repo_id\":null,\"message\":null}",
+    "{\"id\":\"GILIR-1\",\"priority\":null,\"status\":null}",
+  ] {
+    assert_eq(command_error("task.update", args), "")
+  }
+  // but a present zero/negative repo_id is still invalid.
+  assert_eq(
+    command_error("task.update", "{\"id\":\"GILIR-1\",\"repo_id\":0}"),
+    "repo_id must be a positive ID",
+  )
+}

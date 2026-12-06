@@ -343,7 +343,7 @@ pub fn Command::from_wire(
     "task.list" =>
       TaskList(
         project_id=reader.opt_id("project_id"),
-        repo_id=reader.task_list_repo_id(),
+        repo_id=reader.opt_positive_int("repo_id"),
         status=reader.status_filter("status"),
         priority=reader.priority("priority"),
       )
@@ -364,7 +364,7 @@ pub fn Command::from_wire(
         title=reader.opt_string("title"),
         body=reader.opt_string("body"),
         priority=reader.priority("priority", empty_absent=false),
-        repo_id=reader.opt_int64("repo_id"),
+        repo_id=reader.opt_positive_int("repo_id"),
         status=reader.task_status("status", empty_absent=false),
         message=reader.opt_string("message"),
       )
@@ -425,16 +425,6 @@ pub fn Command::from_wire(
   }
   reader.finish()
   decoded
-}
-
-///|
-/// `task.list`'s repo filter is a Go `*int64`: `null` means absent, but a
-/// present zero or negative value is rejected.
-fn ArgReader::task_list_repo_id(self : ArgReader) -> Int64? {
-  match self.opt_int64("repo_id") {
-    Some(value) => Some(self.positive("repo_id", value))
-    None => None
-  }
 }
 
 ///|
