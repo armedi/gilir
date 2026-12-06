@@ -220,3 +220,19 @@ test "quote matches go percent q for plain and escaped values" {
   assert_eq(quote("a\"b"), "\"a\\\"b\"")
   assert_eq(quote("a\nb"), "\"a\\nb\"")
 }
+
+///|
+/// A block with no message key is the same as a blank message, as main decodes
+/// a plain string, and reports the block-specific wording.
+test "task block without a message is refused with the block wording" {
+  for args in ["{\"id\":\"GILIR-1\"}", "{\"id\":\"GILIR-1\",\"message\":\"  \"}"] {
+    let refused = decode_error("task.block", args)
+    match refused {
+      Some(error) => {
+        assert_eq(error.code(), "invalid")
+        assert_eq(error.message(), "message is required when blocking a task")
+      }
+      None => fail("a block without a message must be refused")
+    }
+  }
+}

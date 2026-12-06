@@ -276,8 +276,9 @@ pub fn Command::from_wire(
     }
     "task.block" => {
       let id = required_task_id(fields, "id")
-      // Main checks the block message at the command layer with this wording.
-      let message = required_string(fields, "message")
+      // Main decodes the message as a plain string, so an absent key is the
+      // same as a blank one and both get the block-specific wording.
+      let message = optional_string(fields, "message").unwrap_or("")
       if @domain.is_blank(message) {
         raise Invalid("message is required when blocking a task")
       }
