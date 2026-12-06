@@ -1436,5 +1436,5 @@ fn app() -> @rabbita.Val[Html] {
 
 ///|
 fn main {
-  @rabbita.new(app).mount("app")
+  @rabbita.new(app).mount("root")
 }

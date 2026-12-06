@@ -6,3 +6,7 @@ pkg.generated.mbti
 .dev-data
 /server/embedded/app_js.mbt
 /server/embedded/styles_css.mbt
+/server/embedded/index_html.mbt
+/server/embedded/favicon_svg.mbt
+/server/embedded/fonts_css.mbt
+/server/embedded/fonts_woff2.mbt

@@ -22,4 +22,28 @@ dev_build(
   output: "app_js.mbt",
 )
 
+// The HTML shell is main's `web/index.html`, served from `/` and `/index.html`.
+rule(
+  name: "embed-html",
+  command: ":embed --text --name embedded_index_html -i $input -o $output",
+)
+
+dev_build(
+  rule: "embed-html",
+  input: "../../client/index.html",
+  output: "index_html.mbt",
+)
+
+// The favicon is main's `web/src/assets/favicon.svg`, served at fixed path.
+rule(
+  name: "embed-favicon",
+  command: ":embed --text --name embedded_favicon_svg -i $input -o $output",
+)
+
+dev_build(
+  rule: "embed-favicon",
+  input: "../../client/assets/favicon.svg",
+  output: "favicon_svg.mbt",
+)
+
 supported_targets = "native"

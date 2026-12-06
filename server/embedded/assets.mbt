@@ -1,10 +1,16 @@
 ///|
-/// Embedded dashboard assets. `styles_css.mbt` and `app_js.mbt` are generated
-/// at build time (gitignored) from `client/styles.css` and the release JS
-/// bundle. Run `scripts/build_assets.sh` to compile the Rabbita client before
-/// the first native check, test, or build; later rebuilds re-embed it.
+/// Embedded dashboard assets. The generated `.mbt` files beside this one are
+/// built from the real sources at build time (and gitignored):
+///
+/// - `styles_css.mbt` from `client/styles.css`
+/// - `app_js.mbt` from the release JS bundle
+/// - `index_html.mbt` from `client/index.html` (main's `web/index.html`)
+/// - `favicon_svg.mbt` from `client/assets/favicon.svg`
+///
+/// Run `scripts/build_assets.sh` to compile the Rabbita client before the first
+/// native check, test, or build; later rebuilds re-embed it.
 pub fn index_html() -> String {
-  "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Gilir</title><link rel=\"stylesheet\" href=\"/assets/styles.css\"></head><body><div id=\"app\"><noscript>Gilir needs JavaScript.</noscript></div><script type=\"module\" src=\"/assets/app.js\"></script></body></html>"
+  embedded_index_html
 }
 
 ///|
@@ -15,4 +21,9 @@ pub fn styles_css() -> String {
 ///|
 pub fn app_js() -> String {
   embedded_app_js
+}
+
+///|
+pub fn favicon_svg() -> String {
+  embedded_favicon_svg
 }
