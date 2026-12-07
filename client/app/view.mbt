@@ -169,6 +169,32 @@ fn row_link(
 }
 
 ///|
+/// Like `route_link`, but the link's content is trusted raw HTML. The icon and
+/// label are fixed strings and only integers are interpolated, so this is safe.
+fn route_link_html(
+  class : String,
+  href : String,
+  emit : @cmd.Emit[Msg],
+  html : String,
+) -> Html {
+  a(
+    class~,
+    href~,
+    attrs=icon_into(
+      @html.Attrs::build().on_click(fn(event) {
+        if event.get_meta_key() || event.get_ctrl_key() {
+          @rabbita.none
+        } else {
+          emit(Navigate(href))
+        }
+      }),
+      html,
+    ),
+    "",
+  )
+}
+
+///|
 /// The header call to action: main points it at the new-task composer when a
 /// repository exists and at the add-repository form when none does.
 fn primary_href(model : Model) -> String {
@@ -1578,6 +1604,26 @@ fn close_icon() -> Html {
 }
 
 ///|
+/// The phone-only bar above a task: back to the queue, and the inspector
+/// overlay switch. Hidden at desktop widths by the stylesheet.
+fn task_mobile_bar(emit : @cmd.Emit[Msg]) -> Html {
+  div(class="mobile-back-bar", [
+    button(
+      class="btn btn-ghost btn-sm",
+      attrs=@html.Attrs::build().attribute("type", "button"),
+      on_click=emit(Navigate("/")),
+      "← Queue",
+    ),
+    button(
+      class="btn btn-secondary btn-sm",
+      attrs=@html.Attrs::build().attribute("type", "button"),
+      on_click=emit(OpenMobileInspector),
+      "Inspector",
+    ),
+  ])
+}
+
+///|
 fn detail_header(
   model : Model,
   task : Task,
@@ -2128,6 +2174,7 @@ fn detail_pane(model : Model, key : String, emit : @cmd.Emit[Msg]) -> Html {
         class="center-panel",
         attrs=@html.Attrs::build().attribute("aria-label", "Task stream"),
         [
+          task_mobile_bar(emit),
           div(
             class="pane-empty",
             attrs=@html.Attrs::build().attribute("role", "status"),
@@ -2146,15 +2193,7 @@ fn detail_pane(model : Model, key : String, emit : @cmd.Emit[Msg]) -> Html {
         attrs=@html.Attrs::build().attribute("aria-label", "Task stream"),
         [
           // main's phone bar: back to the queue, and the inspector overlay.
-          div(class="mobile-back-bar", [
-            route_link("btn btn-ghost btn-sm", "/", emit, [text("← Queue")]),
-            button(
-              class="btn btn-secondary btn-sm",
-              type_="button",
-              on_click=emit(OpenMobileInspector),
-              "Inspector",
-            ),
-          ]),
+          task_mobile_bar(emit),
           detail_header(model, task, key, project_name, emit),
           div(class="center-scroll", [
             div(class="stream-column", [
@@ -2168,8 +2207,6 @@ fn detail_pane(model : Model, key : String, emit : @cmd.Emit[Msg]) -> Html {
     }
   }
 }
-
-///|
 
 ///|
 /// "Task not found": a direct link to a deleted or never-existing task. The
@@ -2561,28 +2598,137 @@ fn form_part(model : Model, emit : @cmd.Emit[Msg]) -> Html {
 }
 
 ///|
+/// The header service state main shows: `unknown` with no status, `warning` when
+/// the watcher reports an OpenCode error, else paused or running.
+fn service_state(service : ServiceView?) -> String {
+  match service {
+    Some(view) => view.state()
+    None => "unknown"
+  }
+}
+
+///|
+fn service_state_label(state : String) -> String {
+  match state {
+    "warning" => "Warning"
+    "paused" => "Paused"
+    "running" => "Running"
+    _ => "Unknown"
+  }
+}
+
+///|
+/// `"-"` when a count is unknown, matching main's `activeCount`/`maxCount`.
+fn count_text(value : Int32?) -> String {
+  match value {
+    Some(number) => number.to_string()
+    None => "-"
+  }
+}
+
+///|
 /// The app header: brand, service strip and the call to action. Split out so a
 /// test can check the CTA without the queue's own "New task" link matching.
 fn view_header(model : Model, emit : @cmd.Emit[Msg]) -> Html {
-  let state = if model.paused { "paused" } else { "running" }
-  let state_label = if model.paused { "Paused" } else { "Running" }
-  let slots : Array[Html] = []
-  for index in 0..<model.max_concurrency {
-    slots.push(
-      span(
-        class=if index < model.slots_used() {
-          "service-slot busy"
-        } else {
-          "service-slot"
-        },
-        attrs=@html.Attrs::build().attribute("aria-hidden", "true"),
-        "",
-      ),
+  let service = model.service
+  let state = service_state(service)
+  let state_label = service_state_label(state)
+  let max = match service {
+    Some(view) => view.max_concurrency
+    None => None
+  }
+  let occupied = match service {
+    Some(view) => view.occupied
+    None => None
+  }
+  let paused = match service {
+    Some(view) => view.paused
+    None => false
+  }
+  // Main draws slot dots only for a sane, bounded concurrency; the filled count
+  // never exceeds the number of dots.
+  let slots : Array[Html] = match max {
+    Some(limit) if limit >= 1 && limit <= 8 => {
+      let filled = match occupied {
+        Some(used) => if used > limit { limit } else { used }
+        None => 0
+      }
+      let cells : Array[Html] = []
+      for index in 0..<limit {
+        // The group carries `aria-hidden`; the dots themselves need none.
+        cells.push(
+          span(
+            class=if index < filled {
+              "service-slot busy"
+            } else {
+              "service-slot"
+            },
+            "",
+          ),
+        )
+      }
+      cells
+    }
+    _ => []
+  }
+  let slot_row = if slots.length() > 0 {
+    span(
+      class="service-slots",
+      attrs=@html.Attrs::build().attribute("aria-hidden", "true"),
+      slots,
     )
+  } else {
+    text("")
+  }
+  let can_decrease = match max {
+    Some(limit) => limit > 1 && !model.concurrency_busy
+    None => false
+  }
+  let can_increase = match max {
+    _ => max is Some(_) && !model.concurrency_busy
   }
   header(class="app-header", [
     div(class="header-inner", [
       div(class="header-left", [
+        // The queue-panel toggle sits at the header's left edge.
+        button(
+          class=if model.left_open {
+            "panel-icon-btn desktop-panel-toggle active"
+          } else {
+            "panel-icon-btn desktop-panel-toggle"
+          },
+          attrs=icon_into(
+            @html.Attrs::build()
+            .attribute("type", "button")
+            .attribute(
+              "aria-label",
+              if model.left_open {
+                "Hide queue panel"
+              } else {
+                "Show queue panel"
+              },
+            )
+            .attribute(
+              "aria-pressed",
+              if model.left_open {
+                "true"
+              } else {
+                "false"
+              },
+            )
+            .attribute(
+              "title",
+              if model.left_open {
+                "Hide queue panel"
+              } else {
+                "Show queue panel"
+              },
+            ),
+            left_panel_icon_svg,
+          ),
+          on_click=emit(ToggleLeftPanel),
+          "",
+        ),
         span(
           class="header-divider",
           attrs=@html.Attrs::build().attribute("aria-hidden", "true"),
@@ -2591,22 +2737,31 @@ fn view_header(model : Model, emit : @cmd.Emit[Msg]) -> Html {
         div(class="brand", [
           span(
             class="brand-mark",
-            attrs=@html.Attrs::build().attribute("aria-hidden", "true"),
+            attrs=icon_into(
+              @html.Attrs::build().attribute("aria-hidden", "true"),
+              brand_mark_svg,
+            ),
             "",
           ),
           h1(class="brand-name", "Gilir"),
         ]),
       ]),
       div(class="header-actions", [
-        if model.error.length() > 0 {
-          div(class="header-notice", [
-            span(
-              class="header-notice-dot",
-              attrs=@html.Attrs::build().attribute("aria-hidden", "true"),
-              "",
-            ),
-            span(model.error),
-          ])
+        if model.notice.length() > 0 {
+          div(
+            class="header-notice",
+            attrs=@html.Attrs::build()
+              .attribute("role", "status")
+              .attribute("aria-live", "polite"),
+            [
+              span(
+                class="header-notice-dot",
+                attrs=@html.Attrs::build().attribute("aria-hidden", "true"),
+                "",
+              ),
+              span(model.notice),
+            ],
+          )
         } else {
           text("")
         },
@@ -2624,14 +2779,23 @@ fn view_header(model : Model, emit : @cmd.Emit[Msg]) -> Html {
               ),
               span(state_label),
             ]),
-            span(class="service-segment service-meter", [
-              span(class="service-slots", slots),
-              span(
-                model.slots_used().to_string() +
-                "/" +
-                model.max_concurrency.to_string(),
+            span(
+              class="service-segment service-meter",
+              attrs=@html.Attrs::build().attribute(
+                "title", "Dispatch slots in use / max concurrency",
               ),
-            ]),
+              [
+                slot_row,
+                span(count_text(occupied) + "/" + count_text(max)),
+                span(
+                  class="sr-only",
+                  count_text(occupied) +
+                  " of " +
+                  count_text(max) +
+                  " dispatch slots in use",
+                ),
+              ],
+            ),
             div(
               class="stepper-group",
               attrs=@html.Attrs::build()
@@ -2640,34 +2804,40 @@ fn view_header(model : Model, emit : @cmd.Emit[Msg]) -> Html {
               [
                 button(
                   class="stepper-btn",
-                  attrs=@html.Attrs::build().attribute(
-                    "aria-label", "Decrease max concurrency",
+                  attrs=icon_into(
+                    @html.Attrs::build()
+                    .attribute("type", "button")
+                    .attribute("aria-label", "Decrease max concurrency")
+                    .attribute("title", "Decrease max concurrency"),
+                    stepper_minus_svg,
                   ),
-                  on_click=emit(
-                    ConcurrencyRequested(
-                      if model.max_concurrency > 1 {
-                        model.max_concurrency - 1
-                      } else {
-                        1
-                      },
-                    ),
-                  ),
-                  "−",
+                  on_click=emit(ConcurrencyStepped(-1)),
+                  disabled=!can_decrease,
+                  "",
                 ),
                 button(
                   class="stepper-btn",
-                  attrs=@html.Attrs::build().attribute(
-                    "aria-label", "Increase max concurrency",
+                  attrs=icon_into(
+                    @html.Attrs::build()
+                    .attribute("type", "button")
+                    .attribute("aria-label", "Increase max concurrency")
+                    .attribute("title", "Increase max concurrency"),
+                    stepper_plus_svg,
                   ),
-                  on_click=emit(ConcurrencyRequested(model.max_concurrency + 1)),
-                  "+",
+                  on_click=emit(ConcurrencyStepped(1)),
+                  disabled=!can_increase,
+                  "",
                 ),
               ],
             ),
             button(
               class="service-toggle-btn",
-              on_click=emit(PauseRequested(!model.paused)),
-              if model.paused {
+              attrs=@html.Attrs::build().attribute("type", "button"),
+              on_click=emit(PauseToggled),
+              disabled=service is None || model.pause_busy,
+              if model.pause_busy {
+                "…"
+              } else if paused {
                 "Resume"
               } else {
                 "Pause"
@@ -2678,17 +2848,145 @@ fn view_header(model : Model, emit : @cmd.Emit[Msg]) -> Html {
         route_link("btn btn-primary header-cta", primary_href(model), emit, [
           text(primary_label(model)),
         ]),
+        // The inspector toggle sits at the header's right edge, only on a task
+        // page where there is an inspector to toggle.
+        if show_inspector(model) {
+          span(
+            class="header-divider",
+            attrs=@html.Attrs::build().attribute("aria-hidden", "true"),
+            "",
+          )
+        } else {
+          text("")
+        },
+        if show_inspector(model) {
+          button(
+            class=if model.right_open {
+              "panel-icon-btn desktop-panel-toggle active"
+            } else {
+              "panel-icon-btn desktop-panel-toggle"
+            },
+            attrs=icon_into(
+              @html.Attrs::build()
+              .attribute("type", "button")
+              .attribute(
+                "aria-label",
+                if model.right_open {
+                  "Hide inspector panel"
+                } else {
+                  "Show inspector panel"
+                },
+              )
+              .attribute(
+                "aria-pressed",
+                if model.right_open {
+                  "true"
+                } else {
+                  "false"
+                },
+              )
+              .attribute(
+                "title",
+                if model.right_open {
+                  "Hide inspector panel"
+                } else {
+                  "Show inspector panel"
+                },
+              ),
+              right_panel_icon_svg,
+            ),
+            on_click=emit(ToggleRightPanel),
+            "",
+          )
+        } else {
+          text("")
+        },
       ]),
     ]),
   ])
 }
 
 ///|
-/// The queue filter bar and the "More filters" panel, ported from
-/// `Filters.jsx`. Fixed ids keep the sr-only labels associated with their
-/// selects across re-renders; every option carries an explicit `selected` so a
-/// reset moves the control back, which a property-setting `select` would not do
-/// on its own.
+/// The warning main shows above the workbench, highest precedence first: a
+/// dropped live-update stream, then an OpenCode watcher error, then a failed
+/// queue-status read. The title and body are separate so the title renders bold.
+fn watcher_warning(model : Model) -> (String, String)? {
+  // main's nested ternary: liveError, then a non-empty watcher_error, then the
+  // status error — which applies whether or not an earlier snapshot survived.
+  match model.live_error {
+    Some(error) => Some(("Live updates unavailable.", error))
+    None =>
+      match model.service {
+        Some(view) if view.watcher_error.length() > 0 =>
+          Some(("OpenCode warning.", view.watcher_error))
+        _ =>
+          match model.service_error {
+            Some(error) => Some(("Queue status unavailable.", error))
+            None => None
+          }
+      }
+  }
+}
+
+///|
+/// Whether the inspector belongs on screen: a task page whose task exists.
+fn show_inspector(model : Model) -> Bool {
+  match model.selected_key() {
+    Some(key) => model.missing != Some(key)
+    None => false
+  }
+}
+
+///|
+/// Which layer a phone shows: the queue route, the inspector overlay for the
+/// task it was opened on, or the center panel. Mirrors main's `mobileLayer`.
+fn mobile_layer(model : Model) -> String {
+  // A layer is only chosen when its panel actually renders. Otherwise a phone
+  // would hide the queue and center for an inspector that `right_open == false`
+  // (or a now-missing task) keeps off screen, leaving a blank workbench.
+  match model.route {
+    Queue => "queue"
+    _ =>
+      match (model.selected_key(), model.mobile_inspector_for) {
+        (Some(key), Some(open)) =>
+          if key == open && show_inspector(model) && model.right_open {
+            "inspector"
+          } else {
+            "center"
+          }
+        _ => "center"
+      }
+  }
+}
+
+///|
+/// A resizer between two panels. The drag itself lives in JS; the model only
+/// tracks the `dragging` class and the released width.
+fn panel_resizer(
+  side : PanelSide,
+  dragging : Bool,
+  class : String,
+  label : String,
+  emit : @cmd.Emit[Msg],
+) -> Html {
+  div(
+    class=if dragging { class + " dragging" } else { class },
+    attrs=@html.Attrs::build()
+      .attribute("role", "separator")
+      .attribute("aria-orientation", "vertical")
+      .attribute("aria-label", label)
+      .on_pointerdown(fn(event) {
+        event.prevent_default()
+        emit(ResizeStarted(side, event.get_client_x()))
+      }),
+    "",
+  )
+}
+
+///|
+/// The queue list panel, ported from `TaskListPanel.jsx`: the error banner,
+/// the loading state, the grouped list or the matching empty state. `#tasks`
+/// and `aria-busy` are the panel's stable identity for assistive tech.
 fn queue_filters(model : Model, emit : @cmd.Emit[Msg]) -> Html {
   let filters = model.filters
   let extra = filters.extra_count()
@@ -2898,6 +3196,7 @@ fn repo_select(
 }
 
 ///|
+///|
 /// The queue list panel, ported from `TaskListPanel.jsx`: the error banner,
 /// the loading state, the grouped list or the matching empty state. `#tasks`
 /// and `aria-busy` are the panel's stable identity for assistive tech.
@@ -2995,56 +3294,137 @@ fn task_list_panel(model : Model, emit : @cmd.Emit[Msg]) -> Html {
 }
 
 ///|
+/// The dashboard shell, ported from main's `App.jsx`: the header, the watcher
+/// and per-list banners, the two draggable panels and the mobile layer. The
+/// queue sidebar's own contents are GILIR-31's (`queue_filters` +
+/// `task_list_panel`); the inspector rail is `inspector.mbt` around GILIR-27's
+/// sections.
 fn main_view(model : Model, emit : @cmd.Emit[Msg]) -> Html {
+  let warning = watcher_warning(model)
+  let inspector = show_inspector(model)
+  let layer = mobile_layer(model)
+  let workbench_class = match layer {
+    "queue" => "workbench"
+    "inspector" => "workbench mobile-inspector-open"
+    _ => "workbench mobile-center-open"
+  }
   div(class="app", [
     // A fragment link must reach the browser: the captured-link listener would
     // otherwise swallow it.
     a(class="skip-link", href="#main", escape=true, "Skip to content"),
     view_header(model, emit),
+    match warning {
+      Some((title, body)) =>
+        div(
+          class="watcher-banner",
+          attrs=@html.Attrs::build().attribute("role", "alert"),
+          [
+            span(
+              class="watcher-banner-dot",
+              attrs=@html.Attrs::build().attribute("aria-hidden", "true"),
+              "",
+            ),
+            span(class="watcher-banner-text", [strong(title), text(" " + body)]),
+            button(
+              class="btn btn-ghost btn-sm",
+              attrs=@html.Attrs::build().attribute("type", "button"),
+              on_click=emit(
+                if model.live_error is Some(_) {
+                  RetryLive
+                } else {
+                  RetryService
+                },
+              ),
+              "Retry",
+            ),
+          ],
+        )
+      None => text("")
+    },
+    match model.projects_error {
+      Some(error) =>
+        div(
+          class="banner warning",
+          attrs=@html.Attrs::build().attribute("role", "alert"),
+          [
+            span("Project list refresh failed. " + error),
+            button(
+              class="btn btn-ghost btn-sm",
+              attrs=@html.Attrs::build().attribute("type", "button"),
+              on_click=emit(RetryProjects),
+              "Retry",
+            ),
+          ],
+        )
+      None => text("")
+    },
+    match model.repos_error {
+      Some(error) =>
+        div(
+          class="banner warning",
+          attrs=@html.Attrs::build().attribute("role", "alert"),
+          [
+            span("Repository list refresh failed. " + error),
+            button(
+              class="btn btn-ghost btn-sm",
+              attrs=@html.Attrs::build().attribute("type", "button"),
+              on_click=emit(RetryRepos),
+              "Retry",
+            ),
+          ],
+        )
+      None => text("")
+    },
     main_(
-      // Below 860px the stylesheet shows one pane at a time; the workbench must
-      // say which one. `mobile_center_open` derives it from the URL (composer,
-      // add-repo, 404 and an open task are center panes), and the inspector
-      // overlay wins over the task so its own back bar shows.
-      class=if model.mobile_inspector && model.route is TaskPage(_) {
-        "workbench mobile-inspector-open"
-      } else if model.mobile_center_open() {
-        "workbench mobile-center-open"
-      } else {
-        "workbench"
-      },
+      class=workbench_class,
       attrs=@html.Attrs::build().attribute("id", "main"),
       [
-        aside(
-          class="queue-panel",
-          attrs=@html.Attrs::build().attribute("aria-label", "Queue sidebar"),
-          [
-            // GILIR-31's filter bar, panel and first-run states; the
-            // `ProjectFilterChanged` path keeps working because the project
-            // select is the queue's project filter.
-            queue_filters(model, emit),
-            task_list_panel(model, emit),
-            footer(class="queue-panel-foot", [
-              route_link(
-                match model.route {
-                  Projects | AddRepo => "panel-foot-link active"
-                  _ => "panel-foot-link"
-                },
-                footer_href(model.route),
-                emit,
-                [
-                  span("Projects & Repos"),
-                  span(
-                    class="panel-foot-meta",
-                    model.repos.length().to_string() +
-                    " · " +
-                    model.projects.length().to_string(),
-                  ),
-                ],
-              ),
-            ]),
-          ],
-        ),
+        // Every slot stays in place with an empty `text("")` when its panel is
+        // hidden: Rabbita diffs children by position, so removing one would let
+        // the center panel be diffed against the old `<aside>` and recreated,
+        // losing its scroll and focus.
+        if model.left_open {
+          aside(
+            class="queue-panel",
+            attrs=@html.Attrs::build()
+              .attribute("aria-label", "Queue sidebar")
+              .style("width", model.left_width.to_string() + "px"),
+            [
+              queue_filters(model, emit),
+              task_list_panel(model, emit),
+              footer(class="queue-panel-foot", [
+                route_link_html(
+                  match model.route {
+                    Projects | AddRepo => "panel-foot-link active"
+                    _ => "panel-foot-link"
+                  },
+                  footer_href(model.route),
+                  emit,
+                  folder_icon_svg +
+                  "<span>Projects &amp; Repos</span>" +
+                  "<span class=\"panel-foot-meta\">" +
+                  model.repos.length().to_string() +
+                  " · " +
+                  model.projects.length().to_string() +
+                  "</span>",
+                ),
+              ]),
+            ],
+          )
+        } else {
+          text("")
+        },
+        if model.left_open {
+          panel_resizer(
+            QueueSide,
+            model.dragging == Some(QueueSide),
+            "panel-resizer",
+            "Resize queue panel",
+            emit,
+          )
+        } else {
+          text("")
+        },
         // The URL decides the center pane. A task route always shows the task,
         // whichever page was open when its row was clicked.
         match model.route {
@@ -3062,16 +3442,21 @@ fn main_view(model : Model, emit : @cmd.Emit[Msg]) -> Html {
           Projects | AddRepo => projects_view(model, emit)
           NotFound => not_found_page(emit)
         },
-        // main renders the inspector whenever a task page is open and the task
-        // exists; a missing task shows only the center pane.
-        match model.route {
-          TaskPage(key) =>
-            if model.missing == Some(key) {
-              text("")
-            } else {
-              inspector_panel(model, emit)
-            }
-          _ => text("")
+        if inspector && model.right_open {
+          panel_resizer(
+            InspectorSide,
+            model.dragging == Some(InspectorSide),
+            "panel-resizer inspector-resizer",
+            "Resize inspector panel",
+            emit,
+          )
+        } else {
+          text("")
+        },
+        if inspector && model.right_open {
+          inspector_panel(model, emit)
+        } else {
+          text("")
         },
       ],
     ),
@@ -3658,10 +4043,11 @@ fn inspector_detail(model : Model) -> TaskDetail? {
 }
 
 ///|
-/// main's `TaskInspectorPanel`: the right-hand rail with a mobile "back to
-/// task" bar.
-fn inspector_panel(model : Model, emit : @cmd.Emit[Msg]) -> Html {
-  let children = match inspector_detail(model) {
+/// The inspector's content: GILIR-27's Properties / OpenCode sessions /
+/// Blockers sections. `inspector.mbt` owns the panel shell (width, mobile back
+/// bar, scroll container) and calls this.
+fn inspector_body(model : Model, emit : @cmd.Emit[Msg]) -> Array[Html] {
+  match inspector_detail(model) {
     Some(detail) =>
       [
         inspector_properties(model, detail, emit),
@@ -3676,19 +4062,4 @@ fn inspector_panel(model : Model, emit : @cmd.Emit[Msg]) -> Html {
         ),
       ]
   }
-  aside(
-    class="inspector-panel",
-    attrs=@html.Attrs::build().attribute("aria-label", "Task inspector"),
-    [
-      div(class="mobile-back-bar", [
-        button(
-          class="btn btn-ghost btn-sm",
-          type_="button",
-          on_click=emit(CloseMobileInspector),
-          "← Back to task",
-        ),
-      ]),
-      div(class="inspector-scroll", children),
-    ],
-  )
 }

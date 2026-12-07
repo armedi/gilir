@@ -216,13 +216,13 @@ test "the composer is a center pane on mobile" {
   // which one is open.
   let html = main_view(model, no_emit()).render_to_string()
   assert_true(html.contains("workbench mobile-center-open"))
-  // The queue and projects views keep the sidebar.
+  // Only the queue keeps the sidebar on a phone, as main's `mobileLayer` says.
   let (queue, _) = update(model, SetView(Queue), no_emit())
   assert_false(queue.mobile_center_open())
   let (projects, _) = update(queue, SetView(Projects), no_emit())
-  assert_false(projects.mobile_center_open())
+  assert_true(projects.mobile_center_open())
   let html = main_view(projects, no_emit()).render_to_string()
-  assert_true(html.contains("class=\"workbench\""))
+  assert_true(html.contains("workbench mobile-center-open"))
 }
 
 ///|

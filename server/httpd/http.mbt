@@ -106,7 +106,7 @@ fn security_headers(html : Bool) -> Map[String, String] {
   headers["x-frame-options"] = "DENY"
   headers["referrer-policy"] = "no-referrer"
   if html {
-    headers["content-security-policy"] = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'"
+    headers["content-security-policy"] = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'"
   }
   headers
 }
@@ -178,6 +178,31 @@ async fn send_text(
   try {
     conn.send_response(status, reason, extra_headers=response_headers(headers))
     conn.write_string(body)
+    conn.end_response()
+  } catch {
+    _ => ()
+  }
+}
+
+///|
+/// Send a binary static asset (the vendored fonts). The body goes through the
+/// connection's `Writer` implementation, so a `Bytes` payload is written as-is
+/// rather than round-tripping through UTF-8 text.
+async fn send_bytes(
+  conn : @http.ServerConnection,
+  status : Int32,
+  reason : String,
+  content_type : String,
+  body : Bytes,
+) -> Unit {
+  let headers = security_headers(true)
+  headers["content-type"] = content_type
+  // Matches the other unhashed bundle files: the bundle can change under a
+  // fixed URL after an upgrade, so the browser must revalidate.
+  headers["cache-control"] = "no-cache"
+  try {
+    conn.send_response(status, reason, extra_headers=response_headers(headers))
+    conn.write(body)
     conn.end_response()
   } catch {
     _ => ()
@@ -428,6 +453,8 @@ fn content_type_for(path : String) -> String {
     "text/html; charset=utf-8"
   } else if path.has_suffix(".svg") {
     "image/svg+xml"
+  } else if path.has_suffix(".woff2") {
+    "font/woff2"
   } else if path.has_suffix(".png") {
     "image/png"
   } else if path.has_suffix(".ico") {
@@ -439,34 +466,73 @@ fn content_type_for(path : String) -> String {
 
 ///|
 async fn handle_static(conn : @http.ServerConnection, path : String) -> Unit {
-  let asset = match path {
-    "/" => Some(@embedded.index_html())
-    "/index.html" => Some(@embedded.index_html())
-    "/assets/styles.css" => Some(@embedded.styles_css())
-    "/assets/app.js" => Some(@embedded.app_js())
-    _ => None
-  }
-  match asset {
-    Some(body) => {
-      let content_type = if path == "/" || path == "/index.html" {
-        "text/html; charset=utf-8"
-      } else {
-        content_type_for(path)
-      }
-      send_text(conn, 200, "OK", content_type, body, true)
-    }
-    None =>
-      if path.contains(".") {
-        send_text(conn, 404, "Not Found", "text/plain", "not found\n", false)
-      } else {
-        send_text(
-          conn,
-          200,
-          "OK",
-          "text/html; charset=utf-8",
-          @embedded.index_html(),
-          true,
-        )
+  match path {
+    "/" =>
+      send_text(
+        conn,
+        200,
+        "OK",
+        "text/html; charset=utf-8",
+        @embedded.index_html(),
+        true,
+      )
+    "/index.html" =>
+      send_text(
+        conn,
+        200,
+        "OK",
+        "text/html; charset=utf-8",
+        @embedded.index_html(),
+        true,
+      )
+    "/assets/styles.css" =>
+      send_text(
+        conn,
+        200,
+        "OK",
+        content_type_for(path),
+        @embedded.styles_css(),
+        true,
+      )
+    "/assets/app.js" =>
+      send_text(
+        conn,
+        200,
+        "OK",
+        content_type_for(path),
+        @embedded.app_js(),
+        true,
+      )
+    "/assets/favicon.svg" =>
+      send_text(
+        conn,
+        200,
+        "OK",
+        content_type_for(path),
+        @embedded.favicon_svg(),
+        true,
+      )
+    _ =>
+      // A vendored font is served as bytes under its own path.
+      match @embedded.font(path) {
+        Some(body) => send_bytes(conn, 200, "OK", content_type_for(path), body)
+        // A page route with no extension renders the SPA; a missing asset path
+        // still 404s so a typo cannot turn into an HTML response.
+        None =>
+          if path.contains(".") {
+            send_text(
+              conn, 404, "Not Found", "text/plain", "not found\n", false,
+            )
+          } else {
+            send_text(
+              conn,
+              200,
+              "OK",
+              "text/html; charset=utf-8",
+              @embedded.index_html(),
+              true,
+            )
+          }
       }
   }
 }
