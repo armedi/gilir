@@ -628,17 +628,23 @@ fn Store::fold_legacy_purpose_markers(
       _ => ()
     }
   }
-  // Event ids only ever move up to their activity id, so negate them first
-  // and no renumbered id can collide with one not yet moved.
+  // Event ids are what clients saw: SSE resumes from them, and every release
+  // after the first saved hook cursors in them. So the event ids stay and the
+  // activity rows move onto them. The mapping is keyed so each lookup is one
+  // probe. Activity ids only ever move down, so negate them first and no
+  // renumbered id can collide with one not yet moved.
   self.exec(
-    "CREATE TEMP TABLE gilir_event_ids AS SELECT activity_id, event_id FROM (\{legacy_event_pairing})",
+    "CREATE TEMP TABLE gilir_activity_ids (activity_id INTEGER PRIMARY KEY, event_id INTEGER NOT NULL)",
   )
-  self.exec("UPDATE events SET id = -id")
   self.exec(
-    "UPDATE events SET id = (SELECT activity_id FROM temp.gilir_event_ids WHERE event_id = -events.id)",
+    "INSERT INTO temp.gilir_activity_ids (activity_id, event_id) SELECT activity_id, event_id FROM (\{legacy_event_pairing})",
   )
-  self.exec("DROP TABLE temp.gilir_event_ids")
   self.exec("DELETE FROM activity WHERE type = 'comment.purpose'")
+  self.exec("UPDATE activity SET id = -id")
+  self.exec(
+    "UPDATE activity SET id = (SELECT event_id FROM temp.gilir_activity_ids WHERE activity_id = -activity.id)",
+  )
+  self.exec("DROP TABLE temp.gilir_activity_ids")
   purposes
 }
 
