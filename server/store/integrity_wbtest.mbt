@@ -497,9 +497,13 @@ async test "a first-release database with purpose markers, edits and removals is
       "INSERT INTO tasks (project_id, repo_id, title, status_since, created_at, updated_at) VALUES (1, 1, 'legacy', 1000, 1000, 1000)",
     ] +
     writes +
-    // The hook acknowledged the status change by its event id (3), which
-    // differs from its activity id (4).
-    ["INSERT INTO hook_cursors (hook, last_id, updated_at) VALUES ('deploy', 3, 1000)"],
+    // Both hooks acknowledged the status change: `deploy` by its event id (3),
+    // as every release after the first saved cursors, and `early` by its
+    // activity id (4), as the first release did.
+    [
+      "INSERT INTO hook_cursors (hook, last_id, updated_at) VALUES ('deploy', 3, 1000)",
+      "INSERT INTO hook_cursors (hook, last_id, updated_at) VALUES ('early', 4, 1000)",
+    ],
   )
   let store = Store::open(path)
   defer store.close()
@@ -539,7 +543,6 @@ async test "a first-release database with purpose markers, edits and removals is
     ),
     7L,
   )
-  assert_eq(store.hook_cursor("deploy"), (3L, true))
   assert_eq(
     store.query_int(
       "SELECT count(*) FROM activity WHERE id = 3 AND type = 'task.status_changed'",
@@ -547,10 +550,21 @@ async test "a first-release database with purpose markers, edits and removals is
     ),
     1L,
   )
-  // The next delivery is the comment after it, not a repeat.
+  // The file cannot say which numbering a cursor used, so adoption reads both
+  // the way that skips nothing. The first-release hook resumes exactly at the
+  // pending comment (event 4).
+  assert_eq(store.hook_cursor("early"), (3L, true))
   assert_eq(
     store.activity_after(3L, 1).map(fn(a) { (a.id, a.kind) }),
     [(4L, "task.commented")],
+  )
+  // The event-id hook steps back to the last event before the marker, so it
+  // sees the status change again under its unchanged id (3) rather than miss
+  // anything.
+  assert_eq(store.hook_cursor("deploy"), (2L, true))
+  assert_eq(
+    store.activity_after(2L, 2).map(fn(a) { (a.id, a.kind) }),
+    [(3L, "task.status_changed"), (4L, "task.commented")],
   )
   // New writes keep both feeds on one id.
   let _ = store.comment("user", task, "after adoption")

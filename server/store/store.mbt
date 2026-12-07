@@ -639,6 +639,15 @@ fn Store::fold_legacy_purpose_markers(
   self.exec(
     "INSERT INTO temp.gilir_activity_ids (activity_id, event_id) SELECT activity_id, event_id FROM (\{legacy_event_pairing})",
   )
+  // A saved hook cursor is a bare id: the first release counted activity ids,
+  // every later release event ids, and the file does not say which. Take the
+  // reading that never skips: the last event whose activity row was at or
+  // below the cursor. An activity-space cursor then resumes exactly, and an
+  // event-space one may repeat a few events, under the same event ids, which a
+  // consumer that deduplicates by id drops. A skipped event is never recovered.
+  self.exec(
+    "UPDATE hook_cursors SET last_id = coalesce((SELECT max(event_id) FROM temp.gilir_activity_ids WHERE activity_id <= hook_cursors.last_id), 0)",
+  )
   self.exec("DELETE FROM activity WHERE type = 'comment.purpose'")
   self.exec("UPDATE activity SET id = -id")
   self.exec(
