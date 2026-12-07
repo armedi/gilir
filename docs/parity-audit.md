@@ -4,8 +4,13 @@ Scope: every behavior of the Go server + SolidJS dashboard on `main` that the
 MoonBit port lacks or changes. Intentional cuts are excluded: Windows, the npm
 launcher, Go-era database migration, and the reduced release platform set.
 
-**Design decisions (override findings below).** Parity means main's features
-and behavior, not its mechanisms. These stay as the port has them and are not
+**Design decisions (override findings below).** Parity means main's features,
+behavior and UI: anything a user, an agent following `gilir skill`, or a
+script using the CLI would notice. Technical details (internal structure,
+data/wire/storage formats, ID schemes, error-code names, algorithms,
+concurrency, libraries, unobservable constants) follow idiomatic MoonBit or
+common convention instead of mirroring the Go code; findings that only name a
+Go mechanism describe the result to achieve, not how. These stay as the port has them and are not
 gaps: the typed RPC API at `POST /api/v1/rpc` with SSE live updates (findings
 about `/api/v1/command`, its envelope and `web.changes` reduce to restoring
 missing *capabilities* and validation); the port's fresh, idiomatic SQLite

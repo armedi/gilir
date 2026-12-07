@@ -54,11 +54,26 @@ pub impl Eq for Model with fn equal(_self, _other) {
 
 ///|
 
+///|
 /// Which half of the body composer is visible.
 #derive(Eq, @debug.Debug)
 pub(all) enum BodyMode {
   Write
   Preview
+}
+
+///|
+
+///|
+/// The dashboard's three page kinds, as the views name them. The URL stays the
+/// source of truth — `SetView` maps this onto a `Route` — but the enum keeps the
+/// view code independent of the route details (and of `AddRepo`, which no view
+/// opens directly).
+#derive(Eq, @debug.Debug)
+pub(all) enum View {
+  Queue
+  Projects
+  NewTask
 }
 
 ///|
@@ -169,19 +184,28 @@ pub struct Model {
   /// without a request.
   deleted : Array[String]
   filter : TaskStatus?
-  title : String
-  body : String
-  repo_text : String
+  /// The new-task composer, including its own form-local error. The URL decides
+  /// whether it is shown; the form itself is restored when the composer route
+  /// opens (GILIR-29).
+  composer : Composer
+  /// Draft storage. The browser wraps `localStorage`; tests capture a map.
+  store : DraftStore
   error : String
   busy : Bool
   paused : Bool
   max_concurrency : Int32
   last_event : Int64
-  drafts : String
   comment : String
+  /// A comment request is in flight: the composer is disabled so a double
+  /// click cannot post twice and a second note cannot be typed and then
+  /// cleared by the answer to the first (GILIR-29).
+  comment_busy : Bool
   /// The composer action in flight; `None` when the composer is idle.
   action_busy : Action?
   /// main's `commentError`: the composer's own error, shown under the form.
+  /// `comment_busy` covers the plain-comment path this branch's `SendComment`
+  /// action also takes, so both are kept: `action_busy` guards the review/block
+  /// writes and `comment_busy` the note the original posts on its own.
   composer_error : String
   /// Delete confirmation state, main's `confirmingDelete`/`deleteBusy`/
   /// `deleteError`.
@@ -243,14 +267,15 @@ pub(all) enum Msg {
   /// through `UrlChanged`.
   Navigate(String)
   SetFilter(TaskStatus?)
-  TitleChanged(String)
-  BodyChanged(String)
-  RepoChanged(String)
+  /// Switch the center pane. The URL stays the source of truth: this applies
+  /// the route the view names and pushes its path, so the back button works.
+  SetView(View)
+  FormChanged(FormField)
+  ComposerModeChanged(BodyMode)
   CreateRequested
   /// Task creation finished; carries the created id when the reply was usable.
   Created(String?)
-  /// Composer actions. Every one of them reads `model.comment` as its message.
-  CommentRequested
+  CreateFailed(String)
   BlockRequested
   UnblockRequested
   ApproveRequested
@@ -293,6 +318,8 @@ pub(all) enum Msg {
   EventsSeen(Int64)
   ServerEvent(String)
   CommentChanged(String)
+  /// Composer actions. Every one of them reads `model.comment` as its message.
+  CommentRequested
   DependencyChanged(String)
   DependRequested
   UndependRequested
@@ -341,7 +368,7 @@ fn field(value : @json.Json, name : String) -> @json.Json? {
 }
 
 ///|
-fn initial() -> Model {
+fn initial_with(store : DraftStore) -> Model {
   {
     tasks: [],
     projects: [],
@@ -354,16 +381,18 @@ fn initial() -> Model {
     detail_pending: false,
     deleted: [],
     filter: None,
-    title: "",
-    body: "",
-    repo_text: storage_get("gilir.draft.repo"),
+    // The new-task draft is read when the composer route opens, not here: the
+    // original restores it on mount so a filter change can shape the defaults
+    // first.
+    composer: empty_composer(),
+    store,
     error: "",
     busy: false,
     paused: false,
     max_concurrency: 1,
     last_event: 0L,
-    drafts: storage_get("gilir.draft.body"),
     comment: "",
+    comment_busy: false,
     action_busy: None,
     composer_error: "",
     confirming_delete: false,
@@ -391,6 +420,11 @@ fn initial() -> Model {
 }
 
 ///|
+fn initial() -> Model {
+  initial_with(DraftStore::browser())
+}
+
+///|
 pub fn Model::slots_used(self : Model) -> Int32 {
   match self.occupied {
     Some(value) => value
@@ -403,6 +437,30 @@ pub fn Model::selected(self : Model) -> TaskId? {
   match self.route {
     TaskPage(key) => TaskId::parse(key)
     _ => None
+  }
+}
+
+///|
+/// The new-task scope. The original derives it from the queue filters. Only the
+/// status filter contributes today; the queue-filter task fills in the project,
+/// repository and priority fields (GILIR-31 wires `project_filter` through).
+pub fn Model::new_task_scope(self : Model) -> NewTaskScope {
+  { project: None, repo: None, status: self.filter, priority: None, }
+}
+
+///|
+/// True when the mobile layout should show the center pane instead of the
+/// sidebar. The composer, the add-repository form, a 404 and an open task are
+/// center panes; the queue and the projects view are not. The inspector overlay
+/// replaces an open task, so it wins while it is showing.
+pub fn Model::mobile_center_open(self : Model) -> Bool {
+  match self.route {
+    NewTask => true
+    AddRepo => true
+    NotFound => true
+    TaskPage(_) => !self.mobile_inspector
+    Projects => false
+    Queue => false
   }
 }
 
@@ -433,7 +491,7 @@ pub fn Model::forget_task(self : Model, key : String) -> Model {
     next
   }
   let tasks = self.tasks.filter(fn(task) { task.id.to_string() != key })
-  let next = { ..self, deleted, tasks }
+  let next = { ..self, deleted, tasks, }
   if next.selected_key() == Some(key) {
     {
       ..next,
@@ -471,9 +529,20 @@ fn apply_route(
   route : Route,
   emit : @cmd.Emit[Msg],
 ) -> (Model, @cmd.Cmd) {
+  // Opening the composer restores the draft and the defaults from the queue
+  // scope (GILIR-29). A direct load of `/tasks/new` and a link into it must
+  // behave like a fresh mount, while reopening the composer it is already on
+  // changes nothing because `UrlChanged`/`Navigate` short-circuit an equal
+  // route.
+  let composer = if route == NewTask {
+    open_composer(model)
+  } else {
+    model.composer
+  }
   let base = {
     ..model,
     route,
+    composer,
     visit: model.visit + 1,
     detail_seq: model.detail_seq + 1,
     detail: None,
@@ -481,8 +550,10 @@ fn apply_route(
     detail_pending: false,
     // Every per-task editor belongs to the task that was open; the URL is the
     // source of truth, so a route change drops all of it. GILIR-29 restores the
-    // stored comment draft from this same spot.
+    // stored comment draft from the detail reply itself (`DetailLoaded`), which
+    // is the only place the task id is needed.
     comment: "",
+    comment_busy: false,
     action_busy: None,
     composer_error: "",
     confirming_delete: false,
@@ -510,7 +581,11 @@ fn apply_route(
       generation: model.body_editor.generation + 1,
     },
   }
-  request_detail(base, emit)
+  let (base, detail) = request_detail(base, emit)
+  if route == NewTask {
+    let _ = focus_new_task_title()
+  }
+  (base, detail)
 }
 
 ///|
@@ -604,17 +679,14 @@ fn repo_array(value : @json.Json) -> Array[Repo] {
 fn cmd_load(emit : @cmd.Emit[Msg]) -> @cmd.Cmd {
   // Each list request owns its slot, so a poll supersedes the previous poll of
   // the same list instead of racing it.
-  let tasks = rpc_cmd(
-    "task.list",
-    @json.Json::object({}),
-    slot="task.list",
-    fn(result) {
-      match result {
-        Ok(value) => emit(TasksLoaded(task_array(value)))
-        Err(error) => emit(Failed(error.message))
-      }
-    },
-  )
+  let tasks = rpc_cmd("task.list", @json.Json::object({}), slot="task.list", fn(
+    result,
+  ) {
+    match result {
+      Ok(value) => emit(TasksLoaded(task_array(value)))
+      Err(error) => emit(Failed(error.message))
+    }
+  })
   let projects = rpc_cmd(
     "project.list",
     @json.Json::object({}),
@@ -626,17 +698,14 @@ fn cmd_load(emit : @cmd.Emit[Msg]) -> @cmd.Cmd {
       }
     },
   )
-  let repos = rpc_cmd(
-    "repo.list",
-    @json.Json::object({}),
-    slot="repo.list",
-    fn(result) {
-      match result {
-        Ok(value) => emit(ReposLoaded(repo_array(value)))
-        Err(error) => emit(Failed(error.message))
-      }
-    },
-  )
+  let repos = rpc_cmd("repo.list", @json.Json::object({}), slot="repo.list", fn(
+    result,
+  ) {
+    match result {
+      Ok(value) => emit(ReposLoaded(repo_array(value)))
+      Err(error) => emit(Failed(error.message))
+    }
+  })
   let status = rpc_cmd(
     "service.status",
     @json.Json::object({}),
@@ -659,7 +728,10 @@ fn cmd_load(emit : @cmd.Emit[Msg]) -> @cmd.Cmd {
                 _ => None
               }
               emit(
-                ServiceLoaded({ paused, max_concurrency: max, updated_at: 0L }, occupied=occupied),
+                ServiceLoaded(
+                  { paused, max_concurrency: max, updated_at: 0L, },
+                  occupied~,
+                ),
               )
             }
             _ => @rabbita.none
@@ -676,7 +748,9 @@ fn cmd_load(emit : @cmd.Emit[Msg]) -> @cmd.Cmd {
 /// remaining payload as the activity feed.
 fn decode_detail(value : @json.Json) -> TaskDetail? {
   try {
-    let task = @protocol.task_from_json(field(value, "task").unwrap_or(@json.null))
+    let task = @protocol.task_from_json(
+      field(value, "task").unwrap_or(@json.null),
+    )
     // The wire carries the blocker list; dropping it made every task claim
     // "no blockers" in the detail pane.
     let blockers : Array[TaskId] = []
@@ -698,9 +772,7 @@ fn decode_detail(value : @json.Json) -> TaskDetail? {
     match field(value, "sessions") {
       Some(@json.Json::Array(items)) =>
         for item in items {
-          let entry = @protocol.session_from_json(item) catch {
-            _ => continue
-          }
+          let entry = @protocol.session_from_json(item) catch { _ => continue }
           sessions.push(entry)
         }
       _ => ()
@@ -708,9 +780,7 @@ fn decode_detail(value : @json.Json) -> TaskDetail? {
     let attempt : DispatchAttempt? = match field(value, "attempt") {
       Some(json) =>
         if json is @json.Json::Object(_) {
-          try {
-            Some(@protocol.attempt_from_json(json))
-          } catch {
+          Some(@protocol.attempt_from_json(json)) catch {
             _ => None
           }
         } else {
@@ -754,11 +824,7 @@ fn decode_detail(value : @json.Json) -> TaskDetail? {
 /// Request one task's detail under `seq`. The reply carries the seq so a stale
 /// response cannot be applied; the `task.show` slot means a newer request
 /// aborts this one at the transport.
-fn cmd_detail(
-  emit : @cmd.Emit[Msg],
-  key : String,
-  seq : Int32,
-) -> @cmd.Cmd {
+fn cmd_detail(emit : @cmd.Emit[Msg], key : String, seq : Int32) -> @cmd.Cmd {
   rpc_cmd(
     "task.show",
     @json.Json::object({ "id": @json.Json::string(key) }),
@@ -791,18 +857,14 @@ fn cmd_action(
   done : Msg,
 ) -> @cmd.Cmd {
   // Writes are never superseded: no slot.
-  rpc_cmd(
-    command,
-    args,
-    fn(result) {
-      match result {
-        // `done` callers already ask for a refresh, so only refresh here when
-        // the message is a completion marker that does not.
-        Ok(_) => emit(done)
-        Err(error) => emit(Failed(error.message))
-      }
-    },
-  )
+  rpc_cmd(command, args, fn(result) {
+    match result {
+      // `done` callers already ask for a refresh, so only refresh here when
+      // the message is a completion marker that does not.
+      Ok(_) => emit(done)
+      Err(error) => emit(Failed(error.message))
+    }
+  })
 }
 
 ///|
@@ -817,16 +879,12 @@ fn property_cmd(
   priority : Priority?,
   repo_id : Int64?,
 ) -> @cmd.Cmd {
-  rpc_cmd(
-    "task.update",
-    args,
-    fn(result) {
-      match result {
-        Ok(_) => emit(PropertySaved(task_id, status, priority, repo_id))
-        Err(error) => emit(PropertyFailed(task_id, error.message))
-      }
-    },
-  )
+  rpc_cmd("task.update", args, fn(result) {
+    match result {
+      Ok(_) => emit(PropertySaved(task_id, status, priority, repo_id))
+      Err(error) => emit(PropertyFailed(task_id, error.message))
+    }
+  })
 }
 
 ///|
@@ -851,7 +909,11 @@ fn blocker_cmd(
           emit(
             BlockerWritten(
               task_id,
-              if present { None } else { Some(blocker_id) },
+              if present {
+                None
+              } else {
+                Some(blocker_id)
+              },
             ),
           )
         Err(error) => emit(BlockerWriteFailed(task_id, error.message))
@@ -865,7 +927,9 @@ fn blocker_cmd(
 fn cmd_blocker_tasks(emit : @cmd.Emit[Msg], project_id : Int64) -> @cmd.Cmd {
   rpc_cmd(
     "task.list",
-    @json.Json::object({ "project_id": @json.Json::number(project_id.to_double()) }),
+    @json.Json::object({
+      "project_id": @json.Json::number(project_id.to_double()),
+    }),
     slot="task.list.blockers",
     fn(result) {
       match result {
@@ -881,21 +945,19 @@ fn cmd_blocker_tasks(emit : @cmd.Emit[Msg], project_id : Int64) -> @cmd.Cmd {
 /// carries no information and is dropped; a different one surfaces in view mode
 /// with the unsaved bar, so returning to a task is not a mode switch.
 fn load_body_editor(
+  store : DraftStore,
   editor : BodyEditor,
   task : Task,
 ) -> BodyEditor {
-  let key = body_draft_key(task.id)
+  let key = task_body_draft_key(task.id)
   let base = task.body
-  let stored = storage_get_opt(key)
+  let stored = store.load_text(key)
   let has_draft = match stored {
     Some(value) => value != base
     None => false
   }
   match stored {
-    Some(value) =>
-      if value == base {
-        storage_remove(key)
-      }
+    Some(value) => if value == base { store.clear_draft(key) }
     None => ()
   }
   {
@@ -921,14 +983,10 @@ fn load_body_editor(
 }
 
 ///|
-fn body_draft_key(id : TaskId) -> String {
-  "gilir.draft.v2.task-body." + id.to_string()
-}
-
-///|
 /// Follow live updates into the draft without ever overwriting the user's own
 /// work. A pinned draft that now matches the server body is dropped.
 fn follow_body(
+  store : DraftStore,
   editor : BodyEditor,
   task : Task,
 ) -> BodyEditor {
@@ -940,7 +998,7 @@ fn follow_body(
   if editor.pinned {
     if editor.draft == incoming {
       match editor.task {
-        Some(id) => storage_remove(body_draft_key(id))
+        Some(id) => store.clear_draft(task_body_draft_key(id))
         None => ()
       }
       {
@@ -952,7 +1010,7 @@ fn follow_body(
         base_updated_at: task.updated_at,
       }
     } else {
-      { ..editor, base: incoming, base_updated_at: task.updated_at }
+      { ..editor, base: incoming, base_updated_at: task.updated_at, }
     }
   } else if !editor.editing || !editor.touched {
     {
@@ -962,21 +1020,25 @@ fn follow_body(
       base_updated_at: task.updated_at,
     }
   } else {
-    { ..editor, base: incoming, base_updated_at: task.updated_at }
+    { ..editor, base: incoming, base_updated_at: task.updated_at, }
   }
 }
 
 ///|
 /// Record an edit to the draft. The draft is the user's own whenever it diverges
 /// from the accepted body, and the stored draft follows it.
-fn update_body_draft(editor : BodyEditor, value : String) -> BodyEditor {
+fn update_body_draft(
+  store : DraftStore,
+  editor : BodyEditor,
+  value : String,
+) -> BodyEditor {
   let changed = value != editor.base
   match editor.task {
     Some(id) =>
       if changed {
-        storage_set(body_draft_key(id), value)
+        store.save_text(task_body_draft_key(id), value)
       } else {
-        storage_remove(body_draft_key(id))
+        store.clear_draft(task_body_draft_key(id))
       }
     None => ()
   }
@@ -990,9 +1052,9 @@ fn update_body_draft(editor : BodyEditor, value : String) -> BodyEditor {
 }
 
 ///|
-fn discard_body(editor : BodyEditor) -> BodyEditor {
+fn discard_body(store : DraftStore, editor : BodyEditor) -> BodyEditor {
   match editor.task {
-    Some(id) => storage_remove(body_draft_key(id))
+    Some(id) => store.clear_draft(task_body_draft_key(id))
     None => ()
   }
   {
@@ -1024,7 +1086,10 @@ fn body_save_cmd(
       match result {
         Ok(value) => {
           let task = @protocol.task_from_json(value) catch {
-            _ => return emit(BodySaveFailed(generation, id, "cannot decode the saved task"))
+            _ =>
+              return emit(
+                BodySaveFailed(generation, id, "cannot decode the saved task"),
+              )
           }
           emit(BodySaved(generation, id, submitted, task))
         }
@@ -1120,17 +1185,13 @@ fn action_cmd(
   args : @json.Json,
   sent : Bool,
 ) -> @cmd.Cmd {
-  rpc_cmd(
-    command,
-    args,
-    fn(result) {
-      match result {
-        Ok(_) => emit(ActionDone(key, visit, action, sent~))
-        Err(error) =>
-          emit(ActionFailed(key, visit, action, error_text(error.message)))
-      }
-    },
-  )
+  rpc_cmd(command, args, fn(result) {
+    match result {
+      Ok(_) => emit(ActionDone(key, visit, action, sent~))
+      Err(error) =>
+        emit(ActionFailed(key, visit, action, error_text(error.message)))
+    }
+  })
 }
 
 ///|
@@ -1186,6 +1247,23 @@ fn title_cmd(
 }
 
 ///|
+/// The `task.create` request. The created task's ID is decoded from the
+/// response so the dashboard can navigate straight to it, like the original.
+fn cmd_create(emit : @cmd.Emit[Msg], args : @json.Json) -> @cmd.Cmd {
+  rpc_cmd("task.create", args, fn(result) {
+    match result {
+      Ok(value) => {
+        let created = @protocol.task_from_json(value) catch {
+          _ => return emit(Created(None))
+        }
+        emit(Created(Some(created.id.to_string())))
+      }
+      Err(error) => emit(CreateFailed(error_text(error.message)))
+    }
+  })
+}
+
+///|
 fn comment_cmd(
   emit : @cmd.Emit[Msg],
   key : String,
@@ -1194,42 +1272,35 @@ fn comment_cmd(
   command : String,
   args : @json.Json,
 ) -> @cmd.Cmd {
-  rpc_cmd(
-    command,
-    args,
-    fn(result) {
-      match result {
-        Ok(value) =>
-          match command {
-            "task.comment.remove" =>
-              emit(CommentMutated(key, visit, comment_id, None))
-            _ => {
-              let comment = @protocol.comment_from_json(value) catch {
-                _ =>
-                  return emit(
-                    CommentMutationFailed(
-                      key,
-                      visit,
-                      comment_id,
-                      "cannot decode the saved comment",
-                    ),
-                  )
-              }
-              emit(CommentMutated(key, visit, comment_id, Some(comment)))
+  rpc_cmd(command, args, fn(result) {
+    match result {
+      Ok(value) =>
+        match command {
+          "task.comment.remove" =>
+            emit(CommentMutated(key, visit, comment_id, None))
+          _ => {
+            let comment = @protocol.comment_from_json(value) catch {
+              _ =>
+                return emit(
+                  CommentMutationFailed(
+                    key, visit, comment_id, "cannot decode the saved comment",
+                  ),
+                )
             }
+            emit(CommentMutated(key, visit, comment_id, Some(comment)))
           }
-        Err(error) =>
-          emit(
-            CommentMutationFailed(
-              key,
-              visit,
-              comment_id,
-              error_text(error.message),
-            ),
-          )
-      }
-    },
-  )
+        }
+      Err(error) =>
+        emit(
+          CommentMutationFailed(
+            key,
+            visit,
+            comment_id,
+            error_text(error.message),
+          ),
+        )
+    }
+  })
 }
 
 ///|
@@ -1249,20 +1320,29 @@ pub fn comment_selector(comment_id : Int64, kind : String) -> String {
 /// Focus an element after Rabbita has patched the DOM, which is when the node
 /// the render just created exists (main does this in the element's ref).
 fn focus_cmd(selector : String) -> @cmd.Cmd {
-  @cmd.custom_cmd(fn(_scheduler) { focus_selector(selector) }, kind=@cmd.after_render)
+  @cmd.custom_cmd(
+    fn(_scheduler) { focus_selector(selector) },
+    kind=@cmd.after_render,
+  )
 }
 
 ///|
 /// Focus the body textarea with the caret at the end after the render that
 /// mounts it.
 fn body_focus_cmd() -> @cmd.Cmd {
-  @cmd.custom_cmd(fn(_scheduler) { focus_body_editor() }, kind=@cmd.after_render)
+  @cmd.custom_cmd(
+    fn(_scheduler) { focus_body_editor() },
+    kind=@cmd.after_render,
+  )
 }
 
 ///|
 /// Seed, focus and select the title editor after the render that mounts it.
 fn open_title_cmd(title : String) -> @cmd.Cmd {
-  @cmd.custom_cmd(fn(_scheduler) { open_title_editor(title) }, kind=@cmd.after_render)
+  @cmd.custom_cmd(
+    fn(_scheduler) { open_title_editor(title) },
+    kind=@cmd.after_render,
+  )
 }
 
 ///|
@@ -1367,7 +1447,10 @@ fn apply_comment_change(
 }
 
 ///|
-pub fn Model::comment_editor(self : Model, comment_id : Int64) -> CommentEditor? {
+pub fn Model::comment_editor(
+  self : Model,
+  comment_id : Int64,
+) -> CommentEditor? {
   for editor in self.comment_editors {
     if editor.comment_id == comment_id {
       return Some(editor)
@@ -1377,7 +1460,10 @@ pub fn Model::comment_editor(self : Model, comment_id : Int64) -> CommentEditor?
 }
 
 ///|
-pub fn Model::with_comment_editor(self : Model, editor : CommentEditor) -> Model {
+pub fn Model::with_comment_editor(
+  self : Model,
+  editor : CommentEditor,
+) -> Model {
   let next : Array[CommentEditor] = []
   for existing in self.comment_editors {
     if existing.comment_id != editor.comment_id {
@@ -1385,7 +1471,7 @@ pub fn Model::with_comment_editor(self : Model, editor : CommentEditor) -> Model
     }
   }
   next.push(editor)
-  { ..self, comment_editors: next }
+  { ..self, comment_editors: next, }
 }
 
 ///|
@@ -1395,6 +1481,40 @@ pub fn Model::close_comment_editor(self : Model, comment_id : Int64) -> Model {
     comment_editors: self.comment_editors.filter(fn(editor) {
       editor.comment_id != comment_id
     }),
+  }
+}
+
+///|
+/// The stored new-task draft, if any. A draft that is not an object is corrupt
+/// and reads as absent.
+fn load_new_task_draft(store : DraftStore) -> NewTaskDraft? {
+  match store.load_draft(new_task_draft_key()) {
+    Some(value) => NewTaskDraft::from_json(value)
+    None => None
+  }
+}
+
+///|
+/// Restore the composer for a fresh open: the defaults from the queue scope,
+/// the stored draft on top, then the repository fallback and the two project
+/// effects. Storage is read but never written here, so the draft only ever
+/// holds what the user typed.
+fn open_composer(model : Model) -> Composer {
+  let scope = Model::new_task_scope(model)
+  let defaults = new_task_defaults(scope, model.repos)
+  let form = restore_new_task_form(
+    load_new_task_draft(model.store),
+    defaults,
+    model.repos,
+    model.projects,
+    scope.project,
+  )
+  {
+    form,
+    mode: Write,
+    busy: false,
+    error: "",
+    awaiting_repos: model.repos.length() == 0,
   }
 }
 
@@ -1426,7 +1546,12 @@ fn request_action(
     (Ok((command, args)), Some(key)) => {
       let sent = model.comment.trim().length() > 0
       (
-        { ..model, action_busy: Some(action), composer_error: "", },
+        {
+          ..model,
+          action_busy: Some(action),
+          composer_error: "",
+          comment_busy: sent && action == SendComment,
+        },
         action_cmd(emit, key, model.visit, action, command, args, sent),
       )
     }
@@ -1441,6 +1566,12 @@ fn request_action(
       }
     (Ok(_), None) => (model, @rabbita.none)
   }
+}
+
+///|
+/// Persist the form after an edit, exactly like the original's `update()`.
+fn save_new_task_draft(store : DraftStore, form : NewTaskForm) -> Unit {
+  store.save_draft(new_task_draft_key(), encode_new_task_draft(form).to_json())
 }
 
 ///|
@@ -1461,8 +1592,49 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
       }
       ({ ..model, tasks, busy: false, }, @rabbita.none)
     }
-    ProjectsLoaded(projects) => ({ ..model, projects, }, @rabbita.none)
-    ReposLoaded(repos) => ({ ..model, repos, }, @rabbita.none)
+    ProjectsLoaded(projects) => {
+      // Main's composer tracks the project list, so a project arriving later
+      // can complete the auto-selection it deferred.
+      let composer = if model.route == NewTask {
+        {
+          ..model.composer,
+          form: auto_select_project(
+            model.composer.form,
+            model.repos,
+            projects,
+            model.new_task_scope().project,
+          ),
+        }
+      } else {
+        model.composer
+      }
+      ({ ..model, projects, composer, }, @rabbita.none)
+    }
+    ReposLoaded(repos) => {
+      // The original mounts the composer only once repositories exist, so the
+      // first arrival re-runs the restore. Later arrivals are polls: re-running
+      // them would undo the user's choice. The restore also re-runs the project
+      // effects, so a new repository link can complete an auto-selection even
+      // when the project list polled first.
+      let composer = if model.route == NewTask &&
+        model.composer.awaiting_repos &&
+        repos.length() > 0 {
+        { ..open_composer({ ..model, repos, }), }
+      } else if model.route == NewTask {
+        {
+          ..model.composer,
+          form: auto_select_project(
+            model.composer.form,
+            repos,
+            model.projects,
+            model.new_task_scope().project,
+          ),
+        }
+      } else {
+        model.composer
+      }
+      ({ ..model, repos, composer, }, @rabbita.none)
+    }
     ServiceLoaded(settings, occupied~) =>
       (
         {
@@ -1485,27 +1657,28 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
         !model.deleted.contains(key) else {
         return (model, @rabbita.none)
       }
-      // A poll that predates the body editor's baseline would flash the old body
-      // back over a newer one; drop the whole snapshot, not just the draft, so
-      // the pane and the editor never disagree.
-      let stale = match model.body_editor.task {
-        Some(loaded) =>
-          loaded == detail.task.id &&
-          detail.task.updated_at < model.body_editor.base_updated_at
-        None => false
+      // The snapshot is always accepted: activity, blockers and status must
+      // never freeze behind a body save. Only the body is guarded, and only
+      // when the snapshot predates the accepted baseline (main's late poll).
+      let fresh = model.body_editor.task != Some(detail.task.id)
+      let editor = if fresh {
+        load_body_editor(model.store, model.body_editor, detail.task)
+      } else {
+        follow_body(model.store, model.body_editor, detail.task)
       }
-      if stale {
-        return (model, @rabbita.none)
+      let task = if detail.task.updated_at < model.body_editor.base_updated_at {
+        // Keep the newer accepted body so the pane and the editor agree.
+        { ..detail.task, body: editor.base, }
+      } else {
+        detail.task
       }
-      let editor = match model.body_editor.task {
-        Some(loaded) =>
-          if loaded == detail.task.id {
-            follow_body(model.body_editor, detail.task)
-          } else {
-            load_body_editor(model.body_editor, detail.task)
-          }
-        None => load_body_editor(model.body_editor, detail.task)
+      let comment = if fresh {
+        // A fresh visit restores that task's stored comment draft (GILIR-29).
+        model.store.load_text(comment_draft_key(detail.task.id)).unwrap_or("")
+      } else {
+        model.comment
       }
+      let detail = { ..detail, task, }
       // An editor whose comment left the feed (removed elsewhere) is stale.
       let editors = model.comment_editors.filter(fn(open_editor) {
         for comment in detail.comments {
@@ -1522,7 +1695,8 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
         candidate.id.to_string() == model.blocker_choice &&
         !detail.blockers.contains(candidate.id)
       })
-      let blocker_choice = if model.blocker_choice.length() == 0 || choice_offered {
+      let blocker_choice = if model.blocker_choice.length() == 0 ||
+        choice_offered {
         model.blocker_choice
       } else {
         ""
@@ -1532,8 +1706,10 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
       // a write or live change asks for a reload (main's
       // `refreshAfterTaskChange`).
       let load_blockers = !model.blocker_loading &&
-        (model.blocker_reload ||
-          model.blocker_loaded_for != Some(detail.task.project_id))
+        (
+          model.blocker_reload ||
+          model.blocker_loaded_for != Some(detail.task.project_id)
+        )
       let blocker_cmd = if load_blockers {
         cmd_blocker_tasks(emit, detail.task.project_id)
       } else {
@@ -1547,9 +1723,18 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
           detail_pending: false,
           busy: false,
           body_editor: editor,
+          comment,
           comment_editors: editors,
-          blocker_loading: if load_blockers { true } else { model.blocker_loading },
-          blocker_load_error: if load_blockers { "" } else { model.blocker_load_error },
+          blocker_loading: if load_blockers {
+            true
+          } else {
+            model.blocker_loading
+          },
+          blocker_load_error: if load_blockers {
+            ""
+          } else {
+            model.blocker_load_error
+          },
           blocker_reload: false,
           blocker_choice,
         },
@@ -1579,7 +1764,12 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
         // Other failures leave any detail in place and surface a notice; main's
         // "Could not load this task." banner with Retry is a separate finding.
         (
-          { ..model, error: error_text(error.message), busy: false, detail_pending: false },
+          {
+            ..model,
+            error: error_text(error.message),
+            busy: false,
+            detail_pending: false,
+          },
           @rabbita.none,
         )
       }
@@ -1600,59 +1790,93 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
         None => (model, @rabbita.none)
       }
     SetFilter(filter) => ({ ..model, filter, }, @rabbita.none)
-    CloseTask => update(model, Navigate("/"), emit)
-    TitleChanged(value) => ({ ..model, title: value, }, @rabbita.none)
-    BodyChanged(value) => {
-      storage_set("gilir.draft.body", value)
-      ({ ..model, body: value, drafts: value, }, @rabbita.none)
+    SetView(view) => {
+      // The URL is the source of truth: the route is applied now (so the view,
+      // the composer's restored draft and the selection switch together) and the
+      // path is pushed as one more history entry. The `UrlChanged` the effect
+      // reports then short-circuits, because the route already matches.
+      let path = match view {
+        Queue => "/"
+        Projects => "/projects"
+        NewTask => "/tasks/new"
+      }
+      match nav_target(model.route, path) {
+        Some(target) => {
+          let (base, detail) = apply_route(model, parse_route(target), emit)
+          (base, @rabbita.batch([detail, history_cmd(emit, target)]))
+        }
+        None => (model, @rabbita.none)
+      }
     }
-    RepoChanged(value) => {
-      storage_set("gilir.draft.repo", value)
-      ({ ..model, repo_text: value, }, @rabbita.none)
+    CloseTask => {
+      // main's `goToQueue`: the pane closes at once (dropping its drafts and
+      // bumping the body-editor generation, so a late save cannot apply) and the
+      // queue's path is pushed.
+      let (base, detail) = apply_route(model, Queue, emit)
+      (base, @rabbita.batch([detail, history_cmd(emit, "/")]))
     }
-    CreateRequested => {
-      let repo_id = @string.parse_int(model.repo_text) catch { _ => 0 }
-      if model.title.trim().length() == 0 || repo_id <= 0 {
+    FormChanged(field) =>
+      // An edit before the repositories arrive must not overwrite the stored
+      // draft's repository with the empty select value: the original cannot
+      // type into a composer it has not mounted yet.
+      if model.composer.awaiting_repos {
         (
-          { ..model, error: "title and repository are required", },
+          { ..model, composer: { ..model.composer, error: "", }, },
           @rabbita.none,
         )
       } else {
+        let form = apply_form_field(
+          model.composer.form,
+          field,
+          model.repos,
+          model.projects,
+          model.new_task_scope().project,
+        )
+        save_new_task_draft(model.store, form)
         (
-          { ..model, busy: true, error: "", },
-          rpc_cmd(
-            "task.create",
-            @json.Json::object({
-              "title": @json.Json::string(model.title),
-              "body": @json.Json::string(model.body),
-              "repo_id": @json.Json::number(repo_id.to_double()),
-            }),
-            fn(result) {
-              match result {
-                Ok(value) => {
-                  let created : Task? = try {
-                    Some(@protocol.task_from_json(value))
-                  } catch {
-                    _ => None
-                  }
-                  match created {
-                    Some(task) => emit(Created(Some(task.id.to_string())))
-                    None => emit(Created(None))
-                  }
-                }
-                Err(error) => emit(Failed(error.message))
-              }
-            },
-          ),
+          { ..model, composer: { ..model.composer, form, error: "", }, },
+          @rabbita.none,
         )
       }
-    }
+    ComposerModeChanged(mode) =>
+      ({ ..model, composer: { ..model.composer, mode, }, }, @rabbita.none)
+    CreateRequested =>
+      // A double submit must not create two tasks.
+      if model.composer.busy {
+        (model, @rabbita.none)
+      } else {
+        match model.composer.form.submission(model.repos, model.projects) {
+          Err(message) => {
+            if js_trim(model.composer.form.title).length() == 0 {
+              let _ = focus_new_task_title()
+            }
+            (
+              { ..model, composer: { ..model.composer, error: message, }, },
+              @rabbita.none,
+            )
+          }
+          Ok(args) =>
+            (
+              {
+                ..model,
+                composer: { ..model.composer, busy: true, error: "", },
+              },
+              cmd_create(emit, args),
+            )
+        }
+      }
     Created(id) => {
       // The write may resolve after the user navigated away (cancel, Back). Only
       // take them to the result when the composer is still the current page;
       // otherwise the create must not replace the entry they chose. The composer
       // state is cleared either way, so a later visit starts fresh.
-      let cleared = { ..model, title: "", body: "", comment: "", busy: false }
+      model.store.clear_draft(new_task_draft_key())
+      let cleared = {
+        ..model,
+        composer: { ..empty_composer(), },
+        comment: "",
+        busy: false,
+      }
       if model.route != NewTask {
         (cleared, cmd_load(emit))
       } else {
@@ -1661,9 +1885,20 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
           None => "/"
         }
         // Replace the composer entry so Back cannot reopen a submitted form.
-        (cleared, @rabbita.batch([cmd_load(emit), history_cmd(emit, path, replace=true)]))
+        (
+          cleared,
+          @rabbita.batch([cmd_load(emit), history_cmd(emit, path, replace=true)]),
+        )
       }
     }
+    CreateFailed(message) =>
+      (
+        {
+          ..model,
+          composer: { ..model.composer, busy: false, error: message, },
+        },
+        @rabbita.none,
+      )
     CommentRequested => request_action(model, emit, SendComment)
     BlockRequested => request_action(model, emit, BlockTask)
     UnblockRequested => request_action(model, emit, UnblockTask)
@@ -1693,9 +1928,18 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
           _ => (model, @rabbita.none)
         }
       }
-    ActionDone(key, visit, _action, sent~) =>
-      // A reply for a task (or an earlier visit of it) the pane no longer shows
-      // says nothing about the current one.
+    // A submitted note clears its stored draft even when the reply lands after
+    // the user moved on (GILIR-29's `CommentConsumed`): the server accepted it,
+    // so it must not resurrect as a draft on the next visit. Only the visible
+    // text and the composer state are gated on the pane still showing that
+    // task and visit.
+    ActionDone(key, visit, action, sent~) => {
+      if sent && action == SendComment {
+        match TaskId::parse(key) {
+          Some(id) => model.store.clear_draft(comment_draft_key(id))
+          None => ()
+        }
+      }
       if visit != model.visit || model.selected_key() != Some(key) {
         (model, @rabbita.none)
       } else {
@@ -1703,10 +1947,16 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
           ..model,
           action_busy: None,
           composer_error: "",
-          comment: if sent { "" } else { model.comment },
+          comment_busy: false,
+          comment: if sent {
+            ""
+          } else {
+            model.comment
+          },
         }
         update(base, Refresh, emit)
       }
+    }
     ActionFailed(key, visit, _action, message) =>
       if visit != model.visit || model.selected_key() != Some(key) {
         (model, @rabbita.none)
@@ -1716,6 +1966,7 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
             ..model,
             action_busy: None,
             composer_error: error_text(message),
+            comment_busy: false,
           },
           focus_cmd("[data-comment-input]"),
         )
@@ -1852,10 +2103,7 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
       if model.title_busy {
         (model, @rabbita.none)
       } else {
-        (
-          { ..model, editing_title: false, title_error: "", },
-          @rabbita.none,
-        )
+        ({ ..model, editing_title: false, title_error: "", }, @rabbita.none)
       }
     TitleSaved(key, visit, task) =>
       if visit != model.visit || model.selected_key() != Some(key) {
@@ -1871,10 +2119,7 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
           detail: match model.detail {
             Some(detail) =>
               if detail.task.id == task.id {
-                Some({
-                  ..detail,
-                  task: { ..detail.task, title: task.title, },
-                })
+                Some({ ..detail, task: { ..detail.task, title: task.title, }, })
               } else {
                 Some(detail)
               }
@@ -1898,11 +2143,7 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
         (model, @rabbita.none)
       } else {
         (
-          {
-            ..model,
-            title_busy: false,
-            title_error: error_text(message),
-          },
+          { ..model, title_busy: false, title_error: error_text(message), },
           focus_cmd("[data-title-editor]"),
         )
       }
@@ -1942,12 +2183,17 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
         None => (model, @rabbita.none)
       }
     CommentEditSaveRequested(comment_id) =>
-      match (model.comment_editor(comment_id), model.detail, model.selected_key()) {
+      match
+        (model.comment_editor(comment_id), model.detail, model.selected_key()) {
         (Some(editor), Some(detail), Some(key)) =>
           if editor.busy || editor.mode != EditComment {
             (model, @rabbita.none)
           } else {
-            match comment_edit_plan(model.original_comment(comment_id), editor.draft) {
+            match
+              comment_edit_plan(
+                model.original_comment(comment_id),
+                editor.draft,
+              ) {
               CommentInvalid(message) =>
                 (
                   model.with_comment_editor({ ..editor, error: message, }),
@@ -1979,7 +2225,8 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
         _ => (model, @rabbita.none)
       }
     CommentRemoveConfirmed(comment_id) =>
-      match (model.comment_editor(comment_id), model.detail, model.selected_key()) {
+      match
+        (model.comment_editor(comment_id), model.detail, model.selected_key()) {
         (Some(editor), Some(detail), Some(key)) =>
           if editor.busy || editor.mode != RemoveComment {
             (model, @rabbita.none)
@@ -2029,7 +2276,8 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
       } else {
         let base = model.close_comment_editor(comment_id)
         let detail = match base.detail {
-          Some(detail) => Some(apply_comment_change(detail, comment_id, comment))
+          Some(detail) =>
+            Some(apply_comment_change(detail, comment_id, comment))
           None => None
         }
         let (next, refresh) = update({ ..base, detail, }, Refresh, emit)
@@ -2089,7 +2337,19 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
         ),
       )
     Failed(message) =>
-      ({ ..model, busy: false, error: error_text(message), }, @rabbita.none)
+      (
+        {
+          ..model,
+          busy: false,
+          // A global failure releases the per-write busy guards too, so a
+          // transient error cannot wedge the composer (main's `catch` clears the
+          // pane's busy signal the same way).
+          action_busy: None,
+          comment_busy: false,
+          error: error_text(message),
+        },
+        @rabbita.none,
+      )
     // The SSE stream is the primary signal. If it is unavailable (a proxy that
     // buffers it), this fallback must still refresh real data; the previous
     // version scanned task-list rows for a numeric id they never carry.
@@ -2101,11 +2361,27 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
       (model, @rabbita.batch([cmd_load(emit), detail]))
     }
     EventsSeen(id) => ({ ..model, last_event: id, }, cmd_load(emit))
-    CommentChanged(value) =>
+    CommentChanged(value) => {
+      // The draft follows the composer for the task that is loaded. Polls for
+      // the same task never touch it, so typing is never clobbered (GILIR-29),
+      // and the composer's own error clears as soon as the user types
+      // (GILIR-26/27).
+      match model.body_editor.task {
+        Some(id) => {
+          let key = comment_draft_key(id)
+          if value.length() > 0 {
+            model.store.save_text(key, value)
+          } else {
+            model.store.clear_draft(key)
+          }
+        }
+        None => ()
+      }
       ({ ..model, comment: value, composer_error: "", }, @rabbita.none)
+    }
     DependencyChanged(value) =>
       ({ ..model, blocker_text: value, }, @rabbita.none)
-    PropertyChanged(name, value) => {
+    PropertyChanged(name, value) =>
       // main's `patchProperty`: one patch at a time, and the request carries the
       // one field that changed. The notice names the field.
       if model.prop_busy {
@@ -2117,7 +2393,7 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
             let (notice, args, status, priority, repo_id) = match name {
               "status" =>
                 match @domain.TaskStatus::parse(value) {
-                  Some(status) => {
+                  Some(status) =>
                     (
                       "Status updated",
                       @json.Json::object({
@@ -2128,7 +2404,6 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
                       None,
                       None,
                     )
-                  }
                   None => ("", @json.null, None, None, None)
                 }
               "priority" =>
@@ -2147,6 +2422,8 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
                   None => ("", @json.null, None, None, None)
                 }
               "repo_id" => {
+                // main's `Number(value)`: a select value that is not a whole
+                // positive id is not a repo, so the patch is dropped.
                 let repo_id = @string.parse_int(value) catch { _ => 0 }
                 if repo_id > 0 {
                   (
@@ -2177,7 +2454,6 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
           None => (model, @rabbita.none)
         }
       }
-    }
     PropertySaved(task_id, status, priority, repo_id) => {
       // A reply for a task the pane has since left would move another task's
       // selects and clamp its busy flag, so it is dropped.
@@ -2231,7 +2507,7 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
       }
     BlockerChoiceChanged(value) =>
       ({ ..model, blocker_choice: value, blocker_error: "", }, @rabbita.none)
-    BlockerAddRequested => {
+    BlockerAddRequested =>
       // main's `addBlocker`: the choice must name a task the picker offers, and
       // the form is busy until the write answers.
       if model.blocker_busy.length() > 0 {
@@ -2251,14 +2527,21 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
                     { ..model, blocker_busy: "add", blocker_error: "", },
                     blocker_cmd(emit, detail.task.id, blocker, true),
                   )
-                None => (
-                  { ..model, blocker_error: "Choose a task to add as a blocker." },
-                  @rabbita.none,
-                )
+                None =>
+                  (
+                    {
+                      ..model,
+                      blocker_error: "Choose a task to add as a blocker.",
+                    },
+                    @rabbita.none,
+                  )
               }
             } else {
               (
-                { ..model, blocker_error: "Choose a task to add as a blocker." },
+                {
+                  ..model,
+                  blocker_error: "Choose a task to add as a blocker.",
+                },
                 @rabbita.none,
               )
             }
@@ -2266,7 +2549,6 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
           (None, _) => (model, @rabbita.none)
         }
       }
-    }
     BlockerRemoveRequested(blocker) =>
       if model.blocker_busy.length() > 0 {
         (model, @rabbita.none)
@@ -2274,11 +2556,7 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
         match model.detail {
           Some(detail) =>
             (
-              {
-                ..model,
-                blocker_busy: blocker.to_string(),
-                blocker_error: "",
-              },
+              { ..model, blocker_busy: blocker.to_string(), blocker_error: "", },
               blocker_cmd(emit, detail.task.id, blocker, false),
             )
           None => (model, @rabbita.none)
@@ -2313,7 +2591,7 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
       // an add simply refreshes and lets the server name the edge. Either way
       // the picker reloads so an added blocker disappears from it.
       let (next, detail_cmd) = request_detail(
-        { ..base, blocker_reload: true },
+        { ..base, blocker_reload: true, },
         emit,
         force=true,
       )
@@ -2354,8 +2632,9 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
         )
       }
     }
-    OpenMobileInspector => ({ ..model, mobile_inspector: true }, @rabbita.none)
-    CloseMobileInspector => ({ ..model, mobile_inspector: false }, @rabbita.none)
+    OpenMobileInspector => ({ ..model, mobile_inspector: true, }, @rabbita.none)
+    CloseMobileInspector =>
+      ({ ..model, mobile_inspector: false, }, @rabbita.none)
     BlockerTasksFailed(project_id, message) => {
       // Only the project still open owns the load state.
       let current_project = match model.detail {
@@ -2445,16 +2724,13 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
       (
         {
           ..model,
-          body_editor: update_body_draft(model.body_editor, value),
+          body_editor: update_body_draft(model.store, model.body_editor, value),
         },
         @rabbita.none,
       )
     BodyModeChanged(mode) =>
-      (
-        { ..model, body_editor: { ..model.body_editor, mode, } },
-        @rabbita.none,
-      )
-    BodyTaskToggled(index) => {
+      ({ ..model, body_editor: { ..model.body_editor, mode, }, }, @rabbita.none)
+    BodyTaskToggled(index) =>
       // A checkbox click edits the draft only, never the server: saving stays an
       // explicit action, surfaced behind the unsaved bar.
       if model.body_editor.busy || model.body_editor.editing {
@@ -2467,30 +2743,40 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
           (
             {
               ..model,
-              body_editor: update_body_draft(model.body_editor, next),
+              body_editor: update_body_draft(
+                model.store,
+                model.body_editor,
+                next,
+              ),
             },
             @rabbita.none,
           )
         }
       }
-    }
     BodyDiscardRequested =>
       if model.body_editor.busy {
         (model, @rabbita.none)
       } else {
         (
-          { ..model, body_editor: discard_body(model.body_editor), },
+          {
+            ..model,
+            body_editor: discard_body(model.store, model.body_editor),
+          },
           @rabbita.none,
         )
       }
     BodySaveRequested =>
       match (model.detail, model.body_editor.task) {
-        (Some(detail), Some(loaded)) if !model.body_editor.busy && detail.task.id == loaded => {
+        (Some(detail), Some(loaded)) if !model.body_editor.busy &&
+          detail.task.id == loaded =>
           // An unchanged draft sends no request, which also keeps an untouched
           // editor from rewriting a CRLF body the textarea normalises.
           if !model.body_editor.dirty() {
             (
-              { ..model, body_editor: discard_body(model.body_editor), },
+              {
+                ..model,
+                body_editor: discard_body(model.store, model.body_editor),
+              },
               @rabbita.none,
             )
           } else {
@@ -2499,16 +2785,11 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
             (
               {
                 ..model,
-                body_editor: {
-                  ..model.body_editor,
-                  busy: true,
-                  error: "",
-                },
+                body_editor: { ..model.body_editor, busy: true, error: "", },
               },
               body_save_cmd(emit, detail.task.id, generation, submitted),
             )
           }
-        }
         _ => (model, @rabbita.none)
       }
     BodySaved(generation, id, submitted, task) =>
@@ -2518,11 +2799,13 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
         model.body_editor.task != Some(id) {
         (model, @rabbita.none)
       } else {
-        let key = body_draft_key(id)
-        match storage_get_opt(key) {
+        // Clear the stored draft only if it is still the text that was saved:
+        // a keystroke during the request already stored a newer draft.
+        let key = task_body_draft_key(id)
+        match model.store.load_text(key) {
           Some(stored) =>
             if stored == submitted {
-              storage_remove(key)
+              model.store.clear_draft(key)
             }
           None => ()
         }
@@ -2580,11 +2863,7 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
         (
           {
             ..model,
-            body_editor: {
-              ..model.body_editor,
-              busy: false,
-              error: message,
-            },
+            body_editor: { ..model.body_editor, busy: false, error: message, },
           },
           @rabbita.none,
         )
@@ -2652,10 +2931,9 @@ fn start_body_keys(emit : @cmd.Emit[Msg]) -> @sub.Sub {
     @sub.Global,
     (NoEventPayload : Error),
     @sub.SubLoader(fn(_payload, scheduler) {
-      let _ = bind_body_keys(
-        fn() { scheduler.add(emit(BodySaveRequested)) },
-        fn() { scheduler.add(emit(BodyDiscardRequested)) },
-      )
+      let _ = bind_body_keys(fn() { scheduler.add(emit(BodySaveRequested)) }, fn() {
+        scheduler.add(emit(BodyDiscardRequested))
+      })
       Some({ unload: fn(_scheduler) { () }, update_tagger: fn(_error) { () }, })
     }),
   )
@@ -2699,7 +2977,11 @@ fn app() -> @rabbita.Val[Html] {
   let (model, emit) = @rabbita.create_state_with_init(
     init=fn(emit) {
       // A direct load or refresh restores the view from the URL.
-      let (model, detail) = apply_route(initial(), parse_route(current_path()), emit)
+      let (model, detail) = apply_route(
+        initial(),
+        parse_route(current_path()),
+        emit,
+      )
       (model, @rabbita.batch([cmd_load(emit), detail]))
     },
     update~,

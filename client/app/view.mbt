@@ -2081,7 +2081,9 @@ fn activity_section(
   // main counts `detail().activity` after comment folding but before hiding the
   // in-progress bookkeeping, so the count can exceed the rows shown.
   let folded = project_activity(detail)
-  let events = folded.filter(fn(activity) { !is_scheduler_bookkeeping(activity) })
+  let events = folded.filter(fn(activity) {
+    !is_scheduler_bookkeeping(activity)
+  })
   section(
     class="stream-section",
     attrs=@html.Attrs::build().attribute(
@@ -2175,6 +2177,8 @@ fn detail_pane(model : Model, key : String, emit : @cmd.Emit[Msg]) -> Html {
 }
 
 ///|
+
+///|
 /// "Task not found": a direct link to a deleted or never-existing task. The
 /// address is kept and the queue is one click away, matching main's
 /// `TaskNotFound`.
@@ -2216,107 +2220,349 @@ fn not_found_page(emit : @cmd.Emit[Msg]) -> Html {
 }
 
 ///|
+/// The new-task composer, matching the original's `NewTaskPane`: the mobile
+/// back bar, the form-local error, the Write/Preview body mode, the repository
+/// select with the project hint or select, and the Status/Priority selects.
+///
+/// The original mounts the pane only once repositories exist (`NewTaskPage`),
+/// so a direct load shows a loading state first. That keeps a draft's
+/// repository from being overwritten by an empty select before the list
+/// arrives.
 fn new_task_pane(model : Model, emit : @cmd.Emit[Msg]) -> Html {
-  section(class="center-panel", [
-    header(class="center-header", [
-      div(class="center-header-inner", [
-        div(class="center-head-main", [
-          h2(class="center-title", "New task"),
-          div(class="center-meta", [span("Queue work for OpenCode dispatch")]),
-        ]),
+  section(
+    class="center-panel",
+    attrs=@html.Attrs::build().attribute("aria-label", "New task composer"),
+    [
+      // The mobile layout shows one pane at a time, so the composer needs its
+      // own way back to the queue.
+      div(class="mobile-back-bar", [
         button(
-          class="btn btn-secondary btn-sm",
+          class="btn btn-ghost btn-sm",
           attrs=@html.Attrs::build().attribute("type", "button"),
           on_click=emit(Navigate("/")),
-          "Cancel",
+          "← Queue",
+        ),
+      ]),
+      header(class="center-header", [
+        div(class="center-header-inner", [
+          div(class="center-head-main", [
+            h2(class="center-title", "New task"),
+            div(class="center-meta", [span("Queue work for OpenCode dispatch")]),
+          ]),
+          button(
+            class="btn btn-secondary btn-sm",
+            attrs=@html.Attrs::build().attribute("type", "button"),
+            on_click=emit(Navigate("/")),
+            "Cancel",
+          ),
+        ]),
+      ]),
+      if model.repos.length() == 0 {
+        div(class="pane-empty", [
+          div(attrs=@html.Attrs::build().attribute("role", "status"), [
+            p("Loading repositories…"),
+          ]),
+        ])
+      } else {
+        div(class="center-scroll", [
+          div(class="stream-column", [form_part(model, emit)]),
+        ])
+      },
+    ],
+  )
+}
+
+///|
+fn form_part(model : Model, emit : @cmd.Emit[Msg]) -> Html {
+  let composer = model.composer
+  let draft = composer.form
+  let busy = composer.busy
+  let repo_selected = match draft.repo_id {
+    Some(id) =>
+      match repo_of(model.repos, id) {
+        Some(repo) => Some(repo)
+        None => None
+      }
+    None => None
+  }
+  let linked = match draft.repo_id {
+    Some(id) => linked_projects(model.repos, model.projects, Some(id))
+    None => []
+  }
+  let ambiguous = linked.length() > 1
+  let inferred = inferred_project(model.repos, model.projects, draft.repo_id)
+  let error_attr = if composer.error.length() > 0 {
+    @html.Attrs::build().attribute("aria-describedby", "new-task-error")
+  } else {
+    @html.Attrs::build()
+  }
+  form(class="stack", attrs=error_attr, on_submit=emit(CreateRequested), [
+    div(class="field", [
+      label(
+        class="field-label",
+        attrs=@html.Attrs::build().attribute("for", "new-task-title"),
+        "Title",
+      ),
+      input(
+        input_type=@html.Text,
+        id="new-task-title",
+        class="input",
+        value=draft.title,
+        placeholder="Implement retry handling",
+        // `Attrs::disabled` writes the attribute only when true, so an
+        // idle input stays enabled; a plain `attribute("disabled",
+        // "false")` would disable it for good.
+        attrs=@html.Attrs::build()
+          .attribute("autocomplete", "off")
+          .attribute("aria-required", "true")
+          .attribute("data-new-task-title", "")
+          .disabled(busy),
+        on_input=@cmd.Emit(fn(value) { emit(FormChanged(FormTitle(value))) }),
+      ),
+    ]),
+    div(class="field", [
+      div(class="field-label-row", [
+        label(
+          class="field-label",
+          attrs=@html.Attrs::build().attribute("for", "new-task-body"),
+          "Body",
+        ),
+        div(
+          class="segmented segmented-compact",
+          attrs=@html.Attrs::build()
+            .attribute("role", "tablist")
+            .attribute("aria-label", "Body mode"),
+          [
+            button(
+              class=if composer.mode == Write {
+                "segmented-item active"
+              } else {
+                "segmented-item"
+              },
+              attrs=@html.Attrs::build()
+                .attribute("type", "button")
+                .attribute("role", "tab")
+                .attribute(
+                  "aria-selected",
+                  if composer.mode == Write {
+                    "true"
+                  } else {
+                    "false"
+                  },
+                ),
+              on_click=emit(ComposerModeChanged(Write)),
+              "Write",
+            ),
+            button(
+              class=if composer.mode == Preview {
+                "segmented-item active"
+              } else {
+                "segmented-item"
+              },
+              attrs=@html.Attrs::build()
+                .attribute("type", "button")
+                .attribute("role", "tab")
+                .attribute(
+                  "aria-selected",
+                  if composer.mode == Preview {
+                    "true"
+                  } else {
+                    "false"
+                  },
+                ),
+              on_click=emit(ComposerModeChanged(Preview)),
+              "Preview",
+            ),
+          ],
+        ),
+      ]),
+      if composer.mode == Write {
+        div([
+          textarea(
+            id="new-task-body",
+            class="textarea",
+            value=draft.body,
+            placeholder="Describe the goal, constraints, and acceptance criteria…",
+            disabled=busy,
+            rows=6,
+            on_input=@cmd.Emit(fn(value) { emit(FormChanged(FormBody(value))) }),
+            "",
+          ),
+          p(class="field-hint", "Markdown is supported."),
+        ])
+      } else {
+        div(class="markdown-preview-well", [
+          if draft.body.trim().length() == 0 {
+            p(class="muted-small", "Nothing to preview yet.")
+          } else {
+            markdown_html(draft.body, false)
+          },
+        ])
+      },
+    ]),
+    div(class="field", [
+      label(
+        class="field-label",
+        attrs=@html.Attrs::build().attribute("for", "new-task-repository"),
+        "Repository",
+      ),
+      if model.repos.length() == 0 {
+        p(class="field-hint", "Add a repository before creating a task.")
+      } else {
+        select(
+          id="new-task-repository",
+          class="select",
+          disabled=busy,
+          attrs=@html.Attrs::build()
+            .attribute("aria-required", "true")
+            .value_prop(
+              match draft.repo_id {
+                Some(id) => id.to_string()
+                None => ""
+              },
+            ),
+          on_change=@cmd.Emit(fn(value) { emit(FormChanged(FormRepo(value))) }),
+          model.repos.map(fn(repo) {
+            option(
+              value=repo.id.to_string(),
+              title=repo.path,
+              selected=draft.repo_id == Some(repo.id),
+              match basename(repo.path) {
+                "" => repo.path
+                name => name
+              },
+            )
+          }),
+        )
+      },
+    ]),
+    match repo_selected {
+      None => text("")
+      Some(_) =>
+        if ambiguous {
+          div(class="field", [
+            label(
+              class="field-label",
+              attrs=@html.Attrs::build().attribute("for", "new-task-project"),
+              "Project",
+            ),
+            select(
+              id="new-task-project",
+              class="select",
+              disabled=busy,
+              attrs=@html.Attrs::build()
+                .attribute("aria-required", "true")
+                .value_prop(
+                  match draft.project_id {
+                    Some(id) => id.to_string()
+                    None => ""
+                  },
+                ),
+              on_change=@cmd.Emit(fn(value) {
+                emit(FormChanged(FormProject(value)))
+              }),
+              [
+                option(
+                  value="",
+                  selected=draft.project_id is None,
+                  "Select a project",
+                ),
+                ..linked.map(fn(project) {
+                  option(
+                    value=project.id.to_string(),
+                    selected=draft.project_id == Some(project.id),
+                    project.name,
+                  )
+                }),
+              ],
+            ),
+            p(
+              class="field-hint",
+              "This repository is linked to multiple projects. Choose which one owns the task.",
+            ),
+          ])
+        } else {
+          p(class="field-hint", [
+            match inferred {
+              Some(project) => text("Project: " + project.name)
+              None => text("This repository has no linked project yet.")
+            },
+          ])
+        }
+    },
+    div(class="field-row", [
+      div(class="field", [
+        label(
+          class="field-label",
+          attrs=@html.Attrs::build().attribute("for", "new-task-status"),
+          "Status",
+        ),
+        select(
+          id="new-task-status",
+          class="select",
+          disabled=busy,
+          attrs=@html.Attrs::build().value_prop(draft.status.wire()),
+          on_change=@cmd.Emit(fn(value) { emit(FormChanged(FormStatus(value))) }),
+          creatable_statuses().map(fn(status) {
+            option(
+              value=status.wire(),
+              selected=draft.status == status,
+              status.label(),
+            )
+          }),
+        ),
+      ]),
+      div(class="field", [
+        label(
+          class="field-label",
+          attrs=@html.Attrs::build().attribute("for", "new-task-priority"),
+          "Priority",
+        ),
+        select(
+          id="new-task-priority",
+          class="select",
+          disabled=busy,
+          attrs=@html.Attrs::build().value_prop(draft.priority.to_string()),
+          on_change=@cmd.Emit(fn(value) {
+            emit(FormChanged(FormPriority(value)))
+          }),
+          creatable_priorities().map(fn(priority) {
+            option(
+              value=priority.to_string(),
+              selected=draft.priority == priority,
+              priority_label(priority),
+            )
+          }),
         ),
       ]),
     ]),
-    div(class="center-scroll", [
-      div(class="stream-column", [
-        // Submitting the form (Enter or the Create button) must not reload the
-        // page: Rabbita calls preventDefault, and Create is the submit action.
-        form(class="stack", on_submit=emit(CreateRequested), [
-          div(class="field", [
-            label(class="field-label", "Title"),
-            input(
-              class="input",
-              value=model.title,
-              placeholder="Implement retry handling",
-              on_input=@cmd.Emit(fn(value) { emit(TitleChanged(value)) }),
-            ),
-          ]),
-          div(class="field", [
-            div(class="field-label-row", [
-              label(class="field-label", "Body"),
-              div(
-                class="segmented segmented-compact",
-                attrs=@html.Attrs::build()
-                  .attribute("role", "group")
-                  .attribute("aria-label", "Body mode"),
-                [
-                  button(
-                    class="segmented-item active",
-                    attrs=@html.Attrs::build().attribute("type", "button"),
-                    "Write",
-                  ),
-                ],
-              ),
-            ]),
-            textarea(
-              class="textarea",
-              value=model.body,
-              placeholder="Describe the goal, constraints, and acceptance criteria…",
-              attrs=@html.Attrs::build().attribute("rows", "6"),
-              on_input=@cmd.Emit(fn(value) { emit(BodyChanged(value)) }),
-              "",
-            ),
-            p(class="field-hint", "Markdown is supported."),
-          ]),
-          div(class="field", [
-            label(class="field-label", "Repository"),
-            if model.repos.length() == 0 {
-              p(class="field-hint", "Add a repository before creating a task.")
-            } else {
-              select(
-                class="select",
-                on_change=@cmd.Emit(fn(value) { emit(RepoChanged(value)) }),
-                model.repos.map(fn(repo) {
-                  option(
-                    value=repo.id.to_string(),
-                    match basename(repo.path) {
-                      "" => repo.path
-                      name => name
-                    },
-                  )
-                }),
-              )
-            },
-          ]),
-          if model.error.length() > 0 {
-            p(
-              class="field-error",
-              attrs=@html.Attrs::build().attribute("role", "alert"),
-              model.error,
-            )
-          } else {
-            text("")
-          },
-          div(class="form-actions", [
-            button(
-              class="btn btn-secondary",
-              attrs=@html.Attrs::build().attribute("type", "button"),
-              on_click=emit(Navigate("/")),
-              "Cancel",
-            ),
-            button(
-              class="btn btn-primary",
-              attrs=@html.Attrs::build().attribute("type", "submit"),
-              "Create task",
-            ),
-          ]),
-        ]),
-      ]),
+    if composer.error.length() > 0 {
+      p(
+        id="new-task-error",
+        class="field-error",
+        attrs=@html.Attrs::build().attribute("role", "alert"),
+        composer.error,
+      )
+    } else {
+      text("")
+    },
+    div(class="form-actions", [
+      button(
+        class="btn btn-secondary",
+        attrs=@html.Attrs::build().attribute("type", "button"),
+        on_click=emit(Navigate("/")),
+        "Cancel",
+      ),
+      button(
+        class="btn btn-primary",
+        attrs=@html.Attrs::build().attribute("type", "submit"),
+        disabled=busy || model.repos.length() == 0,
+        if busy {
+          "Creating…"
+        } else {
+          "Create task"
+        },
+      ),
     ]),
   ])
 }
@@ -2532,12 +2778,16 @@ fn main_view(model : Model, emit : @cmd.Emit[Msg]) -> Html {
     a(class="skip-link", href="#main", escape=true, "Skip to content"),
     view_header(model, emit),
     main_(
-      class=if model.route == Queue {
-        "workbench"
-      } else if model.mobile_inspector {
+      // Below 860px the stylesheet shows one pane at a time; the workbench must
+      // say which one. `mobile_center_open` derives it from the URL (composer,
+      // add-repo, 404 and an open task are center panes), and the inspector
+      // overlay wins over the task so its own back bar shows.
+      class=if model.mobile_inspector && model.route is TaskPage(_) {
         "workbench mobile-inspector-open"
-      } else {
+      } else if model.mobile_center_open() {
         "workbench mobile-center-open"
+      } else {
+        "workbench"
       },
       attrs=@html.Attrs::build().attribute("id", "main"),
       [
@@ -2732,19 +2982,6 @@ fn queue_overview(model : Model, emit : @cmd.Emit[Msg]) -> Html {
 // page whose task exists.
 
 ///|
-/// main's `repoLinkedTo`: a repository belongs to a project when its
-/// `project_ids` contain it.
-fn repo_linked_to(repo : Repo, project_id : Int64) -> Bool {
-  repo.project_ids.contains(project_id)
-}
-
-///|
-/// The repositories the inspector offers: those linked to the task's project.
-fn scoped_repos(model : Model, project_id : Int64) -> Array[Repo] {
-  model.repos.filter(fn(repo) { repo_linked_to(repo, project_id) })
-}
-
-///|
 /// main's `sessionTone`: the semantic-tag class for a session state.
 fn session_tone(state : String) -> String {
   match ascii_lower(state) {
@@ -2762,7 +2999,8 @@ fn reviewable(status : TaskStatus) -> Bool {
   match status {
     @domain.Backlog => true
     @domain.Todo(_) => true
-    @domain.InProgress(@domain.Running) | @domain.InProgress(@domain.Settling) => true
+    @domain.InProgress(@domain.Running)
+    | @domain.InProgress(@domain.Settling) => true
     @domain.Waiting(@domain.Idle) => true
     @domain.Blocked(@domain.Timeout(@domain.Idle)) => true
     _ => false
@@ -2822,13 +3060,7 @@ fn status_choice_visible(current : TaskStatus, target : String) -> Bool {
 /// The statuses the inspector lists, in main's order.
 fn inspector_statuses() -> Array[String] {
   [
-    "backlog",
-    "todo",
-    "in-progress",
-    "waiting",
-    "blocked",
-    "failed",
-    "in-review",
+    "backlog", "todo", "in-progress", "waiting", "blocked", "failed", "in-review",
     "done",
   ]
 }
@@ -2857,11 +3089,15 @@ fn inspector_properties(
   emit : @cmd.Emit[Msg],
 ) -> Html {
   let task = detail.task
-  let repos = scoped_repos(model, task.project_id)
+  // The inspector offers the repositories linked to the task's project, the
+  // same scope the composer uses (`new_task.mbt`'s `scoped_repos`).
+  let repos = scoped_repos(model.repos, Some(task.project_id))
   let current_parent = parent_status(task.status)
   section(
     class="rail-section",
-    attrs=@html.Attrs::build().attribute("aria-labelledby", "rail-props-heading"),
+    attrs=@html.Attrs::build().attribute(
+      "aria-labelledby", "rail-props-heading",
+    ),
     [
       div(class="rail-head", [
         h3(
@@ -2920,11 +3156,7 @@ fn inspector_properties(
           ),
         ]),
         div(class="field", [
-          label(
-            class="field-label",
-            for_="inspector-repository",
-            "Repository",
-          ),
+          label(class="field-label", for_="inspector-repository", "Repository"),
           select(
             class="select select-sm",
             id="inspector-repository",
@@ -2967,16 +3199,12 @@ fn inspector_sessions(detail : TaskDetail) -> Html {
   section(
     class="rail-section",
     attrs=@html.Attrs::build().attribute(
-      "aria-labelledby",
-      "rail-sessions-heading",
+      "aria-labelledby", "rail-sessions-heading",
     ),
     [
       div(class="rail-head", [
         h3(
-          attrs=@html.Attrs::build().attribute(
-            "id",
-            "rail-sessions-heading",
-          ),
+          attrs=@html.Attrs::build().attribute("id", "rail-sessions-heading"),
           "OpenCode sessions",
         ),
         span(class="muted-small", detail.sessions.length().to_string()),
@@ -3001,13 +3229,12 @@ fn inspector_sessions(detail : TaskDetail) -> Html {
                 div(class="session-meta", [
                   span(
                     class="semantic-tag semantic-status-" +
-                    session_tone(session.state),
+                      session_tone(session.state),
                     [
                       span(
                         class="semantic-dot",
                         attrs=@html.Attrs::build().attribute(
-                          "aria-hidden",
-                          "true",
+                          "aria-hidden", "true",
                         ),
                         "",
                       ),
@@ -3035,7 +3262,7 @@ fn inspector_sessions(detail : TaskDetail) -> Html {
                 if href.length() > 0 {
                   a(
                     class="session-link",
-                    href=href,
+                    href~,
                     target=Blank,
                     rel="noopener noreferrer",
                     escape=true,
@@ -3093,60 +3320,53 @@ fn inspector_blockers(
   } else if model.blocker_loading {
     p(class="muted-small", "Loading project tasks…")
   } else if available.length() > 0 {
-    form(
-      class="inline-add-form",
-      on_submit=emit(BlockerAddRequested),
-      [
-        div(class="field", [
-          label(
-            class="sr-only",
-            for_="inspector-blocker",
-            "Add blocker",
-          ),
-          select(
-            class="select select-sm",
-            id="inspector-blocker",
-            disabled=busy,
-            on_change=@cmd.Emit(fn(value) {
-              emit(BlockerChoiceChanged(value))
-            }),
-            [
+    form(class="inline-add-form", on_submit=emit(BlockerAddRequested), [
+      div(class="field", [
+        label(class="sr-only", for_="inspector-blocker", "Add blocker"),
+        select(
+          class="select select-sm",
+          id="inspector-blocker",
+          disabled=busy,
+          on_change=@cmd.Emit(fn(value) { emit(BlockerChoiceChanged(value)) }),
+          [
+            option(
+              value="",
+              selected=model.blocker_choice.length() == 0,
+              "Add blocker…",
+            ),
+            ..available.map(fn(candidate) {
+              let title = if candidate.title.trim().length() > 0 {
+                candidate.title
+              } else {
+                "Untitled task"
+              }
               option(
-                value="",
-                selected=model.blocker_choice.length() == 0,
-                "Add blocker…",
-              ),
-              ..available.map(fn(candidate) {
-                let title = if candidate.title.trim().length() > 0 {
-                  candidate.title
-                } else {
-                  "Untitled task"
-                }
-                option(
-                  value=candidate.id.to_string(),
-                  selected=model.blocker_choice == candidate.id.to_string(),
-                  candidate.id.to_string() + " · " + title,
-                )
-              }),
-            ],
-          ),
-        ]),
-        button(
-          class="btn btn-secondary btn-sm",
-          type_="submit",
-          disabled=busy || model.blocker_choice.length() == 0,
-          if model.blocker_busy == "add" { "…" } else { "Add" },
+                value=candidate.id.to_string(),
+                selected=model.blocker_choice == candidate.id.to_string(),
+                candidate.id.to_string() + " · " + title,
+              )
+            }),
+          ],
         ),
-      ],
-    )
+      ]),
+      button(
+        class="btn btn-secondary btn-sm",
+        type_="submit",
+        disabled=busy || model.blocker_choice.length() == 0,
+        if model.blocker_busy == "add" {
+          "…"
+        } else {
+          "Add"
+        },
+      ),
+    ])
   } else {
     p(class="muted-small", "No other tasks in this project.")
   }
   section(
     class="rail-section",
     attrs=@html.Attrs::build().attribute(
-      "aria-labelledby",
-      "rail-blockers-heading",
+      "aria-labelledby", "rail-blockers-heading",
     ),
     [
       h3(
@@ -3228,14 +3448,19 @@ fn inspector_detail(model : Model) -> TaskDetail? {
 /// task" bar.
 fn inspector_panel(model : Model, emit : @cmd.Emit[Msg]) -> Html {
   let children = match inspector_detail(model) {
-    Some(detail) => [
-      inspector_properties(model, detail, emit),
-      inspector_sessions(detail),
-      inspector_blockers(model, detail, emit),
-    ]
-    None => [
-      p(class="muted-small", "Select a task to view its metadata and sessions."),
-    ]
+    Some(detail) =>
+      [
+        inspector_properties(model, detail, emit),
+        inspector_sessions(detail),
+        inspector_blockers(model, detail, emit),
+      ]
+    None =>
+      [
+        p(
+          class="muted-small",
+          "Select a task to view its metadata and sessions.",
+        ),
+      ]
   }
   aside(
     class="inspector-panel",

@@ -23,7 +23,7 @@ extern "js" fn js_history_go(path : String, replace : Bool) -> Unit =
 
 ///|
 /// Listen for Back/Forward (`popstate`). Returns an unsubscribe function.
-extern "js" fn js_bind_popstate(on_change : () -> Unit) -> (() -> Unit) =
+extern "js" fn js_bind_popstate(on_change : () -> Unit) -> () -> Unit =
   #|(onChange) => {
   #|  const handler = () => onChange()
   #|  window.addEventListener('popstate', handler)
@@ -70,12 +70,6 @@ extern "js" fn js_rpc(
   #|}
 
 ///|
-extern "js" fn js_storage_get(key : String) -> String =
-  #|(key) => {
-  #|  try { return window.localStorage.getItem(key) || "" } catch (_) { return "" }
-  #|}
-
-///|
 extern "js" fn js_storage_set(key : String, value : String) -> Unit =
   #|(key, value) => {
   #|  try { window.localStorage.setItem(key, value) } catch (_) {}
@@ -101,9 +95,7 @@ extern "js" fn js_storage_remove(key : String) -> Unit =
 /// `task_toggle` messages and are not applied by the browser; the Copy button is
 /// handled entirely here because it only touches the clipboard. Returns an
 /// unsubscribe function.
-extern "js" fn js_bind_body_clicks(
-  on_toggle : (Int32) -> Unit,
-) -> (() -> Unit) =
+extern "js" fn js_bind_body_clicks(on_toggle : (Int32) -> Unit) -> () -> Unit =
   #|(onToggle) => {
   #|  const root = () => document.querySelector('[data-body-host]')
   #|  const handler = (event) => {
@@ -164,17 +156,20 @@ extern "js" fn js_copy_code_hook() -> Unit =
   #|}
 
 ///|
-/// Focus the body textarea with the caret at the end after Rabbita re-renders.
-/// Runs as an after-render effect, so the textarea the render just mounted is
-/// already in the document.
-extern "js" fn js_focus_body_editor() -> Unit =
-  #|() => {
-  #|  if (typeof document === 'undefined') return
-  #|  const editor = document.querySelector('[data-body-editor]')
-  #|  if (!editor) return
-  #|  editor.focus()
-  #|  const end = editor.value.length
-  #|  try { editor.setSelectionRange(end, end) } catch (_) {}
+/// Focus the first element matching `selector` once Rabbita has rendered, e.g.
+/// the new-task title or the body textarea.
+extern "js" fn js_focus_selector(selector : String) -> Unit =
+  #|(selector) => {
+  #|  if (typeof document === 'undefined' || typeof requestAnimationFrame === 'undefined') return
+  #|  requestAnimationFrame(() => {
+  #|    const element = document.querySelector(selector)
+  #|    if (!element) return
+  #|    element.focus()
+  #|    if (typeof element.value === 'string') {
+  #|      const end = element.value.length
+  #|      try { element.setSelectionRange(end, end) } catch (_) {}
+  #|    }
+  #|  })
   #|}
 
 ///|
@@ -257,13 +252,8 @@ pub fn history_go(path : String, replace : Bool) -> Unit {
 }
 
 ///|
-pub fn bind_popstate(on_change : () -> Unit) -> (() -> Unit) {
+pub fn bind_popstate(on_change : () -> Unit) -> () -> Unit {
   js_bind_popstate(on_change)
-}
-
-///|
-pub fn storage_get(key : String) -> String {
-  js_storage_get(key)
 }
 
 ///|
@@ -282,7 +272,7 @@ pub fn storage_remove(key : String) -> Unit {
 }
 
 ///|
-pub fn bind_body_clicks(on_toggle : (Int32) -> Unit) -> (() -> Unit) {
+pub fn bind_body_clicks(on_toggle : (Int32) -> Unit) -> () -> Unit {
   js_copy_code_hook()
   js_bind_body_clicks(on_toggle)
 }
@@ -291,7 +281,7 @@ pub fn bind_body_clicks(on_toggle : (Int32) -> Unit) -> (() -> Unit) {
 extern "js" fn js_bind_body_keys(
   on_save : () -> Unit,
   on_discard : () -> Unit,
-) -> (() -> Unit) =
+) -> () -> Unit =
   #|(onSave, onDiscard) => {
   #|  const handler = (event) => {
   #|    const target = event.target
@@ -315,27 +305,23 @@ extern "js" fn js_bind_body_keys(
 
 ///|
 pub fn focus_body_editor() -> Unit {
-  js_focus_body_editor()
+  js_focus_selector("[data-body-editor]")
+}
+
+///|
+/// Focus the new-task title after the composer opens or the title is missing on
+/// submit, matching the original's `titleInput?.focus()`.
+pub fn focus_new_task_title() -> Unit {
+  js_focus_selector("[data-new-task-title]")
 }
 
 ///|
 pub fn bind_body_keys(
   on_save : () -> Unit,
   on_discard : () -> Unit,
-) -> (() -> Unit) {
+) -> () -> Unit {
   js_bind_body_keys(on_save, on_discard)
 }
-
-///|
-/// Focus the element a selector names. Runs as an after-render effect, so the
-/// node exists by the time it is called (Rabbita patches the DOM first).
-extern "js" fn js_focus_selector(selector : String) -> Unit =
-  #|(selector) => {
-  #|  if (typeof document === 'undefined') return
-  #|  let element = null
-  #|  try { element = document.querySelector(selector) } catch (_) { return }
-  #|  if (element && typeof element.focus === 'function') element.focus()
-  #|}
 
 ///|
 /// Seed, focus and select-all the inline title editor. Rabbita owns no children
