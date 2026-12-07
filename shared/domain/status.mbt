@@ -963,6 +963,89 @@ pub fn step(
 }
 
 ///|
+/// The outcome detail of an idle attempt closed by Unblock so the task can be
+/// dispatched again. Its session did real work, so the next attempt continues
+/// from it.
+pub const DETAIL_ABANDONED_FOR_FRESH_ATTEMPT : String = "unblocked for a fresh attempt"
+
+///|
+/// What a person's status move does to the task's open attempt, decided in the
+/// same transaction as the transition:
+///
+/// * an `in-progress.starting` task whose prompt was never claimed leaves the
+///   run, so its attempt is abandoned before anything can prompt it;
+/// * a settling or idle task moved to in-review or done closes its attempt as a
+///   success, because only a finished session can be that quiet;
+/// * an idle block lifted back to `todo.unblocked` abandons its attempt so a
+///   fresh dispatch can replace it.
+///
+/// A reservation with a claimed prompt is left to the watcher: only it can tell
+/// whether the prompt was accepted, and abandoning live work would cut it off.
+pub fn settle_after_move(
+  before : TaskStatus,
+  after : TaskStatus,
+  prompt_claimed : Bool,
+) -> (AttemptOutcome, String)? {
+  if before == after {
+    return None
+  }
+  match before {
+    InProgress(Starting) =>
+      if prompt_claimed || after.is_within(InProgress(Starting)) {
+        None
+      } else {
+        Some((
+          Abandoned,
+          "task moved to \{after.to_string()} before the prompt was accepted",
+        ))
+      }
+    Blocked(Timeout(Idle)) =>
+      if after == Todo(Unblocked) {
+        Some((Abandoned, DETAIL_ABANDONED_FOR_FRESH_ATTEMPT))
+      } else {
+        idle_session_finished(after)
+      }
+    InProgress(Settling) | Waiting(Idle) => idle_session_finished(after)
+    _ => None
+  }
+}
+
+///|
+/// An idle run (settling or waiting.idle) that reaches review or done has
+/// finished: its attempt succeeds. Any other destination leaves it open.
+fn idle_session_finished(
+  after : TaskStatus,
+) -> (AttemptOutcome, String)? {
+  if after.clears_dependency() {
+    Some((
+      Success,
+      "task moved to \{after.to_string()} while the OpenCode session was idle",
+    ))
+  } else {
+    None
+  }
+}
+
+///|
+/// The task statuses a departed-attempt close may still observe. A quiet manual
+/// block is only ever closed at its own status: any other move already settled
+/// its attempt. Every other departed task may have moved on to any non-runtime
+/// status before the write lands, so the wider list is kept for that path.
+pub fn close_expected_statuses(observed : TaskStatus) -> Array[TaskStatus] {
+  match observed {
+    Blocked(Manual) => [Blocked(Manual)]
+    _ => [
+      InReview,
+      Done,
+      Backlog,
+      Todo(Queued),
+      Todo(ChangesRequested),
+      Todo(Unblocked),
+    ]
+  }
+}
+
+///|
 /// Human-facing transition targets accepted by `task update --status`.
 ///
 /// A group name and its first leaf parse to the same `TaskStatus`, so the

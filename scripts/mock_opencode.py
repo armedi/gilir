@@ -8,7 +8,16 @@ import json, os, sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 STATE_PATH = sys.argv[2]
-state = {"worktrees": [], "sessions": [], "prompts": [], "forms": [], "permissions": [], "shells": []}
+state = {"worktrees": [], "sessions": [], "prompts": [], "forms": [], "permissions": [], "shells": [], "inbox": [], "messages": []}
+
+
+def _location_directory(path):
+    query = path.split("?", 1)[1] if "?" in path else ""
+    for pair in query.split("&"):
+        key, _, value = pair.partition("=")
+        if key == "location%5Bdirectory%5D" or key == "location[directory]":
+            return __import__("urllib.parse", fromlist=["unquote"]).unquote(value)
+    return None
 
 
 def save():
@@ -41,6 +50,18 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/session/active":
             data = {s["id"]: {"type": "running"} for s in state["sessions"] if s.get("running")}
             return self._send(200, {"data": data})
+        if path.endswith("/inbox") and path.startswith("/api/session/"):
+            sid = path[len("/api/session/"):-len("/inbox")]
+            return self._send(200, {
+                "data": [item for item in state["inbox"] if item["sessionID"] == sid]
+            })
+        if "/message/" in path and path.startswith("/api/session/"):
+            rest = path[len("/api/session/"):]
+            sid, mid = rest.split("/message/", 1)
+            for message in state["messages"]:
+                if message["sessionID"] == sid and message["id"] == mid:
+                    return self._send(200, {"data": message})
+            return self._send(404, {"error": "MessageNotFound"})
         if path.startswith("/api/session/"):
             sid = path[len("/api/session/"):]
             for s in state["sessions"]:
@@ -52,7 +73,13 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/worktree":
             return self._send(200, state["worktrees"])
         if path.startswith("/api/form"):
-            return self._send(200, {"data": state["forms"]})
+            # Scope by the location query when a form names a directory, the
+            # way a real server only lists pending items for that checkout.
+            directory = _location_directory(self.path)
+            return self._send(200, {
+                "data": [f for f in state["forms"]
+                         if directory is None or f.get("directory") in (None, directory)]
+            })
         if path.startswith("/api/permission"):
             return self._send(200, {"data": state["permissions"]})
         if path.startswith("/api/shell"):
@@ -83,6 +110,15 @@ class Handler(BaseHTTPRequestHandler):
         if path.endswith("/prompt"):
             sid = path.split("/")[3]
             state["prompts"].append({"sessionID": sid, "id": body.get("id"), "text": body.get("text")})
+            # By default the mock delivers a prompt it accepts; a test can hold
+            # it in the inbox instead to model a queued, not yet delivered item.
+            if body.get("id") not in [m["id"] for m in state["messages"]]:
+                state["messages"].append({
+                    "id": body.get("id"),
+                    "sessionID": sid,
+                    "type": "user",
+                    "time": {"created": int(__import__("time").time() * 1000)},
+                })
             save()
             return self._send(200, {"data": {"id": body.get("id"), "sessionID": sid, "type": "user"}})
         # Test controls. A real OpenCode server changes session state as its
@@ -103,12 +139,19 @@ class Handler(BaseHTTPRequestHandler):
                 save()
                 return self._send(200, {"data": session})
             return self._send(404, {"error": "SessionNotFound"})
+        if path == "/mock/inbox":
+            state["inbox"].append({"id": body.get("id", "msg_mock"), "sessionID": body.get("sessionID")})
+            save()
+            return self._send(200, {"data": state["inbox"]})
         if path == "/mock/form":
-            state["forms"].append({
+            form = {
                 "id": body.get("id", "frm_mock"),
                 "sessionID": body.get("sessionID"),
                 "title": body.get("title", ""),
-            })
+            }
+            if body.get("directory"):
+                form["directory"] = body["directory"]
+            state["forms"].append(form)
             save()
             return self._send(200, {"data": state["forms"]})
         return self._send(404, {"error": "NotFound"})

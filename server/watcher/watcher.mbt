@@ -190,13 +190,22 @@ pub async fn tick(
         // The task already left the run and its tree has stopped: close the
         // attempt without firing a trigger that the task's state would reject.
         // The write re-checks the status, so an Unblock between the observation
-        // and here leaves the attempt open instead of stranding the task.
+        // and here leaves the attempt open instead of stranding the task. A
+        // quiet manual block is only ever closed at its own observed status:
+        // any other status change must already have settled its attempt.
+        let mut expected : Array[@domain.TaskStatus] = @domain.close_expected_statuses(
+          InReview,
+        )
+        match find_attempt(attempts, attempt_id) {
+          Some(attempt) =>
+            expected = @domain.close_expected_statuses(attempt.task_status)
+          None => ()
+        }
         let closed = store.finish_attempt_leaving_task(
           attempt_id,
           outcome,
           detail,
-          [InReview, Done, Backlog, Todo(Queued), Todo(ChangesRequested),
-            Todo(Unblocked)],
+          expected,
         ) catch {
           (error : @protocol.AppError) =>
             match error {
@@ -315,6 +324,19 @@ fn find_attempt_task(
   for attempt in attempts {
     if attempt.id == attempt_id {
       return Some(attempt.task_id)
+    }
+  }
+  None
+}
+
+///|
+fn find_attempt(
+  attempts : Array[DispatchAttempt],
+  attempt_id : String,
+) -> DispatchAttempt? {
+  for attempt in attempts {
+    if attempt.id == attempt_id {
+      return Some(attempt)
     }
   }
   None
@@ -453,8 +475,19 @@ async fn start_attempt_inner(
       brief(task, worktree, review, service_url, "agent:" + session.id),
     )
   }
-  // 4. Only now is the session actually running the task.
-  let _ = store.fire("system", task_id, PromptAccepted)
+  // 4. Only now is the session actually running the task. A conflict means the
+  //    task left the run between linking and this acknowledgement (a person
+  //    blocked or moved it). The attempt stays open for the observer to settle
+  //    once the run ends: abandoning it here would cut off live work.
+  let _ = try {
+    Some(store.fire("system", task_id, PromptAccepted))
+  } catch {
+    (error : @protocol.AppError) =>
+      match error {
+        Conflict(_) => None
+        _ => raise error
+      }
+  }
 }
 
 ///|

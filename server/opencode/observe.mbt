@@ -36,8 +36,11 @@ pub async fn observe_active(
   let now = @async.now()
   for attempt in attempts {
     let directory = attempt.worktree.unwrap_or(attempt.repo_path)
+    // A manual block is human-owned, but its session may still be working: the
+    // watcher needs the same pending-work view to know when that run is over.
+    let manual = attempt.task_status == Blocked(Manual)
     // Pending work is only meaningful while the task is scheduler-owned.
-    let watch_pending = attempt.task_status.scheduler_owned()
+    let watch_pending = attempt.task_status.scheduler_owned() || manual
     // An unreadable location is not the same as an idle one: treating a failed
     // read as "no pending work" would settle or time out a task that is
     // actually waiting on a person. Propagate and let the tick fail closed.
@@ -107,6 +110,44 @@ pub async fn observe_active(
       _ => false
     }
     let pending_input = forms.length() > 0 || permissions.length() > 0
+    // Delivery evidence for the attempt's own bootstrap prompt. A resumed
+    // session has a different, person-chosen session, so it has no bootstrap
+    // message and this stays empty; the planner treats it as already prompted.
+    // A message still queued in the inbox is not delivered, and a message the
+    // server does not know is a `NotFound`, which means the same thing. An
+    // unreadable server is different from either: it fails the tick closed
+    // rather than silently claiming or denying delivery.
+    let prompt_delivered_at : Int64? = if manual &&
+      attempt.prompt_claimed &&
+      sessions == @domain.attempt_session_id(attempt.id) {
+      let message_id = @domain.attempt_message_id(attempt.id)
+      let queued : Array[String] = try {
+        client.inbox(sessions)
+      } catch {
+        (error : @protocol.AppError) =>
+          match error {
+            // A server without the inbox endpoint sends nothing, so nothing is
+            // queued; delivery is then decided by the message lookup below.
+            NotFound(_) => []
+            _ => raise error
+          }
+      }
+      if queued.contains(message_id) {
+        None
+      } else {
+        try {
+          Some(client.message_created_at(sessions, message_id))
+        } catch {
+          (error : @protocol.AppError) =>
+            match error {
+              NotFound(_) => None
+              _ => raise error
+            }
+        }
+      }
+    } else {
+      None
+    }
     let elapsed = now - attempt.task_status_since
     observations.push({
       attempt_id: attempt.id,
@@ -125,6 +166,7 @@ pub async fn observe_active(
       } else {
         None
       },
+      prompt_delivered_at,
       failure_detail: match outcome {
         Some(value) => Some("OpenCode session " + value)
         None => None

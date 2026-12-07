@@ -183,6 +183,64 @@ pub fn select_reattach(
 }
 
 ///|
+/// Whether a manually blocked attempt's session has finished its work.
+///
+/// A claim alone does not prove delivery: the bootstrap message may still sit
+/// in OpenCode's inbox. The run counts as finished only when nothing of the tree
+/// is active or waiting on a person and the recorded success came after the
+/// attempt's bootstrap was delivered, so an outcome left over from an earlier
+/// turn cannot close a fresh attempt. A resumed session has no bootstrap prompt
+/// and is taken as already delivered, as main does: its observable `outcome` is
+/// the only finish signal Gilir has.
+fn blocked_session_finished(
+  attempt : DispatchAttempt,
+  item : AttemptObservation,
+  observation : OpenCodeObservation,
+) -> Bool {
+  if item.tree_active || item.pending_input {
+    return false
+  }
+  if item.outcome != Some("succeeded") {
+    return false
+  }
+  if server_restarted(attempt, observation) {
+    return false
+  }
+  let idle_at = match item.idle_at {
+    Some(value) => value
+    None => return false
+  }
+  match item.prompt_delivered_at {
+    Some(delivered_at) => idle_at >= delivered_at
+    None =>
+      // No bootstrap delivery evidence. Only a resumed session qualifies: its
+      // linked session is not the deterministic bootstrap one. A person's
+      // session was already prompted by the attempt that created it, so main
+      // treats it as delivered with no reattachment-time cutoff; the quiet,
+      // succeeded outcome is the whole finish signal. A bootstrap with a
+      // queued message must stay open.
+      match attempt.session_id {
+        Some(session_id) => session_id != attempt_session_id(attempt.id)
+        None => false
+      }
+  }
+}
+
+///|
+/// Whether the OpenCode server changed under a still-reserved attempt, so an
+/// outcome recorded by the previous server is stale. A missing observed pid
+/// says nothing and never counts as a restart.
+fn server_restarted(
+  attempt : DispatchAttempt,
+  observation : OpenCodeObservation,
+) -> Bool {
+  match observation.server_pid {
+    Some(current) => current != attempt.server_pid
+    None => false
+  }
+}
+
+///|
 fn decision_for(
   attempt : DispatchAttempt,
   observation : OpenCodeObservation,
@@ -217,6 +275,27 @@ fn decision_for(
             detail="OpenCode session finished",
           )
         }
+      } else if attempt.task_status == Blocked(Manual) &&
+        blocked_session_finished(attempt, item, observation) {
+        // A manual block keeps its attempt while the session may still be
+        // working. Once its prompt was delivered and the run has ended, the
+        // attempt is over: there is nothing left for the block to hold open,
+        // and the next Unblock must start a fresh attempt instead.
+        CloseDeparted(
+          attempt_id=attempt.id,
+          outcome=Success,
+          detail="OpenCode session finished",
+        )
+      } else if attempt.task_status == Blocked(Manual) &&
+        !item.tree_active &&
+        server_restarted(attempt, observation) {
+        // OpenCode restarted under this attempt and nothing of its tree runs:
+        // the run is gone, so a leftover success cannot be read as progress.
+        CloseDeparted(
+          attempt_id=attempt.id,
+          outcome=Failure,
+          detail="OpenCode server restarted and the session is not running",
+        )
       } else {
         // Both waiting leaves have a clock that can expire; a running or
         // settling task must never be timed out from here.

@@ -341,6 +341,28 @@ fn Store::apply_trigger(
 }
 
 ///|
+/// Apply the attempt side effects of a human status change inside the caller's
+/// transaction. The decision itself is pure (`@domain.settle_after_move`); this
+/// only closes the open attempt when that move ends it.
+fn Store::settle_attempt_after_move(
+  self : Store,
+  before : TaskStatus,
+  after : TaskStatus,
+  open : DispatchAttempt?,
+  now : Int64,
+) -> Unit raise AppError {
+  match open {
+    None => ()
+    Some(attempt) =>
+      match @domain.settle_after_move(before, after, attempt.prompt_claimed) {
+        Some((outcome, detail)) =>
+          self.finish_attempt_tx(attempt, outcome, detail, now)
+        None => ()
+      }
+  }
+}
+
+///|
 pub fn Store::update_task(
   self : Store,
   actor : String,
@@ -516,6 +538,9 @@ pub fn Store::update_task(
         now,
       )
     }
+    // Read the open attempt before the move so the same transaction can settle
+    // it (main's `settleAttemptAfterMove`).
+    let open = self.open_attempt_for_task(id)
     match trigger {
       Some(@domain.RequestChanges(text)) => {
         // Main records the request-changes comment before the status change.
@@ -530,6 +555,7 @@ pub fn Store::update_task(
       Some(trigger) => next = self.apply_trigger(actor, next, trigger, now)
       None => ()
     }
+    self.settle_attempt_after_move(task.status, next.status, open, now)
     result = Some(next)
   })
   result.unwrap()
@@ -636,8 +662,11 @@ pub fn Store::block(
     // Main records the block message as a comment before the status change, so
     // the reason is visible in the activity feed and can be edited or removed
     // like any other comment.
+    let open = self.open_attempt_for_task(id)
     let _ = self.insert_comment(actor, task, message, "comment", now)
-    result = self.apply_trigger(actor, task, Block(message), now)
+    let next = self.apply_trigger(actor, task, Block(message), now)
+    self.settle_attempt_after_move(task.status, next.status, open, now)
+    result = next
   })
   result
 }
@@ -689,7 +718,10 @@ pub fn Store::unblock(
       }
       None => ()
     }
-    result = self.apply_trigger(actor, task, Unblock(message), now)
+    let open = self.open_attempt_for_task(id)
+    let next = self.apply_trigger(actor, task, Unblock(message), now)
+    self.settle_attempt_after_move(task.status, next.status, open, now)
+    result = next
   })
   result
 }

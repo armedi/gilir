@@ -292,6 +292,11 @@ pub(all) struct AttemptObservation {
   outcome : String?
   session_id : String?
   session_url : String?
+  /// When OpenCode confirms it accepted the attempt's bootstrap prompt, if it
+  /// did. `None` means no delivery evidence: the message is still queued, was
+  /// never accepted, or the attempt runs a resumed session that has no
+  /// bootstrap prompt.
+  prompt_delivered_at : Int64?
   /// Human-readable failure detail supplied by the OpenCode observation.
   failure_detail : String?
 }

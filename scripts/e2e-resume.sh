@@ -123,7 +123,7 @@ python3 - "$work/state.json" "$oc_port" "$repo" <<'PYQ'
 import json, sys, time, urllib.request
 state = json.load(open(sys.argv[1]))
 sid = state["sessions"][0]["id"]
-body = json.dumps({"id": "frm_resume", "sessionID": sid, "title": "Continue?"}).encode()
+body = json.dumps({"id": "frm_resume", "sessionID": sid, "title": "Continue?", "directory": "/tmp/mock/GILIR-1"}).encode()
 req = urllib.request.Request("http://127.0.0.1:%s/mock/form" % sys.argv[2], data=body, method="POST", headers={"content-type": "application/json"})
 urllib.request.urlopen(req).read()
 PYQ
@@ -147,6 +147,81 @@ settle succeeded true 0
 sleep 1
 test "$(status GILIR-1)" = "blocked.manual" || {
   echo "resume: manual block was lifted ($(status GILIR-1))" >&2
+  exit 1
+}
+
+# Capacity for the second task: the first still holds its slot while blocked.
+python3 - "$gilir_port" <<'PYQ'
+import json, sys, urllib.request
+payload = json.dumps({"command": "service.update", "actor": "alice", "args": {"max_concurrency": 2}}).encode()
+req = urllib.request.Request(
+    "http://127.0.0.1:%s/api/v1/rpc" % sys.argv[1],
+    data=payload,
+    method="POST",
+    headers={"content-type": "application/json"},
+)
+urllib.request.urlopen(req).read()
+PYQ
+# A second task exercises the quiet-block close on its own session: a run that
+# finishes while its task is manually blocked closes the attempt as a success,
+# and the next Unblock re-queues it for a fresh dispatch rather than resuming
+# the dead session.
+"$bin" create "Block and finish" --repo 1 --status todo >/dev/null
+wait_for GILIR-2 in-progress.running 100 || {
+  echo "resume: second task never started ($(status GILIR-2))" >&2
+  cat "$work/serve.log" >&2
+  exit 1
+}
+blocked_attempt="$(attempt_id GILIR-2)"
+"$bin" block GILIR-2 --message "hold until the run ends" >/dev/null
+test "$(status GILIR-2)" = "blocked.manual" || {
+  echo "resume: second task did not block ($(status GILIR-2))" >&2
+  exit 1
+}
+# The session running a task that was just blocked must keep its attempt.
+test -n "$(attempt_id GILIR-2)" || {
+  echo "resume: blocking a running task closed its attempt" >&2
+  exit 1
+}
+settle succeeded false 1
+for _ in $(seq 1 100); do
+  if ! "$bin" show GILIR-2 | grep -q '"attempt":'; then break; fi
+  sleep 0.1
+done
+if "$bin" show GILIR-2 | grep -q '"attempt":'; then
+  echo "resume: the manual block kept its attempt after the run ended" >&2
+  "$bin" show GILIR-2 >&2
+  exit 1
+fi
+test "$(status GILIR-2)" = "blocked.manual" || {
+  echo "resume: closing the attempt changed the block ($(status GILIR-2))" >&2
+  exit 1
+}
+before_prompts="$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))["prompts"]))' "$work/state.json")"
+"$bin" unblock GILIR-2 --message "fresh start" >/dev/null
+for _ in $(seq 1 100); do
+  case "$(status GILIR-2)" in
+    in-progress.*) break ;;
+  esac
+  sleep 0.1
+done
+case "$(status GILIR-2)" in
+  in-progress.starting|in-progress.running) ;;
+  *)
+    echo "resume: unblock did not re-dispatch ($(status GILIR-2))" >&2
+    cat "$work/serve.log" >&2
+    exit 1
+    ;;
+esac
+python3 - "$work/state.json" "$before_prompts" <<'PYQ'
+import json, sys
+state = json.load(open(sys.argv[1]))
+before = int(sys.argv[2])
+# The re-queued task was dispatched again with a brand new prompt.
+assert len(state["prompts"]) == before + 1, state["prompts"]
+PYQ
+test "$(attempt_id GILIR-2)" != "$blocked_attempt" || {
+  echo "resume: unblock reused the dead attempt" >&2
   exit 1
 }
 

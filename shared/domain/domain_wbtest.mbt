@@ -325,6 +325,7 @@ test "a pending input expires into a timeout" {
         failed: false,
         session_id: Some("ses_1"),
         session_url: None,
+        prompt_delivered_at: None,
         failure_detail: None,
         settle_elapsed: false,
         wait_elapsed: false,
@@ -353,6 +354,7 @@ test "a pending input expires into a timeout" {
         failed: false,
         session_id: Some("ses_1"),
         session_url: None,
+        prompt_delivered_at: None,
         failure_detail: None,
         settle_elapsed: false,
         wait_elapsed: true,
@@ -512,6 +514,7 @@ test "a running task is never timed out by a stale wait clock" {
         failed: false,
         session_id: Some("ses_1"),
         session_url: None,
+        prompt_delivered_at: None,
         failure_detail: None,
         settle_elapsed: true,
         wait_elapsed: true,
@@ -656,6 +659,7 @@ test "waiting.idle also expires into a timeout" {
         failed: false,
         session_id: Some("ses_1"),
         session_url: None,
+        prompt_delivered_at: None,
         failure_detail: None,
         settle_elapsed: false,
         wait_elapsed: true,
@@ -899,6 +903,7 @@ fn slot_observation(
     outcome: None,
     session_id: None,
     session_url: None,
+    prompt_delivered_at: None,
     failure_detail: None,
   }
 }
@@ -1150,4 +1155,180 @@ test "request changes needs a non-blank message in the machine" {
     }
     _ => fail("a non-blank request must move the task")
   }
+}
+
+///|
+/// A person's move decides the open attempt's outcome in the same transaction:
+/// an unprompted start is abandoned, a quiet idle run is finished as a success,
+/// a lifted idle block is abandoned for a fresh attempt, and live work is left
+/// alone for the watcher.
+test "settle_after_move closes exactly the attempts a move ends" {
+  // An unclaimed starting attempt has nothing on the wire, so leaving the run
+  // abandons it before anything can prompt it.
+  for after in [Blocked(Manual), Todo(Queued), Backlog] {
+    match settle_after_move(InProgress(Starting), after, false) {
+      Some((outcome, detail)) => {
+        assert_eq(outcome, Abandoned)
+        assert_eq(
+          detail,
+          "task moved to \{after.to_string()} before the prompt was accepted",
+        )
+      }
+      None => fail("starting to \{after.to_string()} must abandon the attempt")
+    }
+  }
+  // A claimed prompt may already be accepted, so it is left to the watcher.
+  assert_true(
+    settle_after_move(InProgress(Starting), Blocked(Manual), true) is None,
+  )
+  // A task that stays in-progress keeps its attempt.
+  assert_true(
+    settle_after_move(InProgress(Starting), InProgress(Running), false) is None,
+  )
+  // Idle work moved to review or done is over: the attempt succeeds.
+  let idle : Array[TaskStatus] = [
+    InProgress(Settling),
+    Waiting(Idle),
+    Blocked(Timeout(Idle)),
+  ]
+  for before in idle {
+    for after in [InReview, Done] {
+      match settle_after_move(before, after, true) {
+        Some((outcome, detail)) => {
+          assert_eq(outcome, Success)
+          assert_eq(
+            detail,
+            "task moved to \{after.to_string()} while the OpenCode session was idle",
+          )
+        }
+        None => fail("\{before.to_string()} to \{after.to_string()} must succeed the attempt")
+      }
+    }
+    // Any other destination keeps the attempt for the watcher.
+    assert_true(settle_after_move(before, Blocked(Manual), true) is None)
+  }
+  // A running session is live work, never settled by a move.
+  assert_true(settle_after_move(InProgress(Running), InReview, true) is None)
+  // Lifting an idle block abandons it so a fresh dispatch can replace it. A
+  // manual block with an open attempt resumes instead, so it never reaches this
+  // destination.
+  for before in [Blocked(Timeout(Idle))] {
+    match settle_after_move(before, Todo(Unblocked), true) {
+      Some((outcome, detail)) => {
+        assert_eq(outcome, Abandoned)
+        assert_eq(detail, DETAIL_ABANDONED_FOR_FRESH_ATTEMPT)
+      }
+      None => fail("unblock to todo.unblocked must abandon the attempt")
+    }
+  }
+  // A manual block unblocked while its session still runs resumes instead.
+  assert_true(settle_after_move(Blocked(Manual), InProgress(Running), true) is None)
+  // No move, no settle.
+  assert_true(settle_after_move(Waiting(Idle), Waiting(Idle), true) is None)
+}
+
+///|
+/// A manually blocked attempt closes as a success once its delivered session
+/// has ended, and only then: undelivered or queued work, live work, pending
+/// input, a missing or failed outcome, a stale outcome, and a restarted server
+/// all leave it open or fail it.
+test "a quiet delivered manual block closes its attempt" {
+  let task = slot_task(1, Blocked(Manual))
+  let bootstrap = attempt_session_id(slot_attempt(task, true).id)
+  let attempt : DispatchAttempt = {
+    ..slot_attempt(task, true),
+    created_at: 1_000L,
+    session_id: Some(bootstrap),
+  }
+  let finished : AttemptObservation = {
+    ..slot_observation(attempt.id, false, false),
+    outcome: Some("succeeded"),
+    idle_at: Some(2_000L),
+    session_id: Some(bootstrap),
+    prompt_delivered_at: Some(1_500L),
+  }
+  let snapshot : StoreSnapshot = {
+    tasks: [task],
+    attempts: [attempt],
+    dependencies: [],
+    queue: { paused: false, max_concurrency: 1, updated_at: 0L, },
+    in_review_blockers: [],
+  }
+  let observation : OpenCodeObservation = {
+    health: Available,
+    attempts: [finished],
+    server_pid: None,
+  }
+  match reconcile(snapshot, observation, 0L).decisions[0] {
+    CloseDeparted(attempt_id~, outcome~, detail~) => {
+      assert_eq(attempt_id, attempt.id)
+      assert_eq(outcome, Success)
+      assert_eq(detail, "OpenCode session finished")
+    }
+    _ => fail("a finished manual block must close its attempt")
+  }
+
+  let plan_for = fn(item : AttemptObservation, pid : Int64?, link : String?) {
+    let observation : OpenCodeObservation = {
+      health: Available,
+      attempts: [item],
+      server_pid: pid,
+    }
+    let attempt : DispatchAttempt = { ..attempt, session_id: link, }
+    let snapshot : StoreSnapshot = { ..snapshot, attempts: [attempt], }
+    reconcile(snapshot, observation, 0L)
+  }
+  // "Closed" here means closed as a success; a restart closes it as a failure
+  // through the branch below.
+  let closed = fn(item : AttemptObservation, pid : Int64?, link : String?) {
+    match plan_for(item, pid, link).decisions {
+      [CloseDeparted(outcome=Success, ..), ..] => true
+      _ => false
+    }
+  }
+  // A tree that still works, or waits on a person, keeps the attempt open.
+  assert_false(closed({ ..finished, tree_active: true, }, None, Some(bootstrap)))
+  assert_false(closed({ ..finished, pending_input: true, }, None, Some(bootstrap)))
+  // No recorded outcome, or a stale one from before delivery, is not a
+  // finished run.
+  assert_false(closed({ ..finished, outcome: None, }, None, Some(bootstrap)))
+  assert_false(closed({ ..finished, idle_at: Some(1_400L), }, None, Some(bootstrap)))
+  // A bootstrap still in the inbox has no delivery evidence at all.
+  assert_false(closed({ ..finished, prompt_delivered_at: None, }, None, Some(bootstrap)))
+  // A restart after the success leaves it to the failure path instead.
+  assert_false(closed(finished, Some(99L), Some(bootstrap)))
+  match plan_for({ ..finished, }, Some(99L), Some(bootstrap)).decisions {
+    [CloseDeparted(outcome=Failure, ..), ..] => ()
+    _ => fail("a restarted server must fail the attempt, not succeed it")
+  }
+  // A restarted server with the tree still running must not fail live work.
+  assert_false(closed({ ..finished, tree_active: true, }, Some(99L), Some(bootstrap)))
+  // A resumed session has no bootstrap prompt: its non-bootstrap link plus a
+  // quiet, succeeded outcome is the finish signal, with no cutoff.
+  let resumed : AttemptObservation = {
+    ..finished,
+    prompt_delivered_at: None,
+    session_id: Some("ses_manual_history"),
+  }
+  assert_true(closed(resumed, None, Some("ses_manual_history")))
+  // A bootstrap session with no delivery evidence must stay open.
+  assert_false(closed({ ..resumed, session_id: Some(bootstrap), }, None, Some(bootstrap)))
+  // A failed run is handled by the runtime branch, not the idle close.
+  match plan_for({ ..finished, outcome: Some("failed"), failed: true, }, None, Some(bootstrap)).decisions {
+    [FailAttempt(..), ..] => ()
+    _ => fail("a failed manual block must fail the attempt")
+  }
+}
+
+///|
+/// A quiet manual block is closed only at the observed status, so an Unblock
+/// between the observation and the write leaves its attempt open. Every other
+/// departed task keeps the wider list.
+test "a departed close guards a manual block on its own status" {
+  assert_eq(close_expected_statuses(Blocked(Manual)), [Blocked(Manual)])
+  let departed = close_expected_statuses(InReview)
+  assert_true(departed.contains(InReview))
+  assert_true(departed.contains(Done))
+  assert_true(departed.contains(Todo(Unblocked)))
+  assert_false(departed.contains(Blocked(Manual)))
 }
