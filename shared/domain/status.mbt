@@ -320,10 +320,10 @@ pub const DETAIL_FAILED : String = "OpenCode session failed"
 pub fn trim_unicode_space(text : String) -> String {
   let mut start = 0
   let mut end = text.length()
-  while start < end && text.get_char(start).unwrap().is_whitespace() {
+  while start < end && text.get_char(start) is Some(ch) && ch.is_whitespace() {
     start = start + 1
   }
-  while end > start && text.get_char(end - 1).unwrap().is_whitespace() {
+  while end > start && text.get_char(end - 1) is Some(ch) && ch.is_whitespace() {
     end = end - 1
   }
   text[start:end].to_owned()

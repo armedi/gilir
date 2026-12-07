@@ -1685,3 +1685,48 @@ test "a manual block's attempt closes only once its run has ended" {
   // A resumed session has no bootstrap prompt: its quiet success closes it.
   assert_true(closed({ ..finished, link: Resumed, idle_at: Some(10L) }))
 }
+
+///|
+test "actors are trimmed and kept verbatim, however long" {
+  assert_eq(normalize_actor("  alice  "), Some("alice"))
+  assert_eq(normalize_actor(""), None)
+  assert_eq(normalize_actor("   "), None)
+  let long = "a".repeat(200)
+  assert_eq(normalize_actor(long), Some(long))
+}
+
+///|
+test "task sequence parsing matches main's taskid rules" {
+  assert_eq(parse_task_seq("GILIR-42"), Some(42L))
+  assert_eq(parse_task_seq("gilir-7"), Some(7L))
+  assert_eq(parse_task_seq("  GILIR-8  "), Some(8L))
+  assert_eq(parse_task_seq("GILIR-0"), None)
+  assert_eq(parse_task_seq("GILIR-01"), None)
+  assert_eq(parse_task_seq("GILIR-"), None)
+  assert_eq(parse_task_seq("GILIR-42x"), None)
+  assert_eq(parse_task_seq("TASK-42"), None)
+  assert_eq(parse_task_seq("GILIR-9223372036854775807"), Some(9223372036854775807L))
+  assert_eq(parse_task_seq("GILIR-9223372036854775808"), None)
+  // Twenty digits cannot fit an int64 even when it starts below the max.
+  assert_eq(parse_task_seq("GILIR-00000000000000000001"), None)
+}
+
+///|
+test "actors and ids survive Unicode input without panicking" {
+  // A nonbreaking-space-only actor is blank, as Go's strings.TrimSpace sees it.
+  assert_eq(normalize_actor("\u{00A0}"), None)
+  assert_eq(normalize_actor("\u{3000}"), None)
+  assert_eq(normalize_actor(" \u{00A0} alice \u{00A0} "), Some("alice"))
+  // A surrogate pair in a task id is not a digit; it must be rejected, not crash.
+  assert_eq(parse_task_seq("GILIR-\u{1F600}"), None)
+  assert_eq(TaskId::parse("GILIR-\u{1F600}"), None)
+  // A long non-ASCII actor is kept verbatim.
+  let actor = "\u{1F600}" + "x".repeat(200)
+  assert_eq(normalize_actor(actor), Some(actor))
+}
+
+///|
+test "task ids parse across the int64 boundary" {
+  assert_eq(parse_task_seq("GILIR-9223372036854775807"), Some(9223372036854775807L))
+  assert_eq(parse_task_seq("GILIR-9223372036854775808"), None)
+}

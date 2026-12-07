@@ -24,21 +24,10 @@ pub fn TaskId::to_string(self : TaskId) -> String {
 /// Parse a task ID in any case, trimming surrounding whitespace and rejecting
 /// zero, negative and non-numeric suffixes.
 pub fn TaskId::parse(text : String) -> TaskId? {
-  let normalized = text.trim().to_owned()
-  let upper = ascii_lower(normalized)
-  guard upper.has_prefix("gilir-") else { return None }
-  let suffix = upper[6:].to_owned()
-  guard suffix.length() > 0 else { return None }
-  for i = 0; i < suffix.length(); i = i + 1 {
-    let ch = suffix.get_char(i).unwrap()
-    guard ch >= '0' && ch <= '9' else { return None }
-  }
-  // Reject leading zeros so GILIR-01 and GILIR-1 cannot alias two rows.
-  if suffix.length() > 1 && suffix.get_char(0).unwrap() == '0' {
+  guard parse_task_seq(text) is Some(value) && value <= 2147483647L else {
     return None
   }
-  let value = @string.parse_int(suffix) catch { _ => return None }
-  TaskId::new(value)
+  TaskId::new(value.to_int())
 }
 
 ///|
@@ -653,11 +642,15 @@ fn port_is_numeric(port : StringView) -> Bool {
   }
   let mut value = 0
   for i = 0; i < port.length(); i = i + 1 {
-    let ch = port.get_char(i).unwrap()
-    if ch < '0' || ch > '9' {
-      return false
+    match port.get_char(i) {
+      Some(ch) =>
+        if ch < '0' || ch > '9' {
+          return false
+        } else {
+          value = value * 10 + (ch.to_int() - '0'.to_int())
+        }
+      None => return false
     }
-    value = value * 10 + (ch.to_int() - '0'.to_int())
   }
   value >= 1 && value <= 65535
 }
@@ -730,11 +723,15 @@ fn civil_from_days(days_since_epoch : Int32) -> (Int32, Int32, Int32) {
 fn ascii_lower(text : String) -> String {
   let buffer = StringBuilder()
   for i = 0; i < text.length(); i = i + 1 {
-    let ch = text.get_char(i).unwrap()
-    if ch >= 'A' && ch <= 'Z' {
-      buffer.write_char((ch.to_int() + 32).unsafe_to_char())
-    } else {
-      buffer.write_char(ch)
+    match text.get_char(i) {
+      Some(ch) =>
+        if ch >= 'A' && ch <= 'Z' {
+          buffer.write_char((ch.to_int() + 32).unsafe_to_char())
+        } else {
+          buffer.write_char(ch)
+        }
+      // A surrogate half is not an ASCII letter; copy it unchanged.
+      None => buffer.write_char('\u{FFFD}')
     }
   }
   buffer.to_string()
@@ -743,7 +740,7 @@ fn ascii_lower(text : String) -> String {
 ///|
 fn find_char(text : String, needle : Char) -> Int32? {
   for i = 0; i < text.length(); i = i + 1 {
-    if text.get_char(i).unwrap() == needle {
+    if text.get_char(i) is Some(ch) && ch == needle {
       return Some(i)
     }
   }
@@ -751,11 +748,43 @@ fn find_char(text : String, needle : Char) -> Int32? {
 }
 
 ///|
+/// Trim an actor and reject a blank one. Any non-blank actor is kept as-is:
+/// main stores exactly what the caller sent (apart from surrounding space), so
+/// a long `agent:<session>` name is never truncated or replaced.
 pub fn normalize_actor(actor : String) -> String? {
-  let trimmed = actor.trim().to_owned()
-  if trimmed.length() == 0 || trimmed.length() > 128 {
+  let trimmed = trim_unicode_space(actor)
+  if trimmed.length() == 0 {
     None
   } else {
     Some(trimmed)
+  }
+}
+
+///|
+/// Parse the sequence number of a `<prefix><positive integer>` task id the way
+/// main's `taskid.Parse` does: the prefix matches case-insensitively, the
+/// digits are positive decimal without sign, spaces, or leading zeros, and the
+/// value fits a signed 64-bit integer. Unlike `TaskId::parse` this does not
+/// bound the value to the port's `Int32` id space, so page-path validation can
+/// accept the same ids main does.
+pub fn parse_task_seq(text : String) -> Int64? {
+  let trimmed = trim_unicode_space(text)
+  let prefix_len = 6 // "gilir-"
+  guard trimmed.length() > prefix_len else { return None }
+  guard ascii_lower(trimmed[:prefix_len].to_owned()) == "gilir-" else {
+    return None
+  }
+  let digits = trimmed[prefix_len:]
+  guard digits.length() <= 19 else { return None }
+  guard digits.get_char(0) is Some(ch) && ch != '0' else { return None }
+  for i = 0; i < digits.length(); i = i + 1 {
+    let ch = digits.get_char(i)
+    guard ch is Some(ch) && ch >= '0' && ch <= '9' else { return None }
+  }
+  let value = @string.parse_int64(digits) catch { _ => return None }
+  if value <= 0L {
+    None
+  } else {
+    Some(value)
   }
 }

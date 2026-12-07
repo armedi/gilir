@@ -10,11 +10,12 @@ using @domain {
 ///|
 pub struct Watcher {
   uncertain : Set[String]
+  runtime : RuntimeTracker
 }
 
 ///|
 pub fn Watcher::new() -> Watcher {
-  { uncertain: Set([]), }
+  { uncertain: Set([]), runtime: RuntimeTracker::new() }
 }
 
 ///|
@@ -272,10 +273,14 @@ fn same_server_url(left : String, right : String) -> Bool {
 /// dispatch slots this database's open attempts hold, and `error` is the last
 /// tick's failure, already phrased for humans. `occupied` is `None` while
 /// watcher health is unknown, so the status stays honest instead of reporting
-/// a stale zero.
+/// a stale zero. `revision` advances only when `occupied` or `error` changes,
+/// so a listener can tell a real service change from a tick that observed the
+/// same state again.
+#derive(Eq, @debug.Debug)
 pub(all) struct RuntimeStatus {
   occupied : Int32?
   error : String
+  revision : Int64
 }
 
 ///|
@@ -289,7 +294,7 @@ pub async fn Watcher::tick_once(
   store : @store.Store,
   connector : @opencode.Connector,
 ) -> RuntimeStatus {
-  try {
+  let (occupied, message) : (Int32?, String) = try {
     let plan = self.tick(store, connector.client()) catch {
       error =>
         if connector.failed(error) {
@@ -300,17 +305,69 @@ pub async fn Watcher::tick_once(
     }
     match plan.fail {
       Some(ObservationUnavailable(reason~)) =>
-        { occupied: None, error: connector.redact(reason), }
-      _ => { occupied: Some(plan.occupied), error: "", }
+        (None, connector.redact(reason))
+      _ => (Some(plan.occupied), "")
     }
   } catch {
     error =>
-      { occupied: None, error: connector.redact(@opencode.describe(error)), }
+      (None, connector.redact(@opencode.describe(error)))
   }
+  self.runtime.observe(occupied, message).unwrap_or(self.runtime.latest())
 }
 
 ///|
-/// Run the watcher until the server cancels it on shutdown.
+/// The snapshot before the first tick: health is unknown until a tick proves
+/// otherwise, matching main's watcher start state.
+pub fn initial_status() -> RuntimeStatus {
+  { occupied: None, error: @protocol.NOT_YET_POLLED, revision: 0L }
+}
+
+///|
+/// Change detection over a tick's raw result. main bumps `Snapshot.Revision`
+/// only when `Occupied` or `Error` differs from the previous snapshot, so an
+/// observer (the SSE feed) is told to republish only on a real change and a
+/// steady stream of identical ticks costs nothing.
+pub(all) struct RuntimeTracker {
+  priv mut latest : RuntimeStatus
+}
+
+///|
+pub fn RuntimeTracker::new() -> RuntimeTracker {
+  { latest: initial_status() }
+}
+
+///|
+pub fn RuntimeTracker::latest(self : RuntimeTracker) -> RuntimeStatus {
+  self.latest
+}
+
+///|
+/// Fold one tick's result into the snapshot. Returns the new status when
+/// `occupied`/`error` changed, and `None` when the tick observed the same
+/// state, in which case the revision stays put.
+pub fn RuntimeTracker::observe(
+  self : RuntimeTracker,
+  occupied : Int32?,
+  error : String,
+) -> RuntimeStatus? {
+  let previous = self.latest
+  if previous.occupied == occupied && previous.error == error {
+    return None
+  }
+  let next : RuntimeStatus = {
+    occupied,
+    error,
+    revision: previous.revision + 1L,
+  }
+  self.latest = next
+  Some(next)
+}
+
+///|
+/// Run one tick every `interval_ms`, reporting each changed result through
+/// `publish`. A tick that observes the same occupancy and health as the
+/// previous one publishes nothing, so listeners wake only on real changes.
+/// The server cancels this task on shutdown.
 pub async fn run(
   store : @store.Store,
   connector : @opencode.Connector,
@@ -319,7 +376,11 @@ pub async fn run(
 ) -> Unit {
   let watcher = Watcher::new()
   while true {
-    publish(watcher.tick_once(store, connector))
+    let revision = watcher.runtime.latest().revision
+    let status = watcher.tick_once(store, connector)
+    if status.revision != revision {
+      publish(status)
+    }
     @async.sleep(interval_ms)
   }
 }

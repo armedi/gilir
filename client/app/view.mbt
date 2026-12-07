@@ -2130,6 +2130,19 @@ fn activity_section(
 }
 
 ///|
+/// The detail can retry both its first load and an update to a shown snapshot.
+fn detail_error_banner(model : Model, has_detail : Bool, emit : @cmd.Emit[Msg]) -> Html {
+  match model.detail_error {
+    None => text("")
+    Some(message) =>
+      div(class="banner warning", attrs=@html.Attrs::build().attribute("role", "alert"), [
+        span((if has_detail { "Live updates paused. " } else { "Could not load this task. " }) + message),
+        button(class="btn btn-ghost btn-sm", type_="button", on_click=emit(Refresh), "Retry"),
+      ])
+  }
+}
+
+///|
 fn detail_pane(model : Model, key : String, emit : @cmd.Emit[Msg]) -> Html {
   // A detail is only rendered for the task the URL names; a snapshot for another
   // task (or none yet) shows the loading state instead.
@@ -2149,11 +2162,16 @@ fn detail_pane(model : Model, key : String, emit : @cmd.Emit[Msg]) -> Html {
         class="center-panel",
         attrs=@html.Attrs::build().attribute("aria-label", "Task stream"),
         [
-          div(
-            class="pane-empty",
-            attrs=@html.Attrs::build().attribute("role", "status"),
-            [p("Loading task…")],
-          ),
+          detail_error_banner(model, false, emit),
+          if model.detail_error is None && model.missing is None {
+            div(
+              class="pane-empty",
+              attrs=@html.Attrs::build().attribute("role", "status"),
+              [p("Loading task…")],
+            )
+          } else {
+            text("")
+          },
         ],
       )
     Some(detail) => {
@@ -2179,6 +2197,7 @@ fn detail_pane(model : Model, key : String, emit : @cmd.Emit[Msg]) -> Html {
           detail_header(model, task, key, project_name, emit),
           div(class="center-scroll", [
             div(class="stream-column", [
+              detail_error_banner(model, true, emit),
               body_block(model, emit),
               composer_section(model, detail, emit),
               activity_section(model, detail, emit),
@@ -2448,17 +2467,23 @@ fn view_header(model : Model, emit : @cmd.Emit[Msg]) -> Html {
         ]),
       ]),
       div(class="header-actions", [
-        if model.error.length() > 0 {
+        {
+          let notice = match model.list_error {
+            Some((_, message)) => message
+            None => model.error
+          }
+          if notice.length() > 0 {
           div(class="header-notice", [
             span(
               class="header-notice-dot",
               attrs=@html.Attrs::build().attribute("aria-hidden", "true"),
               "",
             ),
-            span(model.error),
+            span(notice),
           ])
         } else {
           text("")
+          }
         },
         div(
           class="service-strip " + state,
@@ -2534,6 +2559,24 @@ fn view_header(model : Model, emit : @cmd.Emit[Msg]) -> Html {
 }
 
 ///|
+fn view_warning_banner(model : Model, emit : @cmd.Emit[Msg]) -> Html {
+  match model.warning() {
+    None => text("")
+    Some((title, body)) =>
+      div(class="watcher-banner", attrs=@html.Attrs::build().attribute("role", "alert"), [
+        span(class="watcher-banner-dot", attrs=@html.Attrs::build().attribute("aria-hidden", "true"), ""),
+        span(class="watcher-banner-text", [strong(title), text(" " + body)]),
+        button(
+          class="btn btn-ghost btn-sm",
+          type_="button",
+          on_click=emit(if model.live_error is Some(_) { RetryLiveRequested } else { Refresh }),
+          "Retry",
+        ),
+      ])
+  }
+}
+
+///|
 fn main_view(model : Model, emit : @cmd.Emit[Msg]) -> Html {
   let visible = match model.filter {
     None => model.tasks
@@ -2547,6 +2590,7 @@ fn main_view(model : Model, emit : @cmd.Emit[Msg]) -> Html {
     // otherwise swallow it.
     a(class="skip-link", href="#main", escape=true, "Skip to content"),
     view_header(model, emit),
+    view_warning_banner(model, emit),
     main_(
       class=if model.route == Queue {
         "workbench"

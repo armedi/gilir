@@ -67,18 +67,18 @@ Severity: H = missing/broken feature, M = noticeable difference, L = cosmetic/te
 | H41 | L | commands.go:411-422 `Classify` | command.mbt:54-61 | Identical mapping (404/400/409/500 + codes), but main's messages carry the `store: invalid: …` wrapping prefix (e.g. `store: invalid: name is required`) while the port sends bare strings (`name is required`); 11 sampled validation messages differ only by this prefix. | NEW |
 | H42 | L | commands.go:490-495 `requireName` | command.mbt:556-565 | Missing `name`: main `name is required`; port `name is required` (parity) — but `name: null` gives main `name is required`, port `name must be a string`. Same class for `title: null`, `repo_id: null`, `present: null`, `approve: null`. | NEW |
 | H43 | L | commands.go:504-506 `okResult` | command.mbt:343 | `{"ok":true}` for void mutations matches; port also uses it as the fallback for a missing `result` in its own client (`app.mbt:263`), which masks server errors. | NEW |
-| H44 | L | commands.go:27-33 `Snapshot.Changed`, 36-53 `Service` | app.mbt:6-23 `App` | The service holds no change-notification plumbing at all (no `pollingDone`, no `Changed` channel, no `startedAt` RFC3339 stamp); nothing exists to wake or stop a long poll. | NEW |
+| H44 ✔ | L | commands.go:27-33 `Snapshot.Changed`, 36-53 `Service` | app.mbt `App` | **Fixed (GILIR-7).** `App` holds `started_at` (process start), a `changed` condition and `wake_generation`, so a service change wakes open streams and a restart is detectable; shutdown cancels the waiting stream rather than relying on a write. | NEW |
 | H45 | L | commands.go:625-632 `serviceStatus` | command.mbt:148-157 | `occupied`/`watcher_error`/`instance` are wired from `Snapshot` per request in main; port stores them as mutable `App` fields updated only by the watcher tick (`set_runtime`), so before the first tick `service.status` reports `occupied: null` and an empty `watcher_error`. | NEW |
 
 ## 3. `internal/commands/changes.go` (57 lines, 2 funcs)
 
 | # | Sev | main:line (func) | port (file:line) | difference | ID |
 |---|---|---|---|---|---|
-| H46 | H | changes.go:23-57 `waitForChanges` | absent; replaced by `http.mbt:334-412 handle_events` | Semantics changed: main is a *request/response* long poll (`POST web.changes {after}`) that returns a cursor `{started_at, activity, watcher}` immediately when stale, otherwise holds up to 25 s and wakes on activity, watcher revision, shutdown, or context cancel. Port has no such command; the dashboard must use `GET /api/v1/events` SSE with `Last-Event-ID`. | NEW |
-| H47 | M | changes.go:33-37 `webRevision` | http.mbt:348-399 | Cursor fields lost: main exposes `started_at` (process restart detection) and `watcher` (watcher revision) alongside `activity`; SSE frames carry only `id`, `timestamp`, `actor`, `type`, `data` — a client can no longer tell “service restarted” or “watcher state changed” from an event. | NEW |
-| H48 | M | changes.go:39-42 `After` decoding | command.mbt:191-198 | Resume semantics: main requires `after` to be a full `webRevision` object (partial objects compare unequal and return immediately; wrong type → 400 unmarshal); SSE resumes from `Last-Event-ID` (no header = live edge, malformed = 400, negative = replay from 0). Different contract, non-portable. | NEW |
-| H49 | L | changes.go:19-21 `StopPolling` | http.mbt:377-411 | Shutdown release: main closes `pollingDone` from `RegisterOnShutdown` so in-flight polls return promptly; the port's SSE loop only notices a closed connection on the next 500 ms write. | NEW |
-| H50 | L | changes.go:10 `webPollWait = 25s` | http.mbt:372,410 (`retry: 1000`, 500 ms sleep) | Timing constants differ (25 s hold vs 1 s retry hint + 500 ms keepalive); main's `moby` client timeout is 35 s, port depends on the browser reconnect. | NEW |
+| H46 ✔ | H | changes.go:23-57 `waitForChanges` | `http.mbt handle_events` | **Fixed (GILIR-7), as SSE.** main is a long poll that returns `{started_at, activity, watcher}` when stale and holds until activity, watcher revision, shutdown or cancel. The port keeps `GET /api/v1/events` and delivers the same signals: domain events (`activity`) plus a `service` frame (`started_at`, `revision`), waking on an append, a service change or shutdown. `web.changes` is deliberately not reintroduced. | NEW |
+| H47 ✔ | M | changes.go:33-37 `webRevision` | http.mbt `service_frame` | **Fixed (GILIR-7).** The stream carries a named `service` frame with `instance`, `started_at`, `revision` (main's `watcher`), `occupied`, `watcher_error`, `paused`, `max_concurrency`; the event `id` is main's `activity`. A client can tell a restart (`started_at` change) and a watcher change (`revision`) again. | NEW |
+| H48 ✔ | M | changes.go:39-42 `After` decoding | http.mbt `handle_events` | **Fixed (GILIR-7), as the port's contract.** Resume from `Last-Event-ID` (browser) or `?last_event_id=` (a client owning its reconnect); no cursor = live edge; malformed = 400. A restart resets the client cursor via `started_at`, which is main's `reset`. | NEW |
+| H49 ✔ | L | changes.go:19-21 `StopPolling` | http.mbt `handle_events` | **Fixed (GILIR-7).** The loop waits on `@async.any([wait_for_event, wait_service_change, sleep(15 s)])`; cancelling the server releases it at once, so `serve` exits fast (measured ~50 ms with an open stream). Covered by "cancelling the server releases an open stream". | NEW |
+| H50 ✔ | L | changes.go:10 `webPollWait = 25s` | http.mbt `SSE_KEEPALIVE_MS` | **Fixed (GILIR-7).** No 500 ms poll: the loop waits on a change signal with a 15 s keepalive deadline, and the client owns a 1 s→15 s backoff (main's numbers) instead of the browser's fixed retry. | NEW |
 
 ## 4. `cmd/gilir/web_embed.go` (18 lines, 1 func)
 
@@ -100,7 +100,7 @@ These break 1:1 parity even where they look like improvements.
 
 | # | Sev | Port location | behaviour |
 |---|---|---|---|
-| P1 | H | http.mbt:488-489, 334-412 | `GET /api/v1/events` SSE feed (main has no streaming endpoint; its UI polls `web.changes`). |
+| P1 | H | http.mbt `handle_events` | `GET /api/v1/events` SSE feed (main has no streaming endpoint; its UI polls `web.changes`). Deliberate: this task keeps SSE and restores the feed's coverage and recovery (H44, H47–H50) rather than reintroducing `web.changes`. |
 | P2 | M | http.mbt:490-504 | `GET /api/v1/health` returns `{ok,instance}`; main 404s this path (main's health is the private control listener and the `service status` snapshot, not an HTTP route on the public port). |
 | P3 | M | http.mbt:127-137,505-529 | CORS headers (`access-control-allow-origin`, `vary: Origin`) on RPC/SSE responses and a 204 `OPTIONS` preflight with `allow-methods/headers/max-age`; main emits **no** CORS headers and answers `OPTIONS` with 405. | 
 | P4 | M | http.mbt:51-69,477-483 | Host allowlist (`GILIR_ALLOWED_HOSTS`), rejecting otherwise-valid LAN/tailnet authorities that main serves. |
@@ -140,3 +140,130 @@ These break 1:1 parity even where they look like improvements.
 5. **P7** timestamps are epoch ms everywhere (main RFC3339 strings).
 6. **H2** no `Content-Type` gate on the RPC path.
 7. **H12** 5xx internal text leaks (repo.unlink/remove errors surface as 500 instead of 409).
+
+---
+
+## 7. GILIR-5 resolutions
+
+The task "Give the HTTP server main's validation, errors, static serving and
+headers" closes the transport/validation half of this report while keeping the
+port's `POST /api/v1/rpc` envelope, its error-code set and epoch-ms timestamps.
+Rows addressed: **H2–H12, H14, H16–H26, H27 (command exists), H29, H30, H31,
+H32, H33, H34, H40, H52, P3, P4, P8, P9, P10, P11**. Remaining rows belong to
+other tasks (comments H35–H38, SSE/web.changes H46–H50, service snapshot
+H39/H45, timestamps P7).
+
+Implementation:
+
+- `shared/protocol/args.mbt` — a strict `ArgReader` that reads exactly each
+  command's fields and rejects the rest, distinguishes absent from explicit
+  `null`, and accepts only exact in-range integers for ids and counts. This is
+  the single source of truth for the per-command field set.
+- `shared/protocol/command.mbt` — `RpcRequest::parse` (single JSON object,
+  unknown top-level fields rejected, `args` defaults to `{}`), and `from_wire`
+  rewritten on top of `ArgReader`.
+- `server/store` — `repo.remove`/`repo.unlink` count tasks up front and answer
+  `conflict` instead of a 500; `repo.unlink` treats an absent link as a no-op
+  and refuses only the last link or a link with tasks; `task.create` resolves an
+  explicit project first (unknown → `not_found`); `task.update` rejects a stray
+  `message` unless it is a request-changes move; `normalize_actor` keeps long
+  actors verbatim.
+- `server/httpd/http.mbt`, `static.mbt`, `content.mbt`, `mediatype.mbt`,
+  `httpdate.mbt` — main's transport rules: JSON content-type gate (415), method
+  gate (405 `Allow: POST` / `GET, HEAD`), 5xx message sanitising, a Host-agnostic
+  Origin check, main's exact static CSP and `Cross-Origin-Resource-Policy`, the
+  page-fallback shape, HEAD and `Range`/`If-*` conditional serving, an external
+  `GILIR_WEB_DIR` bundle with the `web/dist` fallback and API-only mode.
+
+Deliberate deviations (technical, not user-visible as a capability):
+
+- Multi-range requests answer the full body (RFC 9110 permits ignoring
+  `Range`) instead of `multipart/byteranges`; a browser never sends one.
+- Only IMF-fixdate dates are understood; RFC 850 and asctime are treated as
+  unparseable (the precondition is then ignored).
+- `max_concurrency` above `Int32` is rejected because the port stores it as
+  `Int32`; the wire error is `invalid`.
+- Go decodes args keys case-insensitively; the port is case-sensitive, which
+  main's own tests never exercise.
+- The port's task ids are `Int32`; a `GILIR-<n>` above that range answers
+  `not_found`, matching what a client sees for an id without a row.
+- The async HTTP dependency rejects an unknown request method (e.g. `PROPFIND`)
+  while parsing and closes the connection, where Go answers `405`. Fixing it
+  needs a change in the vendored parser, which is out of scope here.
+- A `GILIR_WEB_DIR` bundle's symlink is resolved and re-checked on each request
+  but not opened with `openat`-style no-follow; a component swapped between the
+  check and the open could escape. The directory is operator-controlled, so
+  the risk is accepted and documented in `server/httpd/static.mbt`.
+
+---
+
+## 8. GILIR-7 resolutions
+
+The task "Give the SSE live-update stream main's coverage and recovery" keeps
+`GET /api/v1/events` (the port's SSE transport is a deliberate design) and
+restores everything main's `web.changes` feed delivered, with main's recovery
+behaviour. Rows addressed: **H44, H46 (coverage, not transport), H47, H48
+(resume contract), H49, H50, P1 (documented as the intended transport)**.
+
+The stream now carries two frame kinds:
+
+- a named `service` frame (`event: service`) with `instance`, `started_at`,
+  `revision`, `occupied`, `watcher_error`, `paused`, `max_concurrency` — main's
+  `webRevision` cursor fields plus the queue settings. It is sent on connect and
+  on every change, carries **no** `id` (it must not move the event cursor), and
+  its `started_at` lets a reconnect tell a restart from a normal reconnect.
+- unnamed domain-event frames, unchanged (`id:` + `data:`).
+
+Wakeups are event-driven instead of a 500 ms poll. `Store::append_event`
+broadcasts `Store::changed`, `App::set_runtime`/`notify_service` broadcast
+`App::changed` (pause/concurrency edits included), and the loop waits on
+`@async.any([wait_for_event, wait_service_change, sleep(15 s)])`. Generations
+(`event_generation`, `service_generation`) are read before a batch is written,
+so an append that lands mid-write is drained on the next iteration instead of
+waiting for the keepalive. Cancelling the server task releases the wait at
+once: an open stream no longer costs a 500 ms write to notice (measured: a
+`SIGTERM` with an open stream exits in ~50 ms).
+
+Resume: `Last-Event-ID` (browser) and `?last_event_id=` (a client that owns its
+reconnect policy and cannot use `EventSource`'s automatic resume) both resume
+exactly after the cursor; a malformed value is still 400. A cursor above the
+newest event (a restart on a different database) starts at the live edge
+instead of silencing the stream, a negative cursor is 400, and an unreadable
+newest-id read is a 500, not a replay from zero. A full 200-row batch drains again immediately, so a long
+resume catches up in seconds rather than one batch per keepalive.
+
+Deliberate deviations:
+
+- `web.changes` is not reintroduced; the SSE stream delivers the same data.
+- The cursor is the domain event id plus `started_at`, not `{started_at,
+  activity, watcher}`. `activity` is the event id and `watcher` is the
+  `service` frame's `revision`; a client sees the same transitions.
+- The keepalive is 15 s (main's hold was 25 s, its client timeout 35 s). The
+  port owns the reconnect client-side, so the deadline only bounds how long a
+  dead connection goes unnoticed.
+- The `service` frame is a named event so `addEventListener('service')` does not
+  confuse it with a domain event; `EventSource.onmessage` still receives every
+  domain event.
+
+Client (`client/app/events.mbt`, `app.mbt`, `view.mbt`): main's change loop —
+`EventSource` recreated per attempt, 1 s doubling to 15 s backoff, a successful
+open resets it, `visibilitychange` pauses while hidden and reopens when visible,
+Retry reconnects immediately — replaces the browser's built-in retry and the
+fixed 5 s `EventTick` fallback (removed). Because a reconnect starts at the live
+edge, every open reloads lists and detail: main closed the same gap by comparing
+`after` with the fresh revision, and this is the streaming equivalent.
+
+Banners follow main's three levels: `Live updates unavailable.` (stream down) →
+`OpenCode warning.` (watcher error) → `Queue status unavailable.` (status read
+failed), each with a Retry. A failed task read is main's pane banner
+(`Could not load this task.` with no snapshot, `Live updates paused.` with one)
+with an in-pane Retry, not a header notice. A failed *read* (`list_error`,
+`service_error`, `detail_error`) recovers on the next reconnect and on a 5 s
+client timer that exists only while a read is broken; an action notice in
+`error` ("select a task first") is never retried and never starts that timer.
+A rejected `service.update` puts the optimistic pause/concurrency back. A
+changed `started_at` resets the event cursor (model and bridge) and reloads,
+main's restart reset. The bridge resets its backoff, and signals recovery, on
+the first frame rather than on open: a connection that opens and drops before
+sending anything keeps backing off, and a hidden-tab resume has to prove the
+new connection before the dashboard reloads what it missed.

@@ -40,16 +40,18 @@ async fn serve_run(options : Options) -> Unit raise @protocol.AppError {
     @hooks.initialize_cursor(store, config)
   }
   let service_url = service_url(host, port)
-  let allowed_hosts = []
-  for value in @env.get_env_var("GILIR_ALLOWED_HOSTS").unwrap_or("").split(",") {
-    let authority = value.trim()
-    if authority.length() > 0 {
-      allowed_hosts.push(authority.to_owned())
-    }
+  // main mounts a disk bundle when GILIR_WEB_DIR is set (or when the binary has
+  // no embedded bundle) and otherwise serves the embedded dashboard; a bundle
+  // without an index.html means the API runs without a web UI.
+  let (web, web_note) = @httpd.resolve_web(
+    Some(@httpd.Web::embedded()),
+    @env.get_env_var("GILIR_WEB_DIR"),
+  ) catch {
+    _ => (None, "no web UI")
   }
   // Bind before announcing: a port conflict must fail loudly instead of
   // printing "listening" and exiting 0 with no server.
-  let bound = @httpd.bind(app, store, host, port, allowed_hosts~) catch {
+  let bound = @httpd.bind(app, store, host, port, web~) catch {
     (error : @protocol.AppError) => {
       store.close()
       lock.close()
@@ -57,7 +59,7 @@ async fn serve_run(options : Options) -> Unit raise @protocol.AppError {
     }
   }
   @stdio.stderr.write(
-    "gilir: service listening on \{host}:\{port}, local URL \{service_url} (database \{db}, OpenCode \{opencode_endpoint(overrides)}, \{hooks_configs.length()} hooks)\n",
+    "gilir: service listening on \{host}:\{port}, local URL \{service_url} (database \{db}, OpenCode \{opencode_endpoint(overrides)}, \{hooks_configs.length()} hooks, \{web_note})\n",
   ) catch { _ => () }
   // SIGINT and SIGTERM are a *requested* stop. The runtime turns them into a
   // cancellation of the async main, so the group is wrapped in
@@ -76,7 +78,7 @@ async fn serve_run(options : Options) -> Unit raise @protocol.AppError {
         // scheduler actually compares with `max_concurrency`, and only its own
         // tick can tell whether the count is known.
         @watcher.run(store, connector, @watcher.TICK_INTERVAL_MS, fn(status) {
-          app.set_runtime(status.occupied, status.error)
+          app.set_runtime(status.occupied, status.error, status.revision)
         })
       })
       group.spawn_bg(async fn() {

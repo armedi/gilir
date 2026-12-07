@@ -61,7 +61,7 @@ lacks).
 | M | 303-311, 414-423, 617-628 title/body/comment/delete `Enter`/`Esc`/`⌘↵` handlers | `ffi.mbt:211-230` body editor only | D22 |
 | M | 289/401/454/491/529 `props.notify(...)` toasts | no notice state | D18 |
 | M | 800-804 “Loading task…”, 806-814 “Task unavailable” + Retry | `view.mbt:806-814` “Select a task” only | D16 |
-| M | 788-798 `props.error` banner (“Live updates paused.” vs “Could not load this task.”) + Retry | absent | D16, U5 |
+| M ✔ | 788-798 `props.error` banner (“Live updates paused.” vs “Could not load this task.”) + Retry | `view.mbt detail_error_banner` | **Fixed (GILIR-7).** `Model.detail_error` renders main's pane banner with the two wordings and an in-pane Retry; a failed read retries on the next reconnect/keepalive. | D16, U5 |
 | M | 438 `const message = comment().trim()` (submits trimmed text) | `app.mbt:908-918` trims only for validation, sends raw `model.comment` | NEW L |
 | M | 433-463 `submitComment` guarded by `actionBusy()` per action | `app.mbt` one global `busy` for every command | NEW L (no per-action busy labels “Sending…/Blocking…/Approving…/Unblocking…/Moving…/Re-queueing…”) |
 | L | 630/822/1176 `aria-label="Task stream"`, `aria-label="Task body"`, `aria-labelledby="stream-activity-heading"` | `view.mbt:825`, `1021` no aria | U22 |

@@ -197,13 +197,13 @@ showed errors.
 | R3 | M | Hooks delivered serially, no exponential backoff, failures not logged. | `runner.go:90-99,203-219` | `hooks.mbt:277-311` |
 | R4 | M | Hook config validation (name regex, unknown fields, argv, URL scheme/host/credentials) missing. | `config.go:26,53-107` | `hooks.mbt:20-98` |
 | R5 | M | Hook processes not in their own process group; descendants survive; no output caps. | `process_unix.go`, `deliver.go:19-55,139-143` | `hooks.mbt:177-258` |
-| R6 | M | RPC without `args` rejected (main defaults `{}`). | `localhttp.go:146-154` | `protocol/command.mbt:196,225` |
-| R7 | M | Unknown top-level/args fields ignored (main 400); `project_id:null` treated as absent. | `commands.go:424-488` | `command.mbt:191-326,649-658` |
-| R8 | M | Blank/long actor silently becomes `user` (main 400 `invalid_actor`). | `localhttp.go:137-144` | `http.mbt:309` |
-| R9 | M | SPA fallback serves index.html for any extensionless path (main 404s unknown routes). | `localhttp.go:377-425` | `http.mbt:434-465` |
-| R10 | M | CORS headers + 204 OPTIONS added (main: none, 405). | `localhttp.go:41-100` | `http.mbt:127-137,505-529` |
-| R11 | M | 5xx leaks internal error text (main: generic). | `localhttp.go:161-170,238-263` | `http.mbt:279-323` |
-| R12 | L | No HEAD/Range/conditional static serving; weaker CSP, no CORP, no static Origin check; no `GILIR_WEB_DIR`; extra hook env stripping (`*TOKEN*` etc.); comment edit/remove responses differ; Host check requires `GILIR_ALLOWED_HOSTS` for tailnet setups. | various | various |
+| R6 | M ✔ | RPC without `args` rejected (main defaults `{}`). Fixed: a missing `args` member means `{}`. | `localhttp.go:146-154` | `protocol/args.mbt`, `command.mbt` |
+| R7 | M ✔ | Unknown top-level/args fields ignored (main 400); `project_id:null` treated as absent. Fixed: a strict `ArgReader` rejects unknown top-level and per-command fields; an explicit `null`/`0`/negative id on `optionalIDValue` fields is invalid. | `commands.go:424-488` | `protocol/args.mbt`, `command.mbt` |
+| R8 | M ✔ | Blank/long actor silently becomes `user` (main 400 `invalid_actor`). Fixed: a blank actor is a 400 `invalid`; a non-blank actor is kept verbatim (no 128-char cap). | `localhttp.go:137-144` | `command.mbt`, `domain/model.mbt` |
+| R9 | M ✔ | SPA fallback serves index.html for any extensionless path (main 404s unknown routes). Fixed: only `/`, `/tasks/new`, `/projects`, `/projects/repos/new` and a canonical `/tasks/GILIR-<n>` answer the entry point; everything else 404s. | `localhttp.go:377-425` | `httpd/static.mbt` |
+| R10 | M ✔ | CORS headers + 204 OPTIONS added (main: none, 405). Fixed: no CORS headers; `OPTIONS`/non-POST on the RPC path is 405 `Allow: POST`, and on static is 405 `Allow: GET, HEAD`. | `localhttp.go:41-100` | `httpd/http.mbt` |
+| R11 | M ✔ | 5xx leaks internal error text (main: generic). Fixed: a 5xx always answers `internal server error`. | `localhttp.go:161-170,238-263` | `httpd/http.mbt` |
+| R12 | L ✔ | No HEAD/Range/conditional static serving; weaker CSP, no CORP, no static Origin check; no `GILIR_WEB_DIR`; extra hook env stripping (`*TOKEN*` etc.); comment edit/remove responses differ; Host check requires `GILIR_ALLOWED_HOSTS` for tailnet setups. Static serving, headers, Host/Origin and `GILIR_WEB_DIR` are fixed in GILIR-5; the hook-env and comment-response parts belong to their own tasks. | various | various |
 
 ## 6. Service, serve, self-update, install
 
@@ -262,7 +262,7 @@ per-area reports also add detail to the IDs above. ✔ = re-checked by hand.
 | N17 | M | `pending_input` is evaluated before `busy`, so a tree still working elsewhere is recorded as waiting on a person. |
 | N18 | M | `CloseDeparted` accepts any departed status instead of the single observed one. Re-attach emits spurious `session.linked`, and one refusal aborts the batch. |
 | N19 | M | Unreadable `/api/info` is swallowed (`pid=0`) and the tick still settles/closes attempts. Main fails the tick. |
-| N20 | M | No occupancy revision/change detection; the initial “not yet polled” state is absent. |
+| N20 | M ✔ | No occupancy revision/change detection. **Fixed by GILIR-7:** the initial state is `not yet polled`; a change to `occupied` or `watcher_error` advances the watcher revision and emits a `service` frame. |
 | N21 | M ✔ | State machine: `in-progress.starting` + TREE_ACTIVE → `running` (main refuses). Quiet/settle/input/timeout triggers there are ignored rather than refused. `blocked.manual` had a default detail of `Blocked` while main's default table leaves it empty. |
 
 ### OpenCode connection
