@@ -184,6 +184,10 @@ pub struct Model {
   /// without a request.
   deleted : Array[String]
   filter : TaskStatus?
+  /// The project the queue is scoped to, from the Projects card's metrics
+  /// button. `None` is "All projects". GILIR-30's management screen sets it;
+  /// GILIR-29's composer scope reads it as its preferred project.
+  project_filter : Int64?
   /// The new-task composer, including its own form-local error. The URL decides
   /// whether it is shown; the form itself is restored when the composer route
   /// opens (GILIR-29).
@@ -250,6 +254,17 @@ pub struct Model {
   /// Dispatch slots currently in use, from `service.status`. `None` while the
   /// watcher cannot read OpenCode, matching the original header which shows `-`.
   occupied : Int32?
+  /// Whether each management list has arrived yet, so the first run can tell
+  /// "no repositories" from "not loaded".
+  repos_load : ListLoad
+  projects_load : ListLoad
+  /// The add-repository form, and whether its card composer is open
+  /// (`route == AddRepo`).
+  add_repo : AddRepoForm
+  new_project : NewProjectForm
+  /// Per-row transient state, keyed by id. A missing key is the idle state.
+  repo_rows : Map[Int64, RepoRowState]
+  project_rows : Map[Int64, ProjectRowState]
 }
 
 ///|
@@ -357,6 +372,17 @@ pub(all) enum Msg {
   BodySaveRequested
   BodySaved(Int32, TaskId, String, Task)
   BodySaveFailed(Int32, TaskId, String)
+  /// A management list request failed; the code is kept so a later task can
+  /// distinguish "not found" from a transport failure.
+  ReposFailed(RpcError)
+  ProjectsFailed(RpcError)
+  AddRepo(AddRepoMsg)
+  NewProject(NewProjectMsg)
+  RepoRow(Int64, RepoRowMsg)
+  ProjectRow(Int64, ProjectRowMsg)
+  /// The Projects card's metrics button: scope the queue to one project.
+  ViewProjectTasks(Int64)
+  ProjectFilterChanged(Int64?)
 }
 
 ///|
@@ -381,6 +407,7 @@ fn initial_with(store : DraftStore) -> Model {
     detail_pending: false,
     deleted: [],
     filter: None,
+    project_filter: None,
     // The new-task draft is read when the composer route opens, not here: the
     // original restores it on mount so a filter change can shape the defaults
     // first.
@@ -416,6 +443,15 @@ fn initial_with(store : DraftStore) -> Model {
     blocker_reload: false,
     mobile_inspector: false,
     occupied: None,
+    repos_load: Pending,
+    projects_load: Pending,
+    add_repo: restore_add_repo_form(store),
+    new_project: {
+      ..empty_new_project_form(),
+      name: restore_new_project_name(store),
+    },
+    repo_rows: Map([]),
+    project_rows: Map([]),
   }
 }
 
@@ -539,10 +575,19 @@ fn apply_route(
   } else {
     model.composer
   }
+  // Entering the add-repository route remounts main's form, which re-reads the
+  // draft and clears its error. Leaving it closes nothing on the server, but the
+  // draft must follow what the fields last held, so re-read it on either edge.
+  let add_repo = if route == AddRepo || model.route == AddRepo {
+    restore_add_repo_form_keeping(model.store, busy=model.add_repo.busy)
+  } else {
+    model.add_repo
+  }
   let base = {
     ..model,
     route,
     composer,
+    add_repo,
     visit: model.visit + 1,
     detail_seq: model.detail_seq + 1,
     detail: None,
@@ -582,10 +627,16 @@ fn apply_route(
     },
   }
   let (base, detail) = request_detail(base, emit)
+  // Each routed form focuses its own first field once Rabbita has mounted it:
+  // main autofocuses the add-repository path input and the composer's title.
   if route == NewTask {
     let _ = focus_new_task_title()
+    (base, detail)
+  } else if route == AddRepo {
+    (base, @rabbita.batch([detail, focus_add_repo_path_cmd()]))
+  } else {
+    (base, detail)
   }
-  (base, detail)
 }
 
 ///|
@@ -676,36 +727,81 @@ fn repo_array(value : @json.Json) -> Array[Repo] {
 }
 
 ///|
-fn cmd_load(emit : @cmd.Emit[Msg]) -> @cmd.Cmd {
-  // Each list request owns its slot, so a poll supersedes the previous poll of
-  // the same list instead of racing it.
-  let tasks = rpc_cmd("task.list", @json.Json::object({}), slot="task.list", fn(
-    result,
-  ) {
-    match result {
-      Ok(value) => emit(TasksLoaded(task_array(value)))
-      Err(error) => emit(Failed(error.message))
-    }
-  })
-  let projects = rpc_cmd(
+/// Load the repository list. Split from `cmd_load` so a management action can
+/// reload just the list it changed, the way main's `loadRepos`/`loadProjects`
+/// are separate.
+fn cmd_list_repos(emit : @cmd.Emit[Msg]) -> @cmd.Cmd {
+  rpc_cmd(
+    "repo.list",
+    @json.Json::object({}),
+    slot="repo.list",
+    fn(result) {
+      match result {
+        Ok(value) => emit(ReposLoaded(repo_array(value)))
+        Err(error) => emit(ReposFailed(error))
+      }
+    },
+  )
+}
+
+///|
+fn cmd_list_projects(emit : @cmd.Emit[Msg]) -> @cmd.Cmd {
+  rpc_cmd(
     "project.list",
     @json.Json::object({}),
     slot="project.list",
     fn(result) {
       match result {
         Ok(value) => emit(ProjectsLoaded(project_array(value)))
+        Err(error) => emit(ProjectsFailed(error))
+      }
+    },
+  )
+}
+
+///|
+/// Reload the lists a management action changed. The row that asked for it
+/// stays busy until the payload arrives: `ReposLoaded`/`ProjectsLoaded` settle
+/// any row that is awaiting one, and `ReposFailed`/`ProjectsFailed` settle it
+/// too so a transient error cannot wedge the row.
+///
+/// The reload takes the same slot as the poll, so it supersedes an in-flight
+/// poll and the newest request is the one that lands. That is what stops a poll
+/// started before the change from delivering the old list afterwards and
+/// bringing a removed repository back.
+fn reload_lists(
+  emit : @cmd.Emit[Msg],
+  repos~ : Bool = false,
+  projects~ : Bool = false,
+) -> @cmd.Cmd {
+  let reloads : Array[@cmd.Cmd] = []
+  if repos {
+    reloads.push(cmd_list_repos(emit))
+  }
+  if projects {
+    reloads.push(cmd_list_projects(emit))
+  }
+  @rabbita.batch(reloads)
+}
+
+fn cmd_load(emit : @cmd.Emit[Msg]) -> @cmd.Cmd {
+  // Each list request owns its slot, so a poll supersedes the previous poll of
+  // the same list instead of racing it. Projects and repositories go through
+  // their own loaders (GILIR-30) because the management screen reloads each
+  // list separately and needs the list's own failure arm.
+  let tasks = rpc_cmd(
+    "task.list",
+    @json.Json::object({}),
+    slot="task.list",
+    fn(result) {
+      match result {
+        Ok(value) => emit(TasksLoaded(task_array(value)))
         Err(error) => emit(Failed(error.message))
       }
     },
   )
-  let repos = rpc_cmd("repo.list", @json.Json::object({}), slot="repo.list", fn(
-    result,
-  ) {
-    match result {
-      Ok(value) => emit(ReposLoaded(repo_array(value)))
-      Err(error) => emit(Failed(error.message))
-    }
-  })
+  let projects = cmd_list_projects(emit)
+  let repos = cmd_list_repos(emit)
   let status = rpc_cmd(
     "service.status",
     @json.Json::object({}),
@@ -1593,8 +1689,20 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
       ({ ..model, tasks, busy: false, }, @rabbita.none)
     }
     ProjectsLoaded(projects) => {
-      // Main's composer tracks the project list, so a project arriving later
-      // can complete the auto-selection it deferred.
+      // A project that disappeared must lose its row state, and a queue scoped
+      // to a project that no longer exists would stay filtered with no option
+      // selected, so the scope resets with it (GILIR-30).
+      let project_filter = match model.project_filter {
+        Some(id) =>
+          if projects.any(fn(project) { project.id == id }) {
+            model.project_filter
+          } else {
+            None
+          }
+        None => None
+      }
+      // main's composer tracks the project list (GILIR-29), so a project
+      // arriving later can complete the auto-selection it deferred.
       let composer = if model.route == NewTask {
         {
           ..model.composer,
@@ -1608,14 +1716,44 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
       } else {
         model.composer
       }
-      ({ ..model, projects, composer, }, @rabbita.none)
+      let next = {
+        ..model,
+        projects,
+        composer,
+        projects_load: Ready,
+        project_filter,
+        // The reload that a project command triggered lands here: every project
+        // row and the create form drop their busy state now, with the new list
+        // on screen.
+        project_rows: model.project_rows.map(fn(_id, state) {
+          settled_project_row(state)
+        }),
+        new_project: { ..model.new_project, busy: false, open: false },
+      }
+      let pruned = next.prune_manage_rows()
+      // A finished rename hands focus back to its Rename button, the way main's
+      // `createEffect` does once the editor closes.
+      let renamed = model.project_rows
+        .iter()
+        .filter(fn(entry) { was_renaming(entry.1) })
+        .map(fn(entry) { entry.0 })
+        .collect()
+      let cmd = if renamed.length() == 1 {
+        manage_focus_cmd(selector_for("data-project-rename", renamed[0]))
+      } else {
+        @rabbita.none
+      }
+      (
+        { ..next, project_rows: pruned.project_rows, repo_rows: pruned.repo_rows },
+        cmd,
+      )
     }
     ReposLoaded(repos) => {
       // The original mounts the composer only once repositories exist, so the
-      // first arrival re-runs the restore. Later arrivals are polls: re-running
-      // them would undo the user's choice. The restore also re-runs the project
-      // effects, so a new repository link can complete an auto-selection even
-      // when the project list polled first.
+      // first arrival re-runs the restore (GILIR-29). Later arrivals are polls:
+      // re-running them would undo the user's choice. The restore also re-runs
+      // the project effects, so a new repository link can complete an
+      // auto-selection even when the project list polled first.
       let composer = if model.route == NewTask &&
         model.composer.awaiting_repos &&
         repos.length() > 0 {
@@ -1633,8 +1771,67 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
       } else {
         model.composer
       }
-      ({ ..model, repos, composer, }, @rabbita.none)
+      let next = {
+        ..model,
+        repos,
+        composer,
+        repos_load: Ready,
+        // The reload that a repository command (or a successful add) triggered
+        // lands here, so rows and the add form settle against the new list.
+        repo_rows: model.repo_rows.map(fn(_id, state) { settled_repo_row(state) }),
+        add_repo: { ..model.add_repo, busy: false },
+      }
+      let pruned = next.prune_manage_rows()
+      // First run: the form only mounts once the empty list has arrived, so
+      // focus the path input now (main passes `autofocus` to the queue form).
+      let cmd = if model.route == Queue &&
+        model.repos_load != Ready &&
+        repos.length() == 0 {
+        focus_add_repo_path_cmd()
+      } else {
+        @rabbita.none
+      }
+      (
+        { ..next, repo_rows: pruned.repo_rows, project_rows: pruned.project_rows },
+        cmd,
+      )
     }
+    ReposFailed(error) =>
+      (
+        {
+          ..model,
+          repos_load: Failed,
+          error: error_text(error.message),
+          // A failed reload must not wedge a row: main's `finally` clears busy.
+          repo_rows: model.repo_rows.map(fn(_id, state) { settled_repo_row(state) }),
+          add_repo: { ..model.add_repo, busy: false },
+        },
+        @rabbita.none,
+      )
+    ProjectsFailed(error) =>
+      (
+        {
+          ..model,
+          projects_load: Failed,
+          error: error_text(error.message),
+          project_rows: model.project_rows.map(fn(_id, state) {
+            settled_project_row(state)
+          }),
+          new_project: { ..model.new_project, busy: false },
+        },
+        @rabbita.none,
+      )
+    AddRepo(msg) => update_add_repo(model, msg, emit)
+    NewProject(msg) => update_new_project(model, msg, emit)
+    RepoRow(id, msg) => update_repo_row(model, id, msg, emit)
+    ProjectRow(id, msg) => update_project_row(model, id, msg, emit)
+    ViewProjectTasks(id) => {
+      // main's metrics button scopes the queue to the project and goes there.
+      let scoped = { ..model, project_filter: Some(id) }
+      let (base, detail) = apply_route(scoped, Queue, emit)
+      (base, @rabbita.batch([detail, history_cmd(emit, "/")]))
+    }
+    ProjectFilterChanged(project) => ({ ..model, project_filter: project }, @rabbita.none)
     ServiceLoaded(settings, occupied~) =>
       (
         {
