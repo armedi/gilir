@@ -393,6 +393,160 @@ async test "a database without the comments table is adopted and recovered once"
 }
 
 ///|
+/// One first-release feed write: the activity row and, unless `event` is
+/// `None`, the events row with its own id, as that release allocated them.
+fn first_release_write(
+  activity_id : Int,
+  event : Int?,
+  kind : String,
+  timestamp : Int,
+  data : @json.Json,
+) -> Array[String] {
+  let rows = [
+    "INSERT INTO activity (id, type, actor, task_id, project_id, timestamp, data) VALUES (\{activity_id}, '\{kind}', 'user', 1, 1, \{timestamp}, '\{data.stringify()}')",
+  ]
+  match event {
+    Some(event_id) => {
+      let envelope = @json.Json::object({
+        "id": @json.Json::number(0.0),
+        "timestamp": @json.Json::number(timestamp.to_double()),
+        "actor": @json.Json::string("user"),
+        "type": @json.Json::string(kind),
+        "data": data,
+      })
+      rows.push(
+        "INSERT INTO events (id, timestamp, actor, type, data) VALUES (\{event_id}, \{timestamp}, 'user', '\{kind}', '\{envelope.stringify()}')",
+      )
+    }
+    None => ()
+  }
+  rows
+}
+
+///|
+fn first_release_comment(id : Int, message : String, edited_at : Int?) -> @json.Json {
+  let fields = {
+    "id": @json.Json::number(id.to_double()),
+    "task_id": @json.Json::string("GILIR-1"),
+    "actor": @json.Json::string("user"),
+    "message": @json.Json::string(message),
+    "created_at": @json.Json::number(1000.0),
+  }
+  match edited_at {
+    Some(at) => fields["edited_at"] = @json.Json::number(at.to_double())
+    None => ()
+  }
+  @json.Json::object({ "comment": @json.Json::object(fields) })
+}
+
+///|
+async test "a first-release database with purpose markers, edits and removals is adopted" {
+  let dir = @fs.tmpdir(prefix="gilir-first-markers-")
+  defer @fs.rmdir(dir, recursive=true)
+  let path = dir + "/markers.sqlite"
+  let marker = @json.Json::object({
+    "comment_id": @json.Json::number(600.0),
+    "purpose": @json.Json::string("review_comment"),
+  })
+  let removal = @json.Json::object({
+    "task_id": @json.Json::string("GILIR-1"),
+    "comment_id": @json.Json::number(602.0),
+  })
+  let status = @json.Json::object({ "task_id": @json.Json::string("GILIR-1") })
+  // Activity ids run one ahead of event ids after the review's marker (3).
+  let writes = first_release_write(1, Some(1), "task.created", 1000, status) +
+    first_release_write(
+      2,
+      Some(2),
+      "task.commented",
+      1000,
+      first_release_comment(600, "please fix", None),
+    ) +
+    first_release_write(3, None, "comment.purpose", 1000, marker) +
+    first_release_write(4, Some(3), "task.status_changed", 1000, status) +
+    first_release_write(
+      5,
+      Some(4),
+      "task.commented",
+      1000,
+      first_release_comment(601, "first text", None),
+    ) +
+    first_release_write(
+      6,
+      Some(5),
+      "task.comment_edited",
+      5000,
+      first_release_comment(601, "edited text", Some(5000)),
+    ) +
+    first_release_write(
+      7,
+      Some(6),
+      "task.commented",
+      1000,
+      first_release_comment(602, "gone", None),
+    ) +
+    first_release_write(8, Some(7), "task.comment_removed", 6000, removal)
+  raw_database(
+    path,
+    first_release_schema +
+    [
+      "INSERT INTO store_meta (key, value) VALUES ('database_id', 'markers')",
+      "INSERT INTO projects (name) VALUES ('Core')",
+      "INSERT INTO repos (path) VALUES ('/tmp/opencode/markers')",
+      "INSERT INTO project_repos (project_id, repo_id) VALUES (1, 1)",
+      "INSERT INTO tasks (project_id, repo_id, title, status_since, created_at, updated_at) VALUES (1, 1, 'legacy', 1000, 1000, 1000)",
+    ] +
+    writes +
+    ["INSERT INTO hook_cursors (hook, last_id, updated_at) VALUES ('deploy', 4, 1000)"],
+  )
+  let store = Store::open(path)
+  defer store.close()
+  let task = @domain.TaskId::new(1L).unwrap()
+  // The removed comment stays removed; the edited one keeps its last text;
+  // the review comment keeps the purpose the dispatch prompt looks for.
+  assert_eq(
+    store
+    .comments_for_task(task)
+    .map(fn(c) { (c.id, c.message, c.edited_at, c.purpose) }),
+    [
+      (600L, "please fix", None, "review_comment"),
+      (601L, "edited text", Some(5000L), "comment"),
+    ],
+  )
+  // The marker is gone and every event now carries its activity row's id, so
+  // the saved cursor still means "delivered through the status change".
+  assert_eq(
+    store.query_int(
+      "SELECT count(*) FROM activity WHERE type = 'comment.purpose'",
+      "count",
+    ),
+    0L,
+  )
+  assert_eq(
+    store.query_int(
+      "SELECT count(*) FROM activity a JOIN events e ON e.id = a.id AND e.type = a.type",
+      "count",
+    ),
+    7L,
+  )
+  assert_eq(store.query_int("SELECT count(*) FROM events", "count"), 7L)
+  assert_eq(store.hook_cursor("deploy"), (4L, true))
+  assert_eq(
+    store.query_int(
+      "SELECT count(*) FROM events WHERE id = 4 AND type = 'task.status_changed'",
+      "count",
+    ),
+    1L,
+  )
+  // New writes keep both feeds on one id.
+  let _ = store.comment("user", task, "after adoption")
+  assert_eq(
+    store.latest_activity_id(),
+    store.query_int("SELECT max(id) FROM events", "max"),
+  )
+}
+
+///|
 async test "an unversioned port database is adopted onto the current constraints" {
   let dir = @fs.tmpdir(prefix="gilir-adopt-")
   defer @fs.rmdir(dir, recursive=true)

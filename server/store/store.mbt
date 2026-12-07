@@ -257,7 +257,7 @@ fn Store::is_port_database(self : Store) -> Bool raise AppError {
 ///|
 /// An unversioned file is adopted when it carries either the current tables or
 /// the first release's tables (which lack `comments`), records an identity, and
-/// its two feeds hold exactly the same ids. Anything else is a foreign file.
+/// its two feeds pair up row for row. Anything else is a foreign file.
 fn Store::is_adoptable_port_database(self : Store) -> Bool raise AppError {
   if !self.has_tables(schema_tables) && !self.has_tables(legacy_schema_tables) {
     return false
@@ -265,16 +265,24 @@ fn Store::is_adoptable_port_database(self : Store) -> Bool raise AppError {
   if !self.has_database_id() {
     return false
   }
-  // Every port mutation wrote both feeds with the same id, so their id sets
-  // must be identical. A database whose feeds disagree cannot be one of ours,
-  // and adopting it would silently change what a stored hook cursor means
-  // (an event id that no longer maps to the same activity row).
+  // Every port mutation wrote both feeds together, so each event pairs with
+  // one activity row of the same type. The first release also wrote
+  // `comment.purpose` markers to `activity` alone and let both feeds allocate
+  // their own ids, so an event's id is its activity row's id less the markers
+  // before it (with no markers, the ids are equal). A database whose feeds
+  // disagree otherwise cannot be one of ours, and adopting it would silently
+  // change what a stored hook cursor means.
   let mismatched = self.query_int(
-    "SELECT (SELECT count(*) FROM (SELECT id FROM activity EXCEPT SELECT id FROM events)) + (SELECT count(*) FROM (SELECT id FROM events EXCEPT SELECT id FROM activity))",
+    "WITH paired AS (\{legacy_event_pairing}) SELECT (SELECT count(*) FROM (SELECT event_id, type FROM paired EXCEPT SELECT id, type FROM events)) + (SELECT count(*) FROM (SELECT id, type FROM events EXCEPT SELECT event_id, type FROM paired))",
     "schema inspection",
   )
   mismatched == 0L
 }
+
+///|
+/// Each non-marker activity row with the id its paired `events` row carries
+/// in an unadopted database: `(activity_id, event_id, type)`.
+let legacy_event_pairing : String = "SELECT id AS activity_id, id - markers AS event_id, type FROM (SELECT id, type, sum(type = 'comment.purpose') OVER (ORDER BY id) AS markers FROM activity) WHERE type <> 'comment.purpose'"
 
 ///|
 fn Store::has_database_id(self : Store) -> Bool raise AppError {
@@ -441,6 +449,9 @@ fn Store::adopt_schema(self : Store) -> Unit raise AppError {
         self.exec(create_table_sql(name))
       }
     }
+    // Before the append-only triggers return: fold the first release's
+    // activity-only purpose markers away so both feeds share ids again.
+    let purposes = self.fold_legacy_purpose_markers()
     for entry in sequences {
       let (name, seq) = entry
       let update = self.prepare(
@@ -495,9 +506,10 @@ fn Store::adopt_schema(self : Store) -> Unit raise AppError {
     step_write(clamp, "hook cursor clamp")
     // Comments that only exist in the event log get their row once, here.
     // Reopening never repeats it: the version stamp makes the next open
-    // `Current`. Only `task.commented` needs materializing: an edited or
-    // removed comment's row cannot exist otherwise, so its event is a replay
-    // of a row the adoption already copied.
+    // `Current`. The first release kept edits and removals in the event log
+    // too, so they are replayed onto the rows recovered here, and only those:
+    // a row the old `comments` table already held is its final state.
+    let recovered : Map[Int64, Int64] = Map([])
     let events = self.prepare(
       "SELECT id, timestamp, actor, data FROM events WHERE type = 'task.commented' ORDER BY id",
     )
@@ -539,7 +551,7 @@ fn Store::adopt_schema(self : Store) -> Unit raise AppError {
       // One statement per row: a stepped statement is exhausted and cannot be
       // re-bound.
       let insert = self.prepare(
-        "INSERT OR IGNORE INTO comments (id, task_id, actor, message, purpose, created_at) SELECT ?, ?, ?, ?, 'comment', ? WHERE EXISTS (SELECT 1 FROM tasks WHERE seq = ?)",
+        "INSERT OR IGNORE INTO comments (id, task_id, actor, message, purpose, created_at) SELECT ?, ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM tasks WHERE seq = ?)",
       )
       bind_int(insert, 1, comment_id)
       bind_int(insert, 2, task_seq)
@@ -547,11 +559,18 @@ fn Store::adopt_schema(self : Store) -> Unit raise AppError {
         insert, 3, legacy_text(comment, "actor").unwrap_or(event_actor),
       )
       bind_text(insert, 4, legacy_text(comment, "message").unwrap_or(""))
+      bind_text(insert, 5, purposes.get(comment_id).unwrap_or("comment"))
       bind_int(
-        insert, 5, legacy_number(comment, "created_at").unwrap_or(timestamp),
+        insert, 6, legacy_number(comment, "created_at").unwrap_or(timestamp),
       )
-      bind_int(insert, 6, task_seq)
+      bind_int(insert, 7, task_seq)
       step_write(insert, "comment recovery")
+      if self.changes() > 0L {
+        recovered[comment_id] = task_seq
+      }
+    }
+    if recovered.length() > 0 {
+      self.replay_legacy_comment_changes(recovered)
     }
     self.exec("PRAGMA user_version = \{SCHEMA_VERSION}")
   }) catch {
@@ -572,16 +591,155 @@ fn Store::adopt_schema(self : Store) -> Unit raise AppError {
 }
 
 ///|
-/// Extract the comment object from a stored `events` envelope. The envelope is
-/// `{id, timestamp, actor, type, data}`, and a comment event's payload is
-/// `{"comment": {...}}`.
-fn legacy_comment_payload(envelope_text : String) -> @json.Json? {
-  let envelope = @json.parse(envelope_text) catch { _ => return None }
-  let payload = match legacy_field(envelope, "data") {
-    Some(value) => value
-    None => return None
+/// The first release wrote a `comment.purpose` row to `activity` alone after a
+/// review or unblock comment, while both feeds allocated their own ids. Pair
+/// every event with its activity row again (`legacy_event_pairing`), drop the
+/// markers, and return the purpose each recorded, by comment id. A database
+/// without markers is left as it is. Runs inside adoption, on the rebuilt
+/// tables, before the append-only triggers exist.
+fn Store::fold_legacy_purpose_markers(
+  self : Store,
+) -> Map[Int64, String] raise AppError {
+  let purposes : Map[Int64, String] = Map([])
+  let read = self.prepare(
+    "SELECT data FROM activity WHERE type = 'comment.purpose' ORDER BY id",
+  )
+  let markers : Array[String] = []
+  let failed = try {
+    while read.step() {
+      markers.push(column_text(read, 0))
+    }
+    false
+  } catch {
+    _ => true
   }
-  legacy_field(payload, "comment")
+  Store::finalize(read)
+  if failed {
+    raise @protocol.Internal("sqlite: comment purpose read failed")
+  }
+  if markers.is_empty() {
+    return purposes
+  }
+  for text in markers {
+    let data = @json.parse(text) catch { _ => continue }
+    match (legacy_number(data, "comment_id"), legacy_text(data, "purpose")) {
+      (Some(id), Some(purpose)) if purpose == "review_comment" ||
+        purpose == "unblock" => purposes[id] = purpose
+      _ => ()
+    }
+  }
+  // Event ids only ever move up to their activity id, so negate them first
+  // and no renumbered id can collide with one not yet moved.
+  self.exec(
+    "CREATE TEMP TABLE gilir_event_ids AS SELECT activity_id, event_id FROM (\{legacy_event_pairing})",
+  )
+  self.exec("UPDATE events SET id = -id")
+  self.exec(
+    "UPDATE events SET id = (SELECT activity_id FROM temp.gilir_event_ids WHERE event_id = -events.id)",
+  )
+  self.exec("DROP TABLE temp.gilir_event_ids")
+  self.exec("DELETE FROM activity WHERE type = 'comment.purpose'")
+  purposes
+}
+
+///|
+/// Apply the first release's event-only comment edits and removals, in event
+/// order, to the comments recovered by adoption (`recovered` maps a comment id
+/// to its task). An event naming another comment or task changes nothing.
+fn Store::replay_legacy_comment_changes(
+  self : Store,
+  recovered : Map[Int64, Int64],
+) -> Unit raise AppError {
+  let read = self.prepare(
+    "SELECT timestamp, type, data FROM events WHERE type IN ('task.comment_edited', 'task.comment_removed') ORDER BY id",
+  )
+  let rows : Array[(Int64, String, String)] = []
+  let failed = try {
+    while read.step() {
+      rows.push(
+        (column_timestamp(read, 0), column_text(read, 1), column_text(read, 2)),
+      )
+    }
+    false
+  } catch {
+    _ => true
+  }
+  Store::finalize(read)
+  if failed {
+    raise @protocol.Internal("sqlite: comment change read failed")
+  }
+  for row in rows {
+    let (timestamp, kind, data_text) = row
+    let data = match legacy_event_data(data_text) {
+      Some(value) => value
+      None => continue
+    }
+    if kind == "task.comment_edited" {
+      let comment = match legacy_field(data, "comment") {
+        Some(value) => value
+        None => continue
+      }
+      let (comment_id, task_seq) = match
+        (legacy_number(comment, "id"), legacy_task_seq(comment)) {
+        (Some(id), Some(seq)) => (id, seq)
+        _ => continue
+      }
+      let message = match legacy_text(comment, "message") {
+        Some(text) if trim_space(text).length() > 0 => text
+        _ => continue
+      }
+      if recovered.get(comment_id) != Some(task_seq) {
+        continue
+      }
+      let update = self.prepare(
+        "UPDATE comments SET message = ?, edited_at = ? WHERE id = ? AND task_id = ? AND removed_at IS NULL",
+      )
+      bind_text(update, 1, message)
+      bind_int(
+        update, 2, legacy_number(comment, "edited_at").unwrap_or(timestamp),
+      )
+      bind_int(update, 3, comment_id)
+      bind_int(update, 4, task_seq)
+      step_write(update, "comment edit recovery")
+    } else {
+      let comment_id = match legacy_number(data, "comment_id") {
+        Some(id) => id
+        None => continue
+      }
+      let task_seq = match legacy_task_seq(data) {
+        Some(seq) => seq
+        None => continue
+      }
+      if recovered.get(comment_id) != Some(task_seq) {
+        continue
+      }
+      let update = self.prepare(
+        "UPDATE comments SET removed_at = ? WHERE id = ? AND task_id = ? AND removed_at IS NULL",
+      )
+      bind_int(update, 1, timestamp)
+      bind_int(update, 2, comment_id)
+      bind_int(update, 3, task_seq)
+      step_write(update, "comment removal recovery")
+    }
+  }
+}
+
+///|
+/// The payload of a stored `events` envelope, `{id, timestamp, actor, type,
+/// data}`.
+fn legacy_event_data(envelope_text : String) -> @json.Json? {
+  let envelope = @json.parse(envelope_text) catch { _ => return None }
+  legacy_field(envelope, "data")
+}
+
+///|
+/// Extract the comment object from a stored `events` envelope. A comment
+/// event's payload is `{"comment": {...}}`.
+fn legacy_comment_payload(envelope_text : String) -> @json.Json? {
+  match legacy_event_data(envelope_text) {
+    Some(payload) => legacy_field(payload, "comment")
+    None => None
+  }
 }
 
 ///|
