@@ -8,6 +8,16 @@ async fn serve_run(options : Options) -> Unit raise @protocol.AppError {
     Some(value) => value
     None => default_db()
   }
+  // Hooks are configuration, not service state: a bad hooks file must fail
+  // startup before the service creates a database or takes its lock.
+  let hooks_configs = match @env.get_env_var("GILIR_HOOKS") {
+    Some(path) if path.trim().length() > 0 =>
+      @hooks.load_configs(path) catch {
+        (error : @protocol.AppError) =>
+          raise @protocol.Invalid("GILIR_HOOKS: \{error.message()}")
+      }
+    _ => []
+  }
   ensure_parent_dir(db)
   let lock = acquire_lock(db + ".lock")
   let store = {
@@ -17,15 +27,8 @@ async fn serve_run(options : Options) -> Unit raise @protocol.AppError {
   let app = @httpd.App::new(store)
   let discovery = @opencode.discover() catch { _ => { url: "", password: "", } }
   let client = @opencode.Client::new(discovery)
-  let hooks_configs = match @env.get_env_var("GILIR_HOOKS") {
-    Some(path) if path.trim().length() > 0 => {
-      let configs = @hooks.load_configs(path)
-      for config in configs {
-        @hooks.initialize_cursor(store, config)
-      }
-      configs
-    }
-    _ => []
+  for config in hooks_configs {
+    @hooks.initialize_cursor(store, config)
   }
   let service_url = service_url(host, port)
   let allowed_hosts = []
@@ -68,7 +71,7 @@ async fn serve_run(options : Options) -> Unit raise @protocol.AppError {
         })
       })
       group.spawn_bg(async fn() {
-        @hooks.run(store, hooks_configs, service_url)
+        @hooks.run_to_stderr(store, hooks_configs, service_url)
       })
     })
     0
