@@ -269,37 +269,136 @@ pub(all) struct OpenCodeObservation {
 }
 
 ///|
+/// What the watcher learned about an attempt's link and its bootstrap prompt.
+/// This is the port's encoding of main's `delivered`/`deliveredAt`/`resumed`/
+/// missing-session signals; keeping it as one value makes the states mutually
+/// exclusive instead of a set of loosely-related booleans.
+#derive(Eq, @debug.Debug)
+pub(all) enum SessionLink {
+  /// No session is linked yet: bootstrap runs create, link, prompt, so the
+  /// attempt is unprompted.
+  Unlinked
+  /// The linked session (or its inbox/message lookup) is OpenCode's tagged
+  /// 404: the session no longer exists.
+  Vanished
+  /// The session exists but has neither queued nor delivered our bootstrap
+  /// prompt: it never received the task.
+  Undelivered
+  /// `msg_gilir_<attempt>` is still in the session's inbox, so OpenCode has
+  /// not delivered it yet. That is work the server will do.
+  Queued
+  /// The bootstrap prompt was delivered at `at` (OpenCode's creation time).
+  Delivered(at~ : Int64)
+  /// The attempt runs a session a person continued by hand rather than the
+  /// deterministic bootstrap one; it has no bootstrap prompt to look for.
+  Resumed
+}
+
+///|
+/// The observation recorded for one open attempt this tick.
 pub(all) struct AttemptObservation {
   attempt_id : String
-  /// The attempt's whole session tree is doing work: a running session, or a
-  /// background shell in its worktree.
-  tree_active : Bool
+  /// The attempt's link and bootstrap-prompt state.
+  link : SessionLink
+  /// A session of the attempt's tree runs (main's `len(work.active) > 0`).
+  active : Bool
+  /// Work that is not waiting on a person: a running shell in the worktree, an
+  /// undelivered inbox item on the same server, or an active session that is
+  /// not (and does not wait on a descendant that is) asking for input.
+  busy : Bool
   /// The attempt's own session tree — the linked session, or the deterministic
   /// `ses_gilir_*` session when the link was not persisted before the session
   /// started — has running sessions. Only slot accounting reads this: an
   /// `in-progress.starting` attempt whose prompt is not confirmed still holds
   /// its slot while its tree runs.
   own_tree_active : Bool
-  pending_input : Bool
-  quiet : Bool
-  failed : Bool
-  settle_elapsed : Bool
+  /// Main's detail text when a form or permission in the tree waits on a
+  /// person, e.g. `Waiting on question: Which database?`.
+  waiting_for : String?
   /// The task has waited for a person longer than WaitTimeout.
   wait_elapsed : Bool
+  /// The task has settled for longer than SettleTimeout.
+  settle_elapsed : Bool
   /// When OpenCode last saw the session go idle, if reported.
   idle_at : Int64?
   /// The session's terminal outcome (`succeeded`, `failed`, `interrupted`).
   outcome : String?
-  session_id : String?
-  session_url : String?
-  /// When OpenCode confirms it accepted the attempt's bootstrap prompt, if it
-  /// did. `None` means no delivery evidence: the message is still queued, was
-  /// never accepted, or the attempt runs a resumed session that has no
-  /// bootstrap prompt.
-  prompt_delivered_at : Int64?
-  /// Human-readable failure detail supplied by the OpenCode observation.
-  failure_detail : String?
 }
+
+///|
+/// The quiet observation of an attempt that has no session yet.
+pub fn AttemptObservation::new(attempt_id : String) -> AttemptObservation {
+  {
+    attempt_id,
+    link: Unlinked,
+    active: false,
+    busy: false,
+    own_tree_active: false,
+    waiting_for: None,
+    wait_elapsed: false,
+    settle_elapsed: false,
+    idle_at: None,
+    outcome: None,
+  }
+}
+
+///|
+/// The attempt's session tree is doing work: a running session or a shell in
+/// its worktree.
+pub fn AttemptObservation::tree_active(self : AttemptObservation) -> Bool {
+  self.active || self.busy
+}
+
+///|
+/// A prompt was accepted for this attempt (queued, delivered, or resumed).
+pub fn AttemptObservation::prompt_seen(self : AttemptObservation) -> Bool {
+  match self.link {
+    Queued | Delivered(_) | Resumed => true
+    Unlinked | Vanished | Undelivered => false
+  }
+}
+
+///|
+/// The attempt still awaits its bootstrap prompt (never delivered or never
+/// linked). Only such an attempt may be re-bootstrapped.
+pub fn AttemptObservation::awaits_prompt(self : AttemptObservation) -> Bool {
+  match self.link {
+    Unlinked | Undelivered => true
+    Vanished | Queued | Delivered(_) | Resumed => false
+  }
+}
+
+///|
+/// Whether OpenCode delivered the bootstrap prompt, and when. A resumed session
+/// was prompted by the attempt that created it, so it counts as delivered at
+/// `0`: any outcome it shows is newer than that.
+pub fn AttemptObservation::delivered_at(self : AttemptObservation) -> Int64? {
+  match self.link {
+    Delivered(at~) => Some(at)
+    Resumed => Some(0L)
+    Unlinked | Vanished | Undelivered | Queued => None
+  }
+}
+
+///|
+/// Whether the observed run happened after our prompt was delivered. A run
+/// whose `idle_at` predates delivery is a stale outcome from an earlier turn in
+/// the same session and must not close a fresh attempt. A resumed session was
+/// already prompted by the attempt that created it, so it always counts.
+pub fn AttemptObservation::ran_after_prompt(
+  self : AttemptObservation,
+) -> Bool {
+  match self.link {
+    Resumed => true
+    Delivered(at~) =>
+      match self.idle_at {
+        Some(idle) => idle >= at
+        None => false
+      }
+    Unlinked | Vanished | Undelivered | Queued => true
+  }
+}
+
 
 ///|
 pub(all) struct StoreSnapshot {
@@ -323,12 +422,19 @@ pub(all) enum DispatchDecision {
   WaitFor(attempt_id~ : String, trigger~ : Trigger)
   FailAttempt(attempt_id~ : String, detail~ : String)
   /// Close an attempt whose task left scheduler ownership and whose session
-  /// tree has stopped. It fires no trigger: the task already moved.
+  /// tree has stopped. It fires no trigger: the task already moved. `expected`
+  /// is the single status observed this tick, so a task that moved again
+  /// between the observation and the write keeps its attempt open.
   CloseDeparted(
     attempt_id~ : String,
     outcome~ : AttemptOutcome,
     detail~ : String,
+    expected~ : TaskStatus,
   )
+  /// Settle an attempt whose prompt was never sent against a previous server
+  /// process: abandon it if its task moved away, otherwise fail it so the user
+  /// can retry from todo.
+  SettleUnprompted(attempt_id~ : String, detail~ : String)
   Idle
 }
 

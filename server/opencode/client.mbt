@@ -253,12 +253,39 @@ fn Client::headers(self : Client) -> Map[@http.CaseInsensitiveString, String] {
 }
 
 ///|
-async fn Client::request(
+/// One answered HTTP exchange. OpenCode tags its error bodies with a `_tag`
+/// field that identifies what the 404 is about (`SessionNotFoundError`,
+/// `MessageNotFoundError`, `LocationNotFoundError`, ...), so callers can tell a
+/// deleted row from a route or a server the client does not understand.
+pub(all) struct HttpResponse {
+  code : Int32
+  tag : String
+  message : String
+  body : @json.Json
+}
+
+///|
+/// The `_tag`/`message` OpenCode reports in a non-2xx body, truncated like
+/// main does. A body that is not an object, or does not name them, yields empty
+/// strings, which read as "untagged".
+fn error_tag(value : @json.Json) -> (String, String) {
+  let tag = json_string(value, "_tag").unwrap_or("")
+  let message = json_string(value, "message").unwrap_or("")
+  // The tag is compared exactly, so it is only length-bounded, never trimmed:
+  // a whitespace-padded tag is not the tagged 404 main recognises.
+  (truncate(tag, 100), truncate(message.trim().to_owned(), 300))
+}
+
+///|
+/// Send one request and return its status, tag and body. Transport and
+/// authentication failures are raised; a non-2xx status is returned so the
+/// caller can interpret the tag. This is the one place the tag is read.
+async fn Client::exchange(
   self : Client,
   verb : @http.RequestMethod,
   path : String,
   payload : @json.Json?,
-) -> @json.Json raise @protocol.AppError {
+) -> HttpResponse raise @protocol.AppError {
   let headers = self.headers()
   // `@http.request` writes a `Json` body as empty; send the serialized string
   // so OpenCode actually receives the payload.
@@ -281,26 +308,72 @@ async fn Client::request(
       "cannot authenticate to OpenCode: check OPENCODE_PASSWORD or the managed service password",
     )
   }
+  let text = data.text() catch { _ => "" }
+  let parsed = @json.parse(text) catch { _ => @json.null }
+  let (tag, message) = if response.code >= 200 && response.code < 300 {
+    ("", "")
+  } else {
+    error_tag(parsed)
+  }
+  {
+    code: response.code,
+    tag,
+    message,
+    body: if response.code >= 200 && response.code < 300 {
+      parsed
+    } else {
+      @json.null
+    },
+  }
+}
+
+///|
+/// The `opencode: ...` text for a failed exchange, matching main's formatting.
+fn describe_http(
+  verb : @http.RequestMethod,
+  path : String,
+  response : HttpResponse,
+) -> String {
+  let mut text = "OpenCode " +
+    method_name(verb) +
+    " " +
+    path +
+    ": HTTP " +
+    response.code.to_string()
+  if response.tag.length() > 0 {
+    text = text + " " + response.tag
+  }
+  if response.message.length() > 0 {
+    text = text + ": " + response.message
+  }
+  text
+}
+
+///|
+/// The status a tagged 404 reports, or `None` for any other answer. Only a
+/// tagged 404 means "this row is gone"; an untagged 404 is a routing or server
+/// problem and must fail like any other error.
+fn tagged_404(response : HttpResponse, tag : String) -> Bool {
+  response.code == 404 && response.tag == tag
+}
+
+///|
+async fn Client::request(
+  self : Client,
+  verb : @http.RequestMethod,
+  path : String,
+  payload : @json.Json?,
+) -> @json.Json raise @protocol.AppError {
+  let response = self.exchange(verb, path, payload)
   if response.code == 404 {
     // A tagged 404 is the documented "this row is gone" answer. Callers use it
     // to distinguish a deleted session from an unreadable server.
     raise @protocol.NotFound("OpenCode 404 for \{path}")
   }
   if response.code < 200 || response.code >= 300 {
-    let text = data.text() catch { _ => "" }
-    let detail = if text.trim().length() > 0 {
-      " — " + truncate(text.trim().to_owned(), 200)
-    } else {
-      ""
-    }
-    raise @protocol.Internal(
-      "OpenCode \{method_name(verb)} \{path}: HTTP \{response.code}\{detail}",
-    )
+    raise @protocol.Internal(describe_http(verb, path, response))
   }
-  let text = data.text() catch { _ => "{}" }
-  @json.parse(text) catch {
-    _ => @json.null
-  }
+  response.body
 }
 
 ///|
@@ -362,14 +435,22 @@ fn json_int(value : @json.Json, name : String) -> Int64? {
 pub async fn Client::server_pid(
   self : Client,
 ) -> Int64 raise @protocol.AppError {
+  // Main reads the pid at the top level of `/api/info` (unwrapped) and requires
+  // a positive integer. Accepting a wrapped or fractional pid would let an
+  // unreadable identity look like a live server and mask a restart.
   let info = self.request(@http.RequestMethod::Get, "/api/info", None)
-  match json_int(data_of(info), "pid") {
-    Some(value) =>
-      if value <= 0L {
-        raise @protocol.Internal("OpenCode /api/info returned an invalid pid")
+  match field(info, "pid") {
+    Some(@json.Json::Number(value, ..)) =>
+      if value < 1.0 || value > 9007199254740992.0 ||
+        value != value.floor() {
+        raise @protocol.Internal(
+          "OpenCode /api/info returned an invalid pid",
+        )
       } else {
-        value
+        value.to_int64()
       }
+    Some(_) =>
+      raise @protocol.Internal("OpenCode /api/info returned an invalid pid")
     None => raise @protocol.Internal("OpenCode /api/info is missing pid")
   }
 }
@@ -460,13 +541,45 @@ fn session_from(value : @json.Json) -> SessionInfo raise @protocol.AppError {
         None => None
       }
   }
+  let parent_id = match json_string(value, "parentID") {
+    // An empty parentID is a root in OpenCode, not a parent to fetch.
+    Some(parent) =>
+      if parent.trim().length() > 0 {
+        Some(parent)
+      } else {
+        None
+      }
+    None => None
+  }
   {
     id,
     directory,
-    parent_id: json_string(value, "parentID"),
+    parent_id,
     idle_at,
     outcome: json_string(value, "outcome"),
   }
+}
+
+///|
+/// Request one object, treating only OpenCode's tagged 404 for `tag` as
+/// `NotFound`. An untagged or differently-tagged 404 is an unreadable server or
+/// route, so it fails like any other error instead of masquerading as a
+/// missing row.
+async fn Client::request_tagged(
+  self : Client,
+  verb : @http.RequestMethod,
+  path : String,
+  payload : @json.Json?,
+  tag : String,
+) -> @json.Json raise @protocol.AppError {
+  let response = self.exchange(verb, path, payload)
+  if tagged_404(response, tag) {
+    raise @protocol.NotFound("OpenCode 404 for \{path}")
+  }
+  if response.code < 200 || response.code >= 300 {
+    raise @protocol.Internal(describe_http(verb, path, response))
+  }
+  response.body
 }
 
 ///|
@@ -479,12 +592,21 @@ pub async fn Client::session(
   if !session_id.has_prefix("ses") {
     raise @protocol.Invalid("invalid OpenCode session id")
   }
-  let value = self.request(
+  let value = self.request_tagged(
     @http.RequestMethod::Get,
     "/api/session/" + encode_path(session_id),
     None,
+    "SessionNotFoundError",
   )
-  session_from(data_of(value))
+  let info = session_from(data_of(value))
+  // A reply for another session would let a stale or wrong row attach itself
+  // to this tree, so identity is checked before anything caches it.
+  if info.id != session_id {
+    raise @protocol.Internal(
+      "OpenCode returned session \{info.id}, expected \{session_id}",
+    )
+  }
+  info
 }
 
 ///|
@@ -580,20 +702,20 @@ async fn Client::location(
   if !directory.has_prefix("/") {
     raise @protocol.Invalid("OpenCode location directory must be absolute")
   }
-  let value = self.request(
-    @http.RequestMethod::Get,
-    endpoint + "?location%5Bdirectory%5D=" + encode_query(directory),
-    None,
-  ) catch {
-    (error : @protocol.AppError) =>
-      match error {
-        // OpenCode returns a tagged 404 for a directory it does not know;
-        // that means "no pending items", not an unreadable server.
-        NotFound(_) => return []
-        _ => raise error
-      }
+  let path = endpoint + "?location%5Bdirectory%5D=" + encode_query(directory)
+  let response = self.exchange(@http.RequestMethod::Get, path, None)
+  // Only the tagged LocationNotFoundError means OpenCode does not know this
+  // directory, which reads as "no pending items". An untagged 404 is a broken
+  // route or server and must fail, otherwise a real outage looks quiet.
+  if tagged_404(response, "LocationNotFoundError") {
+    return []
   }
-  location_data(value)
+  if response.code < 200 || response.code >= 300 {
+    raise @protocol.Internal(
+      describe_http(@http.RequestMethod::Get, path, response),
+    )
+  }
+  location_data(response.body)
 }
 
 ///|
@@ -627,6 +749,7 @@ pub(all) struct PendingPermission {
   id : String
   session_id : String
   action : String
+  resources : Array[String]
   message : String
 }
 
@@ -651,10 +774,29 @@ pub async fn Client::location_permissions(
     if action.length() == 0 {
       raise @protocol.Internal("OpenCode permission \{id} has no action")
     }
+    let resources : Array[String] = []
+    match field(entry, "resources") {
+      Some(@json.Json::Array(values)) =>
+        for value in values {
+          match value {
+            @json.Json::String(text) => resources.push(text)
+            _ =>
+              raise @protocol.Internal(
+                "OpenCode permission \{id} has a non-string resource",
+              )
+          }
+        }
+      Some(@json.Json::Null) | None => ()
+      Some(_) =>
+        raise @protocol.Internal(
+          "OpenCode permission \{id} resources are not an array",
+        )
+    }
     items.push({
       id,
       session_id,
       action,
+      resources,
       message: json_string(entry, "message").unwrap_or(""),
     })
   }
@@ -692,10 +834,14 @@ pub async fn Client::inbox(
   self : Client,
   session_id : String,
 ) -> Array[String] raise @protocol.AppError {
-  let value = self.request(
+  if !session_id.has_prefix("ses") {
+    raise @protocol.Invalid("invalid OpenCode session id")
+  }
+  let value = self.request_tagged(
     @http.RequestMethod::Get,
     "/api/session/" + encode_path(session_id) + "/inbox",
     None,
+    "SessionNotFoundError",
   )
   let ids : Array[String] = []
   for entry in location_data(value) {
@@ -709,29 +855,46 @@ pub async fn Client::inbox(
 }
 
 ///|
-/// The creation time (Unix ms) of a delivered user message
-/// (`GET /api/session/<id>/message/<id>`). A message still queued in the inbox
-/// is a `NotFound`, which the caller reads as "not delivered yet".
+/// The creation time (Unix ms) of a delivered user message, or `None` when the
+/// session exists but has not delivered that message yet (OpenCode's tagged
+/// `MessageNotFoundError`). A vanished session raises `NotFound` so the caller
+/// can fail the attempt instead of reading "not delivered".
 pub async fn Client::message_created_at(
   self : Client,
   session_id : String,
   message_id : String,
-) -> Int64 raise @protocol.AppError {
+) -> Int64? raise @protocol.AppError {
   if !session_id.has_prefix("ses") {
     raise @protocol.Invalid("invalid OpenCode session id")
   }
   if !message_id.has_prefix("msg_") {
     raise @protocol.Invalid("invalid OpenCode message id")
   }
-  let value = self.request(
-    @http.RequestMethod::Get,
-    "/api/session/" +
+  let path = "/api/session/" +
     encode_path(session_id) +
     "/message/" +
-    encode_path(message_id),
-    None,
-  )
-  let message = data_of(value)
+    encode_path(message_id)
+  let response = self.exchange(@http.RequestMethod::Get, path, None)
+  if tagged_404(response, "MessageNotFoundError") {
+    return None
+  }
+  if tagged_404(response, "SessionNotFoundError") {
+    raise @protocol.NotFound("OpenCode 404 for \{path}")
+  }
+  if response.code < 200 || response.code >= 300 {
+    raise @protocol.Internal(
+      describe_http(@http.RequestMethod::Get, path, response),
+    )
+  }
+  // The reply must be a `data`-wrapped user message; an unwrapped or wrongly
+  // typed body is not evidence of delivery.
+  let message = match field(response.body, "data") {
+    Some(@json.Json::Object(_) as value) => value
+    _ =>
+      raise @protocol.Internal(
+        "OpenCode /api/session message response is missing data",
+      )
+  }
   if json_string(message, "id") != Some(message_id) ||
     json_string(message, "type") != Some("user") {
     raise @protocol.Internal(
@@ -743,7 +906,14 @@ pub async fn Client::message_created_at(
     None => None
   }
   match created {
-    Some(at) => at
+    Some(at) =>
+      if at < 0L || at > 9007199254740992L {
+        raise @protocol.Internal(
+          "OpenCode message \{message_id} has an invalid creation time",
+        )
+      } else {
+        Some(at)
+      }
     None =>
       raise @protocol.Internal(
         "OpenCode message \{message_id} has no creation time",

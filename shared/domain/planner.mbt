@@ -35,6 +35,9 @@ pub fn OpenCodeObservation::attempt(
 /// The rules, shared with `Store::open_slot_count` so the scheduler and the
 /// pre-reservation recheck cannot drift:
 ///   * waiting, in-progress.running and in-progress.settling always hold one;
+///   * a vanished session still holds one while a worktree shell runs, and an
+///     undelivered prompt still holds one while the session is active — main
+///     classifies both as occupying before it looks at the task status;
 ///   * in-progress.starting holds one once its prompt may be in flight, or as
 ///     soon as its own session tree runs (the link may not be persisted yet);
 ///   * blocked.manual holds one only while its session tree or worktree shells
@@ -51,12 +54,27 @@ pub fn attempt_holds_slot(
     return true
   }
   let tree_active = match observed {
-    Some(item) => item.tree_active
+    Some(item) => item.tree_active()
     None => false
   }
   let own_tree_active = match observed {
     Some(item) => item.own_tree_active
     None => false
+  }
+  // Two observations main returns as `occupying` regardless of the task status:
+  // a session that vanished while its worktree shell runs, and a prompt the
+  // server has not delivered while the session is active.
+  let owns_work = match observed {
+    Some(item) =>
+      match item.link {
+        Vanished => item.busy
+        Undelivered => item.active
+        _ => false
+      }
+    None => false
+  }
+  if owns_work {
+    return true
   }
   match attempt.task_status {
     InProgress(Starting) => attempt.prompt_claimed || own_tree_active
@@ -183,53 +201,18 @@ pub fn select_reattach(
 }
 
 ///|
-/// Whether a manually blocked attempt's session has finished its work.
-///
-/// A claim alone does not prove delivery: the bootstrap message may still sit
-/// in OpenCode's inbox. The run counts as finished only when nothing of the tree
-/// is active or waiting on a person and the recorded success came after the
-/// attempt's bootstrap was delivered, so an outcome left over from an earlier
-/// turn cannot close a fresh attempt. A resumed session has no bootstrap prompt
-/// and is taken as already delivered, as main does: its observable `outcome` is
-/// the only finish signal Gilir has.
-fn blocked_session_finished(
-  attempt : DispatchAttempt,
-  item : AttemptObservation,
-  observation : OpenCodeObservation,
-) -> Bool {
-  if item.tree_active || item.pending_input {
-    return false
-  }
-  if item.outcome != Some("succeeded") {
-    return false
-  }
-  if server_restarted(attempt, observation) {
-    return false
-  }
-  let idle_at = match item.idle_at {
-    Some(value) => value
-    None => return false
-  }
-  match item.prompt_delivered_at {
-    Some(delivered_at) => idle_at >= delivered_at
-    None =>
-      // No bootstrap delivery evidence. Only a resumed session qualifies: its
-      // linked session is not the deterministic bootstrap one. A person's
-      // session was already prompted by the attempt that created it, so main
-      // treats it as delivered with no reattachment-time cutoff; the quiet,
-      // succeeded outcome is the whole finish signal. A bootstrap with a
-      // queued message must stay open.
-      match attempt.session_id {
-        Some(session_id) => session_id != attempt_session_id(attempt.id)
-        None => false
-      }
+/// The failure text for an observed failed/interrupted session.
+fn session_failure(item : AttemptObservation) -> String {
+  match item.outcome {
+    Some(value) => "OpenCode session " + value
+    None => "OpenCode session failed"
   }
 }
 
 ///|
-/// Whether the OpenCode server changed under a still-reserved attempt, so an
-/// outcome recorded by the previous server is stale. A missing observed pid
-/// says nothing and never counts as a restart.
+/// Whether the OpenCode server changed under a still-reserved attempt, so any
+/// outcome it recorded is stale. A missing observed pid says nothing and never
+/// counts as a restart.
 fn server_restarted(
   attempt : DispatchAttempt,
   observation : OpenCodeObservation,
@@ -241,99 +224,215 @@ fn server_restarted(
 }
 
 ///|
-fn decision_for(
+/// An attempt with no accepted prompt: keep it as a bootstrap candidate, unless
+/// its task left the run (abandon it) or it was reserved against an earlier
+/// server process (fail it visibly) so a stale reservation cannot hold its task
+/// forever.
+fn unprompted_decision(
   attempt : DispatchAttempt,
   observation : OpenCodeObservation,
 ) -> DispatchDecision {
-  match observation_for(observation, attempt.id) {
-    None =>
-      FailAttempt(attempt_id=attempt.id, detail="OpenCode session vanished")
-    Some(item) => {
-      // A task that left scheduler ownership (review, done, backlog, todo)
-      // keeps its attempt open until its session tree stops. Closing it while
-      // the tree runs would make the next tick re-attach the session and bounce
-      // the task back to running. A manual block is human-owned and never
-      // closes here; the slot accounting already stops counting its work.
-      let departed = !attempt.task_status.scheduler_owned() &&
-        attempt.task_status != Blocked(Manual)
-      if departed {
-        if item.tree_active || item.pending_input {
-          Idle
-        } else if item.failed {
-          CloseDeparted(
-            attempt_id=attempt.id,
-            outcome=Failure,
-            detail=match item.failure_detail {
-              Some(text) => text
-              None => "OpenCode session failed"
-            },
-          )
-        } else {
-          CloseDeparted(
-            attempt_id=attempt.id,
-            outcome=Success,
-            detail="OpenCode session finished",
-          )
+  if !attempt.task_status.scheduler_owned() &&
+    attempt.task_status != Blocked(Manual) {
+    // The task moved away before its prompt was sent: the attempt is abandoned,
+    // never prompted. The store re-checks the move in the same transaction.
+    return SettleUnprompted(
+      attempt_id=attempt.id,
+      detail="task moved to " +
+      attempt.task_status.to_string() +
+      " before the prompt was sent",
+    )
+  }
+  if !server_restarted(attempt, observation) {
+    return Idle
+  }
+  let pid = match observation.server_pid {
+    Some(value) => value
+    None => 0L
+  }
+  SettleUnprompted(
+    attempt_id=attempt.id,
+    detail="OpenCode server restarted (pid " +
+      attempt.server_pid.to_string() +
+      " -> " +
+      pid.to_string() +
+      ") before the task prompt was sent; move the task to todo to retry",
+  )
+}
+
+///|
+/// Classify one observed attempt into the decision main's `observe` reaches.
+/// `attempt.task_status` is the status this tick's classification starts from:
+/// a `starting` attempt whose prompt was accepted is classified as `running`.
+fn decision_for(
+  attempt : DispatchAttempt,
+  item : AttemptObservation,
+  observation : OpenCodeObservation,
+) -> DispatchDecision {
+  let status = attempt.task_status
+  let restarted = server_restarted(attempt, observation)
+  match item.link {
+    // Bootstrap order is create, link, prompt: no link means unprompted.
+    Unlinked => unprompted_decision(attempt, observation)
+    // A worktree shell can outlive its session. If one still runs under the
+    // attempt, the work is not over: keep the slot until it ends rather than
+    // failing the task out from under it.
+    Vanished =>
+      if item.busy {
+        Idle
+      } else {
+        let sid = match attempt.session_id {
+          Some(value) => value
+          None => attempt.id
         }
-      } else if attempt.task_status == Blocked(Manual) &&
-        blocked_session_finished(attempt, item, observation) {
-        // A manual block keeps its attempt while the session may still be
-        // working. Once its prompt was delivered and the run has ended, the
-        // attempt is over: there is nothing left for the block to hold open,
-        // and the next Unblock must start a fresh attempt instead.
-        CloseDeparted(
+        FailAttempt(
           attempt_id=attempt.id,
-          outcome=Success,
-          detail="OpenCode session finished",
+          detail="OpenCode session " + sid + " no longer exists",
         )
-      } else if attempt.task_status == Blocked(Manual) &&
-        !item.tree_active &&
-        server_restarted(attempt, observation) {
-        // OpenCode restarted under this attempt and nothing of its tree runs:
-        // the run is gone, so a leftover success cannot be read as progress.
-        CloseDeparted(
+      }
+    // The session exists but never got our prompt. A run it shows is somebody
+    // else's turn: follow it, or fail if it already ended, or treat the
+    // attempt as unprompted.
+    Undelivered =>
+      if item.active {
+        Idle
+      } else if item.outcome == Some("failed") ||
+        item.outcome == Some("interrupted") {
+        FailAttempt(
           attempt_id=attempt.id,
-          outcome=Failure,
-          detail="OpenCode server restarted and the session is not running",
+          detail="OpenCode session " +
+          item.outcome.unwrap() +
+          " before the task prompt was delivered",
         )
       } else {
-        // Both waiting leaves have a clock that can expire; a running or
-        // settling task must never be timed out from here.
-        let expired = item.wait_elapsed &&
-          attempt.task_status.is_within(Waiting(Input))
-        if item.failed && !item.tree_active {
-          // A failed or interrupted run is terminal only once no session of the
-          // tree is active. An active tree means someone continued the session
-          // after that outcome, so the old outcome is stale and the pending or
-          // busy case owns the turn.
-          FailAttempt(
-            attempt_id=attempt.id,
-            detail=match item.failure_detail {
-              Some(text) => text
-              None => "OpenCode session failed"
-            },
-          )
-        } else if item.pending_input {
-          if expired {
-            WaitFor(attempt_id=attempt.id, trigger=WaitTimeout)
-          } else {
-            WaitFor(attempt_id=attempt.id, trigger=PendingInput(None))
+        unprompted_decision(attempt, observation)
+      }
+    Queued | Delivered(_) | Resumed => {
+      let terminal_failure = !item.busy &&
+        !item.active &&
+        item.ran_after_prompt() &&
+        (item.outcome == Some("failed") || item.outcome == Some("interrupted"))
+      if terminal_failure {
+        // A failed or interrupted run is terminal even if it left a question or
+        // permission behind: the task is failed, not waiting on a person. An
+        // active tree means someone continued the session after that outcome,
+        // so the old outcome is stale and must not fail the task again.
+        FailAttempt(attempt_id=attempt.id, detail=session_failure(item))
+      } else if item.busy {
+        // Work is ongoing. Busy wins over a pending question (N17): a tree that
+        // still works elsewhere is not waiting on a person.
+        match status {
+          InProgress(Settling) | Waiting(_) | Blocked(Timeout(_)) =>
+            WaitFor(attempt_id=attempt.id, trigger=TreeActive)
+          _ => Idle
+        }
+      } else if restarted {
+        // The server changed under this attempt and nothing in its tree runs:
+        // the run is gone. Settle it before a leftover question, permission or
+        // recorded success is read as progress.
+        let pid = match observation.server_pid {
+          Some(value) => value
+          None => 0L
+        }
+        FailAttempt(
+          attempt_id=attempt.id,
+          detail="OpenCode server restarted (pid " +
+          attempt.server_pid.to_string() +
+          " -> " +
+          pid.to_string() +
+          ") and the session is not running",
+        )
+      } else {
+        match item.waiting_for {
+          Some(detail) =>
+            match status {
+              InProgress(Running)
+              | InProgress(Settling)
+              | Waiting(Idle)
+              | Blocked(Timeout(Idle)) =>
+                WaitFor(
+                  attempt_id=attempt.id,
+                  trigger=PendingInput(Some(detail)),
+                )
+              Waiting(Input) =>
+                if item.wait_elapsed {
+                  WaitFor(attempt_id=attempt.id, trigger=WaitTimeout)
+                } else {
+                  Idle
+                }
+              _ => Idle
+            }
+          None => {
+            let succeeded = item.delivered_at() != None &&
+              item.outcome == Some("succeeded") &&
+              item.ran_after_prompt()
+            if succeeded {
+              if !status.scheduler_owned() {
+                // The task already left the run: the agent moved it to review or
+                // blocked it, or a person moved it. Close the attempt only if the
+                // task is still where it was observed, so a concurrent move keeps
+                // it open instead of stranding a running task.
+                CloseDeparted(
+                  attempt_id=attempt.id,
+                  outcome=Success,
+                  detail="OpenCode session finished",
+                  expected=status,
+                )
+              } else {
+                match status {
+                  Waiting(Input) =>
+                    if item.wait_elapsed {
+                      WaitFor(attempt_id=attempt.id, trigger=WaitTimeout)
+                    } else {
+                      WaitFor(attempt_id=attempt.id, trigger=TreeQuiet)
+                    }
+                  InProgress(Running) | Blocked(Timeout(Input)) =>
+                    WaitFor(attempt_id=attempt.id, trigger=TreeQuiet)
+                  InProgress(Settling) =>
+                    if item.settle_elapsed {
+                      WaitFor(attempt_id=attempt.id, trigger=SettleElapsed)
+                    } else {
+                      Idle
+                    }
+                  Waiting(Idle) =>
+                    if item.wait_elapsed {
+                      WaitFor(attempt_id=attempt.id, trigger=WaitTimeout)
+                    } else {
+                      Idle
+                    }
+                  _ => Idle
+                }
+              }
+            } else {
+              Idle
+            }
           }
-        } else if item.tree_active {
-          WaitFor(attempt_id=attempt.id, trigger=TreeActive)
-        } else if item.settle_elapsed &&
-          attempt.task_status == InProgress(Settling) {
-          WaitFor(attempt_id=attempt.id, trigger=SettleElapsed)
-        } else if expired {
-          WaitFor(attempt_id=attempt.id, trigger=WaitTimeout)
-        } else if item.quiet {
-          WaitFor(attempt_id=attempt.id, trigger=TreeQuiet)
-        } else {
-          Idle
         }
       }
     }
   }
+}
+
+///|
+/// The decisions main's `observe` makes for one attempt. A `starting` attempt
+/// whose prompt OpenCode accepted is first moved to running (PromptAccepted),
+/// then classified from its new state.
+fn observe_decisions(
+  attempt : DispatchAttempt,
+  item : AttemptObservation,
+  observation : OpenCodeObservation,
+) -> Array[DispatchDecision] {
+  let decisions : Array[DispatchDecision] = []
+  let mut basis = attempt
+  if attempt.task_status == InProgress(Starting) && item.prompt_seen() {
+    decisions.push(WaitFor(attempt_id=attempt.id, trigger=PromptAccepted))
+    basis = { ..attempt, task_status: InProgress(Running) }
+  }
+  match decision_for(basis, item, observation) {
+    Idle => ()
+    decision => decisions.push(decision)
+  }
+  decisions
 }
 
 ///|
@@ -403,13 +502,16 @@ pub fn reconcile(
     Available =>
       // An unavailable observation says nothing about any attempt, so it must
       // never be read as "the session vanished". Fail closed and leave state
-      // untouched until the next tick.
+      // untouched until the next tick. An attempt the observation does not
+      // mention is likewise left alone: absence is not evidence.
       for attempt in snapshot.attempts {
         if attempt.state == Reserved {
-          let decision = decision_for(attempt, observation)
-          match decision {
-            Idle => ()
-            _ => decisions.push(decision)
+          match observation.attempt(attempt.id) {
+            Some(item) =>
+              for decision in observe_decisions(attempt, item, observation) {
+                decisions.push(decision)
+              }
+            None => ()
           }
         }
       }

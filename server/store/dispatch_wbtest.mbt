@@ -1446,3 +1446,148 @@ test "an absent worktree refuses a session link" {
   }
   assert_true(refused)
 }
+
+///|
+/// `finish_attempt_leaving_task` closes only while the task is still in the one
+/// status the watcher observed. A task that moved again between the observation
+/// and the write keeps its attempt open, so a person's Unblock is not stranded.
+test "leaving-task finish requires the single observed status" {
+  let store = Store::open(":memory:")
+  defer store.close()
+  let project = store.create_project("user", "L")
+  let repo = store.register_repo_root("user", Some(project.id), "/tmp/opencode/leaving")
+  let task = store.create_task("user", {
+    project_id: None,
+    repo_id: repo.id,
+    title: "leaving",
+    body: "",
+    status: Some(Todo(Queued)),
+    priority: None,
+  })
+  let attempt = store.reserve("http://127.0.0.1:4096", 100L).unwrap()
+  let worktree = record_worktree(store, attempt.id)
+  store.link_session(attempt.id, "ses_leaving", "http://oc/s", worktree)
+  assert_true(store.claim_prompt(attempt.id))
+  let _ = store.transition_attempt(attempt.id, PromptAccepted, None)
+  // The observed status is in-review; a person then moves it to done.
+  let _ = store.update_task("user", task.id, {
+    title: None,
+    body: None,
+    priority: None,
+    repo_id: None,
+    status: Some(Leaf(InReview)),
+    message: None,
+  })
+  let cursor = store.latest_activity_id()
+  let _ = store.update_task("user", task.id, {
+    title: None,
+    body: None,
+    priority: None,
+    repo_id: None,
+    status: Some(Leaf(Done)),
+    message: None,
+  })
+  let moved_cursor = store.latest_activity_id()
+  // Observed in-review, now done: no close, no outcome event.
+  assert_false(
+    store.finish_attempt_leaving_task(attempt.id, Success, "finished", [
+      InReview,
+    ]),
+  )
+  assert_eq(store.latest_activity_id(), moved_cursor)
+  assert_true(store.show(task.id).attempt is Some(_))
+  // Observed done, still done: it closes.
+  assert_true(
+    store.finish_attempt_leaving_task(attempt.id, Success, "finished", [Done]),
+  )
+  let closed = store.show(task.id)
+  assert_true(closed.attempt is None)
+  let outcomes = closed.activity.filter(fn(entry) {
+    entry.kind == "session.outcome"
+  })
+  assert_eq(outcomes.length(), 1)
+  assert_true(moved_cursor > cursor)
+}
+
+///|
+/// A reservation whose task left the run before its prompt was sent is
+/// abandoned; one whose task is still runtime-owned, or whose prompt was
+/// claimed, is kept for retry.
+test "an unprompted reservation is abandoned only when the task moved" {
+  let store = Store::open(":memory:")
+  defer store.close()
+  let project = store.create_project("user", "A")
+  let repo = store.register_repo_root("user", Some(project.id), "/tmp/opencode/abandon")
+  let task = store.create_task("user", {
+    project_id: None,
+    repo_id: repo.id,
+    title: "abandon",
+    body: "",
+    status: Some(Todo(Queued)),
+    priority: None,
+  })
+  let attempt = store.reserve("http://127.0.0.1:4096", 100L).unwrap()
+  // Still in-progress.starting: the attempt is kept so the dropped prompt can
+  // be resent with the same message id.
+  assert_false(store.abandon_attempt_before_prompt(attempt.id))
+  assert_eq(store.list_open_attempts().length(), 1)
+  // A claimed prompt may already be on the wire: kept for observation.
+  assert_true(store.claim_prompt(attempt.id))
+  let _ = store.update_task("user", task.id, {
+    title: None,
+    body: None,
+    priority: None,
+    repo_id: None,
+    status: Some(Leaf(Backlog)),
+    message: None,
+  })
+  assert_false(store.abandon_attempt_before_prompt(attempt.id))
+  assert_eq(store.list_open_attempts().length(), 1)
+
+  // A second task with no claim, moved to backlog, is abandoned.
+  let other = store.create_task("user", {
+    project_id: None,
+    repo_id: repo.id,
+    title: "other",
+    body: "",
+    status: Some(Todo(Queued)),
+    priority: None,
+  })
+  let second = store.reserve("http://127.0.0.1:4096", 100L).unwrap()
+  assert_eq(second.task_id, other.id)
+  let cursor = store.latest_activity_id()
+  // The move itself abandons the unclaimed attempt in its own transaction
+  // (main's `settleAttemptAfterMove`); the watcher's call then finds it closed.
+  let _ = store.update_task("user", other.id, {
+    title: None,
+    body: None,
+    priority: None,
+    repo_id: None,
+    status: Some(Leaf(Backlog)),
+    message: None,
+  })
+  assert_true(store.abandon_attempt_before_prompt(second.id))
+  let detail = store.show(other.id)
+  assert_eq(detail.task.status, Backlog)
+  assert_true(detail.attempt is None)
+  let outcomes = detail.activity.filter(fn(entry) {
+    entry.kind == "session.outcome"
+  })
+  assert_eq(outcomes.length(), 1)
+  match outcomes[0].data {
+    { "outcome": @json.Json::String(value), .. } => assert_eq(value, "abandoned")
+    _ => fail("the abandonment must be audited")
+  }
+  assert_true(store.latest_activity_id() > cursor)
+  // Abandoning again is harmless and reports the attempt already closed.
+  assert_true(store.abandon_attempt_before_prompt(second.id))
+  // A missing attempt is a clear error, not a silent no-op.
+  let missing = try {
+    let _ = store.abandon_attempt_before_prompt("att-missing")
+    false
+  } catch {
+    @protocol.NotFound(_) => true
+    _ => false
+  }
+  assert_true(missing)
+}

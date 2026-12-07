@@ -972,22 +972,9 @@ async test "slot counting follows the planner's rules" {
     Some(attempt) => attempt
     None => fail("expected a reservation")
   }
-  let observed : @domain.AttemptObservation = {
-    attempt_id: attempt.id,
-    tree_active: false,
-    own_tree_active: false,
-    pending_input: false,
-    quiet: true,
-    failed: false,
-    settle_elapsed: false,
-    wait_elapsed: false,
-    idle_at: None,
-    outcome: None,
-    session_id: None,
-    session_url: None,
-    prompt_delivered_at: None,
-    failure_detail: None,
-  }
+  let observed : @domain.AttemptObservation = @domain.AttemptObservation::new(
+    attempt.id,
+  )
   let observation : @domain.OpenCodeObservation = {
     health: @domain.Available,
     attempts: [observed],
@@ -998,7 +985,7 @@ async test "slot counting follows the planner's rules" {
   // Its deterministic session already runs before the link was persisted.
   let running : @domain.OpenCodeObservation = {
     ..observation,
-    attempts: [{ ..observed, tree_active: true, own_tree_active: true, }],
+    attempts: [{ ..observed, active: true, busy: true, own_tree_active: true, }],
   }
   assert_eq(store.open_slot_count(running), 1)
   // A claimed prompt may be in flight even while no tree is visible yet.
@@ -1376,20 +1363,11 @@ async test "resume_sessions counts the slot and never doubles the attempt" {
     health: @domain.Available,
     attempts: [
       {
-        attempt_id: resumed[0].id,
-        tree_active: true,
+        ..@domain.AttemptObservation::new(resumed[0].id),
+        link: @domain.Resumed,
+        active: true,
+        busy: true,
         own_tree_active: true,
-        pending_input: false,
-        quiet: false,
-        failed: false,
-        settle_elapsed: false,
-        wait_elapsed: false,
-        idle_at: None,
-        outcome: None,
-        session_id: Some(session_id),
-        session_url: None,
-        prompt_delivered_at: None,
-        failure_detail: None,
       },
     ],
     server_pid: None,

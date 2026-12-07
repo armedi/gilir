@@ -1026,24 +1026,6 @@ fn idle_session_finished(
   }
 }
 
-///|
-/// The task statuses a departed-attempt close may still observe. A quiet manual
-/// block is only ever closed at its own status: any other move already settled
-/// its attempt. Every other departed task may have moved on to any non-runtime
-/// status before the write lands, so the wider list is kept for that path.
-pub fn close_expected_statuses(observed : TaskStatus) -> Array[TaskStatus] {
-  match observed {
-    Blocked(Manual) => [Blocked(Manual)]
-    _ => [
-      InReview,
-      Done,
-      Backlog,
-      Todo(Queued),
-      Todo(ChangesRequested),
-      Todo(Unblocked),
-    ]
-  }
-}
 
 ///|
 /// Human-facing transition targets accepted by `task update --status`.
