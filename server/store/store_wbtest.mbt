@@ -1058,3 +1058,54 @@ async test "resume_sessions counts the slot and never doubles the attempt" {
   assert_eq(again.length(), 0)
   assert_eq(store.list_open_attempts().length(), 1)
 }
+
+///|
+/// Task ids are 64-bit end to end. A sequence value beyond Int32 must be
+/// created, shown by its canonical `GILIR-<n>` spelling, and encoded as an
+/// exact JSON integer.
+async test "task ids above Int32 round trip through the store" {
+  let dir = @fs.tmpdir(prefix="gilir-bigid-test-")
+  defer @fs.rmdir(dir, recursive=true)
+  let store = Store::open(dir + "/store.sqlite")
+  defer store.close()
+  let project = store.create_project("user", "Big")
+  let repo = store.add_repo("user", Some(project.id), "/tmp/opencode/big")
+  let task = store.create_task("user", {
+    project_id: None,
+    repo_id: repo.id,
+    title: "big",
+    body: "",
+    status: Some(Todo(Queued)),
+    priority: None,
+  })
+  // Jump the task sequence past Int32 so the next insert lands in 64-bit
+  // territory, mirroring a long-lived database.
+  let next = 4294967296L
+  store.exec(
+    "UPDATE sqlite_sequence SET seq = " +
+    (next - 1L).to_string() +
+    " WHERE name = 'tasks'",
+  )
+  let big = store.create_task("user", {
+    project_id: None,
+    repo_id: repo.id,
+    title: "large",
+    body: "",
+    status: Some(Todo(Queued)),
+    priority: None,
+  })
+  assert_eq(big.id.value, next)
+  assert_eq(big.id.to_string(), "GILIR-4294967296")
+  // The id parses back from its canonical spelling and finds the same row.
+  let parsed = @domain.TaskId::parse("GILIR-4294967296").unwrap()
+  assert_eq(store.task_by_id(parsed).title, "large")
+  // Dependencies hold 64-bit ids too.
+  store.set_dependency("user", big.id, task.id, true)
+  let detail = store.show(big.id)
+  assert_eq(detail.blockers.length(), 1)
+  assert_eq(detail.blockers[0], task.id)
+  // JSON encoding keeps every digit.
+  assert_true(
+    @domain.task_json(big).stringify().contains("\"id\":\"GILIR-4294967296\""),
+  )
+}

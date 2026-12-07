@@ -3,12 +3,14 @@
 /// client. Everything here is pure: no I/O, no platform dependencies.
 #derive(Eq, @debug.Debug)
 pub(all) struct TaskId {
-  value : Int32
+  /// The positive decimal sequence number. Task IDs are 64-bit so an
+  /// `AUTOINCREMENT` sequence can never exhaust the representable range.
+  value : Int64
 }
 
 ///|
-pub fn TaskId::new(value : Int32) -> TaskId? {
-  if value > 0 {
+pub fn TaskId::new(value : Int64) -> TaskId? {
+  if value > 0L {
     Some({ value, })
   } else {
     None
@@ -22,13 +24,15 @@ pub fn TaskId::to_string(self : TaskId) -> String {
 
 ///|
 /// Parse a task ID in any case, trimming surrounding whitespace and rejecting
-/// zero, negative and non-numeric suffixes.
+/// zero, negative and non-numeric suffixes. The digits are bounded to 19, the
+/// longest positive `Int64`, so an over-long value cannot overflow into a
+/// different sequence number.
 pub fn TaskId::parse(text : String) -> TaskId? {
   let normalized = text.trim().to_owned()
   let upper = ascii_lower(normalized)
   guard upper.has_prefix("gilir-") else { return None }
   let suffix = upper[6:].to_owned()
-  guard suffix.length() > 0 else { return None }
+  guard suffix.length() > 0 && suffix.length() <= 19 else { return None }
   for ch in suffix {
     guard ch >= '0' && ch <= '9' else { return None }
   }
@@ -36,13 +40,13 @@ pub fn TaskId::parse(text : String) -> TaskId? {
   if suffix.length() > 1 && suffix[0] == '0' {
     return None
   }
-  let value = @string.parse_int(suffix) catch { _ => return None }
+  let value = @string.parse_int64(suffix) catch { _ => return None }
   TaskId::new(value)
 }
 
 ///|
 pub fn TaskId::compare(self : TaskId, other : TaskId) -> Int32 {
-  self.value - other.value
+  self.value.compare(other.value)
 }
 
 ///|

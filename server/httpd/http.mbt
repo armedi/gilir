@@ -254,7 +254,7 @@ async fn handle_rpc(
     return
   }
   let text = @utf8.decode(Bytes::from_array(buffer)[:]) catch { _ => "" }
-  let value = @json.parse(text) catch {
+  let value = @json.parse(text, preserve_number_repr=true) catch {
     _ => {
       send_json(
         conn,

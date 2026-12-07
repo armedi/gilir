@@ -36,7 +36,7 @@ test "creating without a repository is rejected locally" {
 test "loaded tasks replace the queue" {
   let emit = no_emit()
   let task : @domain.Task = {
-    id: @domain.TaskId::new(1).unwrap(),
+    id: @domain.TaskId::new(1L).unwrap(),
     project_id: 1L,
     repo_id: 1L,
     title: "First",
@@ -58,7 +58,7 @@ test "loaded tasks replace the queue" {
 test "selecting a task drops the previous detail" {
   let emit = no_emit()
   let first : @domain.Task = {
-    id: @domain.TaskId::new(1).unwrap(),
+    id: @domain.TaskId::new(1L).unwrap(),
     project_id: 1L,
     repo_id: 1L,
     title: "first",
@@ -81,17 +81,17 @@ test "selecting a task drops the previous detail" {
   }
   let (model, _) = update(initial(), DetailLoaded(detail), emit)
   assert_true(model.detail is Some(_))
-  let (model, _) = update(model, Select(@domain.TaskId::new(2).unwrap()), emit)
+  let (model, _) = update(model, Select(@domain.TaskId::new(2L).unwrap()), emit)
   // The pane must not keep rendering task 1 while task 2 loads.
   assert_true(model.detail is None)
-  assert_eq(model.selected, @domain.TaskId::new(2))
+  assert_eq(model.selected, @domain.TaskId::new(2L))
 }
 
 ///|
 test "a late detail response cannot steal the selection" {
   let emit = no_emit()
   let task : @domain.Task = {
-    id: @domain.TaskId::new(1).unwrap(),
+    id: @domain.TaskId::new(1L).unwrap(),
     project_id: 1L,
     repo_id: 1L,
     title: "stale",
@@ -114,12 +114,12 @@ test "a late detail response cannot steal the selection" {
   }
   let (model, _) = update(
     initial(),
-    Select(@domain.TaskId::new(2).unwrap()),
+    Select(@domain.TaskId::new(2L).unwrap()),
     emit,
   )
   let (model, _) = update(model, DetailLoaded(stale), emit)
   assert_true(model.detail is None)
-  assert_eq(model.selected, @domain.TaskId::new(2))
+  assert_eq(model.selected, @domain.TaskId::new(2L))
 }
 
 ///|
@@ -134,7 +134,7 @@ test "comment and dependency input is validated locally" {
 }
 
 ///|
-fn body_task(id : Int32, body : String, updated_at : Int64) -> @domain.Task {
+fn body_task(id : Int64, body : String, updated_at : Int64) -> @domain.Task {
   {
     id: @domain.TaskId::new(id).unwrap(),
     project_id: 1L,
@@ -246,13 +246,13 @@ test "a late save after leaving and returning cannot wipe a newer draft" {
   )
   let stale_generation = model.body_editor.generation
   // Navigate away and back, which bumps the generation.
-  let (model, _) = update(model, Select(@domain.TaskId::new(2).unwrap()), emit)
+  let (model, _) = update(model, Select(@domain.TaskId::new(2L).unwrap()), emit)
   let (model, _) = update(
     model,
     DetailLoaded(body_detail(body_task(2, "second", 11L))),
     emit,
   )
-  let (model, _) = update(model, Select(@domain.TaskId::new(1).unwrap()), emit)
+  let (model, _) = update(model, Select(@domain.TaskId::new(1L).unwrap()), emit)
   let (model, _) = update(
     model,
     DetailLoaded(body_detail(body_task(1, "old", 10L))),
@@ -263,7 +263,7 @@ test "a late save after leaving and returning cannot wipe a newer draft" {
   // The old save resolves now; it must be ignored.
   let (model, _) = update(
     model,
-    BodySaved(stale_generation, @domain.TaskId::new(1).unwrap(), "old", body_task(
+    BodySaved(stale_generation, @domain.TaskId::new(1L).unwrap(), "old", body_task(
       1, "old", 10L,
     )),
     emit,
@@ -367,7 +367,7 @@ test "a failed save keeps the editor and shows the error" {
   let generation = model.body_editor.generation
   let (model, _) = update(
     model,
-    BodySaveFailed(generation, @domain.TaskId::new(1).unwrap(), "offline"),
+    BodySaveFailed(generation, @domain.TaskId::new(1L).unwrap(), "offline"),
     emit,
   )
   assert_true(model.body_editor.editing)
@@ -390,7 +390,7 @@ test "edits typed during a save are kept, not discarded" {
   let (model, _) = update(model, BodyDraftChanged("first plus more"), emit)
   let (model, _) = update(
     model,
-    BodySaved(generation, @domain.TaskId::new(1).unwrap(), "first", body_task(
+    BodySaved(generation, @domain.TaskId::new(1L).unwrap(), "first", body_task(
       1, "first", 20L,
     )),
     emit,

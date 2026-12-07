@@ -143,7 +143,7 @@ pub fn select_reattach(
   candidates : Array[ResumeCandidate],
   open_tasks : Array[TaskId],
 ) -> Array[ResumeCandidate] {
-  let open : Map[Int32, Bool] = Map([])
+  let open : Map[Int64, Bool] = Map([])
   for task_id in open_tasks {
     open[task_id.value] = true
   }
@@ -157,7 +157,7 @@ pub fn select_reattach(
       0
     }
   })
-  let attached : Map[Int32, Bool] = Map([])
+  let attached : Map[Int64, Bool] = Map([])
   let selected : Array[ResumeCandidate] = []
   for candidate in ordered {
     if open.contains(candidate.task_id.value) ||
@@ -258,7 +258,7 @@ fn decision_for(
 }
 
 ///|
-fn candidate_key(task : Task) -> (Int32, Int32, Int32) {
+fn candidate_key(task : Task) -> (Int32, Int32, Int64) {
   let changes_bonus = match task.status {
     Todo(ChangesRequested) | Todo(Unblocked) => 0
     _ => 1

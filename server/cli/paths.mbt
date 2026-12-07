@@ -1,20 +1,56 @@
 ///|
 /// Files on disk: the data directory, the database, the singleton service
 /// files and the advisory locks that guard them.
+///
+/// Path resolution follows main's `cmd/gilir`: the data directory is an
+/// absolute `XDG_DATA_HOME` (else `$HOME/.local/share`) with `gilir` appended,
+/// and the database is the `--db` override, then `GILIR_DB`, then
+/// `<data dir>/gilir.sqlite`. A relative XDG data home is meaningless to a
+/// detached service and is ignored, and a relative database path is made
+/// absolute against the working directory before it is prepared.
+///
+/// The environment is read through pure helpers so the rules can be tested
+/// without touching the process environment.
 
 ///|
-/// The platform data directory, as main's `dataDir`: an absolute
-/// `XDG_DATA_HOME`, else `$HOME/.local/share`. A relative `XDG_DATA_HOME` is
-/// ignored, per the XDG spec.
-fn data_root() -> String raise Failure {
-  match @env.get_env_var("XDG_DATA_HOME") {
-    Some(value) if value.has_prefix("/") => value
+/// The platform data root, as main's `dataDir`: an absolute `XDG_DATA_HOME`,
+/// else `$HOME/.local/share`. A relative `XDG_DATA_HOME` is ignored, per the
+/// XDG spec, and a `HOME` that is not absolute is reported rather than used.
+/// `data_home` is the raw environment value and `home` is `$HOME`; both are
+/// passed in so the rule is testable.
+pub fn data_root_from(
+  data_home : String?,
+  home : String?,
+) -> String raise @protocol.AppError {
+  match data_home {
+    Some(value) if value.has_prefix("/") => clean_path(value)
     _ =>
-      match @env.get_env_var("HOME") {
-        Some(home) if home.length() > 0 => clean_path(home + "/.local/share")
-        _ => raise Failure("$HOME is not defined")
+      match home {
+        Some(value) if value.has_prefix("/") =>
+          clean_path(value + "/.local/share")
+        Some(_) => raise @protocol.Internal("HOME must be an absolute path")
+        // Main's `os.UserHomeDir` fails with `$HOME is not defined` and every
+        // caller wraps it; the service path prepends `locate data directory`.
+        None => raise @protocol.Internal("$HOME is not defined")
       }
   }
+}
+
+///|
+/// The per-user Gilir directory: `<data root>/gilir`.
+pub fn data_dir_from(
+  data_home : String?,
+  home : String?,
+) -> String raise @protocol.AppError {
+  clean_path(data_root_from(data_home, home) + "/gilir")
+}
+
+///|
+pub fn data_dir() -> String raise @protocol.AppError {
+  data_dir_from(
+    @env.get_env_var("XDG_DATA_HOME"),
+    @env.get_env_var("HOME"),
+  )
 }
 
 ///|
@@ -30,11 +66,7 @@ priv struct ServicePaths {
 
 ///|
 fn service_paths() -> ServicePaths raise @protocol.AppError {
-  let root = data_root() catch {
-    Failure(message) =>
-      raise @protocol.Internal("locate data directory: \{message}")
-  }
-  let dir = clean_path(root + "/gilir")
+  let dir = data_dir()
   {
     dir,
     state: dir + "/service.json",
@@ -83,39 +115,68 @@ fn clean_path(path : String) -> String {
 }
 
 ///|
-/// `filepath.Abs`: join a relative path onto the working directory, then clean.
-fn absolute_path(path : String) -> String raise Failure {
+/// Make `path` absolute against `cwd`, mirroring `filepath.Abs`: an already
+/// absolute path is cleaned (`.`/`..` segments) but otherwise unchanged, and a
+/// relative path joins the working directory. Home expansion is deliberately
+/// not done; a shell expands `~` before the CLI sees it.
+pub fn absolute_path(path : String, cwd : String) -> String raise @protocol.AppError {
   if path.has_prefix("/") {
     return clean_path(path)
   }
-  match @env.current_dir() {
-    Some(dir) => clean_path(dir + "/" + path)
-    None => raise Failure("cannot determine the working directory")
+  if cwd.length() == 0 || !cwd.has_prefix("/") {
+    raise @protocol.Internal(
+      "cannot resolve database path \{path}: the working directory is unknown",
+    )
+  }
+  clean_path(if cwd.has_suffix("/") { cwd + path } else { cwd + "/" + path })
+}
+
+///|
+/// The directory part of a path, or `.` when there is none.
+pub fn parent_path(path : String) -> String {
+  match path.rev_find("/") {
+    Some(0) => "/"
+    Some(at) => path[:at].to_owned()
+    None => "."
+  }
+}
+
+///|
+/// Resolve the database path from the override, environment and data
+/// directory, making a relative path absolute against `cwd`. This is the
+/// unopened path; `prepare_database` then creates and canonicalises it. The
+/// data directory is only resolved for the default, so an absolute override
+/// works with `HOME` unset.
+pub fn database_path_from(
+  flag : String?,
+  gilir_db : String?,
+  cwd : String,
+  data_dir : () -> String raise @protocol.AppError,
+) -> String raise @protocol.AppError {
+  match flag {
+    Some(path) => absolute_path(path, cwd)
+    None =>
+      match gilir_db {
+        Some(path) if path.length() > 0 => absolute_path(path, cwd)
+        _ => data_dir() + "/gilir.sqlite"
+      }
   }
 }
 
 ///|
 /// The database path from `override`, `GILIR_DB`, or the data directory.
 fn database_path(requested : String) -> String raise @protocol.AppError {
-  let path = if requested.length() > 0 {
-    requested
-  } else {
-    match @env.get_env_var("GILIR_DB") {
-      Some(value) if value.length() > 0 => value
-      _ => {
-        let root = data_root() catch {
-          Failure(message) =>
-            raise @protocol.Internal(
-              "locate data directory (set GILIR_DB): \{message}",
-            )
-        }
-        return clean_path(root + "/gilir/gilir.sqlite")
-      }
-    }
+  let cwd = match @env.current_dir() {
+    Some(dir) => dir
+    None => ""
   }
-  absolute_path(path) catch {
-    Failure(message) => raise @protocol.Internal(message)
+  // An empty `GILIR_DB` means unset, as in main.
+  let env_db = match @env.get_env_var("GILIR_DB") {
+    Some(value) if value.length() > 0 => Some(value)
+    _ => None
   }
+  let flag = if requested.length() > 0 { Some(requested) } else { None }
+  database_path_from(flag, env_db, cwd, data_dir)
 }
 
 ///|
@@ -127,33 +188,34 @@ fn database_path(requested : String) -> String raise @protocol.AppError {
 /// file, the startup line and the service record use.
 async fn prepare_database(requested : String) -> String raise @protocol.AppError {
   let path = database_path(requested)
-  let parent = match path.rev_find("/") {
-    Some(0) => "/"
-    Some(slash) => path[:slash].to_owned()
-    None => "."
-  }
-  let mkdir_error : Error? = try {
-    @fs.mkdir(parent, permission=0o700, recursive=true, allow_exist=true)
-    None
-  } catch {
-    error => Some(error)
-  }
-  match mkdir_error {
-    None => ()
-    Some(error) => {
-      // `MkdirAll` reports an existing non-directory component as ENOTDIR
-      // ("not a directory"); the recursive mkdir here sees EEXIST. Name the
-      // real cause when the OS says the path exists for that reason.
-      let blocked = block_existing_path(parent) catch { _ => "" }
-      let detail = if blocked.length() > 0 {
-        "mkdir \{blocked}: not a directory"
-      } else {
-        os_cause("mkdir", parent, error)
+  let parent = parent_path(path)
+  if parent != "." {
+    let mkdir_error : Error? = try {
+      @fs.mkdir(parent, permission=0o700, recursive=true, allow_exist=true)
+      None
+    } catch {
+      error => Some(error)
+    }
+    match mkdir_error {
+      None => ()
+      Some(error) => {
+        // `MkdirAll` reports an existing non-directory component as ENOTDIR
+        // ("not a directory"); the recursive mkdir here sees EEXIST. Name the
+        // real cause when the OS says the path exists for that reason.
+        let blocked = block_existing_path(parent) catch { _ => "" }
+        let detail = if blocked.length() > 0 {
+          "mkdir \{blocked}: not a directory"
+        } else {
+          os_cause("mkdir", parent, error)
+        }
+        raise @protocol.Internal("create database directory: \{detail}")
       }
-      raise @protocol.Internal("create database directory: \{detail}")
     }
   }
-  let created = try {
+  // Create exclusively, as main does: a missing file is made with 0600, while
+  // an existing database (even a read-only one) is left untouched. A dangling
+  // symlink must fail here rather than create its target.
+  let created : @fs.File? = try {
     Some(
       @fs.open(
         path,

@@ -755,3 +755,42 @@ async test "an oversized SHA256SUMS keeps its own message" {
     })
   }
 }
+
+///|
+/// A failed download leaves no staging directory beside the install. The
+/// staging directory is private and its cleanup runs even on cancellation, so
+/// a Ctrl-C during the download cannot strand a half-written binary.
+async test "a failed staging attempt removes its partial download" {
+  let (dir, path) = install_target("0.5.0")
+  defer @async.protect_from_cancel(async fn() { cleanup_dir(dir) })
+  let fixture = { ..fixture_for("0.6.0", "gilir-linux-x64"), asset_status: 500 }
+  with_release_server(fixture, async fn(base) {
+    let deps = test_deps(base, path, "0.5.0", "0.5.0")
+    let outcome = try {
+      Ok(self_update(false, None, deps))
+    } catch {
+      error => Err(message_of(error))
+    }
+    match outcome {
+      Ok(_) => fail("a failed download must not succeed")
+      Err(message) => assert_true(message.contains("HTTP 500"), msg=message)
+    }
+    assert_eq(staging_leftovers(dir), [])
+  })
+}
+
+///|
+/// A successful update keeps the renamed target and removes the staging
+/// directory that held the download.
+async test "a successful update leaves only the renamed target" {
+  let (dir, path) = install_target("0.5.0")
+  defer @async.protect_from_cancel(async fn() { cleanup_dir(dir) })
+  let fixture = fixture_for("0.6.0", "gilir-linux-x64")
+  with_release_server(fixture, async fn(base) {
+    let deps = test_deps(base, path, "0.5.0", "0.5.0")
+    let value = self_update(false, None, deps) catch { _ => panic() }
+    assert_true(result_bool(value, "updated"))
+    assert_true(@fs.exists(path) catch { _ => false })
+    assert_eq(staging_leftovers(dir), [])
+  })
+}

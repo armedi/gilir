@@ -12,8 +12,9 @@ import {
   "moonbitlang/x/crypto",
 }
 
+supported_targets = "native"
+
 import {
   "moonbitlang/async/socket",
+  "moonbitlang/async/fs",
 } for "wbtest"
-
-supported_targets = "native"

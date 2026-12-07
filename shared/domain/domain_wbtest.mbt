@@ -151,11 +151,25 @@ test "unblock resumes a running task when an attempt is open" {
 
 ///|
 test "task ids normalize and reject malformed values" {
-  assert_eq(TaskId::parse("gilir-42"), TaskId::new(42))
-  assert_eq(TaskId::parse(" GILIR-7 "), TaskId::new(7))
+  assert_eq(TaskId::parse("gilir-42"), TaskId::new(42L))
+  assert_eq(TaskId::parse(" GILIR-7 "), TaskId::new(7L))
   assert_eq(TaskId::parse("GILIR-0"), None)
   assert_eq(TaskId::parse("GILIR-007"), None)
   assert_eq(TaskId::parse("42"), None)
+  // 64-bit sequence space: ids beyond Int32 and up to Int64::max parse, render
+  // and compare as numbers instead of degrading to another identifier.
+  let big = TaskId::parse("GILIR-2147483648").unwrap()
+  assert_eq(big.value, 2147483648L)
+  let max = TaskId::parse("GILIR-9223372036854775807").unwrap()
+  assert_eq(max.value, 9223372036854775807L)
+  assert_eq(max.to_string(), "GILIR-9223372036854775807")
+  // Over-long digit runs, overflow and sign prefixes are not task ids.
+  assert_eq(TaskId::parse("GILIR-9223372036854775808"), None)
+  assert_eq(TaskId::parse("GILIR-12345678901234567890"), None)
+  assert_eq(TaskId::parse("GILIR-+2"), None)
+  assert_eq(TaskId::parse("GILIR- 2"), None)
+  assert_true(big.compare(max) < 0)
+  assert_true(max.compare(big) > 0)
 }
 
 ///|
@@ -171,9 +185,9 @@ test "semver compares releases and prereleases" {
 
 ///|
 test "dependency dag rejects self edges and cycles" {
-  let a = TaskId::new(1).unwrap()
-  let b = TaskId::new(2).unwrap()
-  let c = TaskId::new(3).unwrap()
+  let a = TaskId::new(1L).unwrap()
+  let b = TaskId::new(2L).unwrap()
+  let c = TaskId::new(3L).unwrap()
   let edges = match add_dependency([], a, b) {
     Ok(edges) => edges
     Err(_) => fail("expected first edge")
@@ -188,8 +202,8 @@ test "dependency dag rejects self edges and cycles" {
 
 ///|
 test "dispatch eligibility requires clear dependencies" {
-  let a = TaskId::new(1).unwrap()
-  let b = TaskId::new(2).unwrap()
+  let a = TaskId::new(1L).unwrap()
+  let b = TaskId::new(2L).unwrap()
   let task : Task = {
     id: a,
     project_id: 1L,
@@ -233,7 +247,7 @@ test "watcher fails closed when observation is unavailable" {
 ///|
 test "watcher pauses with the queue and honors capacity" {
   let task : Task = {
-    id: TaskId::new(1).unwrap(),
+    id: TaskId::new(1L).unwrap(),
     project_id: 1L,
     repo_id: 1L,
     title: "queued",
@@ -274,7 +288,7 @@ test "watcher pauses with the queue and honors capacity" {
 ///|
 test "a pending input expires into a timeout" {
   let task : Task = {
-    id: TaskId::new(1).unwrap(),
+    id: TaskId::new(1L).unwrap(),
     project_id: 1L,
     repo_id: 1L,
     title: "waiting",
@@ -461,7 +475,7 @@ test "status filters distinguish groups from exact leaves" {
 ///|
 test "a running task is never timed out by a stale wait clock" {
   let task : Task = {
-    id: TaskId::new(1).unwrap(),
+    id: TaskId::new(1L).unwrap(),
     project_id: 1L,
     repo_id: 1L,
     title: "running",
@@ -605,7 +619,7 @@ test "every wait timeout blocks and preserves its detail" {
 ///|
 test "waiting.idle also expires into a timeout" {
   let task : Task = {
-    id: TaskId::new(1).unwrap(),
+    id: TaskId::new(1L).unwrap(),
     project_id: 1L,
     repo_id: 1L,
     title: "idle",
@@ -677,7 +691,7 @@ test "waiting.idle also expires into a timeout" {
 ///|
 test "an unavailable observation leaves every attempt untouched" {
   let task : Task = {
-    id: TaskId::new(1).unwrap(),
+    id: TaskId::new(1L).unwrap(),
     project_id: 1L,
     repo_id: 1L,
     title: "running",
@@ -844,7 +858,7 @@ test "unblock resumes or requeues depending on the open attempt" {
 ///|
 fn slot_task(id : Int32, status : TaskStatus) -> Task {
   {
-    id: TaskId::new(id.to_int()).unwrap(),
+    id: TaskId::new(id.to_int64()).unwrap(),
     project_id: 1L,
     repo_id: 1L,
     title: "task " + id.to_string(),
@@ -1083,4 +1097,70 @@ test "reattach selection skips owned, blocked and runtime tasks" {
   let selected = select_reattach(candidates, [open.id])
   let ids = selected.map(fn(item) { item.session_id })
   assert_eq(ids, ["ses_newer", "ses_second"])
+}
+
+///|
+/// Exact integer JSON: an `Int64` keeps its full spelling above 2^53, and a
+/// fractional, exponent or out-of-range number is not an integer.
+test "exact integer json preserves large values" {
+  let max = 9223372036854775807L
+  assert_eq(int64_json(max).stringify(), "9223372036854775807")
+  assert_eq(int64_json(9007199254740993L).stringify(), "9007199254740993")
+  assert_eq(int64_json(0L).stringify(), "0")
+  assert_eq(int64_json(9007199254740992L).stringify(), "9007199254740992")
+  assert_eq(int64_json(-5L).stringify(), "-5")
+  // Round trip through the parser with the spelling preserved.
+  let parsed = @json.parse(
+    int64_json(max).stringify(),
+    preserve_number_repr=true,
+  ) catch {
+    _ => fail("bad json")
+  }
+  assert_eq(exact_int64(parsed), Some(max))
+  let small = @json.parse("42", preserve_number_repr=true) catch {
+    _ => fail("bad json")
+  }
+  assert_eq(exact_int64(small), Some(42L))
+}
+
+///|
+test "exact integer json rejects non-integers" {
+  for text in ["1.5", "1e3", "1.0", "9223372036854775808", "-1.5"] {
+    let parsed = @json.parse(text, preserve_number_repr=true) catch {
+      _ => fail("bad json")
+    }
+    assert_eq(exact_int64(parsed), None)
+  }
+  assert_eq(exact_int64(@json.Json::string("42")), None)
+  assert_eq(exact_int64(@json.Json::null()), None)
+}
+
+///|
+test "exact_int rejects values outside Int32" {
+  let big = @json.parse("9223372036854775807", preserve_number_repr=true) catch {
+    _ => fail("bad json")
+  }
+  assert_eq(exact_int(big), None)
+  let small = @json.parse("3", preserve_number_repr=true) catch {
+    _ => fail("bad json")
+  }
+  assert_eq(exact_int(small), Some(3))
+}
+
+///|
+/// Planner ordering and re-attach selection must work for ids above 2^31; the
+/// previous Int32 representation could not hold them at all.
+test "planner orders and selects tasks with 64-bit ids" {
+  let big = TaskId::new(4294967296L).unwrap()
+  let bigger = TaskId::new(9223372036854775806L).unwrap()
+  let candidate : ResumeCandidate = {
+    session_id: "ses_big",
+    session_seq: 1L,
+    task_id: bigger,
+    task_status: Blocked(Manual),
+  }
+  // A manual block is not re-attached, and selecting the list must not crash on
+  // the large id.
+  assert_eq(select_reattach([candidate], []).length(), 0)
+  assert_true(big.compare(bigger) < 0)
 }
