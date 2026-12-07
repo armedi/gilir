@@ -109,11 +109,11 @@ Empty-title/no-change title semantics (would live under D7).
 
 | sev | main:line | port | what differs |
 |---|---|---|---|
-| M | 17-23 `later(cb, 1600)` timer set + 12-15 `onCleanup` clearing all timers | `ffi.mbt:88` 1500 ms, no cleanup on dispose | NEW L |
-| M | 33-46 `role="status"` announces “Code copied to clipboard.” / “Could not copy the code.” | `ffi.mbt:81-98` swaps the button label only, no announcement | NEW L |
-| M | 49-72 delegated click; 53-67 checkbox toggle with `preventDefault`, `disabled` guard, `Number.isInteger`, then 64-66 **re-focus the same checkbox after re-render** | `ffi.mbt:39-60` toggles, never restores focus | NEW L (Space works only once) |
-| M | 25-26 copy text from `block.querySelector('pre').textContent` and settle only if `button.isConnected` | `ffi.mbt:81-99` `pre code` text, no liveness check → a late copy relabels a reused node | NEW L |
-| L | 76 `.markdown` `innerHTML` + `sr-only` status sibling | `view.mbt:377-385` renders `<div class="markdown" inner_html>` (no sr-only status node) | NEW L |
+| M | 17-23 `later(cb, 1600)` timer set + 12-15 `onCleanup` clearing all timers | `ffi.mbt` (`js_copy_code_hook`) | **fixed (GILIR-36)**: 1600 ms, both the label reset and the announcement guarded by `isConnected`. |
+| M | 33-46 `role="status"` announces “Code copied to clipboard.” / “Could not copy the code.” | `view.mbt`, `ffi.mbt` | **fixed (GILIR-36)**: the component renders an `sr-only role="status"` sibling and the copy hook writes to it. |
+| M | 49-72 delegated click; 53-67 checkbox toggle with `preventDefault`, `disabled` guard, `Number.isInteger`, then 64-66 **re-focus the same checkbox after re-render** | `ffi.mbt`, `app.mbt` | **fixed (GILIR-36)**: `preventDefault` first, then the disabled guard, then `focus_task_checkbox` in an `after_render` command. |
+| M | 25-26 copy text from `block.querySelector('pre').textContent` and settle only if `button.isConnected` | `ffi.mbt` | **fixed (GILIR-36)**: `pre` text and an `isConnected` check before either label or announcement changes. |
+| L | 76 `.markdown` `innerHTML` + `sr-only` status sibling | `view.mbt` (`markdown_html`) | **fixed (GILIR-36)**: the markdown div and the status node are one fragment. |
 
 ## 5. `NewTaskPane.jsx` (389 lines; 2 consts + 1 component with 9 derivations/effects = 12)
 
@@ -141,32 +141,32 @@ Method: node+jsdom + main's real `renderMarkdown`; the port's
 
 | sev | main:line | port | what differs |
 |---|---|---|---|
-| H | 8-31, 73-119, 138-182, 207-217 DOMPurify profile (`FORBID_TAGS`, `FORBID_ATTR`, `ALLOW_DATA_ATTR:false`, `RETURN_DOM_FRAGMENT`) then `decorate` | `markdown.mbt:225-237`, `491-501` | D24. New detail: main **renders** sanitized raw HTML (`<b>bold</b>` →`<b>`, `<details>`, `<a href>`), port escapes every raw tag (`a &lt;b&gt;bold&lt;/b&gt; c`) |
-| M | 106-116 anchor post-processing: `https?://` keeps/gets `target=_blank`; other schemes keep `href` but drop `target`; `javascript:` keeps `<a>` without `href`; `rel` always | `markdown.mbt:465`, `511-549`, `474-486` | port only emits `<a>` for `http(s)`, every other link (`[c](/rel)`, `[a](./x)`, `[b](//x.test/y)`, `mailto:`, `data:`) becomes plain text → `[c](/rel)` renders “c” |
-| M | 33, 153-158, 176 `CODE_LANGUAGE` + decorate derives language from `code.class` | `markdown.mbt:244-313` | parity of output (shell: identical `md-code-block`/`md-code-lang`/`aria-label`) — **no gap**, listed for completeness |
-| M | GFM tables: `marked` emits bare `<table>`, preserves `align` on `th`/`td`; a table needs no leading pipe (`a \| b\n---\|---`) | `markdown.mbt:552-589` | port wraps in `<div class="md-table">` (no such CSS class in `styles.css`, only `.markdown table`), drops `align` attributes, and renders the pipe table with no leading pipe as a **paragraph** (`a \| b<br>---…`) |
-| M | autolink extension (`www.x.test`, `a@b.co` → `<a href="http://…"/"mailto:…">`) | `markdown.mbt:474-486`, `437-508` | port renders bare `www.x.test` / `a@b.co` as text (only `<…>` autolinks are linked) |
-| L | 128-133 `checkboxLabel` (120 chars, `…`) | `markdown.mbt:388-398` | parity |
-| L | images removed by sanitizer → `<p></p>` | `markdown.mbt:466-473` | port renders the alt text instead (`![alt text](…)` → `<p>alt text</p>`) |
-| L | link `title` attribute preserved | `markdown.mbt:536-548` | port drops `title` (`[a](url "t")` → no `title`) |
-| L | `<ol start="10">` from list start number | `markdown.mbt:316-352` | port always `<ol>` (no `start`) |
-| L | text `'` not escaped; `"` not escaped in text | `markdown.mbt:163-174` | port escapes `'`→`&#39;`, text-all `"&<>` ⇒ `&quot;` vs main `"` |
-| L | code block content keeps its trailing newline inside `<pre><code>` | `markdown.mbt:253-261` | port joins lines with `\n` without a trailing one |
-| L | `- [ ]` with no label is plain text `[ ]` | `markdown.mbt:316-352` | port renders an empty interactive checkbox (`cmark` ext marker accepts it) |
-| L | 194-206 fail-closed: `interactive = options.interactiveTasks && count === offsets.length`, whole render | `markdown.mbt:35`, `355-383` | port keeps interactivity for the prefix (`index < offset_count`) and only disables the extras |
-| L | 43-45 checkbox emits `name=<nonce> value=<index>`, rewritten by the sanitizer | `markdown.mbt:355-383` | output attrs match; the nonce/trusted-map mechanism is absent (fine while the renderer is hand-written) |
-| L | 241-253 `copyCodeText` strips one trailing `\n`, clipboard then `execCommand` fallback, Promise | `ffi.mbt:62-99` | equivalent (see Markdown.jsx rows for the missing announcement/liveness) |
-| L | 225-239 `legacyCopy` (`execCommand` result checked) | `ffi.mbt:68-80` | parity |
+| H | 8-31, 73-119, 138-182, 207-217 DOMPurify profile (`FORBID_TAGS`, `FORBID_ATTR`, `ALLOW_DATA_ATTR:false`, `RETURN_DOM_FRAGMENT`) then `decorate` | `sanitize.mbt` | D24 — **fixed (GILIR-36)**: raw HTML is sanitized through the same allowlist and per-tag content rules, then rendered. |
+| M | 106-116 anchor post-processing: `https?://` keeps/gets `target=_blank`; other schemes keep `href` but drop `target`; `javascript:` keeps `<a>` without `href`; `rel` always | `inline.mbt`, `sanitize.mbt` (`anchor_policy`) | **fixed (GILIR-36)**: every non-`javascript:`/`data:` scheme keeps `href`, `title` survives, `rel` is always set. |
+| M | 33, 153-158, 176 `CODE_LANGUAGE` + decorate derives language from `code.class` | `markdown.mbt` (`write_code_block`) | parity of output — no gap. |
+| M | GFM tables: `marked` emits bare `<table>`, preserves `align` on `th`/`td`; a table needs no leading pipe (`a \| b\n---\|---`) | `table.mbt`, `run.mbt` | **fixed (GILIR-36)**: tables are redetected from the run's source lines, alignment is emitted, cells clamp to the header count, no `md-table` wrapper. |
+| M | autolink extension (`www.x.test`, `a@b.co` → `<a href="http://…"/"mailto:…">`) | `autolink.mbt` | **fixed (GILIR-36)**: bare GFM autolinks, including the backpedal and `xmpp:`/`mailto:` forms. |
+| L | 128-133 `checkboxLabel` (120 chars, `…`) | `markdown.mbt` (`checkbox_label`) | parity. |
+| L | images removed by sanitizer → `<p></p>` | `sanitize.mbt`/`inline.mbt` | **fixed (GILIR-36)**: images are dropped, not replaced by alt text. |
+| L | link `title` attribute preserved | `inline.mbt` (`anchor_markup`) | **fixed (GILIR-36)**. |
+| L | `<ol start="10">` from list start number | `markdown.mbt` (`render_list`) | **fixed (GILIR-36)**. |
+| L | text `'` not escaped; `"` not escaped in text | `text.mbt` (`escape_text`) | **fixed (GILIR-36)**: only `&`, `<`, `>` and NBSP are escaped. |
+| L | code block content keeps its trailing newline inside `<pre><code>` | `markdown.mbt` (`render_code`) | **fixed (GILIR-36)**. |
+| L | `- [ ]` with no label is plain text `[ ]` | `tasks.mbt` (`item_kind`) | **fixed (GILIR-36)**: GFM's `^\[[ xX]\][ \t]+\S` rule, and a non-GFM bracket keeps its literal text. |
+| L | 194-206 fail-closed: `interactive = options.interactiveTasks && count === offsets.length`, whole render | `tasks.mbt`, `markdown.mbt` (`render_doc`) | **fixed (GILIR-36)**: the collector returns `None` on any misalignment and the whole render disables every checkbox when counts disagree. |
+| L | 43-45 checkbox emits `name=<nonce> value=<index>`, rewritten by the sanitizer | `markdown.mbt` (`finalize`) | output attrs match; the nonce/trusted-map mechanism is unnecessary while the renderer writes the checkbox itself. |
+| L | 241-253 `copyCodeText` strips one trailing `\n`, clipboard then `execCommand` fallback, Promise | `ffi.mbt` (`js_copy_code_hook`) | **fixed (GILIR-36)**: `pre` text, one trailing newline stripped, clipboard then fallback. |
+| L | 225-239 `legacyCopy` (`execCommand` result checked) | `ffi.mbt` (`js_copy_code_hook`) | parity. |
 
 ## 7. `markdown-tasks.js` (170 lines; 9 functions + 2 regex consts) — binary-compared
 
 | sev | main:line | port | what differs |
 |---|---|---|---|
-| M | 93-138 `collect` **returns `null`** as soon as any list/blockquote/item cannot be aligned, and 142-148 propagate that (`taskCheckboxOffsets → []` when null); 184-206 then disables every checkbox | `markdown.mbt:52-59`, `116-150`, `360` | port's `collect_offsets` can never return false (every arm ends `true`), so “fail closed” is gone: a misaligning source keeps the earlier offsets interactive while rendering later checkboxes disabled — no `None` is ever produced |
-| L | 14-15 `TASK_MARKER`, 121-135 `item.task` + marker regex; nested/quote/dedent handling 31-91 | `markdown.mbt:94-150`, `52-59` | offsets agree on every case tested (`[3,13,25]`, CRLF `[3,12]`, non-GFM `[14]`, code-block exclusion, nested, quoted, tildes) — no gap |
-| L | 161-169 `toggleTaskCheckbox`: keeps CRLF, out-of-range/unmapable unchanged | `markdown.mbt:64-86` | parity |
-| L | 142-147 `taskCheckboxOffsetsFromTokens(source, tokens)` reuses the renderer's token tree | `markdown.mbt:52-59` | port has no token-reusing entry point; it re-parses (a render and a toggle can disagree if the parser is non-deterministic) — L |
-| L | 150-156 `if (typeof source !== 'string' || !source) return []` | `markdown.mbt:52` | `task_offsets("")` also returns `Some([])`; callers unaffected |
+| M | 93-138 `collect` **returns `null`** as soon as any list/blockquote/item cannot be aligned, and 142-148 propagate that (`taskCheckboxOffsets → []` when null); 184-206 then disables every checkbox | `tasks.mbt`, `markdown.mbt` (`render_doc`) | **fixed (GILIR-36)**: `task_offsets` returns `None` on any misalignment and the render disables every checkbox when the counts disagree. |
+| L | 14-15 `TASK_MARKER`, 121-135 `item.task` + marker regex; nested/quote/dedent handling 31-91 | `tasks.mbt` | offsets agree on every case tested (`[3,13,25]`, CRLF `[3,12]`, non-GFM `[14]`, code-block exclusion, nested, quoted, tildes) — no gap. |
+| L | 161-169 `toggleTaskCheckbox`: keeps CRLF, out-of-range/unmapable unchanged | `tasks.mbt` (`toggle_task`) | parity. |
+| L | 142-147 `taskCheckboxOffsetsFromTokens(source, tokens)` reuses the renderer's token tree | `tasks.mbt`, `markdown.mbt` | the port parses once per call, so a render and a toggle use the same deterministic parser; no divergence observed. |
+| L | 150-156 `if (typeof source !== 'string' || !source) return []` | `tasks.mbt` | `task_offsets("")` returns `Some([])`; callers unaffected. |
 
 ---
 
@@ -177,9 +177,45 @@ Method: node+jsdom + main's real `renderMarkdown`; the port's
 - `M` | `view.mbt:1005-1009`: unblock button text derives from `detail.attempt`, which the decoder hard-codes to `None` (`app.mbt:443`) — port always says “Unblock & re-queue” even on a manual block with an open attempt.
 - `L` | `view.mbt:1130-1138`: the new-task `Create task` button submits without a `<form>`, so `Enter` in Title/Body does nothing (main submits via `onSubmit`).
 - `L` | `view.mbt:1026-1032`: activity count is derived from `detail.activity.length` after no filtering, so it counts in-progress→in-progress bookkeeping events main hides.
-- `L` | `view.mbt:377-385` + `#warnings("-alert_xss_vulnerable")`: `inner_html` of the renderer output with **no** sanitizer. Safe today because the renderer escapes, but it removes main's defense-in-depth (`DOMPurify`) the moment a renderer branch forgets to escape.
-- `L` | `markdown.mbt:35`: `interactive && offsets != None`; a non-empty source with zero task markers still passes `Some([])`, so `interactive` stays true and the count check is `0 == 0` (main: `offsets !== null` similarly, so behaviour matches; noted for review of the fail-closed rewrite).
+- `L` | `view.mbt` + `#warnings("-alert_xss_vulnerable")`: `inner_html` of the renderer output. The warning stays because it belongs to the Rabbita API; the output is now generated markup plus raw HTML re-serialised through the DOMPurify allowlist, so it is safe by construction as well as by the sanitizer.
+- `L` | `client/app`: the copy hook and the delegated click listener live in `ffi.mbt` because they are DOM-and-clipboard effects, exactly as `Markdown.jsx` owns them on main. They have no MoonBit seam to unit test; the pure model (`BodyTaskToggled` → draft + focus command, and the no-op guards) is covered in `app_wbtest.mbt`, and the DOM behaviour was checked in jsdom during review.
+- `L` | `markdown.mbt`: GFM has no footnotes, so main renders `[^1]: …` as an ordinary paragraph; the definition's own source is re-parsed as paragraph text (with the list cmark finds inside it staying literal), matching main.
+- `L` | `sanitize.mbt`: DOMPurify keeps an `id`/`name` unless it clobbers a document/form property (`value in document`); that check needs a live DOM, so the port drops both unconditionally. Observable difference: `<div id="x1">` keeps its id on main and loses it here; no Gilir content depends on author-supplied ids, and the always-drop rule is the safe choice.
 - `L` | `ffi.mbt:123-135`: `relative_time` hand-rolled (`"3 hours ago"`); main uses `Intl.RelativeTimeFormat` (`utils.js:15-18, 65-79`) → different wording/locale behavior (already inside D26).
+
+---
+
+## Accepted parser differences (GILIR-36)
+
+The port parses with `cmark`, main with `marked`; in a few places the two
+CommonMark/GFM engines disagree about block structure. These are not restorable
+without replacing the parser and none changes what a task body or comment looks
+like in practice:
+
+- `<details>`/`<summary>` written inline in a paragraph: `cmark` treats the tags
+  as inline raw HTML and keeps one paragraph, main's parser starts a block, so
+  main splits the paragraph around it. The sanitized markup is the same.
+- An unterminated inline tag (`a<b>c`): the sanitizer writes the `<b>` and lets
+  the browser close it at the end of the paragraph, that is `<p>a<b>c</p>`;
+  main's fragment parse also re-opens a `<b>` after the paragraph. The rendered
+  text is identical.
+- A task item whose bracket is the whole item (`- [ ] `): `cmark` trims the
+  item's trailing whitespace, so the literal text loses the final space. The
+  space is invisible in the rendered list.
+- `<xmp>`/`<plaintext>`: the browser's raw-text rules differ from the
+  sanitizer's block boundaries for these two obsolete elements.
+- A footnote-shaped label followed by a blank line and an indented paragraph
+  (`[^1]: para` then `    second`): cmark parses a footnote definition, marked a
+  link reference definition plus an indented code block. Only the second
+  paragraph's rendering differs, and the construct is not something a task body
+  uses.
+- A URL followed by an HTML entity (`https://x.test/a&amp;`): `cmark` decodes
+  the entity before the autolink scanner runs, so the link here is
+  `https://x.test/a&amp;` where main stops at `https://x.test/a`. The visible
+  text matches; only the href tail differs on a malformed URL.
+- A bare URL path with a backslash-escaped underscore (`a\_b`): `cmark`
+  unescapes it before the scan, so the port's link text loses the backslash that
+  main keeps (`a%5C_b`). Cosmetic for a URL that is unusual in a task body.
 
 ---
 
@@ -213,16 +249,16 @@ payload-key rows are new.
 7. M — `TaskDetailPane.jsx:144/1013-1028/1153-1162` vs `view.mbt:913-917/1005-1009` + `app.mbt:443`: unblock/resume wording and attempt presence always wrong (extends U17).
 8. M — `TaskDetailPane.jsx:363-412/231-235` vs `app.mbt:545-547/684-690`: port drops the whole detail snapshot on a late poll instead of only the body.
 9. M — `TaskDetailPane.jsx:180/209-210` vs `app.mbt:534`: draft key namespace differs (`gilir:draft:v2:task-body:<id>` vs `gilir.draft.v2.task-body.GILIR-<n>`) and comment drafts are not persisted at all.
-10. M — `markdown.js:8-31/73-119/207-214` vs `markdown.mbt:225-237/491-501`: raw HTML is escaped as text instead of sanitized-and-rendered (extends D24: `<b>`, `<details>`, `<a>` all differ).
-11. M — `markdown.js:106-116` vs `markdown.mbt:465/511-549`: relative, `mailto:`, protocol-relative and `data:` links are dropped to plain text; `javascript:`/`title=` handling differs.
-12. M — `markdown.js` (marked GFM) vs `markdown.mbt:552-589`: pipe tables without a leading pipe render as paragraphs; `align` lost; extra `div.md-table` wrapper has no CSS.
-13. M — `markdown-tasks.js:93-148` vs `markdown.mbt:116-150`: `collect_offsets` can never fail, so the fail-closed alignment guarantee is gone.
+10. M — **fixed (GILIR-36)**: `markdown.js:8-31/73-119/207-214` raw HTML is sanitized through the DOMPurify allowlist and rendered (`sanitize.mbt`).
+11. M — **fixed (GILIR-36)**: `markdown.js:106-116` relative, `mailto:`, protocol-relative and fragment links keep `href`; `data:`/`javascript:` keep the anchor without one; `title` survives (`inline.mbt`).
+12. M — **fixed (GILIR-36)**: pipe tables without a leading pipe, alignment and main's bare `<table>` markup (`table.mbt`, `run.mbt`).
+13. M — **fixed (GILIR-36)**: `collect_offsets` fails closed and the whole render disables every checkbox when counts disagree (`tasks.mbt`).
 14. M — `TaskInspectorPanel.jsx:226-308` vs absent: no way to change status/priority/repository (D5 covers the panel; this is the write half that also blocks S11/S17 fixes from the UI).
 15. L — `ActivityFeed.jsx:18-37/44-61` vs `view.mbt:573-590/615-641`: no `_`→`.` kind normalization (raw `task.comment_edited` labels), no `task.deleted`/`queue.updated` titles, no outcome lowercasing.
 16. L — `ActivityFeed.jsx:98-102/461/462-463/481-489` vs `view.mbt:702-705/742`: no id truncation, no `'system'` actor fallback, no raw-string data paragraph, event meta lacks the time.
-17. L — `Markdown.jsx:12-23/33-46/49-72` vs `view.mbt:377-385`, `ffi.mbt:81-99`: no clipboard announcement, 1500 vs 1600 ms reset without cleanup, no focus restore after a checkbox toggle, no liveness check on a late copy.
+17. L — **fixed (GILIR-36)**: `Markdown.jsx:12-23/33-46/49-72` clipboard announcement, 1600 ms reset, focus restore after a checkbox toggle and the late-copy liveness check (`view.mbt`, `ffi.mbt`, `app.mbt`).
 18. L — `NewTaskPane.jsx:129-142/156-159/380-382` vs `app.mbt:768-772/789-793`, `view.mbt:1137-1141`: error texts, “Creating…” busy label, disabled submit, and form reset/`onCreated` navigation all differ.
-19. L — `markdown.js` (list start, `'`/`"` escaping, code trailing newline, image alt text, link `title`) vs `markdown.mbt:316-352/163-174/253-261/466-473/536-548`: five cosmetic renderer differences.
+19. L — **fixed (GILIR-36)**: `markdown.js` list `start=`, `'`/`"` escaping, code trailing newline, image removal and link `title` (`markdown.mbt`, `text.mbt`, `inline.mbt`).
 20. L — `TaskDetailPane.jsx:938-953/1037-1043/686-690` vs `view.mbt:511-521/942-956`: missing `id`/`<label for>`/`aria-invalid`/`aria-describedby` wiring and inline field-error ids (extends U20/U22 to the body and composer).
 
 ## Processes

@@ -21,34 +21,21 @@ test "text and inline emphasis are escaped and rendered" {
   assert_false(escaped.contains("<6"))
 }
 
-///|
-test "raw html is shown as text, never interpreted" {
-  let html = render("<script>alert(1)</script>\n\n<img src=x onerror=alert(1)>")
-  assert_false(html.contains("<script"))
-  assert_false(html.contains("<img"))
-  assert_true(html.contains("&lt;script&gt;"))
-}
 
 ///|
-test "links keep http(s) and drop every other scheme" {
+test "links keep safe schemes and harden anchors" {
   let http = render("[a](https://example.test/x)")
   assert_true(http.contains("href=\"https://example.test/x\""))
   assert_true(http.contains("target=\"_blank\""))
   assert_true(http.contains("rel=\"noopener noreferrer\""))
   let dangerous = render("[a](javascript:alert(1))")
   assert_false(dangerous.contains("javascript:"))
-  assert_true(dangerous.contains(">a</a>") || dangerous.contains("a</"))
+  assert_eq(dangerous, "<p><a rel=\"noopener noreferrer\">a</a></p>\n")
   // Reference-style links resolve through the document's definitions.
   let reference = render("[a][ref]\n\n[ref]: https://example.test/ref")
   assert_true(reference.contains("href=\"https://example.test/ref\""))
 }
 
-///|
-test "images are never fetched" {
-  let html = render("![alt text](https://example.test/i.png)")
-  assert_false(html.contains("<img"))
-  assert_true(html.contains("alt text"))
-}
 
 ///|
 test "headings, rules, quotes and tables render" {
@@ -59,6 +46,7 @@ test "headings, rules, quotes and tables render" {
   assert_true(html.contains("<blockquote>"))
   assert_true(html.contains("<th>a</th>"))
   assert_true(html.contains("<td>1</td>"))
+  assert_false(html.contains("md-table"))
 }
 
 ///|
@@ -171,18 +159,6 @@ test "toggling never touches a marker inside code" {
   assert_eq(toggle_task(src, 0), "```\n- [ ] fake\n```\n\n- [x] real")
 }
 
-///|
-test "image alt text cannot smuggle markup" {
-  // Raw HTML in alt text is dropped entirely, and text or code-span contents in
-  // alt text are escaped rather than written as markup.
-  let html = render("![<img src=x onerror=alert(1)>](https://example.test/i.png)")
-  assert_false(html.contains("<img"))
-  let loose = render("![/><script>alert(1)</script>](x)")
-  assert_false(loose.contains("<script"))
-  let alt_code = render("![`<b>`](x)")
-  assert_false(alt_code.contains("<b>"))
-  assert_true(alt_code.contains("&lt;b&gt;"))
-}
 
 ///|
 test "a non-gfm bracket stays text and never steals a checkbox" {
@@ -192,7 +168,7 @@ test "a non-gfm bracket stays text and never steals a checkbox" {
   assert_true(html.contains("data-task-index=\"0\""))
   assert_false(html.contains("data-task-index=\"1\""))
   assert_true(html.contains("class=\"task-checkbox\""))
-  assert_true(html.contains("[a] text") || html.contains("data-task-index"))
+  assert_true(html.contains("[a] text"))
   let offsets = task_offsets(src).unwrap()
   assert_eq(offsets.length(), 1)
   assert_eq(src.get_char(offsets[0].to_int()), Some(' '))

@@ -1141,3 +1141,55 @@ test "a refresh marks the list pending so a tick cannot abort it" {
   let (model, _) = update(initial(), Refresh, no_emit())
   assert_true(model.tasks_pending)
 }
+
+///|
+/// Compare two commands without depending on the unstable repr API directly.
+#warnings("-alert_experimental")
+fn same_command(a : @cmd.Cmd, b : @cmd.Cmd) -> Bool {
+  a.to_repr().to_string() == b.to_repr().to_string()
+}
+
+///|
+test "a task toggle edits the draft and schedules a focus restore" {
+  let emit = no_emit()
+  // A detail only lands for the task the URL names, so open it first.
+  let model = loaded(opened(1), body_detail(body_task(1, "- [ ] a\n- [ ] b", 10L)))
+  // The body is only togglable in view mode, so take the loaded draft into view.
+  let model = {
+    ..model,
+    body_editor: { ..model.body_editor, draft: "- [ ] a\n- [ ] b" },
+  }
+  let (model, command) = update(model, BodyTaskToggled(1), emit)
+  assert_eq(model.body_editor.draft, "- [ ] a\n- [x] b")
+  // A focus-restoring command is scheduled so keyboard Space keeps working.
+  assert_false(same_command(command, @rabbita.none))
+}
+
+///|
+test "a task toggle is ignored while editing or saving" {
+  let emit = no_emit()
+  let model = loaded(opened(1), body_detail(body_task(1, "- [ ] a", 10L)))
+  // View mode (not editing) with the editor busy must not toggle.
+  let busy = {
+    ..model,
+    body_editor: { ..model.body_editor, draft: "- [ ] a", busy: true },
+  }
+  let (next, command) = update(busy, BodyTaskToggled(0), emit)
+  assert_eq(next.body_editor.draft, "- [ ] a")
+  assert_true(same_command(command, @rabbita.none))
+  // Edit mode must not toggle either.
+  let editing = {
+    ..model,
+    body_editor: { ..model.body_editor, draft: "- [ ] a", editing: true },
+  }
+  let (next, _) = update(editing, BodyTaskToggled(0), emit)
+  assert_eq(next.body_editor.draft, "- [ ] a")
+}
+
+///|
+test "a task toggle on an unmappable source changes nothing" {
+  let emit = no_emit()
+  let model = loaded(opened(1), body_detail(body_task(1, "just text", 10L)))
+  let (next, _) = update(model, BodyTaskToggled(0), emit)
+  assert_eq(next.body_editor.draft, "just text")
+}

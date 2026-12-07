@@ -61,7 +61,7 @@ Test coverage: main has 304 Go test functions + 94 dashboard tests; the port has
 | D21 | M | Activity feed: missing task.created/updated/dependency summaries, bookkeeping filter, empty state. | `ActivityFeed.jsx:34-186,451-454` | `view.mbt:646-712` |
 | D22 | M | Keyboard shortcuts only on body editor (no comment ⌘↵/Esc, title, delete-confirm). | `TaskDetailPane.jsx:303-311,414-423,617-628` | `ffi.mbt:211-230` |
 | D23 | M | Panel toggles, resizers, persisted widths absent. | `App.jsx:30-46,121-131,861-943` | absent |
-| D24 | M | Raw inline HTML escaped instead of sanitized (DOMPurify) and rendered. | `markdown.js:8-31,207-214` | `markdown.mbt:225-237,491-501` |
+| D24 | M ✔ | Raw inline HTML escaped instead of sanitized (DOMPurify) and rendered. **Fixed (GILIR-36):** `client/markdown/sanitize.mbt` re-serialises raw HTML through DOMPurify's html allowlist and per-tag content rules. | `markdown.js:8-31,207-214` | `sanitize.mbt` |
 | D25 | M | Single global error shown in header/new-task form instead of per form. | `NewTaskPane.jsx:366-370` | `app.mbt:128-130` |
 | D26 | L | Favicon/theme-color/color-scheme; `Intl.RelativeTimeFormat`; humanized event titles; `<ol>` + `actor · time`; repo shown even when same as project; mailto/relative links dropped; brand SVG icon. | various | various |
 
@@ -335,8 +335,8 @@ per-area reports also add detail to the IDs above. ✔ = re-checked by hand.
 | N57 | M | No request timeout/abort/supersede (main 15 s) and no network vs timeout error classification. Non-JSON error bodies aren't handled. |
 | N58 | M ✔ | Unknown status/priority hides the task row (main: neutral tone). Invalid timestamps render as 1970 (main `-`). Rows are replaced on every poll (no row-identity merge). |
 | N59 | M | Draft storage keys and shapes differ from main (`gilir.draft.v2.task-body.GILIR-n` vs `gilir:draft:v2:task-body:<id>`). No new-task, add-repo, new-project or comment drafts, and corrupt drafts aren't detected. |
-| N60 | M | Markdown: pipe tables without a leading pipe render as a paragraph, alignment is lost, and the `div.md-table` wrapper has no CSS. Relative/`mailto:`/protocol-relative/`data:` links are dropped and `title` is lost. Checkbox offset collection can't fail, so the fail-closed guarantee is gone. |
-| N61 | L | Activity titles, id truncation, `system` fallback, copy-button timing and focus restore, list `start=`, quote escaping, `#root` vs `#app`, missing ids/labels/aria wiring. See the `web_*` reports. |
+| N60 | M ✔ | Markdown: pipe tables without a leading pipe render as a paragraph, alignment is lost, and the `div.md-table` wrapper has no CSS. Relative/`mailto:`/protocol-relative/`data:` links are dropped and `title` is lost. Checkbox offset collection can't fail, so the fail-closed guarantee is gone. **Fixed (GILIR-36):** `table.mbt`/`run.mbt` redetect GFM tables from the run's source lines, `inline.mbt` restores main's link policy and titles, `tasks.mbt` fails closed. |
+| N61 | L | Activity titles, id truncation, `system` fallback, copy-button timing and focus restore, list `start=`, quote escaping, `#root` vs `#app`, missing ids/labels/aria wiring. See the `web_*` reports. **Markdown half fixed (GILIR-36):** copy timing/announcement/liveness/focus restore and list `start=`, quote escaping. |
 
 ### Tooling
 | # | Sev | Finding |

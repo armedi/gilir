@@ -3679,8 +3679,13 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
         (model, @rabbita.none)
       } else {
         let next = @markdown.toggle_task(model.body_editor.draft, index)
+        // Re-rendering swaps the DOM, so focus has to go back to the same
+        // checkbox or keyboard Space would only work once.
+        let refocus = @cmd.custom_cmd(fn(_) {
+          focus_task_checkbox(index)
+        }, kind=@cmd.after_render)
         if next == model.body_editor.draft {
-          (model, @rabbita.none)
+          (model, refocus)
         } else {
           (
             {
@@ -3691,7 +3696,7 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
                 next,
               ),
             },
-            @rabbita.none,
+            refocus,
           )
         }
       }
