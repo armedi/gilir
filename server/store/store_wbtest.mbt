@@ -34,7 +34,7 @@ async test "project, repo and task lifecycle" {
     body: None,
     priority: None,
     repo_id: None,
-    status: Some(InReview),
+    status: Some(Leaf(InReview)),
     message: None,
   })
   assert_eq(reviewing.status, InReview)
@@ -59,11 +59,11 @@ test "attempt closure records one outcome for all linked sessions atomically" {
   let attempt = store.reserve("http://127.0.0.1:1", 1L, task.id).unwrap()
   store.link_session(attempt.id, "ses_root", "http://oc/s/root", "active")
   store.link_session(attempt.id, "ses_child", "http://oc/s/child", "active")
-  let cursor = store.latest_event_id()
+  let cursor = store.latest_activity_id()
   assert_false(
     store.finish_attempt_leaving_task(attempt.id, Success, "finished", [Done]),
   )
-  assert_eq(store.latest_event_id(), cursor)
+  assert_eq(store.latest_activity_id(), cursor)
 
   store.exec(
     "CREATE TRIGGER reject_outcome BEFORE INSERT ON events WHEN NEW.type = 'session.outcome' BEGIN SELECT RAISE(ABORT, 'test event failure'); END",
@@ -81,7 +81,7 @@ test "attempt closure records one outcome for all linked sessions atomically" {
   assert_eq(pending.sessions.map(fn(session) { session.state }), [
     "active", "active",
   ])
-  assert_eq(store.latest_event_id(), cursor)
+  assert_eq(store.latest_activity_id(), cursor)
   assert_false(
     pending.activity.any(fn(entry) { entry.kind == "session.outcome" }),
   )
@@ -94,10 +94,10 @@ test "attempt closure records one outcome for all linked sessions atomically" {
     body: None,
     priority: None,
     repo_id: None,
-    status: Some(InReview),
+    status: Some(Leaf(InReview)),
     message: None,
   })
-  let cursor = store.latest_event_id()
+  let cursor = store.latest_activity_id()
   assert_true(
     store.finish_attempt_leaving_task(attempt.id, Success, "finished", [
       InReview,
@@ -167,7 +167,7 @@ test "closing an attempt before linking emits an empty session list" {
     priority: None,
   })
   let attempt = store.reserve("http://127.0.0.1:1", 1L, task.id).unwrap()
-  let cursor = store.latest_event_id()
+  let cursor = store.latest_activity_id()
   store.finish_attempt(attempt.id, Abandoned, "before linking")
   match store.event_envelopes(cursor, 10) {
     [{ "type": "session.outcome", "data": data, .. }] =>
@@ -335,21 +335,24 @@ async test "deleting a blocker is refused and comments are validated" {
   assert_eq(store.comments_for_task(dependent.id).length(), 1)
   store.remove_comment("user", dependent.id, comment.id)
   assert_eq(store.comments_for_task(dependent.id).length(), 0)
-  // A different actor cannot edit someone else's comment.
+  // A different actor cannot edit someone else's comment: ownership is part
+  // of the lookup, so it is reported as not found rather than leaking the
+  // author (main's `commentProjectID`).
   let bob = try {
     let _ = store.edit_comment("bob", dependent.id, comment.id, "hijack")
     false
   } catch {
-    @protocol.Conflict(_) => true
+    @protocol.NotFound(_) => true
     _ => false
   }
   assert_true(bob)
-  // Editing a removed or unknown comment is a not-found, not a phantom event.
+  // Editing an already-removed comment is a conflict; an unknown one is a
+  // not-found with no phantom event.
   let missing = try {
     let _ = store.edit_comment("user", dependent.id, comment.id, "again")
     false
   } catch {
-    @protocol.NotFound(_) => true
+    @protocol.Conflict(_) => true
     _ => false
   }
   assert_true(missing)
@@ -437,7 +440,10 @@ async test "a task with removed comments can still be deleted" {
 }
 
 ///|
-async test "changing a task repository clears its recorded worktree" {
+/// Main refuses a repository change once a task has recorded a worktree: the
+/// checkout pins the repository, permanently. Even after the attempt ends, the
+/// change stays a conflict and the recorded worktree and repo are unchanged.
+async test "a recorded worktree pins the task's repository" {
   let dir = @fs.tmpdir(prefix="gilir-worktree-test-")
   defer @fs.rmdir(dir, recursive=true)
   let store = Store::open(dir + "/store.sqlite")
@@ -457,8 +463,7 @@ async test "changing a task repository clears its recorded worktree" {
   let attempt = store.list_open_attempts()[0]
   let _ = store.set_task_worktree(attempt.id, "/tmp/opencode/w1-worktree")
   assert_eq(store.task_worktree(task.id), Some("/tmp/opencode/w1-worktree"))
-  // A change while the attempt is open is refused outright.
-  let refused = try {
+  let repo_change : () -> Unit raise @protocol.AppError = fn() raise @protocol.AppError {
     let _ = store.update_task("user", task.id, {
       title: None,
       body: None,
@@ -467,114 +472,32 @@ async test "changing a task repository clears its recorded worktree" {
       status: None,
       message: None,
     })
+  }
+  // A recorded worktree refuses the change before the open-attempt check.
+  let recorded = try {
+    let _ = repo_change()
+    ""
+  } catch {
+    @protocol.Conflict(message) => message
+    _ => "other"
+  }
+  assert_eq(
+    recorded,
+    "task \{task.id.to_string()} already has worktree /tmp/opencode/w1-worktree; its repository cannot change",
+  )
+  // The worktree keeps pinning the repository after the attempt ends.
+  store.finish_attempt(attempt.id, @domain.AttemptOutcome::Abandoned, "test")
+  let still = try {
+    let _ = repo_change()
     false
   } catch {
     @protocol.Conflict(_) => true
     _ => false
   }
-  assert_true(refused)
-  // After the attempt ends, the change clears the persisted worktree too.
-  store.finish_attempt(attempt.id, @domain.AttemptOutcome::Abandoned, "test")
-  let moved = store.update_task("user", task.id, {
-    title: None,
-    body: None,
-    priority: None,
-    repo_id: Some(second.id),
-    status: None,
-    message: None,
-  })
-  assert_eq(moved.repo_id, second.id)
-  assert_eq(moved.worktree, None)
-  assert_eq(store.task_worktree(task.id), None)
-}
-
-///|
-async test "legacy event-only comments are materialized once" {
-  let dir = @fs.tmpdir(prefix="gilir-backfill-test-")
-  defer @fs.rmdir(dir, recursive=true)
-  let store = Store::open(dir + "/store.sqlite")
-  defer store.close()
-  let project = store.create_project("user", "B")
-  let repo = store.add_repo(
-    "user",
-    Some(project.id),
-    "/tmp/opencode/backfill-repo",
-  )
-  let task = store.create_task("user", {
-    project_id: None,
-    repo_id: repo.id,
-    title: "legacy",
-    body: "",
-    status: None,
-    priority: None,
-  })
-  // Simulate an older database: an event carrying a comment and no row.
-  let legacy = @json.Json::object({
-    "comment": @json.Json::object({
-      "id": @json.Json::number(600.0),
-      "task_id": @json.Json::string(task.id.to_string()),
-      "actor": @json.Json::string("agent:old"),
-      "message": @json.Json::string("legacy note"),
-      "created_at": @json.Json::number(1234.0),
-    }),
-  })
-  store.insert_legacy_event("task.commented", "agent:old", legacy)
-  store.backfill_comments()
-  let live = store.comments_for_task(task.id)
-  assert_eq(live.length(), 1)
-  assert_eq(live[0].id, 600L)
-  assert_eq(live[0].actor, "agent:old")
-  assert_eq(live[0].message, "legacy note")
-  // Idempotent: a second pass adds nothing.
-  store.backfill_comments()
-  assert_eq(store.comments_for_task(task.id).length(), 1)
-}
-
-///|
-async test "legacy edit and removal replay to their final state" {
-  let dir = @fs.tmpdir(prefix="gilir-backfill2-")
-  defer @fs.rmdir(dir, recursive=true)
-  let store = Store::open(dir + "/store.sqlite")
-  defer store.close()
-  let project = store.create_project("user", "B2")
-  let repo = store.add_repo("user", Some(project.id), "/tmp/opencode/b2-repo")
-  let task = store.create_task("user", {
-    project_id: None,
-    repo_id: repo.id,
-    title: "legacy2",
-    body: "",
-    status: None,
-    priority: None,
-  })
-  let created = @json.Json::object({
-    "comment": @json.Json::object({
-      "id": @json.Json::number(601.0),
-      "task_id": @json.Json::string(task.id.to_string()),
-      "actor": @json.Json::string("agent:original"),
-      "message": @json.Json::string("original body"),
-      "created_at": @json.Json::number(1000.0),
-    }),
-  })
-  store.insert_legacy_event("task.commented", "agent:original", created)
-  let edited = @json.Json::object({
-    "comment": @json.Json::object({
-      "id": @json.Json::number(601.0),
-      "task_id": @json.Json::string(task.id.to_string()),
-      "actor": @json.Json::string("agent:original"),
-      "message": @json.Json::string("edited body"),
-      "created_at": @json.Json::number(1000.0),
-      "edited_at": @json.Json::number(2000.0),
-    }),
-  })
-  store.insert_legacy_event("task.comment_edited", "agent:original", edited)
-  let removed = @json.Json::object({
-    "task_id": @json.Json::string(task.id.to_string()),
-    "comment_id": @json.Json::number(601.0),
-  })
-  store.insert_legacy_event("task.comment_removed", "agent:original", removed)
-  store.backfill_comments()
-  // The removed legacy comment stays removed; the edit did not resurrect it.
-  assert_eq(store.comments_for_task(task.id).length(), 0)
+  assert_true(still)
+  let after = store.task_by_id(task.id)
+  assert_eq(after.repo_id, first.id)
+  assert_eq(after.worktree, Some("/tmp/opencode/w1-worktree"))
 }
 
 ///|
@@ -674,7 +597,7 @@ fn closed_session_task(
     body: None,
     priority: None,
     repo_id: None,
-    status: Some(InReview),
+    status: Some(Leaf(InReview)),
     message: None,
   })
   store.finish_attempt(attempt.id, @domain.AttemptOutcome::Success, "ready")
@@ -687,7 +610,7 @@ fn closed_session_task(
         body: None,
         priority: None,
         repo_id: None,
-        status: Some(Done),
+        status: Some(Leaf(Done)),
         message: None,
       })
     }
@@ -697,8 +620,8 @@ fn closed_session_task(
         body: None,
         priority: None,
         repo_id: None,
-        status: Some(Backlog),
-        message: Some("archive it"),
+        status: Some(Leaf(Backlog)),
+        message: None,
       })
     }
     Todo(ChangesRequested) => {
@@ -902,7 +825,7 @@ async test "resume_sessions attaches the newest session once" {
     body: None,
     priority: None,
     repo_id: None,
-    status: Some(InReview),
+    status: Some(Leaf(InReview)),
     message: None,
   })
   store.finish_attempt(first.id, @domain.AttemptOutcome::Success, "ready")
@@ -927,7 +850,7 @@ async test "resume_sessions attaches the newest session once" {
     body: None,
     priority: None,
     repo_id: None,
-    status: Some(InReview),
+    status: Some(Leaf(InReview)),
     message: None,
   })
   store.finish_attempt(

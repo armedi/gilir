@@ -16,7 +16,9 @@ pub(all) struct TaskPatch {
   body : String?
   priority : Priority?
   repo_id : Int64?
-  status : TaskStatus?
+  /// A group name stays a `StatusFilter` so an already-held superstate is a
+  /// silent no-op, as in main's `updateTrigger`.
+  status : StatusFilter?
   message : String?
 }
 
@@ -30,11 +32,11 @@ fn task_from_row(stmt : @sqlite3.Statement) -> Task raise AppError {
     body: column_text(stmt, 4),
     status: column_status(stmt, 5),
     status_detail: column_text(stmt, 6),
-    status_since: column_int64(stmt, 7),
+    status_since: column_timestamp(stmt, 7),
     priority: column_priority(stmt, 8),
     worktree: column_opt_text(stmt, 9),
-    created_at: column_int64(stmt, 10),
-    updated_at: column_int64(stmt, 11),
+    created_at: column_timestamp(stmt, 10),
+    updated_at: column_timestamp(stmt, 11),
   }
 }
 
@@ -51,9 +53,9 @@ pub fn Store::task_by_id(self : Store, id : TaskId) -> Task raise AppError {
       None
     }
   } catch {
-    _ => {
+    error => {
       Store::finalize(stmt)
-      raise @protocol.Internal("sqlite: task read failed")
+      raise @protocol.Internal(read_failure(error, "sqlite: task read failed"))
     }
   }
   Store::finalize(stmt)
@@ -79,13 +81,7 @@ fn Store::insert_task(self : Store, task : Task) -> Task raise AppError {
   bind_opt_text(stmt, 9, task.worktree)
   bind_int(stmt, 10, task.created_at)
   bind_int(stmt, 11, task.updated_at)
-  let _ = stmt.step() catch {
-    _ => {
-      Store::finalize(stmt)
-      raise @protocol.Internal("sqlite: task insert failed")
-    }
-  }
-  Store::finalize(stmt)
+  step_write(stmt, "task insert")
   let seq = self.last_insert_id()
   { ..task, id: @domain.TaskId::new(seq.to_int()).unwrap(), }
 }
@@ -100,21 +96,22 @@ pub fn Store::create_task(
     Some(value) => value
     None => raise @protocol.Invalid("actor must be non-empty")
   }
-  let title = params.title.trim().to_owned()
-  if title.length() == 0 {
-    raise @protocol.Invalid("title is required")
-  }
+  // Main validates the repository id and the title before the status, and the
+  // title before it reads anything from storage.
   if params.repo_id <= 0L {
-    raise @protocol.Invalid("repo_id must be a positive ID")
+    raise @protocol.Invalid("repository must be a positive ID")
+  }
+  let title = @domain.trim_unicode_space(params.title)
+  if title.length() == 0 {
+    raise @protocol.Invalid("task title is required")
   }
   let status = match params.status {
     Some(value) =>
       match @domain.creatable_status(value) {
         Some(leaf) => leaf
+        // A store caller that skips the protocol still gets main's message.
         None =>
-          raise @protocol.Invalid(
-            "tasks may only be created in backlog, todo, in-review or done",
-          )
+          raise @protocol.uncreatable_status(value.to_string())
       }
     None => Backlog
   }
@@ -122,21 +119,37 @@ pub fn Store::create_task(
     Some(value) => value
     None => Medium
   }
+  // Main validates an explicit project before it reads the repository, so an
+  // unknown project reports not_found even when the repository is also unknown.
+  match params.project_id {
+    Some(id) => {
+      let _ = self.project_by_id(id)
+    }
+    None => ()
+  }
   let repo = self.repo_by_id(params.repo_id)
   let project_id = match params.project_id {
     Some(id) => {
       if !self.repo_linked(id, params.repo_id) {
-        raise @protocol.Invalid("repository is not linked to project \{id}")
+        raise @protocol.Invalid(
+          "repository \{repo.id} does not belong to project \{id}",
+        )
       }
       id
     }
     None =>
-      if repo.project_ids.length() == 1 {
-        repo.project_ids[0]
-      } else {
-        raise @protocol.Invalid(
-          "repository is linked to several projects; project_id is required",
-        )
+      match repo.project_ids.length() {
+        1 => repo.project_ids[0]
+        0 =>
+          raise @protocol.Conflict(
+            "repository \{repo.id} is not linked to any project",
+          )
+        _ => {
+          let ids = repo.project_ids.map(fn(id) { id.to_string() }).join(" ")
+          raise @protocol.Invalid(
+            "project_id is required: repository \{repo.id} belongs to projects [\{ids}]",
+          )
+        }
       }
   }
   let now = Store::now()
@@ -216,43 +229,23 @@ pub fn Store::delete_task(
       ] {
       let statement = self.prepare("DELETE FROM \{table} WHERE \{column}")
       bind_int(statement, 1, id.value.to_int64())
-      let _ = statement.step() catch {
-        _ => {
-          Store::finalize(statement)
-          raise @protocol.Internal("sqlite: task history delete failed")
-        }
-      }
-      Store::finalize(statement)
+      step_write(statement, "task history delete")
     }
     // Materialized comments belong to the task; the append-only audit log
     // keeps the history, so the rows can go with it.
     let comments = self.prepare("DELETE FROM comments WHERE task_id = ?")
     bind_int(comments, 1, id.value.to_int64())
-    let _ = comments.step() catch {
-      _ => {
-        Store::finalize(comments)
-        raise @protocol.Internal("sqlite: comment delete failed")
-      }
-    }
-    Store::finalize(comments)
+    step_write(comments, "comment delete")
     let edges = self.prepare("DELETE FROM task_dependencies WHERE task_id = ?")
     bind_int(edges, 1, id.value.to_int64())
-    let _ = edges.step() catch {
-      _ => {
-        Store::finalize(edges)
-        raise @protocol.Internal("sqlite: dependency delete failed")
-      }
-    }
-    Store::finalize(edges)
+    step_write(edges, "dependency delete")
     let stmt = self.prepare("DELETE FROM tasks WHERE seq = ?")
     bind_int(stmt, 1, id.value.to_int64())
-    let _ = stmt.step() catch {
-      _ => {
-        Store::finalize(stmt)
-        raise @protocol.Conflict("task \{id.to_string()} cannot be deleted")
-      }
-    }
-    Store::finalize(stmt)
+    step_restricted_delete(
+      stmt,
+      "task delete",
+      "task \{id.to_string()} cannot be deleted",
+    )
     let _ = self.append_event(
       actor,
       TaskDeleted(task_id=id),
@@ -316,13 +309,7 @@ fn Store::apply_trigger(
         bind_int(stmt, 3, since)
         bind_int(stmt, 4, now)
         bind_int(stmt, 5, task.id.value.to_int64())
-        let _ = stmt.step() catch {
-          _ => {
-            Store::finalize(stmt)
-            raise @protocol.Internal("sqlite: status update failed")
-          }
-        }
-        Store::finalize(stmt)
+        step_write(stmt, "status update")
         let next : Task = {
           ..task,
           status: transition.status,
@@ -364,75 +351,148 @@ pub fn Store::update_task(
     Some(value) => value
     None => raise @protocol.Invalid("actor must be non-empty")
   }
-  let mut result = self.task_by_id(id)
+  // Main validates the patch before it reads the task: a blank title, priority,
+  // status and a message are all reported even for a missing task.
+  let title = match patch.title {
+    Some(value) => {
+      let title = @domain.trim_unicode_space(value)
+      if title.length() == 0 {
+        raise @protocol.Invalid("task title is required")
+      }
+      Some(title)
+    }
+    None => None
+  }
+  let message = match patch.message {
+    Some(value) => @domain.trim_unicode_space(value)
+    None => ""
+  }
+  // Main validates the repository id in the same pre-flight block, after the
+  // title, before it reads the task, so a non-positive id is reported even for
+  // a missing task.
+  match patch.repo_id {
+    Some(repo_id) =>
+      if repo_id <= 0L {
+        raise @protocol.Invalid("repository must be a positive ID")
+      }
+    None => ()
+  }
+  let mut result : Task? = None
   self.with_tx(fn() raise AppError {
     let task = self.task_by_id(id)
-    let mut next = task
-    match patch.title {
-      Some(value) => {
-        let title = value.trim().to_owned()
-        if title.length() == 0 {
-          raise @protocol.Invalid("title cannot be empty")
+    // Resolve the requested status to one trigger, exactly as main's
+    // updateTrigger: already-held states are a silent no-op, blocked statuses
+    // point at `gilir block`, and runtime states are scheduler-owned.
+    let trigger : Trigger? = match patch.status {
+      None => None
+      Some(requested) =>
+        match @domain.resolve_status_request(task.status, requested, message) {
+          @domain.AlreadyThere => None
+          @domain.Move(trigger) => Some(trigger)
+          @domain.NeedsBlock =>
+            raise @protocol.Invalid("use `gilir block` to block a task")
+          @domain.SchedulerManaged =>
+            raise @protocol.Invalid(
+              "status \{requested.to_string()} is managed by the scheduler and cannot be set directly",
+            )
         }
-        next = { ..next, title, }
-      }
-      None => ()
     }
-    match patch.body {
-      Some(value) => next = { ..next, body: value, }
-      None => ()
-    }
-    match patch.priority {
-      Some(value) => next = { ..next, priority: value, }
-      None => ()
-    }
-    match patch.repo_id {
-      Some(repo_id) => {
-        // An open attempt is bound to the checkout it bootstrapped, so a
-        // repository change mid-flight would dispatch into the wrong tree.
-        if self.has_open_attempt(id) {
-          raise @protocol.Conflict(
-            "cannot change the repository while an attempt is open",
-          )
+    // Main validates the message against the resolved trigger, not the raw
+    // request: only a real request-changes may carry one.
+    match trigger {
+      Some(@domain.RequestChanges(_)) =>
+        if message.length() == 0 {
+          raise @protocol.Invalid("a message is required when requesting changes")
         }
-        if !self.repo_linked(next.project_id, repo_id) {
+      _ =>
+        if message.length() > 0 {
           raise @protocol.Invalid(
-            "repository is not linked to this task's project",
+            "a message is only valid when requesting changes",
           )
         }
-        // A worktree belongs to the checkout it was created from, so a new
-        // repository invalidates it; the next dispatch reserves a fresh one.
-        if next.repo_id != repo_id {
-          next = { ..next, repo_id, worktree: None, }
-        } else {
-          next = { ..next, repo_id, }
+    }
+    let context : @domain.StepContext = {
+      has_open_attempt: self.has_open_attempt(id),
+    }
+    match trigger {
+      Some(trigger) =>
+        match patch.status {
+          Some(requested) =>
+            if !@domain.can_fire(context, task.status, trigger) {
+              raise self.refused_update(task, requested)
+            }
+          None => ()
         }
-      }
       None => ()
     }
-    if next.title != task.title ||
-      next.body != task.body ||
-      next.priority != task.priority ||
-      next.repo_id != task.repo_id {
-      let now = Store::now()
+    let next_title = title.unwrap_or(task.title)
+    let next_body = match patch.body {
+      Some(value) => value
+      None => task.body
+    }
+    let next_priority = match patch.priority {
+      Some(value) => value
+      None => task.priority
+    }
+    let next_repo = match patch.repo_id {
+      Some(value) => value
+      None => task.repo_id
+    }
+    let repo_changed = next_repo != task.repo_id
+    if repo_changed {
+      // Main pins the repository in this order: a recorded worktree first, then
+      // a live dispatch attempt, then project linkage.
+      match task.worktree {
+        Some(worktree) =>
+          raise @protocol.Conflict(
+            "task \{id.to_string()} already has worktree \{worktree}; its repository cannot change",
+          )
+        None => ()
+      }
+      if context.has_open_attempt {
+        raise @protocol.Conflict(
+          "task \{id.to_string()} has an outstanding dispatch attempt",
+        )
+      }
+      if !self.repo_linked(task.project_id, next_repo) {
+        raise @protocol.Invalid(
+          "repository \{next_repo} does not belong to project \{task.project_id}",
+        )
+      }
+    }
+    let fields_changed = next_title != task.title ||
+      next_body != task.body ||
+      next_priority != task.priority ||
+      repo_changed
+    if trigger is None && !fields_changed {
+      // Nothing to do: no event and no clock bump, matching main.
+      result = Some(task)
+      return
+    }
+    let now = Store::now()
+    let mut next = task
+    if fields_changed {
       let stmt = self.prepare(
         "UPDATE tasks SET title = ?, body = ?, priority = ?, repo_id = ?, worktree = ?, updated_at = ? WHERE seq = ?",
       )
-      bind_text(stmt, 1, next.title)
-      bind_text(stmt, 2, next.body)
-      bind_text(stmt, 3, next.priority.to_string())
-      bind_int(stmt, 4, next.repo_id)
-      bind_opt_text(stmt, 5, next.worktree)
+      bind_text(stmt, 1, next_title)
+      bind_text(stmt, 2, next_body)
+      bind_text(stmt, 3, next_priority.to_string())
+      bind_int(stmt, 4, next_repo)
+      // A repository change requires no recorded worktree, so the column is
+      // written back unchanged.
+      bind_opt_text(stmt, 5, task.worktree)
       bind_int(stmt, 6, now)
       bind_int(stmt, 7, id.value.to_int64())
-      let _ = stmt.step() catch {
-        _ => {
-          Store::finalize(stmt)
-          raise @protocol.Internal("sqlite: task update failed")
-        }
+      step_write(stmt, "task update")
+      next = {
+        ..next,
+        title: next_title,
+        body: next_body,
+        priority: next_priority,
+        repo_id: next_repo,
+        updated_at: now,
       }
-      Store::finalize(stmt)
-      next = { ..next, updated_at: now, }
       let _ = self.append_event(
         actor,
         TaskUpdated(task=next),
@@ -441,55 +501,86 @@ pub fn Store::update_task(
         now,
       )
     }
-    match patch.status {
-      Some(requested) => {
-        let now = Store::now()
-        if requested == next.status {
-          result = next
-          return
-        }
-        match requested {
-          Todo(ChangesRequested) | Todo(Unblocked) =>
-            raise @protocol.Invalid("use task review to request changes")
-          _ => ()
-        }
-        let trigger = match
-          @domain.trigger_for_requested_status(next.status, requested) {
-          Some(value) => value
-          None =>
-            raise @protocol.Invalid(
-              "status \{requested.to_string()} is owned by the scheduler",
-            )
-        }
-        if next.status == InReview &&
-          (requested == Backlog || requested == Todo(Queued)) {
-          let message = match patch.message {
-            Some(value) =>
-              if value.trim().length() > 0 {
-                value.trim().to_owned()
-              } else {
-                raise @protocol.Invalid(
-                  "message is required when requesting changes",
-                )
-              }
-            None =>
-              raise @protocol.Invalid(
-                "message is required when requesting changes",
-              )
-          }
-          let _ = self.insert_comment(
-            actor, next, message, "review_comment", now,
-          )
-          next = self.apply_trigger(actor, next, RequestChanges(message), now)
-        } else {
-          next = self.apply_trigger(actor, next, trigger, now)
-        }
-        result = next
+    match trigger {
+      Some(@domain.RequestChanges(text)) => {
+        // Main records the request-changes comment before the status change.
+        let _ = self.insert_comment(actor, next, text, "review_comment", now)
+        next = self.apply_trigger(
+          actor,
+          next,
+          @domain.RequestChanges(text),
+          now,
+        )
       }
-      None => result = next
+      Some(trigger) => next = self.apply_trigger(actor, next, trigger, now)
+      None => ()
     }
+    result = Some(next)
   })
-  result
+  result.unwrap()
+}
+
+///|
+/// A refused status change, phrased as the hint main's `explainRefusedUpdate`
+/// gives so the caller knows what to do instead.
+fn Store::refused_update(
+  self : Store,
+  task : Task,
+  requested : StatusFilter,
+) -> AppError raise AppError {
+  let id = task.id.to_string()
+  let target = requested.to_string()
+  match task.status {
+    Blocked(Timeout(Input)) =>
+      @protocol.Conflict(
+        "task \{id} cannot move to \{target}: \{self.waiting_for_input_hint(task.id)}",
+      )
+    Blocked(Manual) =>
+      @protocol.Conflict(
+        "task \{id} is blocked; unblock it before moving it to \{target}",
+      )
+    InProgress(_) | Waiting(_) | Blocked(Timeout(_)) =>
+      @protocol.Conflict(
+        "task \{id} is \{task.status.to_string()}; the scheduler owns it until its OpenCode session settles (block it to take it back)",
+      )
+    _ =>
+      @protocol.Conflict(
+        "task \{id} cannot move from \{task.status.to_string()} to \{target}",
+      )
+  }
+}
+
+///|
+/// Main's `waitingForInputHint`: name the OpenCode session a timed-out task
+/// still waits on and where to answer it.
+fn Store::waiting_for_input_hint(
+  self : Store,
+  id : TaskId,
+) -> String raise AppError {
+  let mut session_id = ""
+  let mut session_url = ""
+  match self.open_attempt_for_task(id) {
+    Some(open) =>
+      // The first linked session of the open attempt is main's `min(seq)`.
+      for item in self.sessions_for_task(id) {
+        if item.attempt_id == open.id {
+          session_id = item.id
+          session_url = item.url
+          break
+        }
+      }
+    None => ()
+  }
+  if session_id.length() == 0 {
+    "its OpenCode session is still waiting for input; answer it in OpenCode or stop that session first"
+  } else {
+    let link = if session_url.length() > 0 {
+      " (\{session_url})"
+    } else {
+      ""
+    }
+    "session \{session_id} is still waiting for input; answer it in OpenCode\{link} or stop that session first"
+  }
 }
 
 ///|
@@ -503,14 +594,35 @@ pub fn Store::block(
     Some(value) => value
     None => raise @protocol.Invalid("actor must be non-empty")
   }
-  let message = message.trim().to_owned()
+  let message = @domain.trim_unicode_space(message)
   if message.length() == 0 {
     raise @protocol.Invalid("message is required when blocking a task")
   }
   let mut result = self.task_by_id(id)
   self.with_tx(fn() raise AppError {
     let task = self.task_by_id(id)
-    result = self.apply_trigger(actor, task, Block(message), Store::now())
+    let context : @domain.StepContext = {
+      has_open_attempt: self.has_open_attempt(id),
+    }
+    // Main refuses a block the machine cannot accept, with an actionable
+    // message, before it records anything. Both blocked timeouts land here
+    // because a blockable state is exactly todo*, in-progress.* and waiting.*.
+    if !@domain.can_fire(context, task.status, Block(message)) {
+      if task.status.is_within(Blocked(Manual)) {
+        raise @protocol.Conflict(
+          "task \{id.to_string()} is already blocked; add an ordinary comment instead",
+        )
+      }
+      raise @protocol.Conflict(
+        "task \{id.to_string()} is \{task.status.to_string()}; only todo, in-progress and waiting tasks can be blocked",
+      )
+    }
+    let now = Store::now()
+    // Main records the block message as a comment before the status change, so
+    // the reason is visible in the activity feed and can be edited or removed
+    // like any other comment.
+    let _ = self.insert_comment(actor, task, message, "comment", now)
+    result = self.apply_trigger(actor, task, Block(message), now)
   })
   result
 }
@@ -529,22 +641,40 @@ pub fn Store::unblock(
   let mut result = self.task_by_id(id)
   self.with_tx(fn() raise AppError {
     let task = self.task_by_id(id)
-    let now = Store::now()
-    let next = self.apply_trigger(actor, task, Unblock(message), now)
-    match message {
-      Some(text) =>
-        if text.trim().length() > 0 {
-          let _ = self.insert_comment(
-            actor,
-            next,
-            text.trim().to_owned(),
-            "unblock",
-            now,
+    let context : @domain.StepContext = {
+      has_open_attempt: self.has_open_attempt(id),
+    }
+    // Main refuses an unblock the machine cannot accept: a timed-out input
+    // still waits on its session, and anything else is simply not blocked.
+    if !@domain.can_fire(context, task.status, Unblock(message)) {
+      match task.status {
+        Blocked(Timeout(Input)) =>
+          raise @protocol.Conflict(
+            "task \{id.to_string()} cannot be unblocked: \{self.waiting_for_input_hint(id)}",
           )
+        _ =>
+          raise @protocol.Conflict("task \{id.to_string()} is not blocked")
+      }
+    }
+    let now = Store::now()
+    // Main writes the unblock note before the transition, tagged
+    // `purpose: "unblock"` so the dispatch prompt can find it.
+    let text = match message {
+      Some(value) =>
+        if !@domain.is_blank(value) {
+          Some(@domain.trim_unicode_space(value))
+        } else {
+          None
         }
+      None => None
+    }
+    match text {
+      Some(value) => {
+        let _ = self.insert_comment(actor, task, value, "unblock", now)
+      }
       None => ()
     }
-    result = next
+    result = self.apply_trigger(actor, task, Unblock(message), now)
   })
   result
 }
@@ -566,13 +696,7 @@ fn Store::insert_comment(
   bind_text(stmt, 3, message)
   bind_text(stmt, 4, purpose)
   bind_int(stmt, 5, now)
-  let _ = stmt.step() catch {
-    _ => {
-      Store::finalize(stmt)
-      raise @protocol.Internal("sqlite: comment insert failed")
-    }
-  }
-  Store::finalize(stmt)
+  step_write(stmt, "comment insert")
   let comment_id = self.last_insert_id()
   let comment : Comment = {
     id: comment_id,
@@ -584,7 +708,10 @@ fn Store::insert_comment(
   }
   let _ = self.append_event(
     actor,
-    TaskCommented(comment~),
+    TaskCommented(
+      comment~,
+      purpose=if purpose == "unblock" { Some(purpose) } else { None },
+    ),
     Some(task.id),
     Some(task.project_id),
     now,
@@ -593,70 +720,55 @@ fn Store::insert_comment(
 }
 
 ///|
-/// Look up a live comment and verify it belongs to the task. Returns the row
-/// so callers can reject unknown, foreign or already-removed comments before
+/// Look up a live comment of this task that `actor` wrote. Ownership is part of
+/// the lookup, as in main's `commentProjectID`, so another actor's comment is
+/// reported as not found rather than leaking its author. Returns the row so
+/// callers can reject unknown, foreign or already-removed comments before
 /// appending an audit event.
 fn Store::require_comment(
   self : Store,
-  task : Task,
+  task_id : Int64,
   comment_id : Int64,
   actor : String,
 ) -> Comment raise AppError {
   let stmt = self.prepare(
-    "SELECT id, actor, message, created_at, edited_at, removed_at FROM comments WHERE id = ? AND task_id = ?",
+    "SELECT id, actor, message, created_at, edited_at, removed_at FROM comments WHERE id = ? AND task_id = ? AND actor = ?",
   )
   bind_int(stmt, 1, comment_id)
-  bind_int(stmt, 2, task.id.value.to_int64())
+  bind_int(stmt, 2, task_id)
+  bind_text(stmt, 3, actor)
   let result : (Comment, Bool)? = try {
     if stmt.step() {
       Some(
         (
           {
             id: column_int64(stmt, 0),
-            task_id: task.id,
+            task_id: @domain.TaskId::new(task_id.to_int()).unwrap(),
             actor: column_text(stmt, 1),
             message: column_text(stmt, 2),
-            created_at: column_int64(stmt, 3),
-            edited_at: column_opt_int64(stmt, 4),
+            created_at: column_timestamp(stmt, 3),
+            edited_at: column_opt_timestamp(stmt, 4),
           },
-          column_opt_int64(stmt, 5) != None,
+          column_opt_timestamp(stmt, 5) != None,
         ),
       )
     } else {
       None
     }
   } catch {
-    _ => {
+    error => {
       Store::finalize(stmt)
-      raise @protocol.Internal("sqlite: comment read failed")
+      raise @protocol.Internal(
+        read_failure(error, "sqlite: comment read failed"),
+      )
     }
   }
   Store::finalize(stmt)
   match result {
-    Some((comment, true)) =>
-      // Ownership is checked before existence so a non-author learns nothing
-      // about another actor's removed comment.
-      if comment.actor != actor {
-        raise @protocol.Conflict(
-          "comment \{comment_id} was written by \{comment.actor}",
-        )
-      } else {
-        raise @protocol.NotFound(
-          "comment \{comment_id} on \{task.id.to_string()}",
-        )
-      }
-    Some((comment, false)) =>
-      if comment.actor != actor {
-        raise @protocol.Conflict(
-          "comment \{comment_id} was written by \{comment.actor}",
-        )
-      } else {
-        comment
-      }
-    None =>
-      raise @protocol.NotFound(
-        "comment \{comment_id} on \{task.id.to_string()}",
-      )
+    Some((_, true)) =>
+      raise @protocol.Conflict("comment \{comment_id} has been removed")
+    Some((comment, false)) => comment
+    None => raise @protocol.NotFound("comment \{comment_id}")
   }
 }
 
@@ -671,7 +783,7 @@ pub fn Store::comment(
     Some(value) => value
     None => raise @protocol.Invalid("actor must be non-empty")
   }
-  let message = message.trim().to_owned()
+  let message = @domain.trim_unicode_space(message)
   if message.length() == 0 {
     raise @protocol.Invalid("message is required")
   }
@@ -702,7 +814,7 @@ pub fn Store::edit_comment(
     Some(value) => value
     None => raise @protocol.Invalid("actor must be non-empty")
   }
-  let message = message.trim().to_owned()
+  let message = @domain.trim_unicode_space(message)
   if message.length() == 0 {
     raise @protocol.Invalid("message is required")
   }
@@ -715,8 +827,10 @@ pub fn Store::edit_comment(
     edited_at: None,
   }
   self.with_tx(fn() raise AppError {
+    // Ownership is part of the lookup and comes before the task read: an
+    // unknown comment on a missing task reports the comment, as main does.
+    let existing = self.require_comment(id.value.to_int64(), comment_id, actor)
     let task = self.task_by_id(id)
-    let existing = self.require_comment(task, comment_id, actor)
     let now = Store::now()
     let stmt = self.prepare(
       "UPDATE comments SET message = ?, edited_at = ? WHERE id = ? AND removed_at IS NULL",
@@ -724,13 +838,7 @@ pub fn Store::edit_comment(
     bind_text(stmt, 1, message)
     bind_int(stmt, 2, now)
     bind_int(stmt, 3, comment_id)
-    let _ = stmt.step() catch {
-      _ => {
-        Store::finalize(stmt)
-        raise @protocol.Internal("sqlite: comment update failed")
-      }
-    }
-    Store::finalize(stmt)
+    step_write(stmt, "comment update")
     comment = { ..existing, message, edited_at: Some(now), }
     let _ = self.append_event(
       actor,
@@ -755,21 +863,17 @@ pub fn Store::remove_comment(
     None => raise @protocol.Invalid("actor must be non-empty")
   }
   self.with_tx(fn() raise AppError {
+    // Ownership is part of the lookup and comes before the task read, so an
+    // unknown comment on a missing task reports the comment, as main does.
+    let _ = self.require_comment(id.value.to_int64(), comment_id, actor)
     let task = self.task_by_id(id)
-    let _ = self.require_comment(task, comment_id, actor)
     let now = Store::now()
     let stmt = self.prepare(
       "UPDATE comments SET removed_at = ? WHERE id = ? AND removed_at IS NULL",
     )
     bind_int(stmt, 1, now)
     bind_int(stmt, 2, comment_id)
-    let _ = stmt.step() catch {
-      _ => {
-        Store::finalize(stmt)
-        raise @protocol.Internal("sqlite: comment removal failed")
-      }
-    }
-    Store::finalize(stmt)
+    step_write(stmt, "comment removal")
     let _ = self.append_event(
       actor,
       TaskCommentRemoved(task_id=id, comment_id~),
@@ -798,13 +902,13 @@ pub fn Store::comments_for_task(
         task_id: id,
         actor: column_text(stmt, 1),
         message: column_text(stmt, 2),
-        created_at: column_int64(stmt, 3),
-        edited_at: column_opt_int64(stmt, 4),
+        created_at: column_timestamp(stmt, 3),
+        edited_at: column_opt_timestamp(stmt, 4),
       })
     }
     None
   } catch {
-    _ => Some("sqlite: comment read failed")
+    error => Some(read_failure(error, "sqlite: comment read failed"))
   }
   Store::finalize(stmt)
   match failure {
@@ -825,28 +929,60 @@ pub fn Store::review(
     Some(value) => value
     None => raise @protocol.Invalid("actor must be non-empty")
   }
+  let text = match message {
+    Some(value) =>
+      if !@domain.is_blank(value) {
+        Some(@domain.trim_unicode_space(value))
+      } else {
+        None
+      }
+    None => None
+  }
+  // Main resolves the decision and validates a request-changes message before
+  // it reads the task, so a blank message is invalid even for a missing id.
+  let trigger = if approve {
+    @domain.Approve
+  } else {
+    match text {
+      Some(value) => @domain.RequestChanges(value)
+      None =>
+        raise @protocol.Invalid("message is required when requesting changes")
+    }
+  }
   let mut result = self.task_by_id(id)
   self.with_tx(fn() raise AppError {
     let task = self.task_by_id(id)
+    // Only a task in review can be reviewed; main reports that as a conflict
+    // before it records the decision comment.
+    let context : @domain.StepContext = {
+      has_open_attempt: self.has_open_attempt(id),
+    }
+    if !@domain.can_fire(context, task.status, trigger) {
+      raise @protocol.Conflict(
+        "task \{id.to_string()} is not in review",
+      )
+    }
     let now = Store::now()
     if approve {
-      result = self.apply_trigger(actor, task, Approve, now)
-    } else {
-      let text = match message {
-        Some(value) =>
-          if value.trim().length() > 0 {
-            value.trim().to_owned()
-          } else {
-            raise @protocol.Invalid(
-              "message is required when requesting changes",
-            )
-          }
-        None =>
-          raise @protocol.Invalid("message is required when requesting changes")
+      // An approval note is optional but, when given, is recorded as a comment
+      // exactly like a request-changes message.
+      match text {
+        Some(value) => {
+          let _ = self.insert_comment(actor, task, value, "comment", now)
+        }
+        None => ()
       }
-      let _ = self.insert_comment(actor, task, text, "review_comment", now)
-      result = self.apply_trigger(actor, task, RequestChanges(text), now)
+    } else {
+      match trigger {
+        @domain.RequestChanges(value) => {
+          let _ = self.insert_comment(
+            actor, task, value, "review_comment", now,
+          )
+        }
+        _ => ()
+      }
     }
+    result = self.apply_trigger(actor, task, trigger, now)
   })
   result
 }
@@ -863,15 +999,26 @@ pub fn Store::set_dependency(
     Some(value) => value
     None => raise @protocol.Invalid("actor must be non-empty")
   }
+  // A self-edge is invalid whichever direction the caller asked for, and it is
+  // checked before the task lookup: `undepend X X` must not report success and
+  // log a bogus removal, even when X is unknown.
+  if id == depends_on {
+    raise @protocol.Invalid("a task cannot depend on itself")
+  }
   self.with_tx(fn() raise AppError {
     let task = self.task_by_id(id)
     let blocker = self.task_by_id(depends_on)
     if task.project_id != blocker.project_id {
       raise @protocol.Invalid("dependencies must stay inside one project")
     }
+    let edges = self.load_dependencies_for_project(task.project_id)
+    let exists = @domain.dependency_exists(edges, id, depends_on)
     let now = Store::now()
     if present {
-      let edges = self.load_dependencies_for_project(task.project_id)
+      if exists {
+        // Main treats a duplicate add as a no-op: no event, no updated_at.
+        return
+      }
       match @domain.add_dependency(edges, id, depends_on) {
         Err(error) =>
           match error {
@@ -884,19 +1031,14 @@ pub fn Store::set_dependency(
         Ok(_) => ()
       }
       let stmt = self.prepare(
-        "INSERT OR IGNORE INTO task_dependencies (task_id, depends_on_id, project_id, created_at) VALUES (?, ?, ?, ?)",
+        "INSERT INTO task_dependencies (task_id, depends_on_id, project_id, created_at) VALUES (?, ?, ?, ?) ON CONFLICT(task_id, depends_on_id) DO NOTHING",
       )
       bind_int(stmt, 1, id.value.to_int64())
       bind_int(stmt, 2, depends_on.value.to_int64())
       bind_int(stmt, 3, task.project_id)
       bind_int(stmt, 4, now)
-      let _ = stmt.step() catch {
-        _ => {
-          Store::finalize(stmt)
-          raise @protocol.Internal("sqlite: dependency insert failed")
-        }
-      }
-      Store::finalize(stmt)
+      step_write(stmt, "dependency insert")
+      self.touch_task(id, now)
       let _ = self.append_event(
         actor,
         DependencyAdded(task_id=id, depends_on~),
@@ -905,18 +1047,17 @@ pub fn Store::set_dependency(
         now,
       )
     } else {
+      if !exists {
+        // Main treats an absent removal as a no-op: no event, no updated_at.
+        return
+      }
       let stmt = self.prepare(
         "DELETE FROM task_dependencies WHERE task_id = ? AND depends_on_id = ?",
       )
       bind_int(stmt, 1, id.value.to_int64())
       bind_int(stmt, 2, depends_on.value.to_int64())
-      let _ = stmt.step() catch {
-        _ => {
-          Store::finalize(stmt)
-          raise @protocol.Internal("sqlite: dependency delete failed")
-        }
-      }
-      Store::finalize(stmt)
+      step_write(stmt, "dependency delete")
+      self.touch_task(id, now)
       let _ = self.append_event(
         actor,
         DependencyRemoved(task_id=id, depends_on~),
@@ -926,6 +1067,20 @@ pub fn Store::set_dependency(
       )
     }
   })
+}
+
+///|
+/// Bump a task's `updated_at` after a change that is not a field edit or a
+/// status change, as main does for a dependency add or remove.
+fn Store::touch_task(
+  self : Store,
+  id : TaskId,
+  now : Int64,
+) -> Unit raise AppError {
+  let stmt = self.prepare("UPDATE tasks SET updated_at = ? WHERE seq = ?")
+  bind_int(stmt, 1, now)
+  bind_int(stmt, 2, id.value.to_int64())
+  step_write(stmt, "task touch")
 }
 
 ///|
@@ -947,7 +1102,7 @@ fn Store::load_dependencies_for_project(
     }
     None
   } catch {
-    _ => Some("sqlite: dependency read failed")
+    error => Some(read_failure(error, "sqlite: dependency read failed"))
   }
   Store::finalize(stmt)
   match failure {
@@ -990,7 +1145,7 @@ pub fn Store::list_tasks(
     }
     None
   } catch {
-    _ => Some("sqlite: task read failed")
+    error => Some(read_failure(error, "sqlite: task read failed"))
   }
   Store::finalize(stmt)
   match failure {
@@ -1030,34 +1185,11 @@ fn Store::activity_for_task(
   self : Store,
   id : TaskId,
 ) -> Array[Activity] raise AppError {
-  let stmt = self.prepare(
+  self.read_activity(
     "SELECT id, type, actor, task_id, project_id, timestamp, data FROM activity WHERE task_id = ? ORDER BY id",
+    id.value.to_int64(),
+    None,
   )
-  bind_int(stmt, 1, id.value.to_int64())
-  let items : Array[Activity] = []
-  let failure = try {
-    while stmt.step() {
-      let data_text = column_text(stmt, 6)
-      let data = @json.parse(data_text) catch { _ => @json.null }
-      items.push({
-        id: column_int64(stmt, 0),
-        kind: column_text(stmt, 1),
-        actor: column_text(stmt, 2),
-        task_id: Some(id),
-        project_id: column_opt_int64(stmt, 4),
-        timestamp: column_int64(stmt, 5),
-        data,
-      })
-    }
-    None
-  } catch {
-    _ => Some("sqlite: activity read failed")
-  }
-  Store::finalize(stmt)
-  match failure {
-    Some(message) => raise @protocol.Internal(message)
-    None => items
-  }
 }
 
 ///|
@@ -1112,164 +1244,4 @@ pub fn Store::review_feedback(
   }
   Store::finalize(stmt)
   result
-}
-
-///|
-/// Materialize comments that only exist as `task.commented` events.
-///
-/// Older databases (and any database written before the comments table) stored
-/// a comment as an event and nothing else. Without this backfill those comments
-/// are invisible, uneditable and undeletable through the live API. The backfill
-/// is idempotent: it only inserts ids the table does not already hold, and it
-/// preserves the original id, author and timestamp.
-pub fn Store::backfill_comments(self : Store) -> Unit raise AppError {
-  let stmt = self.prepare(
-    "SELECT id, timestamp, actor, type, data FROM events WHERE type IN ('task.commented', 'task.comment_edited', 'task.comment_removed') ORDER BY id",
-  )
-  let rows : Array[(Int64, String, @json.Json)] = []
-  let failure = try {
-    while stmt.step() {
-      rows.push(
-        (
-          column_int64(stmt, 1),
-          column_text(stmt, 3),
-          @json.parse(column_text(stmt, 4)) catch {
-            _ => @json.null
-          },
-        ),
-      )
-    }
-    None
-  } catch {
-    _ => Some("sqlite: comment backfill read failed")
-  }
-  Store::finalize(stmt)
-  match failure {
-    Some(message) => raise @protocol.Internal(message)
-    None => ()
-  }
-  if rows.length() == 0 {
-    return
-  }
-  self.with_tx(fn() raise AppError {
-    for row in rows {
-      let (timestamp, kind, data) = row
-      // The payload of a comment event is `{"comment": {...}}` for creation and
-      // edits; a removal carries only `{task_id, comment_id}`.
-      match field_of(data, "comment") {
-        Some(comment) => {
-          let id = match int_of(comment, "id") {
-            Some(id) => id
-            None => continue
-          }
-          let task_seq = match task_seq_of(comment) {
-            Some(seq) => seq
-            None => continue
-          }
-          match kind {
-            "task.commented" => {
-              let insert = self.prepare(
-                "INSERT OR IGNORE INTO comments (id, task_id, actor, message, purpose, created_at, edited_at, removed_at) SELECT ?, ?, ?, ?, 'comment', ?, ?, NULL WHERE EXISTS (SELECT 1 FROM tasks WHERE seq = ?)",
-              )
-              bind_int(insert, 1, id)
-              bind_int(insert, 2, task_seq)
-              bind_text(insert, 3, string_of(comment, "actor").unwrap_or(""))
-              bind_text(insert, 4, string_of(comment, "message").unwrap_or(""))
-              bind_int(
-                insert,
-                5,
-                int_of(comment, "created_at").unwrap_or(timestamp),
-              )
-              bind_opt_int(insert, 6, int_of(comment, "edited_at"))
-              bind_int(insert, 7, task_seq)
-              exec_prepared(
-                self, insert, "sqlite: comment backfill insert failed",
-              )
-            }
-            "task.comment_edited" => {
-              let update = self.prepare(
-                "UPDATE comments SET message = ?, edited_at = ? WHERE id = ?",
-              )
-              bind_text(update, 1, string_of(comment, "message").unwrap_or(""))
-              bind_int(
-                update,
-                2,
-                int_of(comment, "edited_at").unwrap_or(timestamp),
-              )
-              bind_int(update, 3, id)
-              exec_prepared(
-                self, update, "sqlite: comment backfill edit failed",
-              )
-            }
-            _ => ()
-          }
-        }
-        None => {
-          // A removal is a tombstone, never a resurrection.
-          let id = match int_of(data, "comment_id") {
-            Some(id) => id
-            None => continue
-          }
-          let update = self.prepare(
-            "UPDATE comments SET removed_at = ? WHERE id = ? AND removed_at IS NULL",
-          )
-          bind_int(update, 1, timestamp)
-          bind_int(update, 2, id)
-          exec_prepared(self, update, "sqlite: comment backfill removal failed")
-        }
-      }
-    }
-  })
-}
-
-///|
-fn exec_prepared(
-  _store : Store,
-  stmt : @sqlite3.Statement,
-  message : String,
-) -> Unit raise AppError {
-  let _ = stmt.step() catch {
-    _ => {
-      Store::finalize(stmt)
-      raise @protocol.Internal(message)
-    }
-  }
-  Store::finalize(stmt)
-}
-
-///|
-fn field_of(value : @json.Json, name : String) -> @json.Json? {
-  match value {
-    @json.Json::Object(fields) => fields.get(name)
-    _ => None
-  }
-}
-
-///|
-fn string_of(value : @json.Json, name : String) -> String? {
-  match field_of(value, name) {
-    Some(@json.Json::String(text)) => Some(text)
-    _ => None
-  }
-}
-
-///|
-fn int_of(value : @json.Json, name : String) -> Int64? {
-  match field_of(value, name) {
-    Some(@json.Json::Number(number, ..)) => Some(number.to_int64())
-    _ => None
-  }
-}
-
-///|
-/// A legacy comment payload identifies its task as `GILIR-<n>`.
-fn task_seq_of(comment : @json.Json) -> Int64? {
-  match string_of(comment, "task_id") {
-    Some(text) =>
-      match @domain.TaskId::parse(text) {
-        Some(id) => Some(id.value.to_int64())
-        None => None
-      }
-    None => None
-  }
 }

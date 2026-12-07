@@ -738,7 +738,6 @@ test "the proof model's successors match the runtime's successors" {
   let pairs : Array[(TaskStatus, TaskStatus, Trigger)] = [
     (Blocked(Manual), Todo(Unblocked), Unblock(None)),
     (Blocked(Manual), InProgress(Running), Unblock(None)),
-    (InProgress(Starting), InProgress(Running), TreeActive),
     (InProgress(Starting), InProgress(Running), PromptAccepted),
     (InProgress(Running), InProgress(Settling), TreeQuiet),
     (InProgress(Settling), Waiting(Idle), SettleElapsed),
@@ -1083,4 +1082,72 @@ test "reattach selection skips owned, blocked and runtime tasks" {
   let selected = select_reattach(candidates, [open.id])
   let ids = selected.map(fn(item) { item.session_id })
   assert_eq(ids, ["ses_newer", "ses_second"])
+}
+
+///|
+/// A TREE_ACTIVE that lifts a timeout block means OpenCode came back, so the
+/// recorded reason is `auto_unblocked`, not `tree_active`, exactly as main's
+/// entry action keyed on the source state. A quiet tree that moves inside the
+/// timeout superstate keeps the ordinary reason.
+test "tree active lifts a timeout block with the auto_unblocked reason" {
+  let ctx : StepContext = { has_open_attempt: true, }
+  for status in [Blocked(Timeout(Input)), Blocked(Timeout(Idle))] {
+    match step(ctx, status, "was waiting", TreeActive) {
+      Changed(transition) => {
+        assert_eq(transition.status, InProgress(Running))
+        assert_eq(transition.reason, "auto_unblocked")
+      }
+      _ => fail("timeout block \{status.to_string()} did not resume")
+    }
+    // A fresh runtime entry still reports its own trigger.
+    match step(ctx, Blocked(Timeout(Input)), "was waiting", TreeQuiet) {
+      Changed(transition) => assert_eq(transition.reason, "tree_quiet")
+      _ => fail("timeout input must move to timeout idle")
+    }
+  }
+  // The ordinary active-tree observation keeps `tree_active`.
+  match step(ctx, Waiting(Input), "waiting", TreeActive) {
+    Changed(transition) => assert_eq(transition.reason, "tree_active")
+    _ => fail("a live waiting task must resume on tree activity")
+  }
+}
+
+///|
+/// Main's state machine has no default detail for a manual block, so a blank
+/// block message leaves the detail empty; a real message is kept verbatim.
+test "a blank manual block has no detail" {
+  let ctx : StepContext = { has_open_attempt: false, }
+  match step(ctx, Todo(Queued), "", Block("")) {
+    Changed(transition) => {
+      assert_eq(transition.status, Blocked(Manual))
+      assert_eq(transition.detail, "")
+      assert_eq(transition.reason, "blocked")
+    }
+    _ => fail("a todo task must be blockable")
+  }
+  match step(ctx, Todo(Queued), "", Block("  why  ")) {
+    Changed(transition) => assert_eq(transition.detail, "why")
+    _ => fail("a todo task must be blockable")
+  }
+}
+
+///|
+/// Main's `hasMessage` guard refuses a request-changes with a blank or
+/// whitespace-only message, including Unicode spaces Go's `TrimSpace` strips.
+test "request changes needs a non-blank message in the machine" {
+  let ctx : StepContext = { has_open_attempt: false, }
+  for message in ["", "   ", "\u{00a0}", "\t\n"] {
+    // Refused, not ignored: `can_fire` treats an ignored trigger as accepted,
+    // so an `Ignored` here would let a blank request through the store guard.
+    let result = step(ctx, InReview, "", RequestChanges(message))
+    assert_true(result is NotPermitted)
+    assert_false(can_fire(ctx, InReview, RequestChanges(message)))
+  }
+  match step(ctx, InReview, "", RequestChanges("rework")) {
+    Changed(transition) => {
+      assert_eq(transition.status, Todo(ChangesRequested))
+      assert_eq(transition.reason, "changes_requested")
+    }
+    _ => fail("a non-blank request must move the task")
+  }
 }

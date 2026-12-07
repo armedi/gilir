@@ -4,7 +4,7 @@
 /// replays it to SSE clients after `Last-Event-ID`.
 pub(all) enum DomainEvent {
   ProjectCreated(project~ : Project)
-  ProjectRenamed(id~ : Int64, name~ : String)
+  ProjectRenamed(id~ : Int64, old_name~ : String, name~ : String)
   ProjectDeleted(id~ : Int64)
   RepoAdded(repo~ : Repo)
   RepoLinked(repo_id~ : Int64, project_id~ : Int64)
@@ -21,7 +21,7 @@ pub(all) enum DomainEvent {
     reason~ : String,
     detail~ : String,
   )
-  TaskCommented(comment~ : Comment)
+  TaskCommented(comment~ : Comment, purpose~ : String?)
   TaskCommentEdited(comment~ : Comment)
   TaskCommentRemoved(task_id~ : TaskId, comment_id~ : Int64)
   TaskClaimed(task_id~ : TaskId, attempt_id~ : String, repo_path~ : String)
@@ -86,10 +86,11 @@ pub fn EventEnvelope::to_json(self : EventEnvelope) -> @json.Json {
         "id": @json.Json::number(project.id.to_double()),
         "name": @json.Json::string(project.name),
       })
-    ProjectRenamed(id~, name~) =>
+    ProjectRenamed(id~, old_name~, name~) =>
       @json.Json::object({
         "id": @json.Json::number(id.to_double()),
-        "name": @json.Json::string(name),
+        "old": @json.Json::object({ "name": @json.Json::string(old_name) }),
+        "new": @json.Json::object({ "name": @json.Json::string(name) }),
       })
     ProjectDeleted(id~) =>
       @json.Json::object({ "id": @json.Json::number(id.to_double()) })
@@ -128,8 +129,18 @@ pub fn EventEnvelope::to_json(self : EventEnvelope) -> @json.Json {
         "reason": @json.Json::string(reason),
         "detail": @json.Json::string(detail),
       })
-    TaskCommented(comment~) =>
-      @json.Json::object({ "comment": comment_json(comment) })
+    TaskCommented(comment~, purpose~) => {
+      let fields = {
+        "comment": comment_json(comment),
+      }
+      // Main tags an unblock note in the event payload, not only in storage, so
+      // a reader of the feed can tell it from an ordinary comment.
+      match purpose {
+        Some(value) => fields["purpose"] = @json.Json::string(value)
+        None => ()
+      }
+      @json.Json::object(fields)
+    }
     TaskCommentEdited(comment~) =>
       @json.Json::object({ "comment": comment_json(comment) })
     TaskCommentRemoved(task_id~, comment_id~) =>

@@ -122,6 +122,7 @@ pub fn TaskStatus::is_leaf(self : TaskStatus) -> Bool {
 /// A status filter, which the protocol must preserve exactly: `--status todo`
 /// means the whole todo group, while `--status todo.queued` means one leaf.
 /// `TaskStatus` alone cannot express that, because both parse to the same leaf.
+#derive(Eq, @debug.Debug)
 pub(all) enum StatusFilter {
   Group(TaskStatus)
   Leaf(TaskStatus)
@@ -311,6 +312,30 @@ pub const DETAIL_TIMEOUT_IDLE : String = "OpenCode session stayed idle without m
 pub const DETAIL_FAILED : String = "OpenCode session failed"
 
 ///|
+/// Trim leading and trailing Unicode white space, like Go's `strings.TrimSpace`
+/// which main uses before validating a message or a title. Every guard that
+/// decides "is this blank?" must agree with it, including the domain's
+/// request-changes guard, or a non-breaking space would slip through one layer
+/// while the other rejects it.
+pub fn trim_unicode_space(text : String) -> String {
+  let mut start = 0
+  let mut end = text.length()
+  while start < end && text.get_char(start).unwrap().is_whitespace() {
+    start = start + 1
+  }
+  while end > start && text.get_char(end - 1).unwrap().is_whitespace() {
+    end = end - 1
+  }
+  text[start:end].to_owned()
+}
+
+///|
+/// Whether `text` is empty once Unicode white space is removed.
+pub fn is_blank(text : String) -> Bool {
+  trim_unicode_space(text).length() == 0
+}
+
+///|
 /// Triggers that only the scheduler/watcher may fire from an OpenCode
 /// observation. Humans and agents control review and block transitions.
 #derive(Eq, @debug.Debug)
@@ -380,32 +405,32 @@ pub fn Trigger::reason(self : Trigger) -> String {
 pub fn Trigger::detail(self : Trigger) -> String? {
   match self {
     Block(message) =>
-      if message.trim().length() > 0 {
-        Some(message.trim().to_owned())
+      if !is_blank(message) {
+        Some(trim_unicode_space(message))
       } else {
         None
       }
     Unblock(message) =>
       match message {
         Some(text) =>
-          if text.trim().length() > 0 {
-            Some(text.trim().to_owned())
+          if !is_blank(text) {
+            Some(trim_unicode_space(text))
           } else {
             None
           }
         None => None
       }
     RequestChanges(message) =>
-      if message.trim().length() > 0 {
-        Some(message.trim().to_owned())
+      if !is_blank(message) {
+        Some(trim_unicode_space(message))
       } else {
         None
       }
     PendingInput(detail) =>
       match detail {
         Some(text) =>
-          if text.trim().length() > 0 {
-            Some(text.trim().to_owned())
+          if !is_blank(text) {
+            Some(trim_unicode_space(text))
           } else {
             None
           }
@@ -414,8 +439,8 @@ pub fn Trigger::detail(self : Trigger) -> String? {
     SessionFailed(detail) =>
       match detail {
         Some(text) =>
-          if text.trim().length() > 0 {
-            Some(text.trim().to_owned())
+          if !is_blank(text) {
+            Some(trim_unicode_space(text))
           } else {
             None
           }
@@ -506,9 +531,11 @@ fn detail_for(
         None => DETAIL_WAITING_IDLE
       }
     Blocked(Manual) =>
+      // Main's state machine carries no default detail for a manual block: the
+      // CLI renders the state name, and an untrimmed message stays empty.
       match supplied {
         Some(text) => text
-        None => "Blocked"
+        None => ""
       }
     Blocked(Timeout(Input)) =>
       // A timed-out wait keeps what OpenCode was waiting for; only a timeout
@@ -550,6 +577,26 @@ fn detail_for(
 }
 
 ///|
+/// The reason recorded on a status change. Main keys one entry action on the
+/// source state: a `TREE_ACTIVE` that lifts a timeout block means OpenCode
+/// came back, not that a tree merely became active, so it is recorded as
+/// `auto_unblocked`.
+fn reason_for(
+  current : TaskStatus,
+  trigger : Trigger,
+  next : TaskStatus,
+) -> String {
+  match next {
+    InProgress(Running) =>
+      match current {
+        Blocked(Timeout(_)) => "auto_unblocked"
+        _ => trigger.reason()
+      }
+    _ => trigger.reason()
+  }
+}
+
+///|
 fn transition(
   _ctx : StepContext,
   current : TaskStatus,
@@ -561,7 +608,7 @@ fn transition(
   Changed({
     status: next,
     detail,
-    reason: trigger.reason(),
+    reason: reason_for(current, trigger, next),
     clock: clock_for(current, next),
   })
 }
@@ -652,11 +699,11 @@ pub fn step(
             SessionFailed(detail),
             Failed,
           )
-        // A session that is already running means the bootstrap's prompt did
-        // land and only its acknowledgement was lost: finish the transition.
-        TreeActive =>
-          transition(ctx, current, current_detail, trigger, InProgress(Running))
-        TreeQuiet | SettleElapsed | PendingInput(_) | WaitTimeout => Ignored
+        // Main deliberately leaves `in-progress.starting` with only these:
+        // a tree that is already active proves the bootstrap prompt landed but
+        // its acknowledgement was lost, which the scheduler resolves by firing
+        // PROMPT_ACCEPTED first. Every other trigger is refused here rather
+        // than ignored, so a wrong observation is a visible conflict.
         _ => NotPermitted
       }
     InProgress(Running) =>
@@ -841,14 +888,6 @@ pub fn step(
           )
         TreeActive =>
           transition(ctx, current, current_detail, trigger, InProgress(Running))
-        Block(message) =>
-          transition(
-            ctx,
-            current,
-            current_detail,
-            Block(message),
-            Blocked(Manual),
-          )
         SessionFailed(detail) =>
           transition(
             ctx,
@@ -877,14 +916,6 @@ pub fn step(
         MarkDone => transition(ctx, current, current_detail, trigger, Done)
         TreeActive =>
           transition(ctx, current, current_detail, trigger, InProgress(Running))
-        Block(message) =>
-          transition(
-            ctx,
-            current,
-            current_detail,
-            Block(message),
-            Blocked(Manual),
-          )
         SessionFailed(detail) =>
           transition(
             ctx,
@@ -906,7 +937,9 @@ pub fn step(
     InReview =>
       match trigger {
         Approve => transition(ctx, current, current_detail, trigger, Done)
-        RequestChanges(message) =>
+        // Main guards request-changes on a non-blank message (`hasMessage`), so
+        // a blank request is refused by the machine, not only by the caller.
+        RequestChanges(message) if !is_blank(message) =>
           transition(
             ctx,
             current,
@@ -931,17 +964,54 @@ pub fn step(
 
 ///|
 /// Human-facing transition targets accepted by `task update --status`.
-pub fn trigger_for_requested_status(
-  _current : TaskStatus,
-  requested : TaskStatus,
-) -> Trigger? {
-  match requested {
-    Backlog => Some(Unqueue)
-    Todo(Queued) => Some(Queue)
-    InReview => Some(MarkInReview)
-    Done => Some(MarkDone)
-    _ => None
+///
+/// A group name and its first leaf parse to the same `TaskStatus`, so the
+/// request is carried as a `StatusFilter` to keep the distinction main's
+/// `updateTrigger` makes: a group the task is already in is a silent no-op, a
+/// leaf that differs is a real move.
+pub(all) enum StatusRequest {
+  AlreadyThere
+  Move(Trigger)
+  /// `blocked` or any `blocked.*`: blocking takes a message, through `block`.
+  NeedsBlock
+  /// Any other runtime state; only the scheduler enters it.
+  SchedulerManaged
+}
+
+///|
+pub fn resolve_status_request(
+  current : TaskStatus,
+  requested : StatusFilter,
+  message : String,
+) -> StatusRequest {
+  if requested.matches(current) {
+    return AlreadyThere
   }
+  match requested.leaf() {
+    Todo(Queued) =>
+      if current == InReview {
+        Move(RequestChanges(message))
+      } else {
+        Move(Queue)
+      }
+    Backlog => Move(Unqueue)
+    InReview => Move(MarkInReview)
+    Done => Move(MarkDone)
+    Blocked(_) => NeedsBlock
+    _ => SchedulerManaged
+  }
+}
+
+///|
+/// Whether the machine accepts `trigger` from `current`, as main's `canFire`:
+/// a trigger the machine deliberately ignores is accepted, because it changes
+/// nothing and the caller must not report it as refused.
+pub fn can_fire(
+  ctx : StepContext,
+  current : TaskStatus,
+  trigger : Trigger,
+) -> Bool {
+  !(step(ctx, current, "", trigger) is NotPermitted)
 }
 
 ///|

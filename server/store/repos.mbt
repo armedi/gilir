@@ -29,54 +29,64 @@ pub fn Store::add_repo(
   }
   let mut repo : Repo = { id: 0L, path, project_ids: [], }
   self.with_tx(fn() raise AppError {
+    // Resolve the existing repository before auto-creating a project: main
+    // refuses a duplicate path outright, and in any case a write that changes
+    // nothing must not create a project or record an event. (Turning the
+    // duplicate into a conflict is S13 / GILIR-10.)
+    let existing = self.repo_by_path(path)
     let target_project = match project_id {
       Some(id) => {
         let _ = self.project_by_id(id)
         id
       }
-      None => self.project_for_repo_path(path)
+      None =>
+        match existing {
+          // The path is already registered, so there is nothing to attach a
+          // fresh project to; leave the repo exactly as it was.
+          Some(found) => {
+            repo = self.repo_by_id(found.id)
+            return
+          }
+          None => self.project_for_repo_path(actor, path)
+        }
     }
-    let existing = self.repo_by_path(path)
     let (repo_id, created) = match existing {
       Some(found) => (found.id, false)
       None => {
         let stmt = self.prepare("INSERT INTO repos (path) VALUES (?)")
         bind_text(stmt, 1, path)
-        let _ = stmt.step() catch {
-          _ => {
-            Store::finalize(stmt)
-            raise @protocol.Conflict("repository \{path} already exists")
-          }
-        }
-        Store::finalize(stmt)
+        step_write(
+          stmt,
+          "repository insert",
+          duplicate="repository \{path} already exists",
+        )
         (self.last_insert_id(), true)
       }
     }
-    let link = self.prepare(
-      "INSERT OR IGNORE INTO project_repos (project_id, repo_id) VALUES (?, ?)",
-    )
-    bind_int(link, 1, target_project)
-    bind_int(link, 2, repo_id)
-    let _ = link.step() catch {
-      _ => {
-        Store::finalize(link)
-        raise @protocol.Internal("sqlite: repository link failed")
-      }
+    let linked = !created && self.repo_linked(target_project, repo_id)
+    if !linked {
+      let link = self.prepare(
+        "INSERT OR IGNORE INTO project_repos (project_id, repo_id) VALUES (?, ?)",
+      )
+      bind_int(link, 1, target_project)
+      bind_int(link, 2, repo_id)
+      step_write(link, "repository link")
     }
-    Store::finalize(link)
     repo = self.repo_by_id(repo_id)
-    let event : DomainEvent = if created {
-      RepoAdded(repo~)
-    } else {
-      RepoLinked(repo_id~, project_id=target_project)
+    if created || !linked {
+      let event : DomainEvent = if created {
+        RepoAdded(repo~)
+      } else {
+        RepoLinked(repo_id~, project_id=target_project)
+      }
+      let _ = self.append_event(
+        actor,
+        event,
+        None,
+        Some(target_project),
+        Store::now(),
+      )
     }
-    let _ = self.append_event(
-      actor,
-      event,
-      None,
-      Some(target_project),
-      Store::now(),
-    )
   })
   repo
 }
@@ -120,20 +130,25 @@ fn Store::mutate_repo_link(
   self.with_tx(fn() raise AppError {
     let _ = self.project_by_id(project_id)
     let _ = self.repo_by_id(repo_id)
+    let present = self.repo_linked(project_id, repo_id)
     if link {
+      if present {
+        // Main treats a duplicate link as a no-op without an audit event.
+        repo = self.repo_by_id(repo_id)
+        return
+      }
       let stmt = self.prepare(
-        "INSERT OR IGNORE INTO project_repos (project_id, repo_id) VALUES (?, ?)",
+        "INSERT INTO project_repos (project_id, repo_id) VALUES (?, ?)",
       )
       bind_int(stmt, 1, project_id)
       bind_int(stmt, 2, repo_id)
-      let _ = stmt.step() catch {
-        _ => {
-          Store::finalize(stmt)
-          raise @protocol.Internal("sqlite: repository link failed")
-        }
-      }
-      Store::finalize(stmt)
+      step_write(stmt, "repository link")
     } else {
+      if !present {
+        // An absent pair is a no-op, even for a repository with a single link.
+        repo = self.repo_by_id(repo_id)
+        return
+      }
       let count = self.repo_project_count(repo_id)
       if count <= 1 {
         raise @protocol.Conflict(
@@ -145,13 +160,14 @@ fn Store::mutate_repo_link(
       )
       bind_int(stmt, 1, project_id)
       bind_int(stmt, 2, repo_id)
-      let _ = stmt.step() catch {
-        _ => {
-          Store::finalize(stmt)
-          raise @protocol.Internal("sqlite: repository unlink failed")
-        }
-      }
-      Store::finalize(stmt)
+      // A task in this project still targets the repository, so the delete is
+      // refused by the foreign key. Main reports that as a conflict with the
+      // project, not as an invalid value.
+      step_restricted_delete(
+        stmt,
+        "repository unlink",
+        "repository \{repo_id} still has tasks in project \{project_id}",
+      )
     }
     repo = self.repo_by_id(repo_id)
     let event : DomainEvent = if link {
@@ -185,33 +201,38 @@ pub fn Store::remove_repo(
   }
   self.with_tx(fn() raise AppError {
     let repo = self.repo_by_id(repo_id)
+    // Check dependents before unlinking, as main does: a task references the
+    // repository through the project_repos composite key, so the unlink would
+    // otherwise fail with a foreign-key error and report the wrong reason.
+    let dependents = self.prepare(
+      "SELECT count(*) FROM tasks WHERE repo_id = ?",
+    )
+    bind_int(dependents, 1, repo_id)
+    let count = step_int(dependents, "repository task count")
+    if count > 0L {
+      raise @protocol.Conflict(
+        "repository \{repo_id} still has dependent tasks",
+      )
+    }
     let unlink = self.prepare("DELETE FROM project_repos WHERE repo_id = ?")
     bind_int(unlink, 1, repo_id)
-    let _ = unlink.step() catch {
-      _ => {
-        Store::finalize(unlink)
-        raise @protocol.Internal("sqlite: repository unlink failed")
-      }
-    }
-    Store::finalize(unlink)
+    step_write(unlink, "repository unlink")
     let stmt = self.prepare("DELETE FROM repos WHERE id = ?")
     bind_int(stmt, 1, repo_id)
-    try {
-      let _ = stmt.step()
-    } catch {
-      _ => {
-        Store::finalize(stmt)
-        raise @protocol.Conflict("repository \{repo.path} still has tasks")
-      }
-    }
-    Store::finalize(stmt)
+    step_restricted_delete(
+      stmt,
+      "repository delete",
+      "repository \{repo_id} still has dependent tasks",
+    )
     let _ = self.append_event(
       actor,
       RepoRemoved(repo_id~),
       None,
+      // Main records a project only when the repository had exactly one link;
+      // with several, the removal belongs to none of them.
       match repo.project_ids {
-        [first, ..] => Some(first)
-        [] => None
+        [only] => Some(only)
+        _ => None
       },
       Store::now(),
     )
@@ -245,7 +266,7 @@ pub fn Store::list_repos(
     }
     None
   } catch {
-    _ => Some("sqlite: repository read failed")
+    error => Some(read_failure(error, "sqlite: repository read failed"))
   }
   Store::finalize(stmt)
   match failure {
@@ -270,7 +291,7 @@ fn Store::load_project_ids(
     }
     None
   } catch {
-    _ => Some("sqlite: repository links read failed")
+    error => Some(read_failure(error, "sqlite: repository links read failed"))
   }
   Store::finalize(stmt)
   match failure {
@@ -391,9 +412,11 @@ pub fn Store::repo_linked(
 
 ///|
 /// Pick the project a repo is added to when `--project` is omitted. If a
-/// project with the repo basename exists it is reused; otherwise it is created.
+/// project with the repo basename exists it is reused; otherwise it is created
+/// and audited with `project.created`, as main does.
 fn Store::project_for_repo_path(
   self : Store,
+  actor : String,
   path : String,
 ) -> Int64 raise AppError {
   let name = basename(path)
@@ -420,14 +443,16 @@ fn Store::project_for_repo_path(
     None => {
       let insert = self.prepare("INSERT INTO projects (name) VALUES (?)")
       bind_text(insert, 1, name)
-      let _ = insert.step() catch {
-        _ => {
-          Store::finalize(insert)
-          raise @protocol.Internal("sqlite: project create failed")
-        }
-      }
-      Store::finalize(insert)
-      self.last_insert_id()
+      step_write(insert, "project create")
+      let id = self.last_insert_id()
+      let _ = self.append_event(
+        actor,
+        ProjectCreated(project={ id, name, }),
+        None,
+        Some(id),
+        Store::now(),
+      )
+      id
     }
   }
 }
