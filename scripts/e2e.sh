@@ -29,7 +29,7 @@ test -f "$db"
 "$bin" create "E2E task" --repo 1 --body "integration" >/dev/null
 "$bin" list | grep -q GILIR-1
 "$bin" update GILIR-1 --status in-review >/dev/null
-"$bin" show GILIR-1 | grep -q '"status": "in-review"'
+"$bin" show GILIR-1 --json | grep -q '"status": "in-review"'
 
 curl -fsS "$base/" | grep -q 'assets/app.js'
 curl -fsS -o "$data/styles.css" "$base/assets/styles.css"

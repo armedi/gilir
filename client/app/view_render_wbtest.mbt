@@ -38,7 +38,7 @@ test "an unknown address shows the page not found view" {
 ///|
 test "task rows and the queue CTA are real links" {
   let task : @domain.Task = {
-    id: @domain.TaskId::new(1).unwrap(),
+    id: @domain.TaskId::new(1L).unwrap(),
     project_id: 1L,
     repo_id: 1L,
     title: "First",
@@ -585,7 +585,7 @@ test "blockers list their titles and the add picker offers other tasks" {
   let html = inspector_html(
     inspector_detail_model(
       @domain.Blocked(@domain.Manual),
-      blockers=[@domain.TaskId::new(2).unwrap()],
+      blockers=[@domain.TaskId::new(2L).unwrap()],
       blocker_tasks=[task2, task3],
     ),
   )
@@ -611,10 +611,10 @@ test "changing a property sends one task.update field" {
   let model = inspector_detail_model(@domain.Todo(@domain.Queued))
   let (next, _) = update(model, PropertyChanged("priority", "high"), no_emit())
   assert_true(next.prop_busy)
-  let (failed, _) = update(next, PropertyFailed(@domain.TaskId::new(1).unwrap(), "nope"), no_emit())
+  let (failed, _) = update(next, PropertyFailed(@domain.TaskId::new(1L).unwrap(), "nope"), no_emit())
   assert_false(failed.prop_busy)
   assert_eq(failed.prop_error, "nope")
-  let (saved, _) = update(model, PropertySaved(@domain.TaskId::new(1).unwrap(), None, Some(@domain.High), None), no_emit())
+  let (saved, _) = update(model, PropertySaved(@domain.TaskId::new(1L).unwrap(), None, Some(@domain.High), None), no_emit())
   match saved.detail {
     Some(detail) => assert_eq(detail.task.priority, @domain.High)
     None => fail("expected a detail")
@@ -627,7 +627,7 @@ test "adding and removing a blocker patches the list" {
   let task3 = { ..action_task(3, @domain.Todo(@domain.Queued)), title: "Gamma" }
   let model = inspector_detail_model(
     @domain.Blocked(@domain.Manual),
-    blockers=[@domain.TaskId::new(2).unwrap()],
+    blockers=[@domain.TaskId::new(2L).unwrap()],
     blocker_tasks=[task2, task3],
   )
   // GILIR-3 is an available candidate; GILIR-2 is already a blocker.
@@ -635,11 +635,11 @@ test "adding and removing a blocker patches the list" {
   assert_eq(chosen.blocker_choice, "GILIR-3")
   let (adding, _) = update(chosen, BlockerAddRequested, no_emit())
   assert_eq(adding.blocker_busy, "add")
-  let (failed, _) = update(adding, BlockerWriteFailed(@domain.TaskId::new(1).unwrap(), "nope"), no_emit())
+  let (failed, _) = update(adding, BlockerWriteFailed(@domain.TaskId::new(1L).unwrap(), "nope"), no_emit())
   assert_eq(failed.blocker_busy, "")
   assert_eq(failed.blocker_error, "nope")
   // A remove drops the id from the list as soon as the server confirms.
-  let (removed, _) = update(model, BlockerWritten(@domain.TaskId::new(1).unwrap(), Some(@domain.TaskId::new(2).unwrap())), no_emit())
+  let (removed, _) = update(model, BlockerWritten(@domain.TaskId::new(1L).unwrap(), Some(@domain.TaskId::new(2L).unwrap())), no_emit())
   match removed.detail {
     Some(detail) => assert_eq(detail.blockers.length(), 0)
     None => fail("expected a detail")
@@ -746,7 +746,7 @@ test "a blocker choice the picker no longer offers is cleared" {
   // Once it becomes a blocker itself, the picker drops it and the choice clears.
   let with_blocker : @domain.TaskDetail = {
     ..action_detail(action_task(1, @domain.Blocked(@domain.Manual))),
-    blockers: [@domain.TaskId::new(2).unwrap()],
+    blockers: [@domain.TaskId::new(2L).unwrap()],
   }
   let (cleared, _) = update(chosen, DetailLoaded(chosen.detail_seq, with_blocker), no_emit())
   assert_eq(cleared.blocker_choice, "")
@@ -755,7 +755,7 @@ test "a blocker choice the picker no longer offers is cleared" {
 ///|
 test "an inspector reply for a task the pane has left is dropped" {
   let model = inspector_detail_model(@domain.Blocked(@domain.Manual))
-  let other = @domain.TaskId::new(9).unwrap()
+  let other = @domain.TaskId::new(9L).unwrap()
   // A succeeded patch for another task must not move this task's selects.
   let (moved, _) = update(model, PropertySaved(other, None, Some(@domain.Urgent), None), no_emit())
   match moved.detail {
@@ -769,12 +769,12 @@ test "an inspector reply for a task the pane has left is dropped" {
   // A blocker reply for another task leaves this task's blockers and busy state.
   let with_blocker = inspector_detail_model(
     @domain.Blocked(@domain.Manual),
-    blockers=[@domain.TaskId::new(2).unwrap()],
+    blockers=[@domain.TaskId::new(2L).unwrap()],
   )
   let writing = { ..with_blocker, blocker_busy: "2" }
   let (untouched, _) = update(
     writing,
-    BlockerWritten(other, Some(@domain.TaskId::new(2).unwrap())),
+    BlockerWritten(other, Some(@domain.TaskId::new(2L).unwrap())),
     no_emit(),
   )
   assert_eq(untouched.blocker_busy, "2")
@@ -821,7 +821,7 @@ test "a blocker with a blank title reads as an unknown task" {
   let html = inspector_html(
     inspector_detail_model(
       @domain.Blocked(@domain.Manual),
-      blockers=[@domain.TaskId::new(7).unwrap()],
+      blockers=[@domain.TaskId::new(7L).unwrap()],
       blocker_tasks=[],
     ),
   )

@@ -369,3 +369,27 @@ async test "service status reports not yet polled before the first tick" {
     _ => fail("ServiceStatus returned the wrong result")
   }
 }
+
+///|
+async test "an IPv4 wildcard binds a dual-stack listener like Go" {
+  let store_dir = @fs.tmpdir(prefix="gilir-wildcard-test-")
+  defer @fs.rmdir(store_dir, recursive=true)
+  let store = @store.Store::open(store_dir + "/store.sqlite")
+  defer store.close()
+  let app = App::new(store)
+  let listener = bind(app, store, "0.0.0.0", 0)
+  defer listener.server.close()
+  let addr = listener.addr().to_string()
+  let dual = try {
+    ipv6_available()
+  } catch {
+    _ => false
+  }
+  if dual {
+    // Go's `net.Listen("tcp", "0.0.0.0:p")` reports and serves `[::]:p`.
+    assert_true(addr.has_prefix("[::]:"))
+  } else {
+    assert_true(addr.has_prefix("0.0.0.0:"))
+  }
+  assert_true(listener.addr().port() > 0)
+}

@@ -572,7 +572,7 @@ async test "review refuses a task that is not in review" {
   assert_eq(task_activity_kinds(store, backlog.id), before)
   // A blank request-changes message is invalid before the task lookup, as main
   // validates it first. A missing task proves the order: the message wins.
-  let missing = @domain.TaskId::new(99999).unwrap()
+  let missing = @domain.TaskId::new(99999L).unwrap()
   let blank = mutation_error(fn() raise @protocol.AppError {
     let _ = store.review("user", missing, false, Some("  "))
   })
@@ -622,7 +622,7 @@ async test "update validates a non-positive repository id before the task" {
   })
   // Main validates the id before it reads the task, so even a missing id
   // reports the repository error first.
-  for target in [task.id, @domain.TaskId::new(99999).unwrap()] {
+  for target in [task.id, @domain.TaskId::new(99999L).unwrap()] {
     let caught = mutation_error(fn() raise @protocol.AppError {
       let _ = store.update_task("user", target, {
         title: None,
@@ -658,7 +658,7 @@ async test "comment mutations report the comment before the task" {
     status: None,
     priority: None,
   })
-  let missing_task = @domain.TaskId::new(99999).unwrap()
+  let missing_task = @domain.TaskId::new(99999L).unwrap()
   // Editing or removing an unknown comment on a missing task names the comment.
   for call in [
     fn() raise @protocol.AppError {

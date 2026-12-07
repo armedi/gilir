@@ -64,7 +64,7 @@ async fn with_event_server(
   defer @fs.rmdir(dir, recursive=true)
   let store = @store.Store::open(dir + "/store.sqlite")
   defer store.close()
-  let app = App::new(store) catch { _ => fail("app") }
+  let app = App::new(store)
   let addr = @socket.Addr::parse("127.0.0.1:0") catch { _ => fail("addr") }
   let server = @http.Server::Server(addr, reuse_addr=true) catch {
     _ => fail("bind")
@@ -286,7 +286,7 @@ async test "cancelling the server releases an open stream" {
   defer @fs.rmdir(dir, recursive=true)
   let store = @store.Store::open(dir + "/store.sqlite")
   defer store.close()
-  let app = App::new(store) catch { _ => fail("app") }
+  let app = App::new(store)
   let addr = @socket.Addr::parse("127.0.0.1:0") catch { _ => fail("addr") }
   let server = @http.Server::Server(addr, reuse_addr=true) catch {
     _ => fail("bind")
@@ -350,7 +350,7 @@ async test "the service view starts unknown" {
   defer @fs.rmdir(dir, recursive=true)
   let store = @store.Store::open(dir + "/store.sqlite")
   defer store.close()
-  let app = App::new(store) catch { _ => fail("app") }
+  let app = App::new(store)
   let view = app.service_view() catch { _ => fail("view") }
   assert_eq(view.occupied, None)
   assert_eq(view.watcher_error, "not yet polled")
@@ -367,7 +367,7 @@ async test "set_runtime only publishes a real change" {
   defer @fs.rmdir(dir, recursive=true)
   let store = @store.Store::open(dir + "/store.sqlite")
   defer store.close()
-  let app = App::new(store) catch { _ => fail("app") }
+  let app = App::new(store)
   // The first tick from "not yet polled" to a known zero is a change.
   app.set_runtime(Some(0), "", 1L)
   assert_eq(app.service_view().revision, 1L)

@@ -44,10 +44,10 @@ curl -fsS -H 'content-type: application/json' \
   "$GILIR_URL/api/v1/rpc" >/dev/null
 
 status() {
-  "$bin" show "$1" | sed -n 's/.*"status": "\([^"]*\)".*/\1/p' | head -1
+  "$bin" show "$1" --json | sed -n 's/.*"status": "\([^"]*\)".*/\1/p' | head -1
 }
 detail() {
-  "$bin" show "$1" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["task"].get("status_detail") or "")'
+  "$bin" show "$1" --json | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["task"].get("status_detail") or "")'
 }
 session_of() {
   python3 - "$work/state.json" "$1" <<'PYQ'

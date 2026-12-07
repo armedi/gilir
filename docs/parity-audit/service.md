@@ -123,3 +123,44 @@ Severity: H = missing/broken feature, M = noticeable difference, L = cosmetic.
 - By severity: H 12, M 22, L 14.
 - Existing IDs reused: V1, V2, V6, V7, V8, V9, V10, V11, R4, R12, C3, C6, C7.
 - NEW gaps: 17 (listed below).
+
+---
+
+## Resolution (GILIR-20)
+
+Every finding this report raised for `serve`, `service` and `lock` is fixed on
+`moonbit`, verified by running the port and a Go build of `main` side by side
+with isolated data directories. The fixes, which may make the file:line
+evidence above stale, are:
+
+- **V1** identical `service start` is idempotent (same pid, exit 0); only a
+  different host/port/db says `run "gilir service stop" first`.
+- **V2** startup and shutdown lines go to stderr; `serve --json` is a usage
+  error with exit 2; nothing is printed on stdout.
+- **V6** `status`/`start` return `pid, host, port, url, db_path, started_at,
+  log_path, paused, max_concurrency, occupied` (plus `watcher_error` when
+  set); `stop` returns `{stopped}`; the stopped stub has `log_path` and
+  `max_concurrency: 0`.
+- **V7 / N36** identity is the recorded instance and token over the private
+  control endpoint; nothing signals a recorded pid, and a worker removes only
+  its own record (an atomic claim).
+- **V8** 60 s readiness, the worker is killed on timeout with the last log
+  lines appended, and the DB lock is preflighted.
+- **V9** 30 s stop that waits for the DB lock, a versioned 0600 record written
+  atomically, and a worker detached with `setsid` and no stdin.
+- **V10 / N39** `status` never consults `GILIR_URL` and reports
+  `running: false` when stopped.
+- **V11** signals are installed before discovery/store, `localhost` and IPv6
+  literals are accepted and canonicalized, `--port 0` reports the bound
+  address, and the database is created 0600 in a 0700 directory with symlinks
+  resolved.
+- **N37 / N38** `service.log` is unbuffered, the worker's environment is
+  scrubbed, `__service-worker` is the private entry, `status` clears a stale
+  record, and `stop` with no data directory creates nothing.
+
+Kept as deliberate port behavior: `GILIR_SERVICE_PORT` / `GILIR_SERVICE_DB`
+defaults, epoch-ms `started_at` in `service.json` (RFC 3339 in results), and
+the typed `/api/v1/rpc` surface the worker probes. Out of scope here and owned
+by other tasks: `GILIR_WEB_DIR` / disk bundle (R12), OpenCode discovery
+internals, the `GILIR_HOOKS:` prefix (R4), and main's `listen on …` bind text
+(GILIR-5).

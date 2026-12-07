@@ -55,11 +55,6 @@ fn ArgReader::fail_value(self : ArgReader, message : String) -> Unit {
 }
 
 ///|
-fn ArgReader::fail_not_found(self : ArgReader, message : String) -> Unit {
-  self.fail_semantic(NotFound(message))
-}
-
-///|
 /// Raise the recorded faults in main's order: an unknown key beats a decode
 /// (type) error, which beats the first semantic fault.
 fn ArgReader::finish(self : ArgReader) -> Unit raise AppError {
@@ -291,38 +286,20 @@ fn ArgReader::opt_int32(self : ArgReader, key : String) -> Int32? {
 }
 
 ///|
-/// A `GILIR-<n>` task id. The value must parse as a positive decimal; an id in
-/// range for main but past the port's `Int32` sequence is reported as a missing
-/// task, which is what a client sees for any id without a row.
+/// A `GILIR-<n>` task id. The value must parse as a positive 64-bit decimal.
 fn ArgReader::task_id(self : ArgReader, key : String) -> @domain.TaskId {
   let text = self.string(key)
   if @domain.is_blank(text) {
     self.fail_type("\{key} is required")
-    return @domain.TaskId::new(1).unwrap()
+    return @domain.TaskId::new(1L).unwrap()
   }
-  match @domain.parse_task_seq(text) {
-    Some(seq) => {
-      if seq > 2147483647L {
-        self.fail_not_found("task \{canonical_task_id(seq)}")
-      }
-      match @domain.TaskId::new(seq.to_int()) {
-        Some(id) => id
-        None => {
-          self.fail_value("\{key} must look like GILIR-42")
-          @domain.TaskId::new(1).unwrap()
-        }
-      }
-    }
+  match @domain.TaskId::parse(text) {
+    Some(id) => id
     None => {
       self.fail_value("\{key} must look like GILIR-42")
-      @domain.TaskId::new(1).unwrap()
+      @domain.TaskId::new(1L).unwrap()
     }
   }
-}
-
-///|
-fn canonical_task_id(seq : Int64) -> String {
-  "GILIR-" + seq.to_string()
 }
 
 ///|

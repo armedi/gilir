@@ -47,7 +47,7 @@ test "creating without a repository is rejected locally" {
 test "loaded tasks replace the queue" {
   let emit = no_emit()
   let task : @domain.Task = {
-    id: @domain.TaskId::new(1).unwrap(),
+    id: @domain.TaskId::new(1L).unwrap(),
     project_id: 1L,
     repo_id: 1L,
     title: "First",
@@ -69,7 +69,7 @@ test "loaded tasks replace the queue" {
 test "opening a task clears the previous detail and requests a fresh one" {
   let emit = no_emit()
   let first : @domain.Task = {
-    id: @domain.TaskId::new(1).unwrap(),
+    id: @domain.TaskId::new(1L).unwrap(),
     project_id: 1L,
     repo_id: 1L,
     title: "first",
@@ -95,7 +95,7 @@ test "opening a task clears the previous detail and requests a fresh one" {
   let (model, _) = update(model, UrlChanged("/tasks/GILIR-2"), emit)
   // The pane must not keep rendering task 1 while task 2 loads.
   assert_true(model.detail is None)
-  assert_eq(model.selected(), @domain.TaskId::new(2))
+  assert_eq(model.selected(), @domain.TaskId::new(2L))
   assert_eq(model.route, TaskPage("GILIR-2"))
 }
 
@@ -103,7 +103,7 @@ test "opening a task clears the previous detail and requests a fresh one" {
 test "a late detail response cannot overwrite a newer view" {
   let emit = no_emit()
   let task : @domain.Task = {
-    id: @domain.TaskId::new(1).unwrap(),
+    id: @domain.TaskId::new(1L).unwrap(),
     project_id: 1L,
     repo_id: 1L,
     title: "stale",
@@ -149,7 +149,7 @@ test "comment and dependency input is validated locally" {
 }
 
 ///|
-fn body_task(id : Int32, body : String, updated_at : Int64) -> @domain.Task {
+fn body_task(id : Int64, body : String, updated_at : Int64) -> @domain.Task {
   {
     id: @domain.TaskId::new(id).unwrap(),
     project_id: 1L,
@@ -243,7 +243,7 @@ test "a late save after leaving and returning cannot wipe a newer draft" {
   let (model, _) = update(model, UrlChanged("/tasks/GILIR-2"), emit)
   let (model, _) = update(
     model,
-    DetailLoaded(model.detail_seq, body_detail(body_task(2, "second", 11L))),
+    DetailLoaded(model.detail_seq, body_detail(body_task(2L, "second", 11L))),
     emit,
   )
   let (model, _) = update(model, UrlChanged("/tasks/GILIR-1"), emit)
@@ -257,7 +257,7 @@ test "a late save after leaving and returning cannot wipe a newer draft" {
   // The old save resolves now; it must be ignored.
   let (model, _) = update(
     model,
-    BodySaved(stale_generation, @domain.TaskId::new(1).unwrap(), "old", body_task(
+    BodySaved(stale_generation, @domain.TaskId::new(1L).unwrap(), "old", body_task(
       1, "old", 10L,
     )),
     emit,
@@ -341,7 +341,7 @@ test "a failed save keeps the editor and shows the error" {
   let generation = model.body_editor.generation
   let (model, _) = update(
     model,
-    BodySaveFailed(generation, @domain.TaskId::new(1).unwrap(), "offline"),
+    BodySaveFailed(generation, @domain.TaskId::new(1L).unwrap(), "offline"),
     emit,
   )
   assert_true(model.body_editor.editing)
@@ -360,7 +360,7 @@ test "edits typed during a save are kept, not discarded" {
   let (model, _) = update(model, BodyDraftChanged("first plus more"), emit)
   let (model, _) = update(
     model,
-    BodySaved(generation, @domain.TaskId::new(1).unwrap(), "first", body_task(
+    BodySaved(generation, @domain.TaskId::new(1L).unwrap(), "first", body_task(
       1, "first", 20L,
     )),
     emit,
@@ -380,7 +380,7 @@ test "edits typed during a save are kept, not discarded" {
 test "the queue groups tasks in main's display order" {
   let task = fn(id : Int32, priority : @domain.Priority, updated : Int64) -> @domain.Task {
     {
-      id: @domain.TaskId::new(id).unwrap(),
+      id: @domain.TaskId::new(id.to_int64()).unwrap(),
       project_id: 1L,
       repo_id: 1L,
       title: "t",
@@ -405,13 +405,13 @@ test "the queue groups tasks in main's display order" {
   assert_eq(status, "todo")
   // Urgent first; the newer update wins; equal timestamps fall back to the
   // larger id first, exactly as main's localeCompare(numeric) does.
-  assert_eq(members.map(fn(item) { item.id.value }), [4, 3, 2, 1])
+  assert_eq(members.map(fn(item) { item.id.value }), [4L, 3L, 2L, 1L])
 }
 
 ///|
 fn action_task(id : Int32, status : @domain.TaskStatus, title~ : String = "Work") -> @domain.Task {
   {
-    id: @domain.TaskId::new(id).unwrap(),
+    id: @domain.TaskId::new(id.to_int64()).unwrap(),
     project_id: 1L,
     repo_id: 1L,
     title,
@@ -449,7 +449,7 @@ fn action_detail(
 fn action_comment(id : Int64, message : String, actor~ : String = "user") -> @domain.Comment {
   {
     id,
-    task_id: @domain.TaskId::new(1).unwrap(),
+    task_id: @domain.TaskId::new(1L).unwrap(),
     actor,
     message,
     created_at: 1L,
@@ -464,7 +464,7 @@ fn action_activity(id : Int64, kind : String, data : String, actor~ : String = "
     id,
     kind,
     actor,
-    task_id: Some(@domain.TaskId::new(1).unwrap()),
+    task_id: Some(@domain.TaskId::new(1L).unwrap()),
     project_id: Some(1L),
     timestamp: 1L,
     data: @json.parse(data) catch { _ => @json.null },
@@ -801,7 +801,7 @@ test "comment rows edit with a draft and close on the accepted text" {
   assert_true(model.comment_editor(1L).unwrap().busy)
   let updated : @domain.Comment = {
     id: 1L,
-    task_id: @domain.TaskId::new(1).unwrap(),
+    task_id: @domain.TaskId::new(1L).unwrap(),
     actor: "user",
     message: "modified",
     created_at: 1L,
@@ -918,7 +918,7 @@ test "the banner explains each state like main" {
   // A manual block with an open attempt resumes its running session.
   let attempt : @domain.DispatchAttempt = {
     id: "attempt-1",
-    task_id: @domain.TaskId::new(1).unwrap(),
+    task_id: @domain.TaskId::new(1L).unwrap(),
     repo_path: "/repo",
     worktree: None,
     server_url: "http://127.0.0.1:4096",
@@ -1004,4 +1004,17 @@ test "a pre-save poll cannot flash the old title back after a rename" {
   }
   // The rename advanced the editor baseline, so an older snapshot is stale too.
   assert_eq(model.body_editor.base_updated_at, 20L)
+}
+
+///|
+/// Repository paths come from the server and may hold any Unicode. A non-BMP
+/// character must not panic the view: indexing characters by `length()` hits a
+/// surrogate's second unit, so the slicing offsets must stay code units.
+test "repo basenames keep non-BMP characters" {
+  assert_eq(basename("/home/u/😀proj"), "😀proj")
+  assert_eq(basename("/😀/a😀b/"), "a😀b")
+  assert_eq(basename("C:\\😀\\repo😀\\\\"), "repo😀")
+  assert_eq(basename("😀"), "😀")
+  assert_eq(basename("/"), "")
+  assert_eq(basename("  /a/b//  "), "b")
 }

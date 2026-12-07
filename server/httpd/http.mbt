@@ -249,14 +249,10 @@ fn valid_origin(req : @http.Request, peer : @socket.Addr) -> Bool {
 ///|
 /// Strip the query string from a request target.
 fn strip_query(path : String) -> String {
-  let mut end = path.length()
-  for i = 0; i < path.length(); i = i + 1 {
-    if path.get_char(i) is Some('?') {
-      end = i
-      break
-    }
+  match path.find("?") {
+    Some(end) => path[:end].to_owned()
+    None => path
   }
-  path[:end].to_owned()
 }
 
 ///|
@@ -933,18 +929,49 @@ fn hex_value(ch : Char) -> Int32? {
 pub struct BoundServer {
   server : @http.Server
   web : Web?
+  /// Requests currently being handled, so shutdown can let the ones that
+  /// already arrived finish instead of cutting their connections.
+  active : Ref[Int32]
 }
 
 ///|
-pub fn listen_address(
+/// The listener's actual address, with the kernel-chosen port for port 0.
+pub fn BoundServer::addr(self : BoundServer) -> @socket.Addr {
+  self.server.addr
+}
+
+///|
+pub async fn listen_address(
   host : String,
   port : Int32,
 ) -> @socket.Addr raise @protocol.AppError {
-  @socket.Addr::parse("\{host}:\{port}") catch {
-    _ => raise @protocol.Invalid("invalid listen address \{host}:\{port}")
+  // An IPv6 literal must be bracketed so its colons are not read as the port
+  // separator. A host name such as `localhost` is not an address literal, so
+  // it is resolved instead of parsed.
+  let literal = if host.contains_char(':') && !host.has_prefix("[") {
+    "[\{host}]:\{port}"
+  } else {
+    "\{host}:\{port}"
   }
+  let parsed = try {
+    @socket.Addr::parse(literal)
+  } catch {
+    _ => {
+      // Like Go's `net.Listen`, a name binds one of its addresses, IPv4
+      // first: `localhost` listens on 127.0.0.1.
+      let resolved = @socket.Addr::resolve(host, port~, protocol=FavorV4) catch {
+        _ =>
+          raise @protocol.Invalid(
+            "invalid listen address \{host}:\{port}; the address must be an IP literal or resolve",
+          )
+      }
+      resolved
+    }
+  }
+  parsed
 }
 
+///|
 ///|
 pub async fn bind(
   app : App,
@@ -955,11 +982,64 @@ pub async fn bind(
 ) -> BoundServer raise @protocol.AppError {
   let _ = app
   let _ = store
-  let addr = listen_address(host, port)
-  let server = @http.Server::Server(addr, reuse_addr=true) catch {
-    _ => raise @protocol.Internal("cannot bind \{host}:\{port}")
+  // Go's `net.Listen("tcp", "0.0.0.0:p")` binds a dual-stack `[::]` socket on
+  // Linux, so an IPv4 wildcard accepts IPv6 clients and reports `[::]:p`.
+  // Matching that keeps `--host 0.0.0.0` reachable over both families, which
+  // is what a user who writes the IPv4 wildcard expects on a dual-stack host.
+  let mut requested = host
+  if host == "0.0.0.0" {
+    let dual = ipv6_available() catch { _ => false }
+    requested = if dual { "::" } else { host }
   }
-  { server, web, }
+  let server = try {
+    Some(listen_and_open(requested, port))
+  } catch {
+    @protocol.Invalid(message) => raise @protocol.Invalid(message)
+    @protocol.NotFound(message) => raise @protocol.NotFound(message)
+    @protocol.Conflict(message) => raise @protocol.Conflict(message)
+    @protocol.Internal(message) => raise @protocol.Internal(message)
+    _ =>
+      // A host without IPv6 still serves the IPv4 wildcard it was asked for.
+      if requested != host {
+        None
+      } else {
+        raise @protocol.Internal("cannot bind \{host}:\{port}")
+      }
+  }
+  let server = match server {
+    Some(server) => server
+    None =>
+      listen_and_open(host, port) catch {
+        @protocol.Invalid(message) => raise @protocol.Invalid(message)
+        @protocol.NotFound(message) => raise @protocol.NotFound(message)
+        @protocol.Conflict(message) => raise @protocol.Conflict(message)
+        @protocol.Internal(message) => raise @protocol.Internal(message)
+        _ => raise @protocol.Internal("cannot bind \{host}:\{port}")
+      }
+  }
+  { server, web, active: { val: 0 }, }
+}
+
+///|
+/// Whether the host can bind an IPv6 wildcard socket. It is probed rather than
+/// assumed, so a host or container without IPv6 keeps the IPv4 wildcard.
+async fn ipv6_available() -> Bool {
+  try {
+    let addr = @socket.Addr::parse("[::]:0")
+    let server = @socket.TcpServer(addr, dual_stack=true)
+    server.close()
+    true
+  } catch {
+    _ => false
+  }
+}
+
+///|
+/// Open one HTTP server on `host:port`, mapping a bind failure to the port's
+/// error text.
+async fn listen_and_open(host : String, port : Int32) -> @http.Server raise {
+  let addr = listen_address(host, port)
+  @http.Server::Server(addr, reuse_addr=true)
 }
 
 ///|
@@ -968,10 +1048,47 @@ pub async fn BoundServer::serve(
   app : App,
   store : @store.Store,
 ) -> Unit raise @protocol.AppError {
-  self.server.run_forever((req, body, conn) => {
-    handle(app, store, self.web, req, body, conn)
+  self.server.run_forever(async fn(req, body, conn) {
+    // A live-update stream is meant to end with the process: it never returns
+    // on its own, so shielding it would keep shutdown waiting forever.
+    let raw = strip_query(req.path)
+    let streaming = match decode_path(raw) {
+      Some(path) => path == "/api/v1/events"
+      None => false
+    }
+    if streaming {
+      handle(app, store, self.web, req, body, conn)
+      return
+    }
+    // Count the request while it is handled, so shutdown knows whether a
+    // client is still being served, and finish an ordinary request once it
+    // starts: a stop that arrives while the client is still sending must not
+    // cut off a response main would have delivered. RPC handlers are short,
+    // so the shield ends well inside the drain deadline.
+    self.active.val = self.active.val + 1
+    defer {
+      self.active.val = self.active.val - 1
+    }
+    @async.protect_from_cancel(async fn() {
+      handle(app, store, self.web, req, body, conn)
+    })
   }) catch {
     _ => raise @protocol.Internal("HTTP server stopped")
+  }
+}
+
+///|
+/// Stop accepting connections immediately, then give requests that already
+/// arrived up to `grace_ms` to finish, as main's `http.Server.Shutdown` does
+/// for active handlers. Only SSE (which never finishes on its own) is cut at
+/// the deadline.
+pub async fn BoundServer::shutdown(self : BoundServer, grace_ms : Int32) -> Unit {
+  // Closing the listener stops new connections; in-flight handlers keep the
+  // task group's child alive until they return.
+  self.server.close()
+  let deadline = @sys.monotonic_ms() + grace_ms.to_int64()
+  while self.active.val > 0 && @sys.monotonic_ms() < deadline {
+    @async.sleep(20)
   }
 }
 

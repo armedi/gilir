@@ -258,7 +258,7 @@ test "sessions and the open attempt decode from task.show" {
   assert_eq(decoded.created_at, 1700L)
   let attempt : @domain.DispatchAttempt = {
     id: "attempt-1",
-    task_id: @domain.TaskId::new(7).unwrap(),
+    task_id: @domain.TaskId::new(7L).unwrap(),
     repo_path: "/repo",
     worktree: Some("/tmp/worktree"),
     server_url: "http://127.0.0.1:4096",
@@ -300,6 +300,51 @@ test "an unknown or missing attempt state is rejected rather than read as live" 
       _ => false
     }
     assert_true(rejected)
+  }
+}
+
+///|
+/// IDs above 2^53 must decode and encode exactly. A `Double`-only decode would
+/// turn `9223372036854775807` into `9223372036854776000`.
+test "large integer ids decode and encode exactly" {
+  let parsed = @json.parse(
+    "{\"project_id\":9223372036854775807}",
+    preserve_number_repr=true,
+  ) catch {
+    _ => fail("bad json")
+  }
+  let command = Command::from_wire("task.list", parsed) catch {
+    _ => fail("decode")
+  }
+  match command {
+    TaskList(project_id~, ..) => assert_eq(project_id, Some(9223372036854775807L))
+    _ => fail("wrong command")
+  }
+  let project : @domain.Project = { id: 9223372036854775807L, name: "Big", }
+  assert_eq(
+    project_json(project).stringify(),
+    "{\"id\":9223372036854775807,\"name\":\"Big\"}",
+  )
+}
+
+///|
+/// A fractional or out-of-range number is not an id, so it is refused rather
+/// than truncated into `1` or wrapped.
+test "fractional and out-of-range integers are rejected" {
+  for text in [
+    "{\"id\":1.5}", "{\"id\":1e3}", "{\"id\":1.0}", "{\"id\":9223372036854775808}",
+  ] {
+    let parsed = @json.parse(text, preserve_number_repr=true) catch {
+      _ => fail("bad json")
+    }
+    let refused = try {
+      ignore(Command::from_wire("project.remove", parsed))
+      false
+    } catch {
+      Invalid(_) => true
+      _ => false
+    }
+    assert_true(refused)
   }
 }
 
@@ -596,22 +641,8 @@ test "task.review requires a message when requesting changes" {
 }
 
 ///|
-test "task ids outside the port sequence are not-found, malformed ones invalid" {
-  assert_eq(
-    command_error("task.show", "{\"id\":\"GILIR-3000000000\"}"),
-    "task GILIR-3000000000",
-  )
-  // decode reports not-found through a different error class; check it.
-  let args = @json.parse("{\"id\":\"GILIR-3000000000\"}", preserve_number_repr=true) catch {
-    _ => fail("json")
-  }
-  ignore(Command::from_wire("task.show", args)) catch {
-    (error : AppError) =>
-      match error {
-        NotFound(message) => assert_eq(message, "task GILIR-3000000000")
-        _ => fail("expected not found")
-      }
-  }
+test "task ids decode across int64 while malformed ones are invalid" {
+  assert_eq(command_error("task.show", "{\"id\":\"GILIR-3000000000\"}"), "")
   assert_eq(
     command_error("task.show", "{\"id\":\"GILIR-0\"}"),
     "id must look like GILIR-42",
@@ -665,4 +696,19 @@ test "task.update optional fields treat null as absent" {
     command_error("task.update", "{\"id\":\"GILIR-1\",\"repo_id\":0}"),
     "repository must be a positive ID",
   )
+}
+
+///|
+test "task ids above Int32 decode from the wire" {
+  let args = @json.parse("{\"id\":\"GILIR-9223372036854775807\"}") catch {
+    _ => fail("bad json")
+  }
+  let command = Command::from_wire("task.show", args) catch {
+    _ => fail("decode")
+  }
+  match command {
+    TaskShow(id~) =>
+      assert_eq(id.to_string(), "GILIR-9223372036854775807")
+    _ => fail("wrong command")
+  }
 }

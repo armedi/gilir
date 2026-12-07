@@ -1296,7 +1296,7 @@ test "a transition works after task one was deleted" {
     status: None,
     priority: None,
   })
-  assert_eq(doomed.id, @domain.TaskId::new(1).unwrap())
+  assert_eq(doomed.id, @domain.TaskId::new(1L).unwrap())
   store.delete_task("user", doomed.id)
   let survivor = store.create_task("user", {
     project_id: None,

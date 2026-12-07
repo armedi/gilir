@@ -138,5 +138,6 @@ pub fn skill_markdown() -> String {
     #|gilir approve '<task_id>' --actor "agent:$session_id"
     #|gilir request-changes '<task_id>' --message "Add a rounding test." --actor "agent:$session_id"
     #|```
-  )
+  ) +
+  "\n"
 }

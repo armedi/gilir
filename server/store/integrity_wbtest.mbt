@@ -373,7 +373,7 @@ async test "a database without the comments table is adopted and recovered once"
     ],
   )
   let store = Store::open(path)
-  let task = @domain.TaskId::new(1).unwrap()
+  let task = @domain.TaskId::new(1L).unwrap()
   let comments = store.comments_for_task(task)
   assert_eq(comments.length(), 1)
   assert_eq(comments[0].id, 600L)
@@ -414,9 +414,9 @@ async test "an unversioned port database is adopted onto the current constraints
     SCHEMA_VERSION.to_int64(),
   )
   assert_true(store.queue_settings().updated_at > 0L)
-  assert_eq(store.task_by_id(@domain.TaskId::new(1).unwrap()).title, "kept")
+  assert_eq(store.task_by_id(@domain.TaskId::new(1L).unwrap()).title, "kept")
   assert_eq(
-    store.comments_for_task(@domain.TaskId::new(1).unwrap()).length(),
+    store.comments_for_task(@domain.TaskId::new(1L).unwrap()).length(),
     1,
   )
   // The AUTOINCREMENT high-water mark survived: a deleted id is never reused.

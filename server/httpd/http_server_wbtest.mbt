@@ -64,7 +64,7 @@ async fn with_server(
   defer @fs.rmdir(dir, recursive=true)
   let store = @store.Store::open(dir + "/store.sqlite")
   defer store.close()
-  let app = App::new(store) catch { _ => fail("app") }
+  let app = App::new(store)
   let addr = @socket.Addr::parse("127.0.0.1:0") catch { _ => fail("addr") }
   let server = @http.Server::Server(addr, reuse_addr=true) catch {
     _ => fail("bind")

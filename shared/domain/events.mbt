@@ -23,7 +23,7 @@ pub fn TaskPatch::old_json(self : TaskPatch, old : Task) -> @json.Json {
     None => ()
   }
   match self.repo_id {
-    Some(_) => fields["repo_id"] = @json.Json::number(old.repo_id.to_double())
+    Some(_) => fields["repo_id"] = int64_json(old.repo_id)
     None => ()
   }
   match self.title {
@@ -45,7 +45,7 @@ pub fn TaskPatch::new_json(self : TaskPatch) -> @json.Json {
     None => ()
   }
   match self.repo_id {
-    Some(value) => fields["repo_id"] = @json.Json::number(value.to_double())
+    Some(value) => fields["repo_id"] = int64_json(value)
     None => ()
   }
   match self.title {
@@ -140,39 +140,39 @@ pub fn EventEnvelope::to_json(self : EventEnvelope) -> @json.Json {
   let data = match self.event {
     ProjectCreated(project~) =>
       @json.Json::object({
-        "id": @json.Json::number(project.id.to_double()),
+        "id": int64_json(project.id),
         "name": @json.Json::string(project.name),
       })
     ProjectRenamed(id~, old_name~, name~) =>
       @json.Json::object({
-        "id": @json.Json::number(id.to_double()),
+        "id": int64_json(id),
         "old": @json.Json::object({ "name": @json.Json::string(old_name) }),
         "new": @json.Json::object({ "name": @json.Json::string(name) }),
       })
     ProjectDeleted(id~) =>
-      @json.Json::object({ "id": @json.Json::number(id.to_double()) })
+      @json.Json::object({ "id": int64_json(id) })
     RepoAdded(repo~) =>
       @json.Json::object({
-        "id": @json.Json::number(repo.id.to_double()),
+        "id": int64_json(repo.id),
         "path": @json.Json::string(repo.path),
         "project_ids": ids_json(repo.project_ids),
       })
     RepoLinked(repo_id~, project_id~) =>
       @json.Json::object({
-        "repo_id": @json.Json::number(repo_id.to_double()),
-        "project_id": @json.Json::number(project_id.to_double()),
+        "repo_id": int64_json(repo_id),
+        "project_id": int64_json(project_id),
       })
     RepoUnlinked(repo_id~, project_id~) =>
       @json.Json::object({
-        "repo_id": @json.Json::number(repo_id.to_double()),
-        "project_id": @json.Json::number(project_id.to_double()),
+        "repo_id": int64_json(repo_id),
+        "project_id": int64_json(project_id),
       })
     RepoRemoved(repo_id~) =>
-      @json.Json::object({ "repo_id": @json.Json::number(repo_id.to_double()) })
+      @json.Json::object({ "repo_id": int64_json(repo_id) })
     QueueUpdated(paused~, max_concurrency~) =>
       @json.Json::object({
         "paused": @json.Json::boolean(paused),
-        "max_concurrency": @json.Json::number(max_concurrency.to_double()),
+        "max_concurrency": int_json(max_concurrency),
       })
     // The whole task stays (the port's own shape); main's summary fields are
     // duplicated alongside it so the dashboard can say "Todo, High priority"
@@ -216,7 +216,7 @@ pub fn EventEnvelope::to_json(self : EventEnvelope) -> @json.Json {
     TaskCommentRemoved(task_id~, comment_id~) =>
       @json.Json::object({
         "task_id": @json.Json::string(task_id.to_string()),
-        "comment_id": @json.Json::number(comment_id.to_double()),
+        "comment_id": int64_json(comment_id),
       })
     TaskClaimed(task_id~, attempt_id~, repo_path~) =>
       @json.Json::object({
@@ -256,8 +256,8 @@ pub fn EventEnvelope::to_json(self : EventEnvelope) -> @json.Json {
       })
   }
   @json.Json::object({
-    "id": @json.Json::number(self.id.to_double()),
-    "timestamp": @json.Json::number(self.timestamp.to_double()),
+    "id": int64_json(self.id),
+    "timestamp": int64_json(self.timestamp),
     "actor": @json.Json::string(self.actor),
     "type": @json.Json::string(self.event.kind()),
     "data": data,
@@ -280,11 +280,15 @@ pub(all) struct WireEvent {
 pub fn WireEvent::from_json(value : @json.Json) -> WireEvent? {
   guard value is Object(fields) else { return None }
   let id = match fields.get("id") {
-    Some(@json.Json::Number(n, ..)) => n.to_int64()
+    Some(value) =>
+      match exact_int64(value) {
+        Some(number) => number
+        None => return None
+      }
     _ => return None
   }
   let timestamp = match fields.get("timestamp") {
-    Some(@json.Json::Number(n, ..)) => n.to_int64()
+    Some(value) => exact_int64(value).unwrap_or(0L)
     _ => 0L
   }
   let actor = match fields.get("actor") {
@@ -302,8 +306,8 @@ pub fn WireEvent::from_json(value : @json.Json) -> WireEvent? {
 ///|
 pub fn WireEvent::to_json(self : WireEvent) -> @json.Json {
   @json.Json::object({
-    "id": @json.Json::number(self.id.to_double()),
-    "timestamp": @json.Json::number(self.timestamp.to_double()),
+    "id": int64_json(self.id),
+    "timestamp": int64_json(self.timestamp),
     "actor": @json.Json::string(self.actor),
     "type": @json.Json::string(self.kind),
     "data": self.data,
@@ -314,7 +318,7 @@ pub fn WireEvent::to_json(self : WireEvent) -> @json.Json {
 fn ids_json(ids : Array[Int64]) -> @json.Json {
   let items : Array[@json.Json] = []
   for id in ids {
-    items.push(@json.Json::number(id.to_double()))
+    items.push(int64_json(id))
   }
   @json.Json::array(items)
 }
@@ -322,7 +326,7 @@ fn ids_json(ids : Array[Int64]) -> @json.Json {
 ///|
 pub fn project_json(project : Project) -> @json.Json {
   @json.Json::object({
-    "id": @json.Json::number(project.id.to_double()),
+    "id": int64_json(project.id),
     "name": @json.Json::string(project.name),
   })
 }
@@ -330,7 +334,7 @@ pub fn project_json(project : Project) -> @json.Json {
 ///|
 pub fn repo_json(repo : Repo) -> @json.Json {
   @json.Json::object({
-    "id": @json.Json::number(repo.id.to_double()),
+    "id": int64_json(repo.id),
     "path": @json.Json::string(repo.path),
     "project_ids": ids_json(repo.project_ids),
   })
@@ -340,16 +344,16 @@ pub fn repo_json(repo : Repo) -> @json.Json {
 pub fn task_json(task : Task) -> @json.Json {
   let fields = {
     "id": @json.Json::string(task.id.to_string()),
-    "project_id": @json.Json::number(task.project_id.to_double()),
-    "repo_id": @json.Json::number(task.repo_id.to_double()),
+    "project_id": int64_json(task.project_id),
+    "repo_id": int64_json(task.repo_id),
     "title": @json.Json::string(task.title),
     "body": @json.Json::string(task.body),
     "status": @json.Json::string(task.status.to_string()),
     "status_detail": @json.Json::string(task.status_detail),
-    "status_since": @json.Json::number(task.status_since.to_double()),
+    "status_since": int64_json(task.status_since),
     "priority": @json.Json::string(task.priority.to_string()),
-    "created_at": @json.Json::number(task.created_at.to_double()),
-    "updated_at": @json.Json::number(task.updated_at.to_double()),
+    "created_at": int64_json(task.created_at),
+    "updated_at": int64_json(task.updated_at),
   }
   match task.worktree {
     Some(path) => fields["worktree"] = @json.Json::string(path)
@@ -365,7 +369,7 @@ pub fn session_json(session : Session) -> @json.Json {
     "url": @json.Json::string(session.url),
     "state": @json.Json::string(session.state),
     "attempt_id": @json.Json::string(session.attempt_id),
-    "created_at": @json.Json::number(session.created_at.to_double()),
+    "created_at": int64_json(session.created_at),
   }
   match session.worktree {
     Some(path) => fields["worktree"] = @json.Json::string(path)
@@ -377,14 +381,14 @@ pub fn session_json(session : Session) -> @json.Json {
 ///|
 pub fn comment_json(comment : Comment) -> @json.Json {
   let fields = {
-    "id": @json.Json::number(comment.id.to_double()),
+    "id": int64_json(comment.id),
     "task_id": @json.Json::string(comment.task_id.to_string()),
     "actor": @json.Json::string(comment.actor),
     "message": @json.Json::string(comment.message),
-    "created_at": @json.Json::number(comment.created_at.to_double()),
+    "created_at": int64_json(comment.created_at),
   }
   match comment.edited_at {
-    Some(ts) => fields["edited_at"] = @json.Json::number(ts.to_double())
+    Some(ts) => fields["edited_at"] = int64_json(ts)
     None => ()
   }
   @json.Json::object(fields)
@@ -393,10 +397,10 @@ pub fn comment_json(comment : Comment) -> @json.Json {
 ///|
 pub fn activity_json(activity : Activity) -> @json.Json {
   let fields = {
-    "id": @json.Json::number(activity.id.to_double()),
+    "id": int64_json(activity.id),
     "type": @json.Json::string(activity.kind),
     "actor": @json.Json::string(activity.actor),
-    "timestamp": @json.Json::number(activity.timestamp.to_double()),
+    "timestamp": int64_json(activity.timestamp),
     "data": activity.data,
   }
   match activity.task_id {
@@ -404,7 +408,7 @@ pub fn activity_json(activity : Activity) -> @json.Json {
     None => ()
   }
   match activity.project_id {
-    Some(id) => fields["project_id"] = @json.Json::number(id.to_double())
+    Some(id) => fields["project_id"] = int64_json(id)
     None => ()
   }
   @json.Json::object(fields)

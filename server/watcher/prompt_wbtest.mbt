@@ -6,7 +6,7 @@
 ///|
 fn prompt_task(title : String, body : String) -> @domain.Task {
   {
-    id: @domain.TaskId::new(1).unwrap(),
+    id: @domain.TaskId::new(1L).unwrap(),
     project_id: 1L,
     repo_id: 1L,
     title,
@@ -32,7 +32,7 @@ fn prompt_activity(
     id,
     kind,
     actor,
-    task_id: Some(@domain.TaskId::new(1).unwrap()),
+    task_id: Some(@domain.TaskId::new(1L).unwrap()),
     project_id: Some(1L),
     timestamp: 100L,
     data,
@@ -48,7 +48,7 @@ fn prompt_comment(
 ) -> @domain.Comment {
   {
     id,
-    task_id: @domain.TaskId::new(1).unwrap(),
+    task_id: @domain.TaskId::new(1L).unwrap(),
     actor,
     message,
     created_at: at,

@@ -218,7 +218,7 @@ pub fn Store::reserve_worktree_name(
 /// The title of a task, read inside the caller's transaction.
 fn Store::attempt_title(self : Store, task_id : TaskId) -> String raise AppError {
   let stmt = self.prepare("SELECT title FROM tasks WHERE seq = ?")
-  bind_int(stmt, 1, task_id.value.to_int64())
+  bind_int(stmt, 1, task_id.value)
   let title = try {
     let _ = stmt.step()
     column_text(stmt, 0)

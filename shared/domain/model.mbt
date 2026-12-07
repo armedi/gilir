@@ -3,12 +3,14 @@
 /// client. Everything here is pure: no I/O, no platform dependencies.
 #derive(Eq, @debug.Debug)
 pub(all) struct TaskId {
-  value : Int32
+  /// The positive decimal sequence number. Task IDs are 64-bit so an
+  /// `AUTOINCREMENT` sequence can never exhaust the representable range.
+  value : Int64
 }
 
 ///|
-pub fn TaskId::new(value : Int32) -> TaskId? {
-  if value > 0 {
+pub fn TaskId::new(value : Int64) -> TaskId? {
+  if value > 0L {
     Some({ value, })
   } else {
     None
@@ -22,17 +24,19 @@ pub fn TaskId::to_string(self : TaskId) -> String {
 
 ///|
 /// Parse a task ID in any case, trimming surrounding whitespace and rejecting
-/// zero, negative and non-numeric suffixes.
+/// zero, negative and non-numeric suffixes. The digits are bounded to 19, the
+/// longest positive `Int64`, so an over-long value cannot overflow into a
+/// different sequence number.
 pub fn TaskId::parse(text : String) -> TaskId? {
-  guard parse_task_seq(text) is Some(value) && value <= 2147483647L else {
-    return None
+  match parse_task_seq(text) {
+    Some(value) => TaskId::new(value)
+    None => None
   }
-  TaskId::new(value.to_int())
 }
 
 ///|
 pub fn TaskId::compare(self : TaskId, other : TaskId) -> Int32 {
-  self.value - other.value
+  self.value.compare(other.value)
 }
 
 ///|
@@ -484,94 +488,6 @@ pub fn HookCursor::next_after(
 }
 
 ///|
-#derive(Eq, @debug.Debug)
-pub(all) struct SemVer {
-  major : Int32
-  minor : Int32
-  patch : Int32
-  prerelease : String
-}
-
-///|
-pub fn SemVer::to_string(self : SemVer) -> String {
-  let base = "\{self.major}.\{self.minor}.\{self.patch}"
-  if self.prerelease.length() > 0 {
-    base + "-" + self.prerelease
-  } else {
-    base
-  }
-}
-
-///|
-pub fn SemVer::parse(text : String) -> SemVer? {
-  let trimmed = text.trim().to_owned()
-  let without_v = if trimmed.has_prefix("v") {
-    trimmed[1:].to_owned()
-  } else {
-    trimmed
-  }
-  let mut core = without_v
-  let mut prerelease = ""
-  match find_char(without_v, '-') {
-    Some(index) => {
-      core = without_v[:index].to_owned()
-      prerelease = without_v[index + 1:].to_owned()
-    }
-    None => ()
-  }
-  let parts = core.split(".").to_array()
-  guard parts.length() == 3 else { return None }
-  let major = @string.parse_int(parts[0]) catch { _ => return None }
-  let minor = @string.parse_int(parts[1]) catch { _ => return None }
-  let patch = @string.parse_int(parts[2]) catch { _ => return None }
-  guard major >= 0 && minor >= 0 && patch >= 0 else { return None }
-  Some({ major, minor, patch, prerelease, })
-}
-
-///|
-/// Compare semantic versions. A prerelease sorts before the same release.
-pub fn SemVer::compare(self : SemVer, other : SemVer) -> Int32 {
-  if self.major != other.major {
-    return self.major - other.major
-  }
-  if self.minor != other.minor {
-    return self.minor - other.minor
-  }
-  if self.patch != other.patch {
-    return self.patch - other.patch
-  }
-  match (self.prerelease.length(), other.prerelease.length()) {
-    (0, 0) => 0
-    (0, _) => 1
-    (_, 0) => -1
-    _ => {
-      let left = self.prerelease.split(".").to_array()
-      let right = other.prerelease.split(".").to_array()
-      let mut i = 0
-      while i < left.length() && i < right.length() {
-        let l = left[i]
-        let r = right[i]
-        if l != r {
-          let ln = @string.parse_int(l) catch { _ => -1 }
-          let rn = @string.parse_int(r) catch { _ => -1 }
-          if ln >= 0 && rn >= 0 {
-            return ln - rn
-          }
-          return if l < r { -1 } else { 1 }
-        }
-        i = i + 1
-      }
-      left.length() - right.length()
-    }
-  }
-}
-
-///|
-pub fn SemVer::is_newer(self : SemVer, than : SemVer) -> Bool {
-  self.compare(than) > 0
-}
-
-///|
 /// Browser request origin policy. Requests without an Origin header (CLI,
 /// curl) are allowed; browser origins must be loopback hosts.
 /// Origin policy for browser requests.
@@ -641,16 +557,11 @@ fn port_is_numeric(port : StringView) -> Bool {
     return false
   }
   let mut value = 0
-  for i = 0; i < port.length(); i = i + 1 {
-    match port.get_char(i) {
-      Some(ch) =>
-        if ch < '0' || ch > '9' {
-          return false
-        } else {
-          value = value * 10 + (ch.to_int() - '0'.to_int())
-        }
-      None => return false
+  for ch in port {
+    if ch < '0' || ch > '9' {
+      return false
     }
+    value = value * 10 + (ch.to_int() - '0'.to_int())
   }
   value >= 1 && value <= 65535
 }
@@ -722,29 +633,17 @@ fn civil_from_days(days_since_epoch : Int32) -> (Int32, Int32, Int32) {
 /// Validate an audit actor: non-empty after trimming, bounded in length.
 fn ascii_lower(text : String) -> String {
   let buffer = StringBuilder()
-  for i = 0; i < text.length(); i = i + 1 {
-    match text.get_char(i) {
-      Some(ch) =>
-        if ch >= 'A' && ch <= 'Z' {
-          buffer.write_char((ch.to_int() + 32).unsafe_to_char())
-        } else {
-          buffer.write_char(ch)
-        }
-      // A surrogate half is not an ASCII letter; copy it unchanged.
-      None => buffer.write_char('\u{FFFD}')
+  // Iterate characters, not UTF-16 code units: a surrogate pair's second unit
+  // has no character of its own, so indexing by `length()` would panic on any
+  // non-BMP input such as an emoji in a task ID.
+  for ch in text {
+    if ch >= 'A' && ch <= 'Z' {
+      buffer.write_char((ch.to_int() + 32).unsafe_to_char())
+    } else {
+      buffer.write_char(ch)
     }
   }
   buffer.to_string()
-}
-
-///|
-fn find_char(text : String, needle : Char) -> Int32? {
-  for i = 0; i < text.length(); i = i + 1 {
-    if text.get_char(i) is Some(ch) && ch == needle {
-      return Some(i)
-    }
-  }
-  None
 }
 
 ///|
@@ -764,22 +663,18 @@ pub fn normalize_actor(actor : String) -> String? {
 /// Parse the sequence number of a `<prefix><positive integer>` task id the way
 /// main's `taskid.Parse` does: the prefix matches case-insensitively, the
 /// digits are positive decimal without sign, spaces, or leading zeros, and the
-/// value fits a signed 64-bit integer. Unlike `TaskId::parse` this does not
-/// bound the value to the port's `Int32` id space, so page-path validation can
-/// accept the same ids main does.
+/// value fits a signed 64-bit integer.
 pub fn parse_task_seq(text : String) -> Int64? {
   let trimmed = trim_unicode_space(text)
-  let prefix_len = 6 // "gilir-"
-  guard trimmed.length() > prefix_len else { return None }
-  guard ascii_lower(trimmed[:prefix_len].to_owned()) == "gilir-" else {
-    return None
+  let lowered = ascii_lower(trimmed)
+  guard lowered.has_prefix("gilir-") else { return None }
+  let digits = lowered[6:]
+  guard digits.length() > 0 && digits.length() <= 19 else { return None }
+  for ch in digits {
+    guard ch >= '0' && ch <= '9' else { return None }
   }
-  let digits = trimmed[prefix_len:]
-  guard digits.length() <= 19 else { return None }
-  guard digits.get_char(0) is Some(ch) && ch != '0' else { return None }
-  for i = 0; i < digits.length(); i = i + 1 {
-    let ch = digits.get_char(i)
-    guard ch is Some(ch) && ch >= '0' && ch <= '9' else { return None }
+  if digits.length() > 1 && digits[0] == '0' {
+    return None
   }
   let value = @string.parse_int64(digits) catch { _ => return None }
   if value <= 0L {

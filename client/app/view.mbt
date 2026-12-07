@@ -138,23 +138,15 @@ fn priority_mark(priority : Priority) -> Html {
 
 ///|
 fn basename(path : String) -> String {
-  let text = path.trim().to_owned()
-  let mut end = text.length()
-  while end > 0 {
-    let ch = text.get_char(end - 1).unwrap()
-    if ch == '/' || ch == '\\' {
-      end = end - 1
-    } else {
-      break
-    }
-  }
-  let trimmed = text[:end].to_owned()
-  let mut start = 0
-  for i = 0; i < trimmed.length(); i = i + 1 {
-    let ch = trimmed.get_char(i).unwrap()
-    if ch == '/' || ch == '\\' {
-      start = i + 1
-    }
+  // The separator offset slices `trimmed`, so it must be a code-unit offset,
+  // which `rev_find` reports. A character loop indexed by `length()` would
+  // panic on a non-BMP path.
+  let trimmed = path.trim().trim_end(chars="/\\").to_owned()
+  let start = match (trimmed.rev_find("/"), trimmed.rev_find("\\")) {
+    (Some(slash), Some(backslash)) =>
+      (if slash > backslash { slash } else { backslash }) + 1
+    (Some(separator), None) | (None, Some(separator)) => separator + 1
+    (None, None) => 0
   }
   trimmed[start:].to_owned()
 }
@@ -370,7 +362,7 @@ fn task_display_order(left : Task, right : Task) -> Int32 {
   if left.updated_at != right.updated_at {
     return if left.updated_at > right.updated_at { -1 } else { 1 }
   }
-  right.id.value - left.id.value
+  right.id.value.compare(left.id.value)
 }
 
 ///|

@@ -9,7 +9,7 @@ fn draft_attempt(
 ) -> @domain.DispatchAttempt {
   {
     id: "att-1",
-    task_id: @domain.TaskId::new(1).unwrap(),
+    task_id: @domain.TaskId::new(1L).unwrap(),
     repo_path: directory,
     worktree: None,
     server_url: "http://127.0.0.1:1",

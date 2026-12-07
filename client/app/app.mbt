@@ -2860,12 +2860,14 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
         )
       }
     ServerEvent(text) => {
-      let parsed = @json.parse(text) catch { _ => @json.null }
+      let parsed = @json.parse(text, preserve_number_repr=true) catch {
+        _ => @json.null
+      }
       let id = match parsed {
         @json.Json::Object(fields) =>
           match fields.get("id") {
-            Some(@json.Json::Number(n, ..)) => n.to_int64()
-            _ => model.last_event
+            Some(value) => @domain.exact_int64(value).unwrap_or(model.last_event)
+            None => model.last_event
           }
         _ => model.last_event
       }

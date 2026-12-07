@@ -15,7 +15,7 @@ fn force_task_status(
   bind_text(stmt, 1, status.to_string())
   bind_text(stmt, 2, detail)
   bind_int(stmt, 3, since)
-  bind_int(stmt, 4, id.value.to_int64())
+  bind_int(stmt, 4, id.value)
   let _ = stmt.step() catch {
     _ => {
       Store::finalize(stmt)
@@ -283,6 +283,27 @@ async test "queue settings and events are durable" {
 }
 
 ///|
+async test "a no-op queue update writes nothing" {
+  let dir = @fs.tmpdir(prefix="gilir-queue-noop-test-")
+  defer @fs.rmdir(dir, recursive=true)
+  let store = Store::open(dir + "/store.sqlite")
+  defer store.close()
+  let first = store.update_queue_settings("user", Some(true), Some(2))
+  let cursor = store.latest_activity_id()
+  // Repeating the same settings returns the existing record: `updated_at`
+  // does not move and no queue event is appended, as main does.
+  let again = store.update_queue_settings("user", Some(true), Some(2))
+  assert_eq(again.updated_at, first.updated_at)
+  assert_eq(again.paused, first.paused)
+  assert_eq(again.max_concurrency, first.max_concurrency)
+  assert_eq(store.latest_activity_id(), cursor)
+  // A real change still writes and moves the timestamp.
+  let changed = store.update_queue_settings("user", None, Some(5))
+  assert_eq(changed.max_concurrency, 5)
+  assert_true(store.latest_activity_id() > cursor)
+}
+
+///|
 /// The store chooses the task itself, in main's order: urgent first, then the
 /// changes-requested/unblocked bonus, then fewer in-review blockers, then the
 /// task order. A task with an open attempt is never reserved twice.
@@ -448,8 +469,8 @@ test "reserve prefers fewer in-review blockers then task order" {
     status: Some(Todo(Queued)),
     priority: Some(Low),
   })
-  assert_eq(older.id, @domain.TaskId::new(9).unwrap())
-  assert_eq(newer.id, @domain.TaskId::new(10).unwrap())
+  assert_eq(older.id, @domain.TaskId::new(9L).unwrap())
+  assert_eq(newer.id, @domain.TaskId::new(10L).unwrap())
   let third = store.reserve("http://127.0.0.1:4096", 100L).unwrap()
   assert_eq(third.task_id, older.id)
 }
@@ -2075,4 +2096,55 @@ async test "task.update distinguishes unqueue from request-changes" {
     status: Some(Leaf(Todo(Queued))), message: Some("fix"),
   })
   assert_eq(changes.status, Todo(ChangesRequested))
+}
+
+///|
+/// Task ids are 64-bit end to end. A sequence value beyond Int32 must be
+/// created, shown by its canonical `GILIR-<n>` spelling, and encoded as an
+/// exact JSON integer.
+async test "task ids above Int32 round trip through the store" {
+  let dir = @fs.tmpdir(prefix="gilir-bigid-test-")
+  defer @fs.rmdir(dir, recursive=true)
+  let store = Store::open(dir + "/store.sqlite")
+  defer store.close()
+  let project = store.create_project("user", "Big")
+  let repo = store.register_repo_root("user", Some(project.id), "/tmp/opencode/big")
+  let task = store.create_task("user", {
+    project_id: None,
+    repo_id: repo.id,
+    title: "big",
+    body: "",
+    status: Some(Todo(Queued)),
+    priority: None,
+  })
+  // Jump the task sequence past Int32 so the next insert lands in 64-bit
+  // territory, mirroring a long-lived database.
+  let next = 4294967296L
+  store.exec(
+    "UPDATE sqlite_sequence SET seq = " +
+    (next - 1L).to_string() +
+    " WHERE name = 'tasks'",
+  )
+  let big = store.create_task("user", {
+    project_id: None,
+    repo_id: repo.id,
+    title: "large",
+    body: "",
+    status: Some(Todo(Queued)),
+    priority: None,
+  })
+  assert_eq(big.id.value, next)
+  assert_eq(big.id.to_string(), "GILIR-4294967296")
+  // The id parses back from its canonical spelling and finds the same row.
+  let parsed = @domain.TaskId::parse("GILIR-4294967296").unwrap()
+  assert_eq(store.task_by_id(parsed).title, "large")
+  // Dependencies hold 64-bit ids too.
+  store.set_dependency("user", big.id, task.id, true)
+  let detail = store.show(big.id)
+  assert_eq(detail.blockers.length(), 1)
+  assert_eq(detail.blockers[0], task.id)
+  // JSON encoding keeps every digit.
+  assert_true(
+    @domain.task_json(big).stringify().contains("\"id\":\"GILIR-4294967296\""),
+  )
 }

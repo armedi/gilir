@@ -25,7 +25,7 @@ pub(all) struct TaskPatch {
 ///|
 fn task_from_row(stmt : @sqlite3.Statement) -> Task raise AppError {
   {
-    id: @domain.TaskId::new(column_int64(stmt, 0).to_int()).unwrap(),
+    id: @domain.TaskId::new(column_int64(stmt, 0)).unwrap(),
     project_id: column_int64(stmt, 1),
     repo_id: column_int64(stmt, 2),
     title: column_text(stmt, 3),
@@ -45,7 +45,7 @@ pub fn Store::task_by_id(self : Store, id : TaskId) -> Task raise AppError {
   let stmt = self.prepare(
     "SELECT seq, project_id, repo_id, title, body, status, status_detail, status_since, priority, worktree, created_at, updated_at FROM tasks WHERE seq = ?",
   )
-  bind_int(stmt, 1, id.value.to_int64())
+  bind_int(stmt, 1, id.value)
   let present = try {
     stmt.step()
   } catch {
@@ -86,7 +86,7 @@ fn Store::insert_task(self : Store, task : Task) -> Task raise AppError {
   bind_int(stmt, 11, task.updated_at)
   step_write(stmt, "task insert")
   let seq = self.last_insert_id()
-  { ..task, id: @domain.TaskId::new(seq.to_int()).unwrap(), }
+  { ..task, id: @domain.TaskId::new(seq).unwrap(), }
 }
 
 ///|
@@ -157,7 +157,7 @@ pub fn Store::create_task(
   }
   let now = Store::now()
   let mut task : Task = {
-    id: @domain.TaskId::new(1).unwrap(),
+    id: @domain.TaskId::new(1L).unwrap(),
     project_id,
     repo_id: params.repo_id,
     title,
@@ -200,7 +200,7 @@ pub fn Store::delete_task(
     let dependents = self.prepare(
       "SELECT count(*) FROM task_dependencies WHERE depends_on_id = ?",
     )
-    bind_int(dependents, 1, id.value.to_int64())
+    bind_int(dependents, 1, id.value)
     let blocked_count = try {
       let _ = dependents.step()
       column_int64(dependents, 0)
@@ -231,22 +231,22 @@ pub fn Store::delete_task(
         ("dispatch_attempts", "task_id = ?"),
       ] {
       let statement = self.prepare("DELETE FROM \{table} WHERE \{column}")
-      bind_int(statement, 1, id.value.to_int64())
+      bind_int(statement, 1, id.value)
       step_write(statement, "task history delete")
     }
     // Materialized comments belong to the task; the append-only audit log
     // keeps the history, so the rows can go with it.
     let comments = self.prepare("DELETE FROM comments WHERE task_id = ?")
-    bind_int(comments, 1, id.value.to_int64())
+    bind_int(comments, 1, id.value)
     step_write(comments, "comment delete")
     let edges = self.prepare("DELETE FROM task_dependencies WHERE task_id = ?")
-    bind_int(edges, 1, id.value.to_int64())
+    bind_int(edges, 1, id.value)
     step_write(edges, "dependency delete")
     // A deleted task releases its reserved worktree name; nothing will record a
     // directory for it.
     self.clear_worktree_name(id)
     let stmt = self.prepare("DELETE FROM tasks WHERE seq = ?")
-    bind_int(stmt, 1, id.value.to_int64())
+    bind_int(stmt, 1, id.value)
     step_restricted_delete(
       stmt,
       "task delete",
@@ -270,7 +270,7 @@ fn Store::has_open_attempt(
   let stmt = self.prepare(
     "SELECT count(*) FROM dispatch_attempts WHERE task_id = ? AND state = 'reserved'",
   )
-  bind_int(stmt, 1, task_id.value.to_int64())
+  bind_int(stmt, 1, task_id.value)
   let count = try {
     let _ = stmt.step()
     column_int64(stmt, 0)
@@ -314,7 +314,7 @@ fn Store::apply_trigger(
         }
         bind_int(stmt, 3, since)
         bind_int(stmt, 4, now)
-        bind_int(stmt, 5, task.id.value.to_int64())
+        bind_int(stmt, 5, task.id.value)
         step_write(stmt, "status update")
         let next : Task = {
           ..task,
@@ -511,7 +511,7 @@ pub fn Store::update_task(
       // written back unchanged.
       bind_opt_text(stmt, 5, task.worktree)
       bind_int(stmt, 6, now)
-      bind_int(stmt, 7, id.value.to_int64())
+      bind_int(stmt, 7, id.value)
       step_write(stmt, "task update")
       if repo_changed {
         // A reserved worktree name belongs to the old repository's checkout;
@@ -749,7 +749,7 @@ fn Store::insert_comment(
   let stmt = self.prepare(
     "INSERT INTO comments (task_id, actor, message, purpose, created_at) VALUES (?, ?, ?, ?, ?)",
   )
-  bind_int(stmt, 1, task.id.value.to_int64())
+  bind_int(stmt, 1, task.id.value)
   bind_text(stmt, 2, actor)
   bind_text(stmt, 3, message)
   bind_text(stmt, 4, purpose)
@@ -802,7 +802,7 @@ fn Store::require_comment(
         (
           {
             id: column_int64(stmt, 0),
-            task_id: @domain.TaskId::new(task_id.to_int()).unwrap(),
+            task_id: @domain.TaskId::new(task_id).unwrap(),
             actor: column_text(stmt, 1),
             message: column_text(stmt, 2),
             created_at: column_timestamp(stmt, 3),
@@ -891,7 +891,7 @@ pub fn Store::edit_comment(
   self.with_tx(fn() raise AppError {
     // Ownership is part of the lookup and comes before the task read: an
     // unknown comment on a missing task reports the comment, as main does.
-    let existing = self.require_comment(id.value.to_int64(), comment_id, actor)
+    let existing = self.require_comment(id.value, comment_id, actor)
     let task = self.task_by_id(id)
     let now = Store::now()
     let stmt = self.prepare(
@@ -927,7 +927,7 @@ pub fn Store::remove_comment(
   self.with_tx(fn() raise AppError {
     // Ownership is part of the lookup and comes before the task read, so an
     // unknown comment on a missing task reports the comment, as main does.
-    let _ = self.require_comment(id.value.to_int64(), comment_id, actor)
+    let _ = self.require_comment(id.value, comment_id, actor)
     let task = self.task_by_id(id)
     let now = Store::now()
     let stmt = self.prepare(
@@ -955,7 +955,7 @@ pub fn Store::comments_for_task(
   let stmt = self.prepare(
     "SELECT id, actor, message, created_at, edited_at, purpose FROM comments WHERE task_id = ? AND removed_at IS NULL ORDER BY id",
   )
-  bind_int(stmt, 1, id.value.to_int64())
+  bind_int(stmt, 1, id.value)
   let items : Array[Comment] = []
   let failure = try {
     while stmt.step() {
@@ -1096,8 +1096,8 @@ pub fn Store::set_dependency(
       let stmt = self.prepare(
         "INSERT INTO task_dependencies (task_id, depends_on_id, project_id, created_at) VALUES (?, ?, ?, ?) ON CONFLICT(task_id, depends_on_id) DO NOTHING",
       )
-      bind_int(stmt, 1, id.value.to_int64())
-      bind_int(stmt, 2, depends_on.value.to_int64())
+      bind_int(stmt, 1, id.value)
+      bind_int(stmt, 2, depends_on.value)
       bind_int(stmt, 3, task.project_id)
       bind_int(stmt, 4, now)
       step_write(stmt, "dependency insert")
@@ -1117,8 +1117,8 @@ pub fn Store::set_dependency(
       let stmt = self.prepare(
         "DELETE FROM task_dependencies WHERE task_id = ? AND depends_on_id = ?",
       )
-      bind_int(stmt, 1, id.value.to_int64())
-      bind_int(stmt, 2, depends_on.value.to_int64())
+      bind_int(stmt, 1, id.value)
+      bind_int(stmt, 2, depends_on.value)
       step_write(stmt, "dependency delete")
       self.touch_task(id, now)
       let _ = self.append_event(
@@ -1142,7 +1142,7 @@ fn Store::touch_task(
 ) -> Unit raise AppError {
   let stmt = self.prepare("UPDATE tasks SET updated_at = ? WHERE seq = ?")
   bind_int(stmt, 1, now)
-  bind_int(stmt, 2, id.value.to_int64())
+  bind_int(stmt, 2, id.value)
   step_write(stmt, "task touch")
 }
 
@@ -1159,8 +1159,8 @@ fn Store::load_dependencies_for_project(
   let failure = try {
     while stmt.step() {
       edges.push({
-        task_id: @domain.TaskId::new(column_int64(stmt, 0).to_int()).unwrap(),
-        depends_on: @domain.TaskId::new(column_int64(stmt, 1).to_int()).unwrap(),
+        task_id: @domain.TaskId::new(column_int64(stmt, 0)).unwrap(),
+        depends_on: @domain.TaskId::new(column_int64(stmt, 1)).unwrap(),
       })
     }
     None
@@ -1242,7 +1242,7 @@ fn Store::activity_for_task(
 ) -> Array[Activity] raise AppError {
   self.read_activity(
     "SELECT id, type, actor, task_id, project_id, timestamp, data FROM activity WHERE task_id = ? ORDER BY id",
-    id.value.to_int64(),
+    id.value,
     None,
   )
 }
@@ -1264,7 +1264,7 @@ pub fn Store::review_feedback(
   let stmt = self.prepare(
     "SELECT message FROM comments WHERE task_id = ? AND purpose = 'review_comment' AND removed_at IS NULL ORDER BY id DESC LIMIT 1",
   )
-  bind_int(stmt, 1, id.value.to_int64())
+  bind_int(stmt, 1, id.value)
   let result : String? = try {
     if stmt.step() {
       Some(column_text(stmt, 0))

@@ -1,3 +1,7 @@
+import {
+  "moonbitlang/async",
+}
+
 options(
   "native-stub": [ "posix.c" ],
 )

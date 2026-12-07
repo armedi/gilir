@@ -613,7 +613,7 @@ fn legacy_task_seq(comment : @json.Json) -> Int64? {
   match legacy_text(comment, "task_id") {
     Some(text) =>
       match @domain.TaskId::parse(text) {
-        Some(id) => Some(id.value.to_int64())
+        Some(id) => Some(id.value)
         None => None
       }
     None => None
@@ -1262,7 +1262,7 @@ pub fn Store::append_event(
     activity,
     3,
     match task_id {
-      Some(id) => Some(id.value.to_int64())
+      Some(id) => Some(id.value)
       None => None
     },
   )
@@ -1278,8 +1278,8 @@ pub fn Store::append_event(
   Store::finalize(activity)
   let activity_id = self.last_insert_id()
   let envelope = @json.Json::object({
-    "id": @json.Json::number(activity_id.to_double()),
-    "timestamp": @json.Json::number(timestamp.to_double()),
+    "id": @domain.int64_json(activity_id),
+    "timestamp": @domain.int64_json(timestamp),
     "actor": @json.Json::string(actor),
     "type": @json.Json::string(kind),
     "data": payload,
@@ -1364,8 +1364,8 @@ pub fn Store::event_envelopes(
       }
       items.push(
         @json.Json::object({
-          "id": @json.Json::number(id.to_double()),
-          "timestamp": @json.Json::number(timestamp.to_double()),
+          "id": @domain.int64_json(id),
+          "timestamp": @domain.int64_json(timestamp),
           "actor": @json.Json::string(actor),
           "type": @json.Json::string(kind),
           "data": payload,
@@ -1388,7 +1388,7 @@ pub fn Store::event_envelopes(
 fn activity_from_row(stmt : @sqlite3.Statement) -> Activity raise AppError {
   let data_text = column_text(stmt, 6)
   let task_id = match column_opt_int64(stmt, 3) {
-    Some(seq) => @domain.TaskId::new(seq.to_int())
+    Some(seq) => @domain.TaskId::new(seq)
     None => None
   }
   // Main rejects a row whose payload is not JSON or not an object, and treats
@@ -1598,7 +1598,8 @@ pub fn Store::update_queue_settings(
       None => current.max_concurrency
     }
     if next_paused == current.paused && next_max == current.max_concurrency {
-      // A no-op patch writes no event and does not bump `updated_at`.
+      // Nothing changed: return the existing settings without rewriting
+      // `updated_at` or appending a queue event, as main does.
       result = current
       return
     }

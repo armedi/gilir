@@ -1,8 +1,9 @@
 import {
   "gilir/server/cli",
-  "gilir/shared/protocol",
-  "moonbitlang/core/env",
+  "moonbitlang/async",
   "moonbitlang/async/stdio",
+  "moonbitlang/core/async/signal",
+  "moonbitlang/core/env",
 }
 
 pkgtype(kind: "executable")

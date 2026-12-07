@@ -5,7 +5,7 @@
 test "a deep link opens the task it names" {
   let (model, cmd) = update(initial(), UrlChanged("/tasks/gilir-3"), no_emit())
   assert_eq(model.route, TaskPage("GILIR-3"))
-  assert_eq(model.selected(), @domain.TaskId::new(3))
+  assert_eq(model.selected(), @domain.TaskId::new(3L))
   assert_eq(model.missing, None)
   assert_true(model.detail_seq > 0)
   assert_false(@debug.to_string(cmd) == "[]")
@@ -128,7 +128,7 @@ test "navigating away from a missing task clears the missing state" {
 ///|
 test "a tombstoned task short-circuits to the not-found state" {
   let task : @domain.Task = {
-    id: @domain.TaskId::new(4).unwrap(),
+    id: @domain.TaskId::new(4L).unwrap(),
     project_id: 1L,
     repo_id: 1L,
     title: "doomed",
