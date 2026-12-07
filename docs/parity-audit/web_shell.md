@@ -68,9 +68,9 @@ Evidence: `GET /nope` → main `404 not found`, port `200` + SPA shell.
 | sev | main:line | port | what differs | ID |
 |---|---|---|---|---|
 | M | 65-79 | `ffi.mbt:123-135` | relative time uses `Intl.RelativeTimeFormat` (`numeric:'auto'` → "yesterday", "last week"); port always emits `"<n> <unit>(s) ago"`, so thresholds read differently and locale is ignored | D26 |
-| M | 195-216 | `app.mbt:662`, `view.mbt:330-373` | `mergeTasks` keeps row identity when title/status/priority/repo/project/updated_at/status_detail/status_since are unchanged so polls don't tear down focused rows; port replaces the array on every load/event, so focus and row identity are lost on refresh | NEW |
-| M | 218-228 | `view.mbt:313-327`, `server/store/tasks.mbt:1001-1009` | group sort is priority → `updated_at` desc → id **descending numeric**; port sorts priority → id ascending (server-side), so equal-priority rows order differently (verified: main Backlog `GILIR-8,GILIR-7`, port `GILIR-7,GILIR-8`) | D14 |
-| M | 171-191 | absent | `repoGroups` (per-project optgroups + `Unlinked repositories`) powers the repo filter; no equivalent | D9 |
+| M ✔ | 195-216 | `view.mbt` (`task_list`, `task_list_panel`) | rows and status sections are keyed (`Map[String, Html]`), so a refresh cannot tear down an unchanged row; the Rabbita-native equivalent of `mergeTasks` | NEW |
+| M ✔ | 218-228 | `queue.mbt` (`compare_queue_tasks`) | the client sorts priority → `updated_at` desc → id descending numeric; the store keeps main's creation order | D14 |
+| M ✔ | 171-191 | `queue.mbt` (`repo_groups`) | per-project optgroups and `Unlinked repositories` ported | D9 |
 | M | 154-166 | absent | `repoProjectIds`/`repoLinkedTo`/`reposForProject` drive filter scoping and per-project repo lists; no equivalent | D9/D4 |
 | M | 254-263 | absent | `safeHttpUrl` (http/https only, resolved against `location.href`) is the gate for session/activity links; port instead prefixes-checks and renders raw hrefs in `activity_summary` | D26/W12 |
 | L | 55-63 | `ffi.mbt:149-177` | `formatDateTime` prints `-` for invalid; port passes epoch ms only (decode defaults `0`) so an absent timestamp renders 1970 instead of `-` | NEW |
@@ -82,7 +82,7 @@ Evidence: `GET /nope` → main `404 not found`, port `200` + SPA shell.
 
 | sev | main:line | port | what differs | ID |
 |---|---|---|---|---|
-| M | 5-12 | `view.mbt:89-112` | unknown status/priority map to the `neutral` tone class and a humanised label; port's enums make that unreachable, but a task whose status/priority does not parse is dropped from the list entirely instead of rendering a neutral badge | NEW |
+| M ✔ | 5-12 | `queue.mbt` (`known_status`, `known_priority`) | queue rows are decoded leniently, so an unknown status or priority renders a neutral tone and a humanised label instead of being dropped | N58 |
 | L | 16-18 | `view.mbt:59-64` | same `isBlocked` intent | — |
 
 ## 9. web/src/constants.js
@@ -97,8 +97,8 @@ Evidence: `GET /nope` → main `404 not found`, port `200` + SPA shell.
 
 | sev | main:line | port | what differs | ID |
 |---|---|---|---|---|
-| H ✔ | 276-358 | `app.mbt`, `events.mbt:5-14` | **Fixed (GILIR-7).** Live updates keep the port's SSE transport but restore main's change loop: `EventSource` recreated per attempt, 1 s→15 s exponential backoff with a reset on open, `visibilitychange` pause/resume, Retry (`RetryLiveRequested`), `started_at` restart detection (reset the cursor and reload), and the 5 s `EventTick` timer is gone. The stream also carries main's `{started_at, watcher, activity}` cursor data as a `service` frame. | NEW (D18 partly) |
-| H ✔ | 184-192,815-831 | `app.mbt` `Model::warning`, `view.mbt` `view_warning_banner` | **Fixed (GILIR-7).** The banner follows main's full precedence: `Live updates unavailable.` (stream down) → `OpenCode warning.` (watcher error) → `Queue status unavailable.` (status read failed), each with a **Retry**. The detail-pane banner (`Could not load this task.`/`Live updates paused.` + Retry) is restored too. | U5/D18 |
+| H ✔ | 276-358 | `app.mbt`, `events.mbt` | **Fixed (GILIR-7).** Live updates keep the port's SSE transport but restore main's change loop: `EventSource` recreated per attempt, 1 s→15 s exponential backoff with a reset on open, `visibilitychange` pause/resume, Retry (`RetryLiveRequested`), `started_at` restart detection (reset the cursor and reload), and the 5 s `EventTick` timer is gone. The stream also carries main's `{started_at, watcher, activity}` cursor data as a `service` frame. | NEW (D18 partly) |
+| H ✔ | 184-192,815-831 | `app.mbt` `Model::warning`, `view.mbt` `main_view` banner | **Fixed (GILIR-7).** The banner follows main's full precedence: `Live updates unavailable.` (stream down) → `OpenCode warning.` (watcher error) → `Queue status unavailable.` (status read failed), each with a **Retry**. The detail-pane banner (`Could not load this task.`/`Live updates paused.` + Retry) is restored too. | U5/D18 |
 | H | 654,802-813,861-890 | `view.mbt:1330-1337` | `primaryHref` = `/tasks/new` or `/projects/repos/new` when no repos, plus the "Add repository" CTA label | U8/D19 |
 | H | 682-689,157,159-166,528-533 | `app.mbt:144-186` | `task.delete`, the `deletedTaskIds` tombstone set, `forgetTask` eviction and "Task deleted" toast | D6 |
 | H | 638-665,72-74,234-274 | absent | `setAddingRepo`/`handleRepoAdded` (history-aware add-repo open/close, repo+project reload, "Repository added") | D3 |
@@ -168,17 +168,17 @@ Evidence: `GET /nope` → main `404 not found`, port `200` + SPA shell.
 
 | sev | main:line | port | what differs | ID |
 |---|---|---|---|---|
-| H | 19-72,99-157 | `view.mbt:1349-1373` | only one status `<select>`; the Project select ("All projects" + project names, scoped repo behaviour) and the more-filters panel (repo optgroups by project with `title=path` + `basename`, priority, **Reset**) are absent | D9/U10 |
-| M | 42-43,92-96,99-100 | `view.mbt:1349` | region `aria-label="Queue filters"`, sr-only `Project`/`Status`/`Repository`/`Priority` labels, `task-refresh` spinner while loading with rows, `aria-expanded`/`aria-label` "More filters (n active)" and the count badge; port's `≡` button has only `aria-label="More filters"` and no handler | D9/U10 |
-| M | 106-112 | `view.mbt:1349-1373` | repo select `disabled` + `title="No repositories match this project"` when the scope has no repos (no repo select at all in the port) | D9 |
+| H ✔ | 19-72,99-157 | `view.mbt` (`queue_filters`) | Project and Status selects, repo optgroups with `title=path` + `basename`, priority and **Reset** ported | D9/U10 |
+| M ✔ | 42-43,92-96,99-100 | `view.mbt` (`queue_filters`) | region `aria-label="Queue filters"`, all four sr-only labels, the refresh spinner, `aria-expanded`, "More filters (n active)" and the count badge ported | D9/U10 |
+| M ✔ | 106-112 | `view.mbt` (`repo_select`) | repo select is disabled with the explanatory title when the scope has no repos | D9 |
 | L | 51,66,110,149 | `view.mbt:1351-1367` | main binds each select to the current filter value; port's status select has no value binding, so a programmatic reset cannot be reflected | NEW |
 
 ## 18. components/TaskList.jsx
 
 | sev | main:line | port | what differs | ID |
 |---|---|---|---|---|
-| H | 164-189 | `view.mbt:330-373` | collapsible groups: `isCollapsed` overrides, **Done collapsed by default** unless the status filter is `done` (then it auto-expands), chevron rotation, `hidden` panel, `aria-expanded`/`aria-controls`/`aria-labelledby`; port always expands every group with a static `aria-expanded="true"` | D15/U12 |
-| M | 72-87 | `view.mbt:252-275` | project/repo breadcrumb: repo is hidden when its name equals the project name, and only shown at all when a project exists; port always renders the repo name, so rows read `alpha alpha` / `beta beta` | U11 |
+| H ✔ | 164-189 | `queue.mbt` (`group_collapsed`), `view.mbt` (`group_section`) | collapsible groups with overrides, Done collapsed by default, chevron rotation, `hidden` panel and the aria wiring ported | D15/U12 |
+| M ✔ | 72-87 | `view.mbt` (`queue_task_row`) | the repo is hidden when its name equals the project name, and only shown when a project exists | U11 |
 | M | 88-95 | `view.mbt:275-283` | substate tag only for `SUBSTATE_TONES` leaves and only when it has a label; port keys the tag on `substate_tone`, same set — parity here; but the `title` is `status_detail || undefined` vs port's `""` attr | L |
 | M | 51-52,64 | `view.mbt:216-226` | row link gets `aria-current="page"` when selected; port omits it | U22 |
 | M | 97-103 | `view.mbt:285-291` | `<time datetime=ISO title=full-date-time>`; port sets `datetime` and `title` to the *same* ISO string (main's tooltip is the Intl medium/medium form) | D26 |
@@ -189,9 +189,9 @@ Evidence: `GET /nope` → main `404 not found`, port `200` + SPA shell.
 
 | sev | main:line | port | what differs | ID |
 |---|---|---|---|---|
-| M | 16-26 | `view.mbt:1379-1387` | error banner: "Live updates paused. "/"Could not load tasks. " + message + **Retry**; port never shows a task-list error (it only has the single header error) | D16/D25 |
-| M | 28-32 | `view.mbt:1379-1387` | "Loading tasks…" status while loading with no rows | D16 |
-| M | 44-77 | `view.mbt:1379-1387` | empty states: no repos → "No repositories connected" + copy + Add repository link; no filters → "Queue is clear" + New task; filters → "No matching tasks" + **Clear filters** (port only has "Queue is clear") | D16/U13 |
+| M ✔ | 16-26 | `view.mbt` (`task_list_panel`) | error banner with both wordings and **Retry**, kept apart from the header error | D16/D25 |
+| M ✔ | 28-32 | `view.mbt` (`task_list_panel`) | "Loading tasks…" status while loading with no rows | D16 |
+| M ✔ | 44-77 | `view.mbt` (`task_list_panel`) | all three empty states ported | D16 |
 | L | 10-15 | `view.mbt:1375-1377` | `id="tasks"`, `aria-busy` on the scroll container | NEW |
 
 ## 20. components/Badges.jsx
@@ -233,7 +233,6 @@ Evidence: `GET /nope` → main `404 not found`, port `200` + SPA shell.
 | sev | port | what it does | note |
 |---|---|---|---|
 | M | `app.mbt`, `events.mbt` | SSE `EventSource('/api/v1/events')` as the only refresh signal: main's change loop (backoff, visibility pause, Retry) over the port's streaming transport, plus a named `service` frame for the header. The 5 s `EventTick` fallback is gone. | Deliberate: the port keeps SSE over `web.changes` (see the task decisions); the observable updates and recovery match main's. |
-| L | `app.mbt:900-903` | `EventsSeen` → `cmd_load` unconditional refetch on every event id | extra requests |
 | L | `assets.mbt:7` | `<noscript>Gilir needs JavaScript.</noscript>` and `#app` mount id | document structure |
 | M | `app.mbt:239` | actor `web` for all dashboard commands (main: `user`) | changes event attribution and comment ownership (see api.js row) |
 | L | `view.mbt:532-556` | body composer hints/unsaved bar/toast-free errors | differs from main's composer copy (D20) |
@@ -290,3 +289,32 @@ Components/functions defined per main file (proof of coverage):
 - L — TaskListPanel.jsx:10-15 — `id="tasks"` and `aria-busy` absent (`view.mbt:1375`).
 - L — index.html:12-13 — `#root` vs `#app` mount and the port's added `<noscript>` (`assets.mbt:7`).
 - L — shell.js:22-40 — task-id `isTaskId`/`canonicalTaskId` validation (int64, case-insensitive, canonical) has no port equivalent (`app.mbt:55-59`).
+
+## Projects & Repos and first run (GILIR-30)
+
+D3, D4, U8, U13 and U24 are fixed; see `docs/parity-audit.md`. Deliberate
+deviations left in the port's own design:
+
+- The projects view lives in `client/app/manage_view.mbt` and its state in
+  `client/app/manage.mbt` rather than inside `view.mbt`/`app.mbt`. Rabbita has no
+  component-local signals, so main's per-row `busy`/`error`/`confirming`/
+  `linkChoice`/`editing`/`draft` signals become `Map<Int64, …>` keyed by row id
+  in the model. Same visible rules; the port can test them directly.
+- Focus management is main's (confirm↔remove, editing↔rename, select the rename
+  input, focus the add-repo path) but runs through one `after_render` command
+  and `data-*` selectors instead of refs and `requestAnimationFrame`.
+- Closing the add-repository form pops the history entry when it was opened from
+  `/projects` and replaces it otherwise, matching main's `history.state.fromProjects`.
+  The flag lives in the browser history entry, not the model, so a `popstate`
+  lands on the right behaviour.
+- The Projects card's metric button needs a project filter to jump to. The full
+  filter panel is D9/GILIR-31, so the queue gained a minimal "All projects"
+  select as the way back; GILIR-31 should replace it with main's filter panel.
+- Task counts read `model.tasks`, which is already the unfiltered list with
+  tombstones removed, instead of main's extra unfiltered `task.list` request.
+  Same numbers, one fewer request (the port's queue list is not filtered on the
+  server).
+- Toasts (`notify('Repository added')`, …) stay out: they are D18/GILIR-32.
+  Nothing here announces success; the changed list is the feedback.
+- `/tasks/new` redirecting to `/projects/repos/new` when no repository exists
+  (`NewTaskPage`) belongs to the composer task, which owns that pane.

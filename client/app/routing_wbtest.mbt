@@ -61,7 +61,11 @@ test "a user refresh supersedes an in-flight detail request" {
   let (model, _) = update(model, DetailLoaded(seq, stale), no_emit())
   assert_true(model.detail is None)
   let fresh = body_detail(body_task(1, "new", 20L))
-  let (model, _) = update(model, DetailLoaded(model.detail_seq, fresh), no_emit())
+  let (model, _) = update(
+    model,
+    DetailLoaded(model.detail_seq, fresh),
+    no_emit(),
+  )
   assert_true(model.detail is Some(_))
 }
 
@@ -71,7 +75,7 @@ test "a not-found or invalid reply shows Task not found and keeps the URL" {
     let (model, _) = update(initial(), UrlChanged("/tasks/GILIR-9"), no_emit())
     let (model, _) = update(
       model,
-      DetailFailed(model.detail_seq, { code, message: "gone", status: 404 }),
+      DetailFailed(model.detail_seq, { code, message: "gone", status: 404, }),
       no_emit(),
     )
     assert_eq(model.missing, Some("GILIR-9"))
@@ -105,7 +109,7 @@ test "a stale failure cannot mark a newer task missing" {
   let (model, _) = update(model, UrlChanged("/tasks/GILIR-10"), no_emit())
   let (model, _) = update(
     model,
-    DetailFailed(old_seq, { code: "not_found", message: "gone", status: 404 }),
+    DetailFailed(old_seq, { code: "not_found", message: "gone", status: 404, }),
     no_emit(),
   )
   assert_eq(model.missing, None)
@@ -117,7 +121,11 @@ test "navigating away from a missing task clears the missing state" {
   let (model, _) = update(initial(), UrlChanged("/tasks/GILIR-9"), no_emit())
   let (model, _) = update(
     model,
-    DetailFailed(model.detail_seq, { code: "not_found", message: "gone", status: 404 }),
+    DetailFailed(model.detail_seq, {
+      code: "not_found",
+      message: "gone",
+      status: 404,
+    }),
     no_emit(),
   )
   assert_eq(model.missing, Some("GILIR-9"))
@@ -127,21 +135,9 @@ test "navigating away from a missing task clears the missing state" {
 
 ///|
 test "a tombstoned task short-circuits to the not-found state" {
-  let task : @domain.Task = {
-    id: @domain.TaskId::new(4L).unwrap(),
-    project_id: 1L,
-    repo_id: 1L,
-    title: "doomed",
-    body: "",
-    status: @domain.Todo(@domain.Queued),
-    status_detail: "",
-    status_since: 0L,
-    priority: @domain.Medium,
-    worktree: None,
-    created_at: 0L,
-    updated_at: 0L,
-  }
-  let (model, _) = update(initial(), TasksLoaded([task]), no_emit())
+  let query = (initial()).filters
+  let task = named_queue_task(4, "doomed", "todo.queued")
+  let (model, _) = update(initial(), TasksLoaded(query, [task]), no_emit())
   assert_eq(model.tasks.length(), 1)
   let model = model.forget_task("GILIR-4")
   assert_eq(model.tasks.length(), 0)
@@ -150,7 +146,7 @@ test "a tombstoned task short-circuits to the not-found state" {
   assert_eq(model.missing, Some("GILIR-4"))
   assert_eq(@debug.to_string(cmd), "[]")
   // A payload captured before the delete cannot replay the row.
-  let (model, _) = update(model, TasksLoaded([task]), no_emit())
+  let (model, _) = update(model, TasksLoaded(query, [task]), no_emit())
   assert_eq(model.tasks.length(), 0)
 }
 
@@ -185,15 +181,25 @@ test "a task opened while Projects is shown opens the task view" {
 ///|
 test "creating a task lands on the created task, or the queue without an id" {
   let emit = no_emit()
-  let (model, _) = update(initial(), UrlChanged("/tasks/new"), emit)
-  let (model, _) = update(model, TitleChanged("Ship it"), emit)
+  // main mounts the composer only once a repository exists; the form is
+  // otherwise the loading state and an edit is refused (GILIR-29).
+  let repo : @domain.Repo = {
+    id: 1L,
+    path: "/tmp/opencode/repo",
+    project_ids: [],
+  }
+  let (model, _) = update(initial(), ReposLoaded([repo]), emit)
+  let (model, _) = update(model, UrlChanged("/tasks/new"), emit)
+  let (model, _) = update(model, FormChanged(FormTitle("Ship it")), emit)
+  assert_eq(model.composer.form.title, "Ship it")
   let (model, _) = update(model, Created(Some("GILIR-5")), emit)
-  assert_eq(model.title, "")
+  assert_eq(model.composer.form.title, "")
   // A reply without a usable id falls back to the queue.
-  let (model, _) = update(initial(), UrlChanged("/tasks/new"), emit)
-  let (model, _) = update(model, TitleChanged("Ship it"), emit)
+  let (model, _) = update(initial(), ReposLoaded([repo]), emit)
+  let (model, _) = update(model, UrlChanged("/tasks/new"), emit)
+  let (model, _) = update(model, FormChanged(FormTitle("Ship it")), emit)
   let (model, _) = update(model, Created(None), emit)
-  assert_eq(model.title, "")
+  assert_eq(model.composer.form.title, "")
   // The destination helper is what the message uses.
   assert_eq(created_path(Some("GILIR-5")), Some("/tasks/GILIR-5"))
   assert_eq(created_path(Some("gilir-5")), Some("/tasks/GILIR-5"))
@@ -204,14 +210,20 @@ test "creating a task lands on the created task, or the queue without an id" {
 ///|
 test "a create that resolves after leaving does not replace the newer page" {
   let emit = no_emit()
-  let (model, _) = update(initial(), UrlChanged("/tasks/new"), emit)
-  let (model, _) = update(model, TitleChanged("Ship it"), emit)
+  let repo : @domain.Repo = {
+    id: 1L,
+    path: "/tmp/opencode/repo",
+    project_ids: [],
+  }
+  let (model, _) = update(initial(), ReposLoaded([repo]), emit)
+  let (model, _) = update(model, UrlChanged("/tasks/new"), emit)
+  let (model, _) = update(model, FormChanged(FormTitle("Ship it")), emit)
   // The user cancels while the write is in flight.
   let (model, _) = update(model, UrlChanged("/projects"), emit)
   let (model, _) = update(model, Created(Some("GILIR-5")), emit)
   // The newer page wins: the create did not take the user to GILIR-5.
   assert_eq(model.route, Projects)
-  assert_eq(model.title, "")
+  assert_eq(model.composer.form.title, "")
   // The only command was the list reload, so reporting the still-current URL
   // changes nothing.
   let (_, cmd) = update(model, UrlChanged("/projects"), emit)

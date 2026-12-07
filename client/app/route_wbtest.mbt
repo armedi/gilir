@@ -28,20 +28,12 @@ test "a task route canonicalises its id" {
 ///|
 test "a non-canonical task segment is not a task route" {
   // Above the int64 range, non-positive, leading zero, malformed, deeper path.
-  for path in [
-    "/tasks/GILIR-9223372036854775808",
-    "/tasks/GILIR-10000000000000000000",
-    "/tasks/GILIR-0",
-    "/tasks/GILIR-012",
-    "/tasks/GILIR-",
-    "/tasks/GILIR-1a",
-    "/tasks/GILIR-+1",
-    "/tasks/12",
-    "/tasks/%20GILIR-1",
-    "/tasks/GILIR-1/extra",
-    "/tasks/",
-    "/tasks",
-  ] {
+  for
+    path in [
+      "/tasks/GILIR-9223372036854775808", "/tasks/GILIR-10000000000000000000", "/tasks/GILIR-0",
+      "/tasks/GILIR-012", "/tasks/GILIR-", "/tasks/GILIR-1a", "/tasks/GILIR-+1",
+      "/tasks/12", "/tasks/%20GILIR-1", "/tasks/GILIR-1/extra", "/tasks/", "/tasks",
+    ] {
     assert_eq(parse_route(path), NotFound)
   }
 }
@@ -98,13 +90,14 @@ test "canonical_task_id mirrors main's isTaskId" {
 
 ///|
 test "routes round-trip through their path" {
-  for route in [
-    Queue,
-    NewTask,
-    TaskPage("GILIR-3"),
-    Projects,
-    AddRepo,
-  ] {
+  for
+    route in [
+      Route::Queue,
+      Route::NewTask,
+      Route::TaskPage("GILIR-3"),
+      Route::Projects,
+      Route::AddRepo,
+    ] {
     assert_eq(parse_route(route.path()), route)
   }
   assert_eq(task_path("GILIR-3"), "/tasks/GILIR-3")

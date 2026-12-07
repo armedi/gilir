@@ -37,21 +37,8 @@ test "an unknown address shows the page not found view" {
 
 ///|
 test "task rows and the queue CTA are real links" {
-  let task : @domain.Task = {
-    id: @domain.TaskId::new(1L).unwrap(),
-    project_id: 1L,
-    repo_id: 1L,
-    title: "First",
-    body: "",
-    status: @domain.Todo(@domain.Queued),
-    status_detail: "",
-    status_since: 0L,
-    priority: @domain.Medium,
-    worktree: None,
-    created_at: 0L,
-    updated_at: 0L,
-  }
-  let (model, _) = update(initial(), TasksLoaded([task]), no_emit())
+  let query = (initial()).filters
+  let (model, _) = update(initial(), TasksLoaded(query, [queue_task(1, "todo.queued", "medium", 0L)]), no_emit())
   let html = render(model)
   assert_true(html.contains("href=\"/projects\""))
   assert_true(html.contains("href=\"/tasks/GILIR-1\""))
@@ -70,10 +57,10 @@ test "the projects footer link is active and links back to the queue" {
 test "opening a task while Projects is shown renders the task view" {
   let (model, _) = update(initial(), UrlChanged("/projects"), no_emit())
   let projects_html = render(model)
-  assert_true(projects_html.contains("Manage projects and their linked repositories"))
+  assert_true(projects_html.contains("aria-label=\"Projects and repositories\""))
   let (model, _) = update(model, UrlChanged("/tasks/GILIR-1"), no_emit())
   let task_html = render(model)
-  assert_false(task_html.contains("Manage projects and their linked repositories"))
+  assert_false(task_html.contains("aria-label=\"Projects and repositories\""))
   assert_true(task_html.contains("Loading task…"))
   // On mobile the center pane becomes the destination once a task is open.
   assert_true(task_html.contains("mobile-center-open"))
@@ -100,7 +87,14 @@ test "the header CTA follows the repository state" {
 
 ///|
 test "the new-task Write toggle cannot submit the form" {
-  let (model, _) = update(initial(), UrlChanged("/tasks/new"), no_emit())
+  // main mounts the composer only once a repository exists (GILIR-29).
+  let repo : @domain.Repo = {
+    id: 1L,
+    path: "/tmp/opencode/repo",
+    project_ids: [],
+  }
+  let (model, _) = update(initial(), ReposLoaded([repo]), no_emit())
+  let (model, _) = update(model, UrlChanged("/tasks/new"), no_emit())
   let html = render(model)
   // Create is the only submit button; the Write toggle is an inert button.
   assert_true(html.contains("type=\"submit\""))
@@ -153,13 +147,7 @@ fn detail_model(
   let task = action_task(1, status)
   let model = loaded(
     opened(1),
-    action_detail(
-      task,
-      comments~,
-      activity~,
-      sessions~,
-      status_detail~,
-    ),
+    action_detail(task, comments~, activity~, sessions~, status_detail~),
   )
   if comment.length() > 0 {
     update(model, CommentChanged(comment), no_emit()).0
@@ -185,14 +173,20 @@ test "composer buttons wait for text and render main's labels" {
   let empty = render(detail_model(@domain.InReview))
   assert_true(button_tag(empty, "Comment").contains(" disabled"))
   assert_true(button_tag(empty, "Request changes").contains(" disabled"))
-  assert_true(button_tag(render(detail_model(@domain.Todo(@domain.Queued))), "Block").contains(" disabled"))
+  assert_true(
+    button_tag(render(detail_model(@domain.Todo(@domain.Queued))), "Block").contains(
+      " disabled",
+    ),
+  )
   // Approve never needs a message.
   assert_false(button_tag(empty, "Approve").contains(" disabled"))
   assert_true(empty.contains("Add a comment to request changes"))
   let typed = render(detail_model(@domain.InReview, comment="looks good"))
   assert_false(button_tag(typed, "Comment").contains(" disabled"))
   assert_false(button_tag(typed, "Request changes").contains(" disabled"))
-  let typed_block = render(detail_model(@domain.Todo(@domain.Queued), comment="because"))
+  let typed_block = render(
+    detail_model(@domain.Todo(@domain.Queued), comment="because"),
+  )
   assert_false(button_tag(typed_block, "Block").contains(" disabled"))
   assert_true(typed.contains("Markdown supported · ⌘↵ to comment"))
   let blockable = render(detail_model(@domain.Todo(@domain.Queued)))
@@ -201,15 +195,21 @@ test "composer buttons wait for text and render main's labels" {
 
 ///|
 test "a timeout on input cannot be unblocked from the composer" {
-  let html = render(detail_model(@domain.Blocked(@domain.Timeout(@domain.Input))))
+  let html = render(
+    detail_model(@domain.Blocked(@domain.Timeout(@domain.Input))),
+  )
   assert_true(button_tag(html, "Unblock &amp; re-queue").contains(" disabled"))
   let manual = render(detail_model(@domain.Blocked(@domain.Manual)))
-  assert_false(button_tag(manual, "Unblock &amp; re-queue").contains(" disabled"))
+  assert_false(
+    button_tag(manual, "Unblock &amp; re-queue").contains(" disabled"),
+  )
 }
 
 ///|
 test "the timed-out idle and failed states offer their moves" {
-  let idle = render(detail_model(@domain.Blocked(@domain.Timeout(@domain.Idle))))
+  let idle = render(
+    detail_model(@domain.Blocked(@domain.Timeout(@domain.Idle))),
+  )
   assert_true(idle.contains("Move to in-review"))
   let failed = render(detail_model(@domain.Failed))
   assert_true(button_tag(failed, "Retry").contains("type=\"button\""))
@@ -227,7 +227,11 @@ test "the composer carries its sr-only label, aria and inline error" {
   assert_true(html.contains("aria-label=\"Task stream\""))
   assert_true(html.contains("aria-label=\"Task body\""))
   assert_true(html.contains("id=\"stream-activity-heading\""))
-  let (model, _) = update(detail_model(@domain.InReview), CommentRequested, no_emit())
+  let (model, _) = update(
+    detail_model(@domain.InReview),
+    CommentRequested,
+    no_emit(),
+  )
   let html = render(model)
   assert_true(html.contains(">Enter a comment.</p>"))
   assert_true(html.contains("id=\"task-comment-error\""))
@@ -245,7 +249,9 @@ test "the blocked banner shows the block reason" {
   assert_true(html.contains(">Blocked</span>"))
   assert_true(html.contains("composer-status-detail"))
   assert_true(html.contains("waiting on the ledger migration"))
-  assert_true(html.contains("This task is not dispatched until it is unblocked."))
+  assert_true(
+    html.contains("This task is not dispatched until it is unblocked."),
+  )
 }
 
 ///|
@@ -263,7 +269,7 @@ test "only an http session offers the OpenCode link" {
   )
   assert_true(waiting.contains("Open in OpenCode ↗"))
   assert_true(waiting.contains("href=\"http://127.0.0.1:4096/session/s1\""))
-  let hostile : @domain.Session = { ..session, url: "javascript:alert(1)" }
+  let hostile : @domain.Session = { ..session, url: "javascript:alert(1)", }
   let hostile_render = render(
     detail_model(@domain.Waiting(@domain.Idle), sessions=[hostile]),
   )
@@ -279,7 +285,11 @@ test "delete shows main's confirmation and close icon" {
   assert_true(html.contains("<svg"))
   assert_true(html.contains("M4 4L12 12M12 4L4 12"))
   assert_true(html.contains("aria-label=\"Close task\""))
-  let (confirming, _) = update(detail_model(@domain.Todo(@domain.Queued)), DeleteStarted, no_emit())
+  let (confirming, _) = update(
+    detail_model(@domain.Todo(@domain.Queued)),
+    DeleteStarted,
+    no_emit(),
+  )
   let html = render(confirming)
   assert_true(html.contains("task-delete-confirm"))
   assert_true(html.contains(">Delete task GILIR-1?</span>"))
@@ -293,7 +303,11 @@ test "the title becomes a click-to-edit control" {
   assert_true(html.contains("inline-title-trigger"))
   assert_true(html.contains("title=\"Click to edit title\""))
   assert_true(html.contains(">Work</button>"))
-  let (editing, _) = update(detail_model(@domain.Todo(@domain.Queued)), TitleEditStarted, no_emit())
+  let (editing, _) = update(
+    detail_model(@domain.Todo(@domain.Queued)),
+    TitleEditStarted,
+    no_emit(),
+  )
   let html = render(editing)
   assert_true(html.contains("inline-title-textbox"))
   assert_true(html.contains("contenteditable=\"plaintext-only\""))
@@ -305,13 +319,23 @@ test "the title becomes a click-to-edit control" {
 
 ///|
 test "only the dashboard actor's own comments can be edited" {
-  let comments = [action_comment(1, "mine"), action_comment(2, "theirs", actor="agent:x")]
+  let comments = [
+    action_comment(1, "mine"),
+    action_comment(2, "theirs", actor="agent:x"),
+  ]
   let detail = action_detail(
     action_task(1, @domain.Todo(@domain.Queued)),
-    comments=comments,
+    comments~,
     activity=[
-      action_activity(3, "task.commented", "{\"comment\":{\"id\":1,\"message\":\"mine\"}}"),
-      action_activity(4, "task.commented", "{\"comment\":{\"id\":2,\"message\":\"theirs\"}}", actor="agent:x"),
+      action_activity(
+        3, "task.commented", "{\"comment\":{\"id\":1,\"message\":\"mine\"}}",
+      ),
+      action_activity(
+        4,
+        "task.commented",
+        "{\"comment\":{\"id\":2,\"message\":\"theirs\"}}",
+        actor="agent:x",
+      ),
     ],
   )
   let model = loaded(opened(1), detail)
@@ -326,18 +350,26 @@ test "only the dashboard actor's own comments can be edited" {
   let tail = html[first + needle.length():].to_owned()
   assert_false(tail.contains(needle))
   // The edited marker comes from the live comment row.
-  let edited : @domain.Comment = { ..comments[0], edited_at: Some(9L) }
+  let edited : @domain.Comment = { ..comments[0], edited_at: Some(9L), }
   let detail = action_detail(
     action_task(1, @domain.Todo(@domain.Queued)),
     comments=[edited],
-    activity=[action_activity(3, "task.commented", "{\"comment\":{\"id\":1,\"message\":\"mine\"}}")],
+    activity=[
+      action_activity(
+        3, "task.commented", "{\"comment\":{\"id\":1,\"message\":\"mine\"}}",
+      ),
+    ],
   )
   assert_true(render(loaded(opened(1), detail)).contains("· edited"))
   // A removed comment disappears.
   let gone = action_detail(
     action_task(1, @domain.Todo(@domain.Queued)),
     comments=[],
-    activity=[action_activity(3, "task.commented", "{\"comment\":{\"id\":1,\"message\":\"mine\"}}")],
+    activity=[
+      action_activity(
+        3, "task.commented", "{\"comment\":{\"id\":1,\"message\":\"mine\"}}",
+      ),
+    ],
   )
   assert_false(render(loaded(opened(1), gone)).contains("<p>mine</p>"))
 }
@@ -349,10 +381,18 @@ test "an open comment editor renders its draft and controls" {
     action_detail(
       action_task(1, @domain.Todo(@domain.Queued)),
       comments=[action_comment(1, "original")],
-      activity=[action_activity(3, "task.commented", "{\"comment\":{\"id\":1,\"message\":\"original\"}}")],
+      activity=[
+        action_activity(
+          3, "task.commented", "{\"comment\":{\"id\":1,\"message\":\"original\"}}",
+        ),
+      ],
     ),
   )
-  let (editing, _) = update(model, CommentEditStarted(1L, "original"), no_emit())
+  let (editing, _) = update(
+    model,
+    CommentEditStarted(1L, "original"),
+    no_emit(),
+  )
   let html = render(editing)
   assert_true(html.contains("activity-comment-edit"))
   assert_true(html.contains("for=\"comment-edit-1\""))
@@ -371,11 +411,18 @@ test "an open comment editor renders its draft and controls" {
 
 ///|
 /// The rendered feed for one task carrying `activity`.
-fn feed(activity : Array[@domain.Activity], sessions~ : Array[@domain.Session] = []) -> String {
+fn feed(
+  activity : Array[@domain.Activity],
+  sessions~ : Array[@domain.Session] = [],
+) -> String {
   render(
     loaded(
       opened(1),
-      action_detail(action_task(1, @domain.Todo(@domain.Queued)), activity~, sessions~),
+      action_detail(
+        action_task(1, @domain.Todo(@domain.Queued)),
+        activity~,
+        sessions~,
+      ),
     ),
   )
 }
@@ -405,17 +452,13 @@ test "the activity feed is an ordered list with an empty state" {
 test "created and updated tasks carry main's summaries" {
   let created = feed_html([
     action_activity(
-      1,
-      "task.created",
-      "{\"status\":\"todo.queued\",\"priority\":\"high\"}",
+      1, "task.created", "{\"status\":\"todo.queued\",\"priority\":\"high\"}",
     ),
   ])
   assert_true(created.contains("Todo, High priority"))
   let updated = feed_html([
     action_activity(
-      2,
-      "task.updated",
-      "{\"old\":{\"title\":\"a\",\"priority\":\"low\"},\"new\":{\"priority\":\"high\",\"repo_id\":3}}",
+      2, "task.updated", "{\"old\":{\"title\":\"a\",\"priority\":\"low\"},\"new\":{\"priority\":\"high\",\"repo_id\":3}}",
     ),
   ])
   assert_true(updated.contains("Changed priority, repo id"))
@@ -426,14 +469,20 @@ test "dependency events show their blocker" {
   // The server records `dependency.added`/`dependency.removed`. main's title
   // map only knows the older `task.dependency_*` spelling, so these humanize
   // to "Dependency added"/"Dependency removed" on main too.
-  let added = feed_html([action_activity(3, "dependency.added", "{\"depends_on\":\"GILIR-2\"}")])
+  let added = feed_html([
+    action_activity(3, "dependency.added", "{\"depends_on\":\"GILIR-2\"}"),
+  ])
   assert_true(added.contains(">GILIR-2<"))
   assert_true(added.contains(">Dependency added</span>"))
-  let removed = feed_html([action_activity(4, "dependency.removed", "{\"depends_on_id\":\"GILIR-5\"}")])
+  let removed = feed_html([
+    action_activity(4, "dependency.removed", "{\"depends_on_id\":\"GILIR-5\"}"),
+  ])
   assert_true(removed.contains(">GILIR-5<"))
   assert_true(removed.contains(">Dependency removed</span>"))
   // The older spelling keeps its dedicated titles.
-  let legacy = feed_html([action_activity(5, "task.dependency_added", "{\"blocker_id\":\"GILIR-7\"}")])
+  let legacy = feed_html([
+    action_activity(5, "task.dependency_added", "{\"blocker_id\":\"GILIR-7\"}"),
+  ])
   assert_true(legacy.contains(">Added blocker</span>"))
   assert_true(legacy.contains(">GILIR-7<"))
 }
@@ -442,15 +491,15 @@ test "dependency events show their blocker" {
 test "an in-progress to in-progress move is hidden" {
   let bookkeeping = feed_html([
     action_activity(
-      1,
-      "task.status_changed",
-      "{\"old\":\"in-progress.starting\",\"new\":\"in-progress.running\",\"reason\":\"reserve\"}",
+      1, "task.status_changed", "{\"old\":\"in-progress.starting\",\"new\":\"in-progress.running\",\"reason\":\"reserve\"}",
     ),
   ])
   assert_false(bookkeeping.contains("activity-event-label"))
   assert_true(bookkeeping.contains("No activity recorded yet."))
   let real = feed_html([
-    action_activity(2, "task.status_changed", "{\"old\":\"todo.queued\",\"new\":\"in-progress.running\"}"),
+    action_activity(
+      2, "task.status_changed", "{\"old\":\"todo.queued\",\"new\":\"in-progress.running\"}",
+    ),
   ])
   assert_true(real.contains("Todo"))
   assert_true(real.contains("In progress"))
@@ -459,9 +508,18 @@ test "an in-progress to in-progress move is hidden" {
 
 ///|
 test "event rows show the actor and the time" {
-  let html = feed_html([action_activity(1, "task.claimed", "{\"attempt_id\":\"a1\"}", actor="agent:x")])
+  let html = feed_html([
+    action_activity(
+      1,
+      "task.claimed",
+      "{\"attempt_id\":\"a1\"}",
+      actor="agent:x",
+    ),
+  ])
   assert_true(html.contains(">agent:x · <time"))
-  let blank = feed_html([action_activity(2, "task.claimed", "{\"attempt_id\":\"a2\"}", actor="  ")])
+  let blank = feed_html([
+    action_activity(2, "task.claimed", "{\"attempt_id\":\"a2\"}", actor="  "),
+  ])
   assert_true(blank.contains(">system · <time"))
 }
 
@@ -472,33 +530,47 @@ test "long ids and outcomes are shortened and lowercased" {
     action_activity(
       1,
       "session.linked",
-      "{\"session_id\":\"" + long + "\",\"url\":\"http://127.0.0.1:4096/session/x\"}",
+      "{\"session_id\":\"" +
+      long +
+      "\",\"url\":\"http://127.0.0.1:4096/session/x\"}",
     ),
   ])
   // 22 characters fit; this one is longer and is cut to 18 plus an ellipsis.
   assert_true(linked.contains("ses_0123456789abcd…"))
   assert_false(linked.contains(">" + long + " ↗"))
   // A capitalised outcome still picks the success tone.
-  let success = feed_html([action_activity(2, "session.outcome", "{\"outcome\":\"Succeeded\"}")])
+  let success = feed_html([
+    action_activity(2, "session.outcome", "{\"outcome\":\"Succeeded\"}"),
+  ])
   assert_true(success.contains("tone-accent"))
-  let failure = feed_html([action_activity(3, "session.outcome", "{\"outcome\":\"FAILED\"}")])
+  let failure = feed_html([
+    action_activity(3, "session.outcome", "{\"outcome\":\"FAILED\"}"),
+  ])
   assert_true(failure.contains("tone-danger"))
 }
 
 ///|
 test "unknown event kinds are humanized and underscore-normalized" {
-  let html = feed_html([action_activity(1, "task.deleted", "{\"task_id\":\"GILIR-1\"}")])
+  let html = feed_html([
+    action_activity(1, "task.deleted", "{\"task_id\":\"GILIR-1\"}"),
+  ])
   assert_true(html.contains(">Task deleted</span>"))
-  let snapshot = feed_html([action_activity(2, "task.dependency_added", "{\"depends_on\":\"GILIR-2\"}")])
+  let snapshot = feed_html([
+    action_activity(2, "task.dependency_added", "{\"depends_on\":\"GILIR-2\"}"),
+  ])
   assert_true(snapshot.contains(">Added blocker</span>"))
   // An unknown type still falls back to a humanized label.
-  let queue = feed_html([action_activity(3, "queue.updated", "{\"paused\":true}")])
+  let queue = feed_html([
+    action_activity(3, "queue.updated", "{\"paused\":true}"),
+  ])
   assert_true(queue.contains(">Queue updated</span>"))
 }
 
 ///|
 test "a bare-string payload renders as its own paragraph" {
-  let html = feed_html([action_activity(1, "task.updated", "\"raw payload text\"")])
+  let html = feed_html([
+    action_activity(1, "task.updated", "\"raw payload text\""),
+  ])
   assert_true(html.contains("activity-plain"))
   assert_true(html.contains("raw payload text"))
 }
@@ -519,7 +591,12 @@ fn inspector_detail_model(
     blockers,
   }
   let model = loaded(opened(1), detail)
-  { ..model, blocker_tasks, blocker_loaded_for: Some(1L), blocker_loading: false }
+  {
+    ..model,
+    blocker_tasks,
+    blocker_loaded_for: Some(1L),
+    blocker_loading: false,
+  }
 }
 
 ///|
@@ -534,7 +611,9 @@ fn inspector_html(model : Model) -> String {
 
 ///|
 test "the inspector renders properties, sessions and blockers" {
-  let html = inspector_html(inspector_detail_model(@domain.Todo(@domain.Queued)))
+  let html = inspector_html(
+    inspector_detail_model(@domain.Todo(@domain.Queued)),
+  )
   assert_true(html.contains("aria-label=\"Task inspector\""))
   assert_true(html.contains(">Properties</h3>"))
   assert_true(html.contains(">Status</label>"))
@@ -547,7 +626,9 @@ test "the inspector renders properties, sessions and blockers" {
   assert_true(html.contains("No sessions recorded yet."))
   // The status select carries main's eight parent choices, with the current
   // one selected and disabled.
-  assert_true(html.contains("<option value=\"todo\" disabled selected>Todo</option>"))
+  assert_true(
+    html.contains("<option value=\"todo\" disabled selected>Todo</option>"),
+  )
   assert_true(html.contains("<option value=\"in-review\">In review</option>"))
 }
 
@@ -571,7 +652,7 @@ test "session rows show their state, worktree and link" {
   assert_true(html.contains("Open session ↗"))
   assert_true(html.contains("href=\"http://127.0.0.1:4096/session/ses_1\""))
   // A hostile URL is not linked.
-  let hostile : @domain.Session = { ..session, url: "javascript:alert(1)" }
+  let hostile : @domain.Session = { ..session, url: "javascript:alert(1)", }
   let hostile_html = inspector_html(
     inspector_detail_model(@domain.Waiting(@domain.Idle), sessions=[hostile]),
   )
@@ -580,8 +661,11 @@ test "session rows show their state, worktree and link" {
 
 ///|
 test "blockers list their titles and the add picker offers other tasks" {
-  let task2 = { ..action_task(2, @domain.Todo(@domain.Queued)), title: "Beta" }
-  let task3 = { ..action_task(3, @domain.Todo(@domain.Queued)), title: "Alpha" }
+  let task2 = { ..action_task(2, @domain.Todo(@domain.Queued)), title: "Beta", }
+  let task3 = {
+    ..action_task(3, @domain.Todo(@domain.Queued)),
+    title: "Alpha",
+  }
   let html = inspector_html(
     inspector_detail_model(
       @domain.Blocked(@domain.Manual),
@@ -623,8 +707,11 @@ test "changing a property sends one task.update field" {
 
 ///|
 test "adding and removing a blocker patches the list" {
-  let task2 = { ..action_task(2, @domain.Todo(@domain.Queued)), title: "Beta" }
-  let task3 = { ..action_task(3, @domain.Todo(@domain.Queued)), title: "Gamma" }
+  let task2 = { ..action_task(2, @domain.Todo(@domain.Queued)), title: "Beta", }
+  let task3 = {
+    ..action_task(3, @domain.Todo(@domain.Queued)),
+    title: "Gamma",
+  }
   let model = inspector_detail_model(
     @domain.Blocked(@domain.Manual),
     blockers=[@domain.TaskId::new(2L).unwrap()],
@@ -646,7 +733,7 @@ test "adding and removing a blocker patches the list" {
   }
   // A stale selection that the picker no longer offers is refused.
   let (stale, _) = update(
-    { ..model, blocker_choice: "GILIR-2" },
+    { ..model, blocker_choice: "GILIR-2", },
     BlockerAddRequested,
     no_emit(),
   )
@@ -666,7 +753,9 @@ test "an empty blocker choice is refused locally" {
 test "the status select offers main's allowed moves" {
   // From todo.queued a person can queue (no-op), move to backlog, review or
   // done, but not jump to in-progress/waiting/blocked/failed.
-  let todo = inspector_html(inspector_detail_model(@domain.Todo(@domain.Queued)))
+  let todo = inspector_html(
+    inspector_detail_model(@domain.Todo(@domain.Queued)),
+  )
   assert_true(todo.contains("<option value=\"backlog\">Backlog</option>"))
   assert_true(todo.contains("<option value=\"in-review\">In review</option>"))
   assert_true(todo.contains("<option value=\"done\">Done</option>"))
@@ -677,14 +766,18 @@ test "the status select offers main's allowed moves" {
   let running = inspector_html(
     inspector_detail_model(@domain.InProgress(@domain.Running)),
   )
-  assert_true(running.contains("<option value=\"in-review\">In review</option>"))
+  assert_true(
+    running.contains("<option value=\"in-review\">In review</option>"),
+  )
   assert_true(running.contains("<option value=\"done\">Done</option>"))
   assert_true(running.contains("<option value=\"todo\" disabled>Todo</option>"))
   // blocked.timeout_idle can be reviewed and done.
   let timed_out = inspector_html(
     inspector_detail_model(@domain.Blocked(@domain.Timeout(@domain.Idle))),
   )
-  assert_true(timed_out.contains("<option value=\"in-review\">In review</option>"))
+  assert_true(
+    timed_out.contains("<option value=\"in-review\">In review</option>"),
+  )
   // A failed task can be re-queued.
   let failed = inspector_html(inspector_detail_model(@domain.Failed))
   assert_true(failed.contains("<option value=\"todo\">Todo</option>"))
@@ -714,7 +807,7 @@ test "the phone layer switches between the task and its inspector" {
 
 ///|
 test "a blocker picker reply for another project is ignored" {
-  let task2 = { ..action_task(2, @domain.Todo(@domain.Queued)), title: "Beta" }
+  let task2 = { ..action_task(2, @domain.Todo(@domain.Queued)), title: "Beta", }
   // The open task is in project 1.
   let model = inspector_detail_model(@domain.Blocked(@domain.Manual))
   let (stale, _) = update(model, BlockerTasksLoaded(9L, [task2]), no_emit())
@@ -726,11 +819,10 @@ test "a blocker picker reply for another project is ignored" {
 
 ///|
 test "a blocker choice the picker no longer offers is cleared" {
-  let task2 = { ..action_task(2, @domain.Todo(@domain.Queued)), title: "Beta" }
-  let model = inspector_detail_model(
-    @domain.Blocked(@domain.Manual),
-    blocker_tasks=[task2],
-  )
+  let task2 = { ..action_task(2, @domain.Todo(@domain.Queued)), title: "Beta", }
+  let model = inspector_detail_model(@domain.Blocked(@domain.Manual), blocker_tasks=[
+    task2,
+  ])
   let (chosen, _) = update(model, BlockerChoiceChanged("GILIR-2"), no_emit())
   assert_eq(chosen.blocker_choice, "GILIR-2")
   // The next detail refresh still offers GILIR-2 as a candidate, so it stays.
@@ -748,7 +840,11 @@ test "a blocker choice the picker no longer offers is cleared" {
     ..action_detail(action_task(1, @domain.Blocked(@domain.Manual))),
     blockers: [@domain.TaskId::new(2L).unwrap()],
   }
-  let (cleared, _) = update(chosen, DetailLoaded(chosen.detail_seq, with_blocker), no_emit())
+  let (cleared, _) = update(
+    chosen,
+    DetailLoaded(chosen.detail_seq, with_blocker),
+    no_emit(),
+  )
   assert_eq(cleared.blocker_choice, "")
 }
 
@@ -757,14 +853,22 @@ test "an inspector reply for a task the pane has left is dropped" {
   let model = inspector_detail_model(@domain.Blocked(@domain.Manual))
   let other = @domain.TaskId::new(9L).unwrap()
   // A succeeded patch for another task must not move this task's selects.
-  let (moved, _) = update(model, PropertySaved(other, None, Some(@domain.Urgent), None), no_emit())
+  let (moved, _) = update(
+    model,
+    PropertySaved(other, None, Some(@domain.Urgent), None),
+    no_emit(),
+  )
   match moved.detail {
     Some(detail) => assert_eq(detail.task.priority, @domain.Medium)
     None => fail("expected a detail")
   }
   // Nor may it clear the in-flight flag mid-write.
-  let busy = { ..model, prop_busy: true }
-  let (still, _) = update(busy, PropertySaved(other, None, Some(@domain.Urgent), None), no_emit())
+  let busy = { ..model, prop_busy: true, }
+  let (still, _) = update(
+    busy,
+    PropertySaved(other, None, Some(@domain.Urgent), None),
+    no_emit(),
+  )
   assert_true(still.prop_busy)
   // A blocker reply for another task leaves this task's blockers and busy state.
   let with_blocker = inspector_detail_model(
@@ -791,9 +895,7 @@ test "the event count includes hidden bookkeeping rows" {
   let html = feed_html([
     action_activity(1, "task.claimed", "{\"attempt_id\":\"a1\"}"),
     action_activity(
-      2,
-      "task.status_changed",
-      "{\"old\":\"in-progress.starting\",\"new\":\"in-progress.running\"}",
+      2, "task.status_changed", "{\"old\":\"in-progress.starting\",\"new\":\"in-progress.running\"}",
     ),
   ])
   assert_true(html.contains("2 events"))
@@ -806,9 +908,7 @@ test "the event count includes hidden bookkeeping rows" {
 test "an unknown status leaf falls back to its parent label" {
   let html = feed_html([
     action_activity(
-      1,
-      "task.status_changed",
-      "{\"old\":\"in-progress.exploding\",\"new\":\"done\"}",
+      1, "task.status_changed", "{\"old\":\"in-progress.exploding\",\"new\":\"done\"}",
     ),
   ])
   assert_true(html.contains("In progress"))

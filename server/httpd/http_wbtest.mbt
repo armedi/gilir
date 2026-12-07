@@ -393,3 +393,38 @@ async test "an IPv4 wildcard binds a dual-stack listener like Go" {
   }
   assert_true(listener.addr().port() > 0)
 }
+
+
+///|
+/// The static policy allows the vendored fonts and a WOFF2 body gets the right
+/// content type, so the browser fetches and applies them.
+test "static responses allow same-origin fonts" {
+  let headers = static_headers()
+  match headers.get("content-security-policy") {
+    Some(policy) => assert_true(policy.contains("font-src 'self'"))
+    None => fail("static responses must carry a CSP")
+  }
+  assert_eq(
+    content_type_for("/assets/instrument-sans-latin-wght-normal.woff2"),
+    "font/woff2",
+  )
+}
+
+///|
+/// The embedded bundle carries every vendored font at the URL the stylesheet
+/// asks for, so a release build serves them from memory like the CSS and JS.
+async test "the embedded bundle resolves the vendored fonts" {
+  let web = Web::embedded()
+  for path in @embedded.font_paths() {
+    let resolved = web.resolve_static(path)
+    let (name, file) = match resolved {
+      Some(pair) => pair
+      None => fail("embedded bundle is missing " + path)
+    }
+    assert_eq(name, static_name(path).unwrap())
+    assert_true(file.size > 0L)
+  }
+  // A missing asset still 404s rather than falling back to the page.
+  let missing = web.resolve_static("/assets/nope.woff2")
+  assert_true(missing is None)
+}

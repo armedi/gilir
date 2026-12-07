@@ -257,11 +257,13 @@ Banners follow main's three levels: `Live updates unavailable.` (stream down) â†
 `OpenCode warning.` (watcher error) â†’ `Queue status unavailable.` (status read
 failed), each with a Retry. A failed task read is main's pane banner
 (`Could not load this task.` with no snapshot, `Live updates paused.` with one)
-with an in-pane Retry, not a header notice. A failed *read* (`list_error`,
-`service_error`, `detail_error`) recovers on the next reconnect and on a 5 s
+with an in-pane Retry, not a header notice. A failed *read* (a per-list banner:
+`tasks_error`/`projects_error`/`repos_error`, `service_error`, `detail_error`)
+recovers on the next reconnect and on a 5 s
 client timer that exists only while a read is broken; an action notice in
 `error` ("select a task first") is never retried and never starts that timer.
-A rejected `service.update` puts the optimistic pause/concurrency back. A
+A rejected `service.update` clears the strip's busy guard and reports the error
+(the strip never flips optimistically, so the served state stays). A
 changed `started_at` resets the event cursor (model and bridge) and reloads,
 main's restart reset. The bridge resets its backoff, and signals recovery, on
 the first frame rather than on open: a connection that opens and drops before

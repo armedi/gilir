@@ -57,10 +57,11 @@ test "a service frame updates the header" {
   let model = live_apply(initial(), ServiceEvent(service_frame(
     true, 4, Some(2), "", 1000L,
   )))
-  assert_true(model.paused)
-  assert_eq(model.max_concurrency, 4)
-  assert_eq(model.occupied, Some(2))
-  assert_eq(model.watcher_error, "")
+  let service = model.service.unwrap()
+  assert_true(service.paused)
+  assert_eq(service.max_concurrency, Some(4))
+  assert_eq(service.occupied, Some(2))
+  assert_eq(service.watcher_error, "")
   assert_eq(model.started_at, 1000L)
   let html = live_render(model)
   assert_true(html.contains("Paused"))
@@ -74,9 +75,10 @@ test "an unknown occupancy is not zero" {
   let model = live_apply(initial(), ServiceEvent(service_frame(
     false, 1, None, "cannot read OpenCode sessions", 1000L,
   )))
-  assert_eq(model.occupied, None)
+  let service = model.service.unwrap()
+  assert_eq(service.occupied, None)
   assert_eq(model.slots_used(), 0)
-  assert_eq(model.watcher_error, "cannot read OpenCode sessions")
+  assert_eq(service.watcher_error, "cannot read OpenCode sessions")
 }
 
 ///|
@@ -121,10 +123,10 @@ test "a queue-status failure is the last banner level" {
   )
   // A successful status read clears it.
   let cleared = live_apply(model, ServiceLoaded(
-    decode_live_service(@json.Json::object({
+    decode_service(@json.Json::object({
       "paused": @json.Json::boolean(false),
       "max_concurrency": @json.Json::number(1.0),
-    })).unwrap(),
+    })),
   ))
   assert_eq(cleared.warning(), None)
 }
@@ -168,18 +170,23 @@ test "an idle tick retries a failed read only" {
 }
 
 ///|
-test "a rejected pause reverts the header" {
+/// GILIR-32's strip never flips optimistically, so a rejected pause keeps the
+/// served state, clears only the busy guard and reports the error.
+test "a rejected pause clears the busy state and reports the error" {
   let model = live_apply(initial(), ServiceEvent(service_frame(
     false, 2, Some(0), "", 1000L,
   )))
-  let (optimistic, _) = update(model, PauseRequested(true), no_emit())
-  assert_true(optimistic.paused)
-  let (reverted, _) = update(optimistic, ServiceUpdateFailed(
-    "rejected", false, 2,
+  let (busy, _) = update(model, PauseToggled, no_emit())
+  // main does not flip optimistically: the strip keeps its state until the
+  // write answers.
+  assert_false(busy.service.unwrap().paused)
+  assert_true(busy.pause_busy)
+  let (reverted, _) = update(busy, ServiceUpdateFailed(
+    PauseTo(true), "rejected",
   ), no_emit())
-  assert_false(reverted.paused)
-  assert_eq(reverted.max_concurrency, 2)
-  assert_eq(reverted.error, "rejected")
+  assert_false(reverted.pause_busy)
+  assert_false(reverted.service.unwrap().paused)
+  assert_eq(reverted.notice, "rejected")
 }
 
 ///|
@@ -258,7 +265,7 @@ test "a reconnect with the same start time keeps the cursor" {
     false, 2, Some(1), "", 1000L,
   )), no_emit())
   assert_eq(model.last_event, 5L)
-  assert_eq(model.max_concurrency, 2)
+  assert_eq(model.service.unwrap().max_concurrency, Some(2))
   // A settings change alone does not refetch; the header already has it.
   assert_eq(@debug.to_string(cmd), "[]")
 }
@@ -271,16 +278,25 @@ test "a malformed service frame is ignored" {
     true, 3, Some(1), "", 1000L,
   )))
   let model = live_apply(model, ServiceEvent("not json"))
-  assert_true(model.paused)
-  assert_eq(model.max_concurrency, 3)
-  assert_eq(model.occupied, Some(1))
+  assert_true(model.service.unwrap().paused)
+  assert_eq(model.service.unwrap().max_concurrency, Some(3))
+  assert_eq(model.service.unwrap().occupied, Some(1))
 }
 
 ///|
 /// main's warning precedence: a live failure, then a watcher error, then none.
 test "the warning precedence is live, watcher, none" {
   assert_eq(initial().warning(), None)
-  let watcher = { ..initial(), watcher_error: "boom" }
+  let watcher = {
+    ..initial(),
+    service: Some({
+      paused: false,
+      max_concurrency: Some(1),
+      occupied: Some(0),
+      watcher_error: "boom",
+      started_at: None,
+    }),
+  }
   assert_eq(watcher.warning(), Some(("OpenCode warning.", "boom")))
   let live = { ..watcher, live_error: Some("down") }
   assert_eq(live.warning(), Some(("Live updates unavailable.", "down")))
@@ -302,12 +318,12 @@ test "a status poll keeps the restart baseline" {
     "occupied": @json.Json::number(1.0),
     "watcher_error": @json.Json::string(""),
   })
-  let view = decode_live_service(polled).unwrap()
-  assert_eq(view.started_at, 0L)
-  let model = live_apply(model, ServiceLoaded(view))
+  let view = decode_service(polled).unwrap()
+  assert_eq(view.started_at, None)
+  let model = live_apply(model, ServiceLoaded(Some(view)))
   assert_eq(model.started_at, 1000L)
-  assert_eq(model.max_concurrency, 2)
-  assert_eq(model.occupied, Some(1))
+  assert_eq(model.service.unwrap().max_concurrency, Some(2))
+  assert_eq(model.service.unwrap().occupied, Some(1))
   // A later restart is still detected against the preserved baseline.
   let (model, cmd) = update(model, ServiceEvent(service_frame(
     false, 2, Some(1), "", 2000L,
@@ -344,35 +360,46 @@ test "a restart resets the cursor even with higher ids" {
 /// task first") is not a read failure and must never keep the 5 s timer alive.
 test "an action notice does not start the retry timer" {
   let model = live_apply(initial(), Failed("select a task first"))
-  assert_eq(model.list_error, None)
+  assert_eq(model.detail_error, None)
+  assert_false(model.read_failed())
   let (_, cmd) = update(model, LiveIdle, no_emit())
   assert_eq(@debug.to_string(cmd), "[]")
-  // The notice is still shown as the header notice.
-  assert_true(live_render(model).contains("select a task first"))
+  // GILIR-32's notice surface owns action errors; the header banner does not
+  // repeat one.
+  assert_false(live_render(model).contains("select a task first"))
 }
 
 ///|
 /// A failed list read starts the retry, and a successful reload clears it, so
 /// the timer stops once the read recovers.
 test "a list failure retries and clears on success" {
-  let model = live_apply(initial(), ListFailed("tasks", "offline"))
-  assert_eq(model.list_error, Some(("tasks", "offline")))
+  let filters = initial().filters
+  let model = live_apply(initial(), TasksFailed(filters, "offline"))
+  assert_eq(model.tasks_error, Some("offline"))
   let (_, cmd) = update(model, LiveIdle, no_emit())
   assert_false(@debug.to_string(cmd) == "[]")
   assert_true(live_render(model).contains("offline"))
   // Another list succeeding must not hide the stale one.
   let other = live_apply(model, ProjectsLoaded([]))
-  assert_eq(other.list_error, Some(("tasks", "offline")))
+  assert_eq(other.tasks_error, Some("offline"))
   // The list that failed succeeding clears it; the next idle does nothing.
-  let recovered = live_apply(model, TasksLoaded([]))
-  assert_eq(recovered.list_error, None)
+  let recovered = live_apply(model, TasksLoaded(filters, []))
+  assert_eq(recovered.tasks_error, None)
   let (_, cmd) = update(recovered, LiveIdle, no_emit())
   assert_eq(@debug.to_string(cmd), "[]")
   // Each list clears only its own failure.
-  let projects = live_apply(initial(), ListFailed("projects", "offline"))
-  assert_eq(live_apply(projects, ProjectsLoaded([])).list_error, None)
-  let repos = live_apply(initial(), ListFailed("repos", "offline"))
-  assert_eq(live_apply(repos, ReposLoaded([])).list_error, None)
+  let projects = live_apply(initial(), ProjectsFailed({
+    code: "network_error",
+    message: "offline",
+    status: 0,
+  }))
+  assert_eq(live_apply(projects, ProjectsLoaded([])).projects_error, None)
+  let repos = live_apply(initial(), ReposFailed({
+    code: "network_error",
+    message: "offline",
+    status: 0,
+  }))
+  assert_eq(live_apply(repos, ReposLoaded([])).repos_error, None)
 }
 
 ///|
@@ -402,7 +429,9 @@ test "a detail failure does not survive navigation" {
 /// assert it directly rather than through the rendered subscription list.
 test "only a broken read counts as read_failed" {
   assert_false(initial().read_failed())
-  assert_true(({ ..initial(), list_error: Some(("tasks", "x")) }).read_failed())
+  assert_true(({ ..initial(), tasks_error: Some("x") }).read_failed())
+  assert_true(({ ..initial(), projects_error: Some("x") }).read_failed())
+  assert_true(({ ..initial(), repos_error: Some("x") }).read_failed())
   assert_true(({ ..initial(), service_error: Some("x") }).read_failed())
   assert_true(({ ..initial(), detail_error: Some("x") }).read_failed())
   // An action notice is not a read failure.

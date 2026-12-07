@@ -23,6 +23,21 @@ pub fn Web::embedded() -> Web {
   files["index.html"] = @utf8.encode(@embedded.index_html())
   files["assets/styles.css"] = @utf8.encode(@embedded.styles_css())
   files["assets/app.js"] = @utf8.encode(@embedded.app_js())
+  files["assets/favicon.svg"] = @utf8.encode(@embedded.favicon_svg())
+  // The vendored WOFF2 faces are binary, so they go into the bundle as bytes
+  // and are served with their own content type and the static CSP.
+  for path in @embedded.font_paths() {
+    // The bundle is keyed by `static_name`, which drops the leading slash.
+    let name = if path.has_prefix("/") {
+      path[1:].to_owned()
+    } else {
+      path
+    }
+    match @embedded.font(path) {
+      Some(body) => files[name] = body
+      None => ()
+    }
+  }
   { source: Embedded(files) }
 }
 

@@ -4,8 +4,13 @@ Scope: every behavior of the Go server + SolidJS dashboard on `main` that the
 MoonBit port lacks or changes. Intentional cuts are excluded: Windows, the npm
 launcher, Go-era database migration, and the reduced release platform set.
 
-**Design decisions (override findings below).** Parity means main's features
-and behavior, not its mechanisms. These stay as the port has them and are not
+**Design decisions (override findings below).** Parity means main's features,
+behavior and UI: anything a user, an agent following `gilir skill`, or a
+script using the CLI would notice. Technical details (internal structure,
+data/wire/storage formats, ID schemes, error-code names, algorithms,
+concurrency, libraries, unobservable constants) follow idiomatic MoonBit or
+common convention instead of mirroring the Go code; findings that only name a
+Go mechanism describe the result to achieve, not how. These stay as the port has them and are not
 gaps: the typed RPC API at `POST /api/v1/rpc` with SSE live updates (findings
 about `/api/v1/command`, its envelope and `web.changes` reduce to restoring
 missing *capabilities* and validation); the port's fresh, idiomatic SQLite
@@ -57,20 +62,20 @@ names. See `docs/parity-audit/selfupdate.md`.
 |---|---|---|---|---|
 | D1 | H ✔ | Block / Request changes can never succeed: `MessageChanged` is never emitted by any view; the only textarea emits `CommentChanged`. | `TaskDetailPane.jsx:465-538` | `client/app/app.mbt:157,765,794-867`, `view.mbt:951-956` |
 | D2 | H ✔ | No URL routing: no `/tasks/GILIR-n`, `/tasks/new`, `/projects`, `/projects/repos/new`, 404 page; refresh/deep link/back-forward lost. | `router.js`, `shell.js`, `NotFoundPage.jsx` | `app.mbt:55-59` (in-memory `View`) |
-| D3 | H ✔ | Add-repository form (first-run + Projects view) absent; no `repo.add` in client. | `AddRepoForm.jsx`, `QueuePage.jsx:14-36` | `view.mbt:1104-1106` (hint only) |
-| D4 | H | Project/repo management absent: link/unlink/remove repo, rename/remove project, counts. | `ProjectsReposView.jsx` | `view.mbt:1149-1222` (read-only) |
+| D3 | H ✔ | Add-repository form (first-run + Projects view) absent; no `repo.add` in client. | `AddRepoForm.jsx`, `QueuePage.jsx:14-36` | fixed: `client/app/manage.mbt`, `manage_view.mbt` (`add_repo_form`), first run in `view.mbt` (`queue_overview`) |
+| D4 | H ✔ | Project/repo management absent: link/unlink/remove repo, rename/remove project, counts. | `ProjectsReposView.jsx` | fixed: `client/app/manage_view.mbt` (`projects_view`, `repo_row`, `project_row`) |
 | D5 | H | Inspector panel absent: status/priority/repo selects, sessions list + OpenCode links, blocker add/remove. Detail decoder hard-codes `sessions: []`, `attempt: None`. | `TaskInspectorPanel.jsx` | `app.mbt:416,443` |
 | D6 | H ✔ | Task delete (with confirm) absent. | `TaskDetailPane.jsx:718-785` | absent |
 | D7 | H | Inline title editing absent. | `TaskDetailPane.jsx:254-312,648-692` | `view.mbt:829` |
 | D8 | H | Comment edit/remove UI absent. | `ActivityFeed.jsx:190-440` | `view.mbt:715-747` |
-| D9 | H | Filters reduced to status only (no project/repo/priority, no reset, inert “≡”). | `Filters.jsx` | `view.mbt:1351-1373`, `app.mbt:123` |
+| D9 | H ✔ | Filters reduced to status only (no project/repo/priority, no reset, inert “≡”). | `Filters.jsx` | `queue.mbt`, `view.mbt` (`queue_filters`) |
 | D10 | H | New-task repo `<select>` has no bound value and `repo_text` starts empty → can't create with a single repo without changing the select. | `NewTaskPane.jsx:274-289` | `view.mbt:1102-1121`, `app.mbt:208,766-772` |
 | D11 | H | New-task form lacks status/priority/project/preview; tasks default to backlog instead of todo. | `NewTaskPane.jsx:19-27,139-364` | `app.mbt:776-783` |
 | D12 | H | Forms have no `on_submit` and buttons lack `type="button"` → native form submit/reload. | `NewTaskPane.jsx:191`, `TaskDetailPane.jsx:1036` | `view.mbt:932-1142` |
 | D13 | H | Mobile layout broken: no `mobile-center-open`/back bars; CSS hides center panel <860px. | `App.jsx:177-182,851-860` | `view.mbt:1341-1343` |
-| D14 | M | Task order within groups: main sorts priority → updated_at desc → id. | `utils.js:218-252` | `view.mbt:313-327` |
-| D15 | M | Queue groups don't collapse (Done collapsed by default on main). | `TaskList.jsx:110-206` | `view.mbt:338-361` |
-| D16 | M | Empty/loading/error states (no repos, no matches + clear filters, Retry banners, “Task unavailable”, not-found) missing. | `TaskListPanel.jsx`, `TaskPage.jsx`, `App.jsx:551-561,815-849` | `view.mbt:806-814,1379-1387` |
+| D14 | M ✔ | Task order within groups: main sorts priority → updated_at desc → id. | `utils.js:218-252` | `queue.mbt` (`compare_queue_tasks`) |
+| D15 | M ✔ | Queue groups don't collapse (Done collapsed by default on main). | `TaskList.jsx:110-206` | `queue.mbt` (`group_collapsed`), `view.mbt` (`group_section`) |
+| D16 | M | Empty/loading/error states (no repos, no matches + clear filters, Retry banners, “Task unavailable”, not-found) missing. | `TaskListPanel.jsx`, `TaskPage.jsx`, `App.jsx:551-561,815-849` | queue empty/loading/error and the filtered-empty center pane are done (`task_list_panel`, `queue_overview`); the task detail “Task unavailable”/Retry banner is still absent |
 | D17 | M | New-task and per-task comment drafts not persisted/restored properly. | `drafts.js`, `NewTaskPane.jsx:63-123`, `TaskDetailPane.jsx:180-451` | `app.mbt:197-220,789-793,904` |
 | D18 | M | Toast notices absent; watcher_error ignored (no warning banner). | `App.jsx:184-232`, `Header.jsx:176-181` | `app.mbt:355-383` |
 | D19 | M | Header: no warning/unknown state, no “Add repository” CTA, no busy-disable. | `Header.jsx:80-117,259-261` | `view.mbt:1234-1337` |
@@ -78,7 +83,7 @@ names. See `docs/parity-audit/selfupdate.md`.
 | D21 | M | Activity feed: missing task.created/updated/dependency summaries, bookkeeping filter, empty state. | `ActivityFeed.jsx:34-186,451-454` | `view.mbt:646-712` |
 | D22 | M | Keyboard shortcuts only on body editor (no comment ⌘↵/Esc, title, delete-confirm). | `TaskDetailPane.jsx:303-311,414-423,617-628` | `ffi.mbt:211-230` |
 | D23 | M | Panel toggles, resizers, persisted widths absent. | `App.jsx:30-46,121-131,861-943` | absent |
-| D24 | M | Raw inline HTML escaped instead of sanitized (DOMPurify) and rendered. | `markdown.js:8-31,207-214` | `markdown.mbt:225-237,491-501` |
+| D24 | M ✔ | Raw inline HTML escaped instead of sanitized (DOMPurify) and rendered. **Fixed (GILIR-36):** `client/markdown/sanitize.mbt` re-serialises raw HTML through DOMPurify's html allowlist and per-tag content rules. | `markdown.js:8-31,207-214` | `sanitize.mbt` |
 | D25 | M | Single global error shown in header/new-task form instead of per form. | `NewTaskPane.jsx:366-370` | `app.mbt:128-130` |
 | D26 | L | Favicon/theme-color/color-scheme; `Intl.RelativeTimeFormat`; humanized event titles; `<ol>` + `actor · time`; repo shown even when same as project; mailto/relative links dropped; brand SVG icon. | various | various |
 
@@ -109,17 +114,17 @@ showed errors.
 | U5 | H | Watcher errors are invisible. With OpenCode down, main shows the **Warning** state plus an amber “OpenCode warning … Retry” banner. The port shows **Running** even though `service.status` returns `watcher_error: "cannot read OpenCode sessions"`. |
 | U6 | M | Unknown occupancy renders `0/1` (main `-/1` + sr-only “- of 1 dispatch slots in use”). Decrease isn't disabled at 1; no `title` tooltips. |
 | U7 | M | No inspector toggle button at the header's right edge on task pages. |
-| U8 | M | With no repositories, main's header CTA becomes “Add repository”; the port keeps “New task”. |
+| U8 | M ✔ | With no repositories, main's header CTA becomes “Add repository”; the port keeps “New task”. |
 | U9 | M | No notices (e.g. “Queue paused” after pausing). |
 
 **Queue sidebar**
 
 | # | Sev | Finding |
 |---|---|---|
-| U10 | M | No “All projects” select (only status). Missing sr-only labels and the `aria-label="Queue filters"` region. |
-| U11 | M | Rows show `alpha alpha` / `beta beta` (repo repeated after the project name of the same name). |
-| U12 | M | Done group isn't collapsed by default; groups have no chevrons and can't collapse. |
-| U13 | H | First run (no repos): main shows “No repositories connected” + Add repository in the sidebar and a “Connect your first repository” form in the center. The port shows “Queue is clear” and the generic “Dispatch queue” landing. |
+| U10 | M ✔ | No “All projects” select (only status). Missing sr-only labels and the `aria-label="Queue filters"` region. |
+| U11 | M ✔ | Rows show `alpha alpha` / `beta beta` (repo repeated after the project name of the same name). |
+| U12 | M ✔ | Done group isn't collapsed by default; groups have no chevrons and can't collapse. |
+| U13 | H ✔ | First run (no repos): main shows “No repositories connected” + Add repository in the sidebar and a “Connect your first repository” form in the center. The port showed “Queue is clear” and the generic “Dispatch queue” landing. |
 | U14 | M | Clicking a task row while Projects & Repos is open highlights the row, but the center panel stays on Projects. The task never opens. |
 
 **Task detail**
@@ -145,7 +150,7 @@ showed errors.
 
 | # | Sev | Finding |
 |---|---|---|
-| U24 | H | A different page. Main: subtitle “2 repositories · 2 projects”. A Repositories card first (description, Add repository, per-repo project chips with ×, “Link to project…” select + Link, Remove, hint). Then a Projects card (description, New project, “1 repo · 3 tasks”, Rename, Remove). Port: subtitle “Manage projects and their linked repositories”, Projects card first listing “ID 1”, then Repositories with “Projects 1”. Read-only, no buttons, no “← Back to queue”. |
+| U24 | H ✔ | A different page. Main: subtitle “2 repositories · 2 projects”. A Repositories card first (description, Add repository, per-repo project chips with ×, “Link to project…” select + Link, Remove, hint). Then a Projects card (description, New project, “1 repo · 3 tasks”, Rename, Remove). Port: subtitle “Manage projects and their linked repositories”, Projects card first listing “ID 1”, then Repositories with “Projects 1”. Read-only, no buttons, no “← Back to queue”. |
 
 ## 2. Watcher / OpenCode (`server/watcher`, `server/opencode`)
 
@@ -350,10 +355,10 @@ per-area reports also add detail to the IDs above. ✔ = re-checked by hand.
 | N55 | M | Approve and unblock messages are dropped by the client. |
 | N56 | M | A late poll drops the whole detail snapshot, freezing activity and blockers. |
 | N57 | M | No request timeout/abort/supersede (main 15 s) and no network vs timeout error classification. Non-JSON error bodies aren't handled. |
-| N58 | M | Unknown status/priority hides the task row (main: neutral tone). Invalid timestamps render as 1970 (main `-`). Rows are replaced on every poll (no row-identity merge). |
+| N58 | M ✔ | Unknown status/priority hides the task row (main: neutral tone). Invalid timestamps render as 1970 (main `-`). Rows are replaced on every poll (no row-identity merge). |
 | N59 | M | Draft storage keys and shapes differ from main (`gilir.draft.v2.task-body.GILIR-n` vs `gilir:draft:v2:task-body:<id>`). No new-task, add-repo, new-project or comment drafts, and corrupt drafts aren't detected. |
-| N60 | M | Markdown: pipe tables without a leading pipe render as a paragraph, alignment is lost, and the `div.md-table` wrapper has no CSS. Relative/`mailto:`/protocol-relative/`data:` links are dropped and `title` is lost. Checkbox offset collection can't fail, so the fail-closed guarantee is gone. |
-| N61 | L | Activity titles, id truncation, `system` fallback, copy-button timing and focus restore, list `start=`, quote escaping, `#root` vs `#app`, missing ids/labels/aria wiring. See the `web_*` reports. |
+| N60 | M ✔ | Markdown: pipe tables without a leading pipe render as a paragraph, alignment is lost, and the `div.md-table` wrapper has no CSS. Relative/`mailto:`/protocol-relative/`data:` links are dropped and `title` is lost. Checkbox offset collection can't fail, so the fail-closed guarantee is gone. **Fixed (GILIR-36):** `table.mbt`/`run.mbt` redetect GFM tables from the run's source lines, `inline.mbt` restores main's link policy and titles, `tasks.mbt` fails closed. |
+| N61 | L | Activity titles, id truncation, `system` fallback, copy-button timing and focus restore, list `start=`, quote escaping, `#root` vs `#app`, missing ids/labels/aria wiring. See the `web_*` reports. **Markdown half fixed (GILIR-36):** copy timing/announcement/liveness/focus restore and list `start=`, quote escaping. |
 
 ### Tooling
 | # | Sev | Finding |
