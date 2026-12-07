@@ -310,6 +310,21 @@ fn task_groups() -> Array[(String, String)] {
 }
 
 ///|
+/// Main's dashboard order within a status group: priority rank, then the most
+/// recently updated, then the newest id. The store returns creation order, so
+/// the client applies this display sort, exactly as main's `sortTasks` does.
+fn task_display_order(left : Task, right : Task) -> Int32 {
+  let rank = left.priority.rank() - right.priority.rank()
+  if rank != 0 {
+    return rank
+  }
+  if left.updated_at != right.updated_at {
+    return if left.updated_at > right.updated_at { -1 } else { 1 }
+  }
+  right.id.value - left.id.value
+}
+
+///|
 fn group_tasks(tasks : Array[Task]) -> Array[(String, String, Array[Task])] {
   let groups : Array[(String, String, Array[Task])] = []
   for (status, label) in task_groups() {
@@ -320,6 +335,7 @@ fn group_tasks(tasks : Array[Task]) -> Array[(String, String, Array[Task])] {
       }
     }
     if members.length() > 0 {
+      members.sort_by(task_display_order)
       groups.push((status, label, members))
     }
   }

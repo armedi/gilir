@@ -46,7 +46,7 @@ fn is_lower_hex(text : String, length : Int32) -> Bool {
 fn seeded_store(path : String) -> (Store, Repo) raise {
   let store = Store::open(path)
   let project = store.create_project("user", "Core")
-  let repo = store.add_repo("user", Some(project.id), "/tmp/opencode/integrity")
+  let repo = store.register_repo_root("user", Some(project.id), "/tmp/opencode/integrity")
   (store, repo)
 }
 
@@ -512,7 +512,7 @@ test "constraint violations surface as the right AppError" {
     let _ = store.create_project("user", "Core")
   })
   assert_true(
-    duplicate is Some(@protocol.Conflict("project Core already exists")),
+    duplicate is Some(@protocol.Conflict("project name \"Core\" is already in use")),
   )
   let duplicate_repo = error_of(() => {
     store.exec("INSERT INTO repos (path) VALUES ('/tmp/opencode/integrity')")

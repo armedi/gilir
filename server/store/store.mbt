@@ -305,13 +305,24 @@ fn Store::has_tables(self : Store, tables : Array[String]) -> Bool raise AppErro
 /// which main uses before validating an identifier. SQLite's `trim` in the
 /// CHECKs strips plain spaces only, so values are normalized here before they
 /// reach SQL.
+///
+/// `length()` and `get_char` work in UTF-16 code units, so a string ending in a
+/// supplementary character ends on a low surrogate that `get_char` cannot
+/// decode. `is_space_at` treats an undecodable unit as non-space and walks off
+/// it, which keeps a valid Unicode name from aborting the process.
 pub fn trim_unicode_space(text : String) -> String {
+  let is_space_at = fn(index : Int32) -> Bool {
+    match text.get_char(index) {
+      Some(ch) => ch.is_whitespace()
+      None => false
+    }
+  }
   let mut start = 0
   let mut end = text.length()
-  while start < end && text.get_char(start).unwrap().is_whitespace() {
+  while start < end && is_space_at(start) {
     start = start + 1
   }
-  while end > start && text.get_char(end - 1).unwrap().is_whitespace() {
+  while end > start && is_space_at(end - 1) {
     end = end - 1
   }
   text[start:end].to_owned()

@@ -1117,7 +1117,7 @@ pub fn Store::list_tasks(
   filter : TaskFilter,
 ) -> Array[Task] raise AppError {
   let stmt = self.prepare(
-    "SELECT seq, project_id, repo_id, title, body, status, status_detail, status_since, priority, worktree, created_at, updated_at FROM tasks",
+    "SELECT seq, project_id, repo_id, title, body, status, status_detail, status_since, priority, worktree, created_at, updated_at FROM tasks ORDER BY seq",
   )
   let items : Array[Task] = []
   let failure = try {
@@ -1150,17 +1150,9 @@ pub fn Store::list_tasks(
   Store::finalize(stmt)
   match failure {
     Some(message) => raise @protocol.Internal(message)
-    None => {
-      items.sort_by(fn(left, right) {
-        let priority = left.priority.rank() - right.priority.rank()
-        if priority != 0 {
-          priority
-        } else {
-          left.id.value - right.id.value
-        }
-      })
-      items
-    }
+    // Creation order, as main's `ORDER BY seq`. The dashboard applies its own
+    // display sort (priority, then most recently updated) on top.
+    None => items
   }
 }
 

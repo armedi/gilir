@@ -66,7 +66,7 @@ fn activity_seed(
   repo_path : String,
 ) -> (Project, Repo, Task) raise @protocol.AppError {
   let project = store.create_project("user", project_name)
-  let repo = store.add_repo("user", Some(project.id), repo_path)
+  let repo = store.register_repo_root("user", Some(project.id), repo_path)
   let task = store.create_task("user", {
     project_id: None,
     repo_id: repo.id,
@@ -177,8 +177,9 @@ async test "repo add with an auto-created project records project.created" {
   defer @fs.rmdir(dir, recursive=true)
   let store = Store::open(dir + "/store.sqlite")
   defer store.close()
+  let alpha = git_repo(dir, name="alpha")
   let cursor = store.latest_activity_id()
-  let repo = store.add_repo("user", None, "/tmp/opencode/alpha")
+  let repo = store.add_repo("user", None, alpha)
   assert_eq(repo.project_ids.length(), 1)
   let events = store.activity_after(cursor, 100)
   assert_eq(events.map(fn(item) { item.kind }), [
@@ -191,28 +192,31 @@ async test "repo add with an auto-created project records project.created" {
     "id": @json.Json::number(repo.project_ids[0].to_double()),
     "name": @json.Json::string("alpha"),
   }))
+  // The repo row records the canonical root and its one link.
+  assert_eq(repo.path, alpha)
+  assert_eq(events[1].data, @json.Json::object({
+    "id": @json.Json::number(repo.id.to_double()),
+    "path": @json.Json::string(alpha),
+    "project_ids": @json.Json::array([
+      @json.Json::number(repo.project_ids[0].to_double()),
+    ]),
+  }))
 
   // A repo added to an existing project records only its own event.
+  let beta = git_repo(dir, name="beta")
   let cursor = store.latest_activity_id()
-  let _ = store.add_repo("user", Some(repo.project_ids[0]), "/tmp/opencode/beta")
+  let _ = store.add_repo("user", Some(repo.project_ids[0]), beta)
   assert_eq(kinds_after(store, cursor), ["repo.added"])
 
-  // Re-adding an already-registered path changes nothing, so it records
-  // nothing: no project is created and no second link is logged.
+  // Re-adding an already-registered path is a conflict: no project is
+  // created, nothing is linked, and the feed does not move.
   let cursor = store.latest_activity_id()
-  let again = store.add_repo("user", None, "/tmp/opencode/alpha")
-  assert_eq(again.id, repo.id)
-  assert_eq(again.project_ids, repo.project_ids)
+  let again = add_error(store, None, alpha)
+  let expected = "repository \"" + alpha + "\" is already registered as repo " +
+    repo.id.to_string()
+  assert_true(again is Some(@protocol.Conflict(message)) && message == expected)
   assert_eq(store.latest_activity_id(), cursor)
-  // Main refuses the duplicate outright; until then the port at least keeps
-  // the no-op silent (S13 / GILIR-10).
-  let same_project = store.add_repo(
-    "user",
-    Some(repo.project_ids[0]),
-    "/tmp/opencode/alpha",
-  )
-  assert_eq(same_project.id, repo.id)
-  assert_eq(store.latest_activity_id(), cursor)
+  assert_eq(store.list_projects().length(), 1)
 }
 
 ///|
