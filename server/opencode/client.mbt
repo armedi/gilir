@@ -277,15 +277,14 @@ fn error_tag(value : @json.Json) -> (String, String) {
 }
 
 ///|
-/// Send one request and return its status, tag and body. Transport and
-/// authentication failures are raised; a non-2xx status is returned so the
-/// caller can interpret the tag. This is the one place the tag is read.
-async fn Client::exchange(
+/// Send one request and return its status, tag and body. Transport failures
+/// are raised; caller-specific handling of non-2xx responses happens above it.
+async fn Client::exchange_typed(
   self : Client,
   verb : @http.RequestMethod,
   path : String,
   payload : @json.Json?,
-) -> HttpResponse raise @protocol.AppError {
+) -> HttpResponse raise OpenCodeError {
   let headers = self.headers()
   // `@http.request` writes a `Json` body as empty; send the serialized string
   // so OpenCode actually receives the payload.
@@ -300,13 +299,13 @@ async fn Client::exchange(
   // units, so a non-ASCII title would send a short length and truncate the
   // JSON body.
   headers[@http.CaseInsensitiveString("content-length")] = utf8_length(body).to_string()
-  let (response, data) = @http.request(self.url() + path, verb, headers, body) catch {
-    _ => raise @protocol.Internal("OpenCode is not reachable")
-  }
-  if response.code == 401 || response.code == 403 {
-    raise @protocol.Internal(
-      "cannot authenticate to OpenCode: check OPENCODE_PASSWORD or the managed service password",
-    )
+  let (response, data) = @http.request(
+    self.url() + path,
+    verb,
+    headers,
+    body,
+  ) catch {
+    _ => raise OpenCodeError::Failure(message="OpenCode is not reachable")
   }
   let text = data.text() catch { _ => "" }
   let parsed = @json.parse(text) catch { _ => @json.null }
@@ -319,12 +318,28 @@ async fn Client::exchange(
     code: response.code,
     tag,
     message,
-    body: if response.code >= 200 && response.code < 300 {
-      parsed
-    } else {
-      @json.null
-    },
+    body: parsed,
   }
+}
+
+///|
+let auth_help = "cannot authenticate to OpenCode: check OPENCODE_PASSWORD or the managed service password"
+
+///|
+/// Keep read errors compatible with callers that classify tagged 404s.
+async fn Client::exchange(
+  self : Client,
+  verb : @http.RequestMethod,
+  path : String,
+  payload : @json.Json?,
+) -> HttpResponse raise @protocol.AppError {
+  let response = self.exchange_typed(verb, path, payload) catch {
+    (error : OpenCodeError) => raise @protocol.Internal(error.message())
+  }
+  if response.code == 401 || response.code == 403 {
+    raise @protocol.Internal(auth_help)
+  }
+  response
 }
 
 ///|
@@ -334,19 +349,14 @@ fn describe_http(
   path : String,
   response : HttpResponse,
 ) -> String {
-  let mut text = "OpenCode " +
-    method_name(verb) +
-    " " +
-    path +
-    ": HTTP " +
-    response.code.to_string()
-  if response.tag.length() > 0 {
-    text = text + " " + response.tag
-  }
-  if response.message.length() > 0 {
-    text = text + ": " + response.message
-  }
-  text
+  let error : OpenCodeError = Status(
+    verb=method_name(verb),
+    path~,
+    code=response.code,
+    tag=response.tag,
+    detail=response.message,
+  )
+  error.message()
 }
 
 ///|
@@ -374,6 +384,37 @@ async fn Client::request(
     raise @protocol.Internal(describe_http(verb, path, response))
   }
   response.body
+}
+
+///|
+/// A JSON write whose non-2xx responses keep their status code, so the watcher
+/// can tell a definitive refusal from a transient one. A body `_tag`/`message`
+/// is folded into the detail for the human-readable error.
+async fn Client::write(
+  self : Client,
+  verb : @http.RequestMethod,
+  path : String,
+  payload : @json.Json?,
+) -> @json.Json raise OpenCodeError {
+  let response = self.exchange_typed(verb, path, payload)
+  let code = response.code
+  if code >= 200 && code < 300 {
+    return response.body
+  }
+  if code == 401 || code == 403 {
+    // The server refused the credentials outright: say how to fix them rather
+    // than only naming the status. This is not definitive, so the caller still
+    // retries after a credential rotation.
+    raise OpenCodeError::Status(
+      verb=method_name(verb),
+      path~,
+      code~,
+      tag="AuthenticationError",
+      detail=auth_help,
+    )
+  }
+  let (tag, detail) = error_tag(data_of(response.body))
+  raise OpenCodeError::Status(verb=method_name(verb), path~, code~, tag~, detail~)
 }
 
 ///|
@@ -1007,47 +1048,76 @@ pub async fn Client::list_worktrees(
 ///|
 /// Create a sandbox worktree for the project. `name` selects the directory
 /// slug so a retry can find an earlier creation through `list_worktrees`;
-/// OpenCode itself suffixes duplicates rather than being idempotent.
+/// OpenCode itself suffixes duplicates rather than being idempotent. `from` is
+/// the checkout the worktree starts at, so a task whose repository is a linked
+/// worktree of the project does not start from the project's canonical
+/// checkout.
 pub async fn Client::create_worktree(
   self : Client,
   project_id : String,
   name : String,
-) -> Worktree raise @protocol.AppError {
+  from~ : String,
+) -> Worktree raise OpenCodeError {
   if project_id.trim().length() == 0 {
-    raise @protocol.Invalid("OpenCode worktree creation requires a project ID")
+    raise OpenCodeError::Failure(
+      message="OpenCode worktree creation requires a project ID",
+    )
   }
   if name.trim().length() == 0 {
-    raise @protocol.Invalid("OpenCode worktree creation requires a name")
+    raise OpenCodeError::Failure(
+      message="OpenCode worktree creation requires a name",
+    )
   }
-  let value = self.request(
+  if from.trim().length() == 0 {
+    raise OpenCodeError::Failure(
+      message="OpenCode worktree creation requires a source checkout",
+    )
+  }
+  if !from.has_prefix("/") {
+    raise OpenCodeError::Failure(
+      message="OpenCode worktree source \"" + from + "\" is not absolute",
+    )
+  }
+  let value = self.write(
     @http.RequestMethod::Post,
     "/api/worktree",
     Some(
       @json.Json::object({
         "projectID": @json.Json::string(project_id),
         "name": @json.Json::string(name),
+        "from": @json.Json::string(clean_path(from)),
       }),
     ),
   )
-  worktree_from(value)
+  let worktree = try {
+    worktree_from(data_of(value))
+  } catch {
+    (error : @protocol.AppError) =>
+      raise OpenCodeError::Failure(message=error.message())
+  }
+  worktree
 }
 
 ///|
 /// Create a root session with a caller-chosen ID. OpenCode returns the existing
-/// session for a repeated ID, so retries are safe.
+/// session for a repeated ID, so retries are safe. A returned session in a
+/// different directory is a `DirectoryMismatch`: the attempt cannot use a
+/// checkout that belongs to another run.
 pub async fn Client::create_session(
   self : Client,
   id : String,
   title : String,
   directory : String,
-) -> SessionInfo raise @protocol.AppError {
+) -> SessionInfo raise OpenCodeError {
   if !id.has_prefix("ses") {
-    raise @protocol.Invalid("invalid OpenCode session id")
+    raise OpenCodeError::Failure(message="invalid OpenCode session id")
   }
   if !directory.has_prefix("/") {
-    raise @protocol.Invalid("OpenCode session directory must be absolute")
+    raise OpenCodeError::Failure(
+      message="OpenCode session directory must be absolute",
+    )
   }
-  let value = self.request(
+  let value = self.write(
     @http.RequestMethod::Post,
     "/api/session",
     Some(
@@ -1055,20 +1125,31 @@ pub async fn Client::create_session(
         "id": @json.Json::string(id),
         "title": @json.Json::string(title),
         "location": @json.Json::object({
-          "directory": @json.Json::string(directory),
+          "directory": @json.Json::string(clean_path(directory)),
         }),
       }),
     ),
   )
-  let session = session_from(data_of(value))
+  let session = try {
+    session_from(data_of(value))
+  } catch {
+    (error : @protocol.AppError) =>
+      raise OpenCodeError::Failure(message=error.message())
+  }
   if session.id != id {
-    raise @protocol.Internal(
-      "OpenCode created session \{session.id}, expected \{id}",
+    raise OpenCodeError::Failure(
+      message="OpenCode created session \{session.id}, expected \{id}",
     )
   }
   if session.parent_id != None {
-    raise @protocol.Internal(
-      "OpenCode created a child session, expected a root",
+    raise OpenCodeError::Failure(
+      message="OpenCode created a child session, expected a root",
+    )
+  }
+  if clean_path(session.directory) != clean_path(directory) {
+    raise OpenCodeError::DirectoryMismatch(
+      got=session.directory,
+      want=directory,
     )
   }
   session
@@ -1082,14 +1163,14 @@ pub async fn Client::prompt(
   session_id : String,
   message_id : String,
   text : String,
-) -> Unit raise @protocol.AppError {
+) -> Unit raise OpenCodeError {
   if !session_id.has_prefix("ses") {
-    raise @protocol.Invalid("invalid OpenCode session id")
+    raise OpenCodeError::Failure(message="invalid OpenCode session id")
   }
   if !message_id.has_prefix("msg_") {
-    raise @protocol.Invalid("invalid OpenCode message id")
+    raise OpenCodeError::Failure(message="invalid OpenCode message id")
   }
-  let value = self.request(
+  let value = self.write(
     @http.RequestMethod::Post,
     "/api/session/" + encode_path(session_id) + "/prompt",
     Some(
@@ -1103,8 +1184,33 @@ pub async fn Client::prompt(
   if json_string(confirmed, "id") != Some(message_id) ||
     json_string(confirmed, "sessionID") != Some(session_id) ||
     json_string(confirmed, "type") != Some("user") {
-    raise @protocol.Internal(
-      "OpenCode did not confirm user message \{message_id}",
+    raise OpenCodeError::Failure(
+      message="OpenCode did not confirm user message \{message_id}",
     )
+  }
+}
+
+///|
+/// Normalize a path the way main's `filepath.Clean` does before comparing it:
+/// collapse `.`/`..` and repeated or trailing separators. A relative path is
+/// only trimmed.
+fn clean_path(path : String) -> String {
+  if !path.has_prefix("/") {
+    return path.trim().to_owned()
+  }
+  let segments : Array[String] = []
+  for part in path.split("/") {
+    if part.length() == 0 || part == "." {
+      continue
+    }
+    if part == ".." {
+      let _ = segments.pop()
+    } else {
+      segments.push(part.to_owned())
+    }
+  }
+  match segments.length() {
+    0 => "/"
+    _ => "/" + segments.join("/")
   }
 }

@@ -151,6 +151,10 @@ pub(all) struct Comment {
   message : String
   created_at : Int64
   edited_at : Int64?
+  /// Why the comment was written: `comment`, `review_comment`, `unblock` or
+  /// `wait_timeout`. The dispatch prompt reads it to recognise the review or
+  /// unblock note attached to its run; the wire JSON does not carry it.
+  purpose : String
 }
 
 ///|
@@ -323,6 +327,9 @@ pub(all) struct AttemptObservation {
   idle_at : Int64?
   /// The session's terminal outcome (`succeeded`, `failed`, `interrupted`).
   outcome : String?
+  /// The attempt's first prompt was sent but not confirmed, so it keeps its
+  /// slot and is resent with the same message id on a later tick.
+  prompt_uncertain : Bool
 }
 
 ///|
@@ -339,6 +346,7 @@ pub fn AttemptObservation::new(attempt_id : String) -> AttemptObservation {
     settle_elapsed: false,
     idle_at: None,
     outcome: None,
+    prompt_uncertain: false,
   }
 }
 

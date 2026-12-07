@@ -38,8 +38,8 @@ pub fn OpenCodeObservation::attempt(
 ///   * a vanished session still holds one while a worktree shell runs, and an
 ///     undelivered prompt still holds one while the session is active — main
 ///     classifies both as occupying before it looks at the task status;
-///   * in-progress.starting holds one once its prompt may be in flight, or as
-///     soon as its own session tree runs (the link may not be persisted yet);
+///   * in-progress.starting holds one once its prompt is claimed or its send
+///     is uncertain, or as soon as its own session tree runs;
 ///   * blocked.manual holds one only while its session tree or worktree shells
 ///     are active;
 ///   * a timed-out block never holds one.
@@ -57,8 +57,8 @@ pub fn attempt_holds_slot(
     Some(item) => item.tree_active()
     None => false
   }
-  let own_tree_active = match observed {
-    Some(item) => item.own_tree_active
+  let bootstrap_holds_slot = match observed {
+    Some(item) => item.own_tree_active || item.prompt_uncertain
     None => false
   }
   // Two observations main returns as `occupying` regardless of the task status:
@@ -77,7 +77,7 @@ pub fn attempt_holds_slot(
     return true
   }
   match attempt.task_status {
-    InProgress(Starting) => attempt.prompt_claimed || own_tree_active
+    InProgress(Starting) => attempt.prompt_claimed || bootstrap_holds_slot
     Blocked(Manual) =>
       match observed {
         Some(_) => tree_active

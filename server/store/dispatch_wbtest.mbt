@@ -212,6 +212,59 @@ test "linking a session requires a matching recorded worktree" {
 }
 
 ///|
+test "an attempt is abandoned only when its unprompted task left the run" {
+  let store = Store::open(":memory:")
+  defer store.close()
+  let project = store.create_project("user", "AB")
+  let repo = store.register_repo_root(
+    "user", Some(project.id), "/tmp/opencode/abandon",
+  )
+  let statuses : Array[@domain.TaskStatus] = [Backlog, Blocked(Manual)]
+  for status in statuses {
+    let task = store.create_task("user", {
+      project_id: None,
+      repo_id: repo.id,
+      title: "abandon at the gate",
+      body: "",
+      status: Some(Todo(Queued)),
+      priority: None,
+    })
+    let attempt = store.reserve("http://127.0.0.1:4096", 100L).unwrap()
+    assert_eq(attempt.task_id, task.id)
+    assert_false(store.abandon_attempt_before_prompt(attempt.id))
+
+    // Exercise the gate's fallback with a claimed task moved by the normal
+    // API and subsequently released by a failed send.
+    assert_true(store.claim_prompt(attempt.id))
+    match status {
+      Blocked(_) => ignore(store.block("alice", task.id, "hold"))
+      other =>
+        ignore(store.update_task("alice", task.id, {
+          title: None, body: None, priority: None, repo_id: None,
+          status: Some(Leaf(other)), message: None,
+        }))
+    }
+    assert_false(store.abandon_attempt_before_prompt(attempt.id))
+    store.release_prompt(attempt.id)
+    assert_true(store.abandon_attempt_before_prompt(attempt.id))
+    let after = store.open_attempt_by_id(attempt.id).unwrap()
+    assert_eq(after.state, AttemptState::Abandoned)
+    assert_eq(after.detail, match status {
+      Blocked(_) => "task was blocked before the prompt was sent"
+      _ => "task moved to backlog before the prompt was sent"
+    })
+    assert_eq(store.show(task.id).task.status, status)
+    assert_true(store.abandon_attempt_before_prompt(attempt.id))
+  }
+  try store.abandon_attempt_before_prompt("att-missing") catch {
+    @protocol.NotFound(_) => ()
+    error => raise error
+  } noraise {
+    _ => fail("unknown attempt must be reported")
+  }
+}
+
+///|
 test "recording a task worktree is write-once and normalizes the path" {
   let store = Store::open(":memory:")
   defer store.close()

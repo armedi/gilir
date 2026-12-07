@@ -5,7 +5,8 @@ Records every write to a JSON file so the e2e script can assert the exact
 number of worktrees, sessions and prompts. It also speaks the parts of the
 contract the watcher reads to classify a session tree: the inbox, delivered
 message times, tagged 404s, location-scoped forms/permissions/shells, and the
-server pid.
+server pid. Worktree directories are created under MOCK_WORKTREE_ROOT so the
+watcher can stat a recorded worktree on retry.
 
 Test controls under `/mock/...` switch the mock between the states a real
 OpenCode server reaches on its own as an agent works.
@@ -16,8 +17,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 STATE_PATH = sys.argv[2]
 state = {
     "worktrees": [],
+    "worktree_requests": [],
     "sessions": [],
     "prompts": [],
+    "prompt_attempts": [],
+    "faults": {},
     "forms": [],
     "permissions": [],
     "shells": [],
@@ -41,6 +45,23 @@ def now_ms():
 def save():
     with open(STATE_PATH, "w") as handle:
         json.dump(state, handle)
+
+
+def worktree_root():
+    default = os.path.join(os.path.dirname(os.path.abspath(STATE_PATH)), "worktrees")
+    return os.environ.get("MOCK_WORKTREE_ROOT", default)
+
+
+def consume_fault(name):
+    """Consume one queued failure, optionally after accepting the request."""
+    pending = state["faults"].get(name)
+    if not pending:
+        return None
+    fault = pending[0]
+    fault["times"] -= 1
+    if fault["times"] <= 0:
+        pending.pop(0)
+    return fault
 
 
 def find_session(sid):
@@ -105,18 +126,6 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/session/active":
             data = {s["id"]: {"type": "running"} for s in state["sessions"] if s.get("running")}
             return self._send(200, {"data": data})
-        if path.endswith("/inbox") and path.startswith("/api/session/"):
-            sid = path[len("/api/session/"):-len("/inbox")]
-            return self._send(200, {
-                "data": [item for item in state["inbox"] if item["sessionID"] == sid]
-            })
-        if "/message/" in path and path.startswith("/api/session/"):
-            rest = path[len("/api/session/"):]
-            sid, mid = rest.split("/message/", 1)
-            for message in state["messages"]:
-                if message["sessionID"] == sid and message["id"] == mid:
-                    return self._send(200, {"data": message})
-            return self._send(404, {"error": "MessageNotFound"})
         if path.startswith("/api/session/"):
             parts = path[len("/api/session/"):].split("/")
             sid = parts[0]
@@ -192,21 +201,35 @@ class Handler(BaseHTTPRequestHandler):
         if self._untagged(path):
             return self._send(404, {"error": "NotFound"})
         if path == "/api/worktree":
-            worktree = {
-                "directory": "/tmp/mock/" + body.get("name", "wt"),
-                "strategy": "worktree",
-            }
+            state["worktree_requests"].append(body)
+            fault = consume_fault("worktree")
+            if fault is not None:
+                save()
+                return self._send(fault["status"], {"_tag": "WorktreeError", "message": "injected"})
+            name = body.get("name", "wt")
+            directory = os.path.join(worktree_root(), name)
+            suffix = 2
+            while os.path.exists(directory):
+                directory = os.path.join(worktree_root(), f"{name}-{suffix}")
+                suffix += 1
+            os.makedirs(directory)
+            worktree = {"directory": directory, "strategy": "worktree"}
             state["worktrees"].append(worktree)
             save()
             return self._send(200, worktree)
         if path == "/api/session":
+            sid = body.get("id")
+            existing = find_session(sid)
+            if existing is not None:
+                return self._send(200, {"data": existing})
             directory = (body.get("location") or {}).get("directory", "")
             session = {
-                "id": body.get("id"),
+                "id": sid,
                 # V2 nests the working directory under `location`.
                 "location": {"directory": directory},
+                "title": body.get("title", ""),
                 "parentID": None,
-                "running": not state["hold"],
+                "running": False,
                 "time": {"idle": None},
                 "outcome": None,
             }
@@ -217,23 +240,48 @@ class Handler(BaseHTTPRequestHandler):
         if path.endswith("/prompt") and path.startswith("/api/session/"):
             sid = path.split("/")[3]
             mid = body.get("id")
-            state["prompts"].append(
-                {"sessionID": sid, "id": mid, "text": body.get("text")}
-            )
+            state["prompt_attempts"].append({"sessionID": sid, "id": mid})
+            session = find_session(sid)
+            if session is None:
+                save()
+                return self._tagged_404(
+                    "SessionNotFoundError", "session not found", sessionID=sid
+                )
+            fault = consume_fault("prompt")
+            if fault is not None and not fault.get("after"):
+                save()
+                return self._send(fault["status"], {"_tag": "Unavailable", "message": "injected"})
             # A real server accepts the message and either delivers it to the
             # run or leaves it queued behind the current turn. `hold` selects
             # the queued case so an e2e can observe a prompt that has not been
-            # delivered yet.
-            if state["hold"]:
-                inbox_of(sid).append(mid)
-            else:
-                messages_of(sid)[mid] = now_ms()
+            # delivered yet. A repeated id returns the original message.
+            if mid not in inbox_of(sid) and mid not in messages_of(sid):
+                state["prompts"].append(
+                    {"sessionID": sid, "id": mid, "text": body.get("text")}
+                )
+                if state["hold"] and fault is None:
+                    inbox_of(sid).append(mid)
+                else:
+                    messages_of(sid)[mid] = now_ms()
+                    session["running"] = True
             save()
+            if fault is not None:
+                return self._send(fault["status"], {"_tag": "Unavailable", "message": "injected"})
             return self._send(
                 200, {"data": {"id": mid, "sessionID": sid, "type": "user"}}
             )
         # Test controls. A real OpenCode server changes session state as its
         # agent works; the mock needs an explicit switch for the same events.
+        if path == "/mock/fault":
+            name = body.get("path", "prompt")
+            fault = {
+                "status": int(body.get("status", 503)),
+                "times": int(body.get("times", 1)),
+                "after": bool(body.get("after")),
+            }
+            state["faults"].setdefault(name, []).append(fault)
+            save()
+            return self._send(200, {"data": state["faults"]})
         if path.startswith("/mock/session/"):
             sid = path[len("/mock/session/"):]
             session = find_session(sid)
@@ -249,6 +297,8 @@ class Handler(BaseHTTPRequestHandler):
                 session["time"]["idle"] = body["idle"]
             if body.get("forget"):
                 state["sessions"].remove(session)
+                state["inbox"].pop(sid, None)
+                state["messages"].pop(sid, None)
             save()
             return self._send(200, {"data": session})
         if path.startswith("/mock/deliver/"):

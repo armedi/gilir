@@ -4,6 +4,8 @@ import {
   "gilir/server/store",
   "gilir/server/opencode",
   "moonbitlang/async",
+  "moonbitlang/async/fs",
+  "moonbitlang/core/json",
 }
 
 supported_targets = "native"
@@ -14,4 +16,5 @@ import {
   "moonbitlang/async/fs",
   "moonbitlang/async/process",
   "moonbitlang/core/json",
+  "moonbitlang/core/encoding/utf8",
 } for "wbtest"

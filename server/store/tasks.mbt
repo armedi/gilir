@@ -763,6 +763,7 @@ fn Store::insert_comment(
     message,
     created_at: now,
     edited_at: None,
+    purpose,
   }
   let _ = self.append_event(
     actor,
@@ -790,7 +791,7 @@ fn Store::require_comment(
   actor : String,
 ) -> Comment raise AppError {
   let stmt = self.prepare(
-    "SELECT id, actor, message, created_at, edited_at, removed_at FROM comments WHERE id = ? AND task_id = ? AND actor = ?",
+    "SELECT id, actor, message, created_at, edited_at, removed_at, purpose FROM comments WHERE id = ? AND task_id = ? AND actor = ?",
   )
   bind_int(stmt, 1, comment_id)
   bind_int(stmt, 2, task_id)
@@ -806,6 +807,7 @@ fn Store::require_comment(
             message: column_text(stmt, 2),
             created_at: column_timestamp(stmt, 3),
             edited_at: column_opt_timestamp(stmt, 4),
+            purpose: column_text(stmt, 6),
           },
           column_opt_timestamp(stmt, 5) != None,
         ),
@@ -852,6 +854,7 @@ pub fn Store::comment(
     message,
     created_at: 0L,
     edited_at: None,
+    purpose: "comment",
   }
   self.with_tx(fn() raise AppError {
     let task = self.task_by_id(id)
@@ -883,6 +886,7 @@ pub fn Store::edit_comment(
     message,
     created_at: 0L,
     edited_at: None,
+    purpose: "comment",
   }
   self.with_tx(fn() raise AppError {
     // Ownership is part of the lookup and comes before the task read: an
@@ -949,7 +953,7 @@ pub fn Store::comments_for_task(
   id : TaskId,
 ) -> Array[Comment] raise AppError {
   let stmt = self.prepare(
-    "SELECT id, actor, message, created_at, edited_at FROM comments WHERE task_id = ? AND removed_at IS NULL ORDER BY id",
+    "SELECT id, actor, message, created_at, edited_at, purpose FROM comments WHERE task_id = ? AND removed_at IS NULL ORDER BY id",
   )
   bind_int(stmt, 1, id.value.to_int64())
   let items : Array[Comment] = []
@@ -962,6 +966,7 @@ pub fn Store::comments_for_task(
         message: column_text(stmt, 2),
         created_at: column_timestamp(stmt, 3),
         edited_at: column_opt_timestamp(stmt, 4),
+        purpose: column_text(stmt, 5),
       })
     }
     None

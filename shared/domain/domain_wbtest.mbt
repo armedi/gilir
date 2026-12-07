@@ -991,6 +991,39 @@ test "a starting attempt holds its slot once its own tree runs" {
 }
 
 ///|
+test "an uncertain prompt holds its starting slot" {
+  let starting = slot_task(1, InProgress(Starting))
+  let queued = slot_task(2, Todo(Queued))
+  let attempt = slot_attempt(starting, false)
+  let snapshot : StoreSnapshot = {
+    tasks: [starting, queued],
+    attempts: [attempt],
+    dependencies: [],
+    queue: { paused: false, max_concurrency: 1, updated_at: 0L },
+    in_review_blockers: [],
+  }
+  let undelivered = {
+    ..AttemptObservation::new(attempt.id),
+    link: Undelivered,
+  }
+  let quiet : OpenCodeObservation = {
+    health: Available,
+    attempts: [undelivered],
+    server_pid: None,
+  }
+  let uncertain : OpenCodeObservation = {
+    ..quiet,
+    attempts: [{ ..undelivered, prompt_uncertain: true }],
+  }
+  assert_true(attempt_holds_slot(attempt, uncertain.attempt(attempt.id)))
+  let planned = reconcile(snapshot, uncertain, 0L)
+  assert_eq(planned.occupied, 1)
+  assert_false(planned.will_reserve())
+  assert_false(attempt_holds_slot(attempt, quiet.attempt(attempt.id)))
+  assert_eq(reconcile(snapshot, quiet, 0L).occupied, 0)
+}
+
+///|
 /// Only this database's open attempts take slots: a manual block keeps one
 /// only while its own work still runs, a timed-out attempt never does, and a
 /// closed attempt's resumed session is invisible to the cap.

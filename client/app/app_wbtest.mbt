@@ -454,6 +454,7 @@ fn action_comment(id : Int64, message : String, actor~ : String = "user") -> @do
     message,
     created_at: 1L,
     edited_at: None,
+    purpose: "comment",
   }
 }
 
@@ -805,6 +806,7 @@ test "comment rows edit with a draft and close on the accepted text" {
     message: "modified",
     created_at: 1L,
     edited_at: Some(2L),
+    purpose: "comment",
   }
   let (model, _) = update(model, CommentMutated("GILIR-1", model.visit, 1L, Some(updated)), no_emit())
   assert_true(model.comment_editor(1L) is None)

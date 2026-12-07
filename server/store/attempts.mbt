@@ -900,13 +900,9 @@ pub fn Store::abandon_attempt_before_prompt(
     if task.status.scheduler_owned() || attempt.prompt_claimed {
       return
     }
-    let reason = if task.status.is_within(Blocked(Manual)) ||
-      task.status.is_within(Blocked(Timeout(Input))) {
-      "task was blocked before the prompt was sent"
-    } else {
-      "task moved to " +
-      task.status.to_string() +
-      " before the prompt was sent"
+    let reason = match task.status {
+      Blocked(_) => "task was blocked before the prompt was sent"
+      _ => "task moved to " + task.status.to_string() + " before the prompt was sent"
     }
     // Abandoned never changes task state; only the attempt and its sessions
     // settle.

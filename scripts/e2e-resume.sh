@@ -12,12 +12,13 @@ gilir_port="${GILIR_E2E_RESUME_GILIR:-$(scripts/free_port.sh "$oc_port")}"
 repo="$work/repo"
 mkdir -p "$repo"
 trap 'kill "${gilir:-}" "${mock:-}" 2>/dev/null || true; rm -rf "$work"' EXIT
+git init -q "$repo"
 
 ./scripts/build_assets.sh
 moon build server/cmd/main --target native --release
 bin="_build/native/release/build/gilir/server/cmd/main/main.exe"
 
-MOCK_DIRECTORY="$repo" python3 scripts/mock_opencode.py "$oc_port" "$work/state.json" &
+MOCK_DIRECTORY="$repo" MOCK_WORKTREE_ROOT="$work/worktrees" python3 scripts/mock_opencode.py "$oc_port" "$work/state.json" &
 mock=$!
 for _ in $(seq 1 60); do
   curl -fsS "http://127.0.0.1:$oc_port/api/info" >/dev/null 2>&1 && break
@@ -119,11 +120,11 @@ PYQ
 # A stale failure while the tree still runs must not fail the task; a pending
 # question wins and the loop must not re-attach every tick.
 settle failed true 0
-python3 - "$work/state.json" "$oc_port" "$repo" <<'PYQ'
+python3 - "$work/state.json" "$oc_port" <<'PYQ'
 import json, sys, time, urllib.request
 state = json.load(open(sys.argv[1]))
-sid = state["sessions"][0]["id"]
-body = json.dumps({"id": "frm_resume", "sessionID": sid, "title": "Continue?", "directory": "/tmp/mock/GILIR-1"}).encode()
+session = state["sessions"][0]
+body = json.dumps({"id": "frm_resume", "sessionID": session["id"], "title": "Continue?", "directory": session["location"]["directory"]}).encode()
 req = urllib.request.Request("http://127.0.0.1:%s/mock/form" % sys.argv[2], data=body, method="POST", headers={"content-type": "application/json"})
 urllib.request.urlopen(req).read()
 PYQ

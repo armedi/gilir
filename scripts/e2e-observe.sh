@@ -14,6 +14,7 @@ gilir_port="${GILIR_E2E_OBSERVE_GILIR:-$(scripts/free_port.sh "$oc_port")}"
 repo="$work/repo"
 mkdir -p "$repo"
 trap 'kill "${gilir:-}" "${mock:-}" 2>/dev/null || true; rm -rf "$work"' EXIT
+git init -q "$repo"
 
 ./scripts/build_assets.sh
 moon build server/cmd/main --target native --release
@@ -78,7 +79,7 @@ PYQ
 # --- queued-prompt: the prompt is held in the inbox, so the task stays running
 mock /mock/hold '{"hold": true}'
 "$bin" create "Queued prompt" --repo 1 --status todo >/dev/null
-wait_for GILIR-1 in-progress.starting 100 || true
+wait_for GILIR-1 in-progress.running 100
 # The prompt is accepted but queued; it must read as busy, not quiet.
 sleep 2
 test "$(status GILIR-1)" = "in-progress.running" || {

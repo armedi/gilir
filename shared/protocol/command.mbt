@@ -553,6 +553,7 @@ pub fn comment_from_json(value : @json.Json) -> Comment raise AppError {
     message: required_string(fields, "message"),
     created_at: optional_int64(fields, "created_at").unwrap_or(0L),
     edited_at: optional_int64(fields, "edited_at"),
+    purpose: optional_string(fields, "purpose").unwrap_or("comment"),
   }
 }
 

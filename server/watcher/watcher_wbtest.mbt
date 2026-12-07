@@ -41,6 +41,7 @@ struct FakeItem {
 /// The fake server's state. Scenario builders mutate it through the helpers
 /// below; the HTTP handler only reads it.
 struct Fake {
+  worktree_root : String
   mut pid : Int64
   mut clock : Int64
   sessions : Map[String, FakeSession]
@@ -61,8 +62,9 @@ struct Fake {
 }
 
 ///|
-fn fake() -> Fake {
+fn fake(worktree_root : String) -> Fake {
   {
+    worktree_root,
     pid: 100L,
     clock: 1_700_000_000_000L,
     sessions: Map([]),
@@ -302,11 +304,14 @@ async fn handle(fake : Fake, request : @http.Request, body : String, conn : @htt
       match path {
         "/api/worktree" =>
           match json_string(payload, "name") {
-            Some(name) =>
+            Some(name) => {
+              let directory = fake.worktree_root + "/" + name
+              @fs.mkdir(directory, recursive=true, allow_exist=true)
               reply(200, @json.Json::object({
-                "directory": @json.Json::string("/tmp/fake-worktrees/" + name),
+                "directory": @json.Json::string(directory),
                 "strategy": @json.Json::string("git"),
               }))
+            }
             None => tagged(400, "InvalidRequestError", "name required")
           }
         "/api/session" => {
@@ -318,7 +323,7 @@ async fn handle(fake : Fake, request : @http.Request, body : String, conn : @htt
           fake.creates.push(id)
           let existing = fake.sessions.get(id)
           if existing is None {
-            fake.external(id, None, directory, !fake.hold)
+            fake.external(id, None, directory, false)
           }
           let info = match fake.sessions.get(id) {
             Some(session) => session
@@ -486,14 +491,6 @@ fn json_field(value : @json.Json, name : String) -> @json.Json? {
 }
 
 ///|
-fn json_string(value : @json.Json, name : String) -> String? {
-  match json_field(value, name) {
-    Some(@json.Json::String(text)) => Some(text)
-    _ => None
-  }
-}
-
-///|
 /// Parse a request's query string into a map of first values.
 fn query_pairs(path : String) -> Map[String, String] {
   let result : Map[String, String] = Map([])
@@ -571,6 +568,7 @@ struct Env {
   store : @store.Store
   fake : Fake
   client : @opencode.Client
+  watcher : Watcher
   url : String
   tasks : Array[TaskId]
   mut offset : Int64
@@ -619,7 +617,7 @@ setup(
     tasks.push(task.id)
   }
   let _ = store.update_queue_settings("alice", None, Some(max_concurrency))
-  let fake = fake()
+  let fake = fake(dir + "/worktrees")
   let addr = @socket.Addr::parse("127.0.0.1:0") catch {
     _ => raise @protocol.Internal("cannot parse the test listen address")
   }
@@ -636,7 +634,7 @@ setup(
   @async.sleep(150)
   let url = "http://127.0.0.1:" + port.to_string()
   let client = @opencode.Client::new({ url, password: "pw", })
-  ({ dir, store, fake, client, url, tasks, offset: 0L }, bound)
+  ({ dir, store, fake, client, watcher: Watcher::new(), url, tasks, offset: 0L }, bound)
 }
 
 ///|
@@ -660,8 +658,8 @@ fn Env::advance(self : Env, delta : Int64) -> Unit {
 ///|
 /// Run one tick with the environment's clock. A failed tick fails the test,
 /// since these scenarios exercise success paths.
-async fn Env::tick(self : Env) -> @domain.WatcherPlan raise @protocol.AppError {
-  tick(self.store, self.client, self.url, now=fn() { self.now() })
+async fn Env::tick(self : Env) -> @domain.WatcherPlan {
+  self.watcher.tick(self.store, self.client, now=fn() { self.now() })
 }
 
 ///|
@@ -671,7 +669,8 @@ async fn Env::tick_error(self : Env) -> String {
     let _ = self.tick()
     "no error"
   } catch {
-    (error : @protocol.AppError) => error.message()
+    @protocol.AppError::_ as error => error.message()
+    error => error.to_string()
   }
 }
 
