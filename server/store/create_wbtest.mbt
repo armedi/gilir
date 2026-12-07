@@ -11,7 +11,7 @@ async test "create validates project, repo linkage and status like main" {
   defer store.close()
   let project = store.create_project("user", "Core")
   let other = store.create_project("user", "Other")
-  let repo = store.add_repo("user", Some(project.id), "/tmp/opencode/create-repo")
+  let repo = store.add_repo("user", Some(project.id), git_repo(dir, name="create-repo"))
 
   let create = fn(params : CreateTaskParams) raise @protocol.AppError {
     let _ = store.create_task("user", params)
@@ -85,7 +85,7 @@ async test "a repo in several projects must be named, one with none is a conflic
   let store = Store::open(dir + "/store.sqlite")
   let first = store.create_project("user", "First")
   let second = store.create_project("user", "Second")
-  let repo = store.add_repo("user", Some(first.id), "/tmp/opencode/shared-repo")
+  let repo = store.add_repo("user", Some(first.id), git_repo(dir, name="shared-repo"))
   let _ = store.link_repo("user", repo.id, second.id)
   // Without a project, a repo linked twice lists every project, as main's %v.
   let ambiguous = mutation_error(fn() raise @protocol.AppError {
@@ -105,7 +105,7 @@ async test "a repo in several projects must be named, one with none is a conflic
   )
 
   // A repo linked to zero projects is a conflict, not the several-project error.
-  let lonely = store.add_repo("user", Some(first.id), "/tmp/opencode/lonely-repo")
+  let lonely = store.add_repo("user", Some(first.id), git_repo(dir, name="lonely-repo"))
   store.exec(
     "DELETE FROM project_repos WHERE repo_id = \{lonely.id}",
   )

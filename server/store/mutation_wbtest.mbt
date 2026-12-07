@@ -91,7 +91,7 @@ async test "in-review to backlog unqueues without a message" {
   let store = Store::open(dir + "/store.sqlite")
   defer store.close()
   let project = store.create_project("user", "Q")
-  let repo = store.add_repo("user", Some(project.id), "/tmp/opencode/q1")
+  let repo = store.add_repo("user", Some(project.id), git_repo(dir, name="q1"))
   let task = store.create_task("user", {
     project_id: None,
     repo_id: repo.id,
@@ -142,7 +142,7 @@ async test "a message is only valid when requesting changes" {
   let store = Store::open(dir + "/store.sqlite")
   defer store.close()
   let project = store.create_project("user", "M")
-  let repo = store.add_repo("user", Some(project.id), "/tmp/opencode/m1")
+  let repo = store.add_repo("user", Some(project.id), git_repo(dir, name="m1"))
   let task = store.create_task("user", {
     project_id: None,
     repo_id: repo.id,
@@ -182,7 +182,7 @@ async test "request changes requires a message and records it first" {
   let store = Store::open(dir + "/store.sqlite")
   defer store.close()
   let project = store.create_project("user", "C")
-  let repo = store.add_repo("user", Some(project.id), "/tmp/opencode/c1")
+  let repo = store.add_repo("user", Some(project.id), git_repo(dir, name="c1"))
   let task = store.create_task("user", {
     project_id: None,
     repo_id: repo.id,
@@ -223,7 +223,7 @@ async test "a superstate the task already holds is a silent no-op" {
   let store = Store::open(dir + "/store.sqlite")
   defer store.close()
   let project = store.create_project("user", "N")
-  let repo = store.add_repo("user", Some(project.id), "/tmp/opencode/n1")
+  let repo = store.add_repo("user", Some(project.id), git_repo(dir, name="n1"))
   let task = store.create_task("user", {
     project_id: None,
     repo_id: repo.id,
@@ -273,7 +273,7 @@ async test "blocked and scheduler statuses are refused on update" {
   let store = Store::open(dir + "/store.sqlite")
   defer store.close()
   let project = store.create_project("user", "R")
-  let repo = store.add_repo("user", Some(project.id), "/tmp/opencode/r1")
+  let repo = store.add_repo("user", Some(project.id), git_repo(dir, name="r1"))
   let task = store.create_task("user", {
     project_id: None,
     repo_id: repo.id,
@@ -310,7 +310,7 @@ async test "a blocked task cannot move before it is unblocked" {
   let store = Store::open(dir + "/store.sqlite")
   defer store.close()
   let project = store.create_project("user", "B")
-  let repo = store.add_repo("user", Some(project.id), "/tmp/opencode/b1")
+  let repo = store.add_repo("user", Some(project.id), git_repo(dir, name="b1"))
   let task = store.create_task("user", {
     project_id: None,
     repo_id: repo.id,
@@ -340,7 +340,7 @@ async test "a timed-out input refuses moves and names its session" {
   let store = Store::open(dir + "/store.sqlite")
   defer store.close()
   let project = store.create_project("user", "T")
-  let repo = store.add_repo("user", Some(project.id), "/tmp/opencode/t1")
+  let repo = store.add_repo("user", Some(project.id), git_repo(dir, name="t1"))
   let task = store.create_task("user", {
     project_id: None,
     repo_id: repo.id,
@@ -387,7 +387,7 @@ async test "a scheduler-owned task refuses a human move with main's hint" {
   let store = Store::open(dir + "/store.sqlite")
   defer store.close()
   let project = store.create_project("user", "S")
-  let repo = store.add_repo("user", Some(project.id), "/tmp/opencode/s1")
+  let repo = store.add_repo("user", Some(project.id), git_repo(dir, name="s1"))
   let task = store.create_task("user", {
     project_id: None,
     repo_id: repo.id,
@@ -435,7 +435,7 @@ async test "block refuses disallowed states and records its message first" {
   let store = Store::open(dir + "/store.sqlite")
   defer store.close()
   let project = store.create_project("user", "K")
-  let repo = store.add_repo("user", Some(project.id), "/tmp/opencode/k1")
+  let repo = store.add_repo("user", Some(project.id), git_repo(dir, name="k1"))
   let todo = store.create_task("user", {
     project_id: None,
     repo_id: repo.id,
@@ -515,7 +515,7 @@ async test "block is refused from both timed-out leaves" {
   let store = Store::open(dir + "/store.sqlite")
   defer store.close()
   let project = store.create_project("user", "X")
-  let repo = store.add_repo("user", Some(project.id), "/tmp/opencode/x1")
+  let repo = store.add_repo("user", Some(project.id), git_repo(dir, name="x1"))
   for leaf in ["blocked.timeout_input", "blocked.timeout_idle"] {
     let task = store.create_task("user", {
       project_id: None,
@@ -550,7 +550,7 @@ async test "review refuses a task that is not in review" {
   let store = Store::open(dir + "/store.sqlite")
   defer store.close()
   let project = store.create_project("user", "V")
-  let repo = store.add_repo("user", Some(project.id), "/tmp/opencode/v1")
+  let repo = store.add_repo("user", Some(project.id), git_repo(dir, name="v1"))
   let backlog = store.create_task("user", {
     project_id: None,
     repo_id: repo.id,
@@ -610,7 +610,7 @@ async test "update validates a non-positive repository id before the task" {
   let store = Store::open(dir + "/store.sqlite")
   defer store.close()
   let project = store.create_project("user", "I")
-  let repo = store.add_repo("user", Some(project.id), "/tmp/opencode/i1")
+  let repo = store.add_repo("user", Some(project.id), git_repo(dir, name="i1"))
   let task = store.create_task("user", {
     project_id: None,
     repo_id: repo.id,
@@ -648,7 +648,7 @@ async test "comment mutations report the comment before the task" {
   let store = Store::open(dir + "/store.sqlite")
   defer store.close()
   let project = store.create_project("user", "L")
-  let repo = store.add_repo("user", Some(project.id), "/tmp/opencode/l1")
+  let repo = store.add_repo("user", Some(project.id), git_repo(dir, name="l1"))
   let task = store.create_task("user", {
     project_id: None,
     repo_id: repo.id,

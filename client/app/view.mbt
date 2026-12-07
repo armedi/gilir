@@ -128,11 +128,11 @@ fn priority_mark(priority : Priority) -> Html {
   }
   span(
     class="priority-mark priority-" + priority.to_string(),
-    attrs=@html.Attrs::build().attribute("title", "Priority: " + priority_label(priority)),
-    [
-      ..cells,
-      span(class="sr-only", "Priority: " + priority_label(priority)),
-    ],
+    attrs=@html.Attrs::build().attribute(
+      "title",
+      "Priority: " + priority_label(priority),
+    ),
+    [..cells, span(class="sr-only", "Priority: " + priority_label(priority))],
   )
 }
 
@@ -204,6 +204,59 @@ fn substate_tone(status : TaskStatus) -> String {
   }
 }
 
+///|
+/// An in-app link: a real href (refresh, copy, middle-click and open-in-new-tab
+/// all work) whose plain click becomes a `pushState` navigation. Rabbita's
+/// captured-link listener prevents the default unless Ctrl/Meta is held, so a
+/// Ctrl/Meta-click is left to the browser and the handler steps aside.
+fn route_link(
+  class : String,
+  href : String,
+  emit : @cmd.Emit[Msg],
+  children : Array[Html],
+) -> Html {
+  a(
+    class~,
+    href~,
+    attrs=@html.Attrs::build().on_click(fn(event) {
+      if event.get_meta_key() || event.get_ctrl_key() {
+        @rabbita.none
+      } else {
+        emit(Navigate(href))
+      }
+    }),
+    children,
+  )
+}
+
+///|
+/// The header call to action: main points it at the new-task composer when a
+/// repository exists and at the add-repository form when none does.
+fn primary_href(model : Model) -> String {
+  if model.repos.length() > 0 {
+    "/tasks/new"
+  } else {
+    "/projects/repos/new"
+  }
+}
+
+///|
+fn primary_label(model : Model) -> String {
+  if model.repos.length() > 0 {
+    "New task"
+  } else {
+    "Add repository"
+  }
+}
+
+///|
+/// The queue footer link toggles between the queue and the management screen.
+fn footer_href(route : Route) -> String {
+  match route {
+    Projects | AddRepo => "/"
+    _ => "/projects"
+  }
+}
 
 ///|
 fn task_row(
@@ -237,75 +290,71 @@ fn task_row(
   }
   let tone = substate_tone(task.status)
   li(class=classes, [
-    a(
-      class="task-row-open",
-      href="/tasks/" + task.id.to_string(),
-      attrs=@html.Attrs::build().on_click(fn(_event) {
-        emit(Select(task.id))
-      }),
-      [
-        span(class="task-row-top", [
-          priority_mark(task.priority),
-          span(class="task-id", task.id.to_string()),
-          span(class="task-title", name),
-        ]),
-        span(class="task-row-meta", [
-          span(class="task-row-sub", [
-            if project_name.length() > 0 {
-              span(project_name)
-            } else {
-              text("")
-            },
-            if project_name.length() > 0 && project_name != repo_label {
-              span(attrs=@html.Attrs::build().attribute("aria-hidden", "true"), "/")
-            } else {
-              text("")
-            },
+    route_link("task-row-open", task_path(task.id.to_string()), emit, [
+      span(class="task-row-top", [
+        priority_mark(task.priority),
+        span(class="task-id", task.id.to_string()),
+        span(class="task-title", name),
+      ]),
+      span(class="task-row-meta", [
+        span(class="task-row-sub", [
+          if project_name.length() > 0 {
+            span(project_name)
+          } else {
+            text("")
+          },
+          if project_name.length() > 0 && project_name != repo_label {
             span(
-              class="task-repo-mono",
-              attrs=@html.Attrs::build().attribute(
-                "title",
-                match repo {
-                  Some(found) => found.path
-                  None => ""
-                },
-              ),
-              repo_label,
+              attrs=@html.Attrs::build().attribute("aria-hidden", "true"),
+              "/",
+            )
+          } else {
+            text("")
+          },
+          span(
+            class="task-repo-mono",
+            attrs=@html.Attrs::build().attribute(
+              "title",
+              match repo {
+                Some(found) => found.path
+                None => ""
+              },
             ),
-            if tone.length() > 0 {
-              span(
-                class="substate-inline tone-" + tone,
-                attrs=@html.Attrs::build().attribute("title", task.status_detail),
-                substate_label(task.status),
-              )
-            } else {
-              text("")
-            },
-          ]),
-          time(
-            class="task-time",
-            attrs=@html.Attrs::build()
-              .attribute("datetime", format_time(task.updated_at))
-              .attribute("title", format_time(task.updated_at)),
-            relative_time(task.updated_at),
+            repo_label,
           ),
+          if tone.length() > 0 {
+            span(
+              class="substate-inline tone-" + tone,
+              attrs=@html.Attrs::build().attribute("title", task.status_detail),
+              substate_label(task.status),
+            )
+          } else {
+            text("")
+          },
         ]),
-      ],
-    ),
+        time(
+          class="task-time",
+          attrs=@html.Attrs::build()
+            .attribute("datetime", format_time(task.updated_at))
+            .attribute("title", format_time(task.updated_at)),
+          relative_time(task.updated_at),
+        ),
+      ]),
+    ]),
   ])
 }
 
 ///|
 fn task_groups() -> Array[(String, String)] {
   [
-  ("waiting", "Waiting"),
-  ("in-review", "In review"),
-  ("in-progress", "In progress"),
-  ("blocked", "Blocked"),
-  ("failed", "Failed"),
-  ("todo", "Todo"),
-  ("backlog", "Backlog"),
-  ("done", "Done"),
+    ("waiting", "Waiting"),
+    ("in-review", "In review"),
+    ("in-progress", "In progress"),
+    ("blocked", "Blocked"),
+    ("failed", "Failed"),
+    ("todo", "Todo"),
+    ("backlog", "Backlog"),
+    ("done", "Done"),
   ]
 }
 
@@ -348,44 +397,50 @@ fn task_list(
   visible : Array[Task],
   emit : @cmd.Emit[Msg],
 ) -> Html {
-  div(class="task-list", [
-    ..group_tasks(visible).map(fn(group) {
-      let (status, label, members) = group
-      section(class="task-group", [
-        h3(class="task-group-heading", [
-          button(
-            class="task-group-toggle",
-            attrs=@html.Attrs::build().attribute("aria-expanded", "true"),
-            [
-              span(
-                class="task-group-chevron",
-                attrs=@html.Attrs::build().attribute("aria-hidden", "true"),
-                "",
-              ),
-              span(
-                class="task-group-dot status-" + status,
-                attrs=@html.Attrs::build().attribute("aria-hidden", "true"),
-                "",
-              ),
-              span(class="task-group-label", label),
-              span(
-                class="task-group-count",
-                members.length().to_string(),
-              ),
-            ],
-          ),
-        ]),
-        div([
-          ul(
-            class="task-rows",
-            members.map(fn(task) {
-              task_row(task, model.selected, model.projects, model.repos, emit)
-            }),
-          ),
-        ]),
-      ])
-    }),
-  ])
+  div(
+    class="task-list",
+    [
+      ..group_tasks(visible).map(fn(group) {
+        let (status, label, members) = group
+        section(class="task-group", [
+          h3(class="task-group-heading", [
+            button(
+              class="task-group-toggle",
+              attrs=@html.Attrs::build().attribute("aria-expanded", "true"),
+              [
+                span(
+                  class="task-group-chevron",
+                  attrs=@html.Attrs::build().attribute("aria-hidden", "true"),
+                  "",
+                ),
+                span(
+                  class="task-group-dot status-" + status,
+                  attrs=@html.Attrs::build().attribute("aria-hidden", "true"),
+                  "",
+                ),
+                span(class="task-group-label", label),
+                span(class="task-group-count", members.length().to_string()),
+              ],
+            ),
+          ]),
+          div([
+            ul(
+              class="task-rows",
+              members.map(fn(task) {
+                task_row(
+                  task,
+                  model.selected(),
+                  model.projects,
+                  model.repos,
+                  emit,
+                )
+              }),
+            ),
+          ]),
+        ])
+      }),
+    ],
+  )
 }
 
 ///|
@@ -413,163 +468,224 @@ fn body_block(model : Model, emit : @cmd.Emit[Msg]) -> Html {
   let editor = model.body_editor
   let unsaved = editor.dirty()
   if !editor.editing {
-    section(class="task-body-block", [
-      div(class="task-body-view-wrap", [
-        div(class="task-body-head", [
-          if !unsaved {
+    section(
+      class="task-body-block",
+      attrs=@html.Attrs::build().attribute("aria-label", "Task body"),
+      [
+        div(class="task-body-view-wrap", [
+          div(class="task-body-head", [
+            if !unsaved {
+              button(
+                class="btn btn-ghost btn-sm",
+                type_="button",
+                attrs=@html.Attrs::build().attribute(
+                  "aria-label", "Edit task body",
+                ),
+                on_click=emit(BodyEditRequested),
+                "Edit",
+              )
+            } else {
+              text("")
+            },
+          ]),
+          if unsaved {
+            div(
+              class="task-body-unsaved",
+              attrs=@html.Attrs::build()
+                .attribute("role", "group")
+                .attribute("aria-label", "Unsaved body changes"),
+              [
+                span(class="task-body-unsaved-label", "Unsaved changes"),
+                div(class="action-group", [
+                  button(
+                    class="btn btn-primary btn-sm",
+                    type_="button",
+                    on_click=emit(BodySaveRequested),
+                    if editor.busy {
+                      "Saving…"
+                    } else {
+                      "Save"
+                    },
+                  ),
+                  button(
+                    class="btn btn-secondary btn-sm",
+                    type_="button",
+                    on_click=emit(BodyEditRequested),
+                    "Edit",
+                  ),
+                  button(
+                    class="btn btn-ghost btn-sm",
+                    type_="button",
+                    on_click=emit(BodyDiscardRequested),
+                    "Discard",
+                  ),
+                ]),
+              ],
+            )
+          } else {
+            text("")
+          },
+          if editor.draft.trim().length() == 0 {
             button(
-              class="btn btn-ghost btn-sm",
-              attrs=@html.Attrs::build().attribute(
-                "aria-label",
-                "Edit task body",
-              ),
+              class="task-body-placeholder",
+              type_="button",
               on_click=emit(BodyEditRequested),
-              "Edit",
+              "Add a body…",
+            )
+          } else {
+            div(
+              class="task-body-view",
+              attrs=@html.Attrs::build().attribute("data-body-host", ""),
+              [markdown_html(editor.draft, true)],
+            )
+          },
+          if editor.error.length() > 0 {
+            p(
+              class="field-error",
+              attrs=@html.Attrs::build()
+                .attribute("id", "task-body-error")
+                .attribute("role", "alert"),
+              editor.error,
             )
           } else {
             text("")
           },
         ]),
-        if unsaved {
-          div(
-            class="task-body-unsaved",
-            attrs=@html.Attrs::build()
-              .attribute("role", "group")
-              .attribute("aria-label", "Unsaved body changes"),
-            [
-              span(class="task-body-unsaved-label", "Unsaved changes"),
+      ],
+    )
+  } else {
+    section(
+      class="task-body-block",
+      attrs=@html.Attrs::build().attribute("aria-label", "Task body"),
+      [
+        div(
+          class="composer-box task-body-editor",
+          attrs=@html.Attrs::build().attribute("data-body-editor-host", ""),
+          [
+            div(class="task-body-editor-tabs", [
+              div(
+                class="segmented segmented-compact",
+                attrs=@html.Attrs::build()
+                  .attribute("role", "group")
+                  .attribute("aria-label", "Body mode"),
+                [
+                  button(
+                    class=if editor.mode == Write {
+                      "segmented-item active"
+                    } else {
+                      "segmented-item"
+                    },
+                    type_="button",
+                    attrs=@html.Attrs::build().attribute(
+                      "aria-pressed",
+                      if editor.mode == Write {
+                        "true"
+                      } else {
+                        "false"
+                      },
+                    ),
+                    on_click=emit(BodyModeChanged(Write)),
+                    "Write",
+                  ),
+                  button(
+                    class=if editor.mode == Preview {
+                      "segmented-item active"
+                    } else {
+                      "segmented-item"
+                    },
+                    type_="button",
+                    attrs=@html.Attrs::build().attribute(
+                      "aria-pressed",
+                      if editor.mode == Preview {
+                        "true"
+                      } else {
+                        "false"
+                      },
+                    ),
+                    on_click=emit(BodyModeChanged(Preview)),
+                    "Preview",
+                  ),
+                ],
+              ),
+            ]),
+            label(class="sr-only", for_="task-body-input", "Task body"),
+            if editor.mode == Write {
+              textarea(
+                class="composer-textarea task-body-textarea",
+                id="task-body-input",
+                placeholder="Add a body…",
+                value=editor.draft,
+                disabled=editor.busy,
+                attrs=@html.Attrs::build()
+                  .attribute("rows", "8")
+                  .attribute("data-body-editor", "")
+                  .attribute(
+                    "aria-invalid",
+                    if editor.error.length() > 0 {
+                      "true"
+                    } else {
+                      "false"
+                    },
+                  )
+                  .attribute(
+                    "aria-describedby",
+                    if editor.error.length() > 0 {
+                      "task-body-edit-error"
+                    } else {
+                      ""
+                    },
+                  ),
+                on_input=@cmd.Emit(fn(value) { emit(BodyDraftChanged(value)) }),
+                "",
+              )
+            } else {
+              div(class="markdown-preview-well task-body-preview", [
+                if editor.draft.trim().length() == 0 {
+                  p(class="muted-small", "Nothing to preview yet.")
+                } else {
+                  markdown_html(editor.draft, false)
+                },
+              ])
+            },
+            div(class="composer-toolbar", [
+              span(
+                class="composer-hint",
+                "Markdown supported · ⌘↵ to save · Esc to cancel",
+              ),
               div(class="action-group", [
                 button(
-                  class="btn btn-primary btn-sm",
-                  on_click=emit(BodySaveRequested),
-                  if editor.busy { "Saving…" } else { "Save" },
-                ),
-                button(
-                  class="btn btn-secondary btn-sm",
-                  on_click=emit(BodyEditRequested),
-                  "Edit",
-                ),
-                button(
                   class="btn btn-ghost btn-sm",
+                  type_="button",
                   on_click=emit(BodyDiscardRequested),
-                  "Discard",
+                  "Cancel",
+                ),
+                button(
+                  class="btn btn-primary btn-sm",
+                  type_="button",
+                  on_click=emit(BodySaveRequested),
+                  if editor.busy {
+                    "Saving…"
+                  } else {
+                    "Save"
+                  },
                 ),
               ]),
-            ],
-          )
-        } else {
-          text("")
-        },
-        if editor.draft.trim().length() == 0 {
-          button(
-            class="task-body-placeholder",
-            on_click=emit(BodyEditRequested),
-            "Add a body…",
-          )
-        } else {
-          div(
-            class="task-body-view",
-            attrs=@html.Attrs::build().attribute("data-body-host", ""),
-            [markdown_html(editor.draft, true)],
-          )
-        },
-        if editor.error.length() > 0 {
-          p(
-            class="field-error",
-            attrs=@html.Attrs::build().attribute("role", "alert"),
-            editor.error,
-          )
-        } else {
-          text("")
-        },
-      ]),
-    ])
-  } else {
-    section(class="task-body-block", [
-      div(class="composer-box task-body-editor", [
-        div(class="task-body-editor-tabs", [
-          div(
-            class="segmented segmented-compact",
-            attrs=@html.Attrs::build()
-              .attribute("role", "group")
-              .attribute("aria-label", "Body mode"),
-            [
-              button(
-                class=if editor.mode == Write {
-                  "segmented-item active"
-                } else {
-                  "segmented-item"
-                },
-                attrs=@html.Attrs::build().attribute(
-                  "aria-pressed",
-                  if editor.mode == Write { "true" } else { "false" },
-                ),
-                on_click=emit(BodyModeChanged(Write)),
-                "Write",
-              ),
-              button(
-                class=if editor.mode == Preview {
-                  "segmented-item active"
-                } else {
-                  "segmented-item"
-                },
-                attrs=@html.Attrs::build().attribute(
-                  "aria-pressed",
-                  if editor.mode == Preview { "true" } else { "false" },
-                ),
-                on_click=emit(BodyModeChanged(Preview)),
-                "Preview",
-              ),
-            ],
-          ),
-        ]),
-        if editor.mode == Write {
-          textarea(
-            class="composer-textarea task-body-textarea",
-            placeholder="Add a body…",
-            value=editor.draft,
-            disabled=editor.busy,
-            attrs=@html.Attrs::build()
-              .attribute("rows", "8")
-              .attribute("data-body-editor", ""),
-            on_input=@cmd.Emit(fn(value) { emit(BodyDraftChanged(value)) }),
-            "",
-          )
-        } else {
-          div(class="markdown-preview-well task-body-preview", [
-            if editor.draft.trim().length() == 0 {
-              p(class="muted-small", "Nothing to preview yet.")
+            ]),
+            if editor.error.length() > 0 {
+              p(
+                class="field-error",
+                attrs=@html.Attrs::build()
+                  .attribute("id", "task-body-edit-error")
+                  .attribute("role", "alert"),
+                editor.error,
+              )
             } else {
-              markdown_html(editor.draft, false)
+              text("")
             },
-          ])
-        },
-        div(class="composer-toolbar", [
-          span(class="composer-hint", "Markdown supported · ⌘↵ to save · Esc to cancel"),
-          div(class="action-group", [
-            button(
-              class="btn btn-ghost btn-sm",
-              on_click=emit(BodyDiscardRequested),
-              "Cancel",
-            ),
-            button(
-              class="btn btn-primary btn-sm",
-              on_click=emit(BodySaveRequested),
-              if editor.busy { "Saving…" } else { "Save" },
-            ),
-          ]),
-        ]),
-        if editor.error.length() > 0 {
-          p(
-            class="field-error",
-            attrs=@html.Attrs::build().attribute("role", "alert"),
-            editor.error,
-          )
-        } else {
-          text("")
-        },
-      ]),
-    ])
+          ],
+        ),
+      ],
+    )
   }
 }
 
@@ -586,7 +702,80 @@ fn json_text(data : @json.Json, name : String) -> String {
 }
 
 ///|
-fn event_title(kind : String) -> String {
+/// The keys of an object-valued field, in insertion order, which is what
+/// main's `Object.keys(data.new)` lists in a `task.updated` summary.
+fn json_object_keys(data : @json.Json, name : String) -> Array[String] {
+  let keys : Array[String] = []
+  match data {
+    @json.Json::Object(fields) =>
+      match fields.get(name) {
+        Some(@json.Json::Object(changed)) =>
+          for key, _ in changed {
+            keys.push(key.replace_all(old="_", new=" "))
+          }
+        _ => ()
+      }
+    _ => ()
+  }
+  keys
+}
+
+///|
+fn ascii_upper_char(ch : Char) -> Char {
+  if ch >= 'a' && ch <= 'z' {
+    (ch.to_int() - 32).unsafe_to_char()
+  } else {
+    ch
+  }
+}
+
+///|
+/// main's `humanize`: `_`, `.` and `-` become spaces, the text is trimmed and
+/// its first letter upper-cased. An empty value says "Unknown".
+fn humanize(value : String) -> String {
+  let raw = value.trim().to_owned()
+  let mut buffer = ""
+  let mut last_space = false
+  for i = 0; i < raw.length(); i = i + 1 {
+    let ch = raw.get_char(i).unwrap()
+    if ch == '_' || ch == '.' || ch == '-' {
+      if !last_space {
+        buffer = buffer + " "
+        last_space = true
+      }
+    } else {
+      buffer = buffer + ch.to_string()
+      last_space = ch == ' '
+    }
+  }
+  let text = buffer.trim().to_owned()
+  if text.length() == 0 {
+    return "Unknown"
+  }
+  let first = ascii_upper_char(text.get_char(0).unwrap())
+  first.to_string() + text[1:].to_owned()
+}
+
+///|
+/// main's `normalizeType`: a known type is used verbatim, and any other type has
+/// its `_` turned into `.` so an older `task.dependency_added` spelling and the
+/// `task.dependency.added` style both resolve.
+fn normalize_type(kind : String) -> String {
+  let raw = ascii_lower(kind)
+  if event_title_of(raw).length() > 0 {
+    return raw
+  }
+  let mut buffer = ""
+  for i = 0; i < raw.length(); i = i + 1 {
+    let ch = raw.get_char(i).unwrap()
+    buffer = buffer + (if ch == '_' { "." } else { ch.to_string() })
+  }
+  buffer
+}
+
+///|
+/// main's `EVENT_TITLES` lookup. An unknown type yields "".
+fn event_title_of(kind : String) -> String {
   match kind {
     "task.created" => "Created task"
     "task.updated" => "Updated task"
@@ -595,13 +784,25 @@ fn event_title(kind : String) -> String {
     "task.priority_changed" => "Priority"
     "task.worktree_recorded" => "Worktree prepared"
     "task.commented" => "Comment"
-    "task.dependency_added" | "dependency.added" => "Added blocker"
-    "task.dependency_removed" | "dependency.removed" => "Removed blocker"
+    "task.dependency_added" => "Added blocker"
+    "task.dependency_removed" => "Removed blocker"
     "task.review_approved" => "Approved"
     "task.review_changes_requested" => "Requested changes"
     "session.linked" => "OpenCode session"
     "session.outcome" => "Session finished"
-    _ => kind
+    _ => ""
+  }
+}
+
+///|
+/// The event's row title. An unknown type falls back to `humanize` of the raw
+/// value, which also explains the `_`→`.` normalisation above.
+fn event_title(kind : String) -> String {
+  let known = event_title_of(normalize_type(kind))
+  if known.length() > 0 {
+    known
+  } else {
+    humanize(if kind.length() > 0 { kind } else { "activity" })
   }
 }
 
@@ -623,17 +824,33 @@ fn status_reason_label(reason : String) -> String {
 fn status_from_text(text : String) -> String {
   match @domain.TaskStatus::parse(text) {
     Some(status) => full_status_label(status)
-    None => if text.length() > 0 { text } else { "Unknown" }
+    // main's `fullStatusLabel` falls back to the parent's label (or `humanize`)
+    // for a value the parser does not know.
+    None => status_label_text(text)
   }
 }
 
 ///|
+/// main's `parentStatus`: the top-level state of a leaf status, so
+/// `todo.changes_requested` is `todo` and `blocked.timeout_input` is `blocked`.
+fn parent_status_of(text : String) -> String {
+  match text.find(".") {
+    Some(index) => text[:index].to_owned()
+    None => text
+  }
+}
+
+///|
+/// main's `eventTone`: outcomes and statuses are compared case-insensitively
+/// and on the parent status, so a capitalised `Succeeded` or a leaf
+/// `in-review.x` picks the right dot colour.
 fn activity_tone(activity : Activity) -> String {
-  match activity.kind {
+  let kind = normalize_type(activity.kind)
+  match kind {
     "task.review_approved" => "accent"
     "task.review_changes_requested" => "review"
     "session.outcome" => {
-      let outcome = json_text(activity.data, "outcome")
+      let outcome = ascii_lower(json_text(activity.data, "outcome"))
       match outcome {
         "success" | "succeeded" => "accent"
         "error" | "failed" => "danger"
@@ -641,15 +858,12 @@ fn activity_tone(activity : Activity) -> String {
       }
     }
     "task.status_changed" => {
-      let next = json_text(activity.data, "new")
-      if next.has_prefix("in-review") {
-        "review"
-      } else if next == "done" {
-        "accent"
-      } else if next == "failed" || next.has_prefix("blocked") {
-        "danger"
-      } else {
-        "neutral"
+      let next = parent_status_of(json_text(activity.data, "new"))
+      match next {
+        "in-review" => "review"
+        "done" => "accent"
+        "failed" | "blocked" => "danger"
+        _ => "neutral"
       }
     }
     _ => "neutral"
@@ -657,155 +871,300 @@ fn activity_tone(activity : Activity) -> String {
 }
 
 ///|
+/// main's `shortId`: ids longer than 22 characters are cut to 18 plus an
+/// ellipsis.
+fn short_id(value : String) -> String {
+  if value.length() <= 22 {
+    value
+  } else {
+    value[:18].to_owned() + "…"
+  }
+}
+
+///|
+/// main's `asText`: a JSON scalar as text, `""` when it is not a string.
+fn json_any_text(data : @json.Json, name : String) -> String {
+  match data {
+    @json.Json::Object(fields) =>
+      match fields.get(name) {
+        Some(@json.Json::String(value)) => value
+        Some(@json.Json::Number(n, ..)) => n.to_string()
+        _ => ""
+      }
+    _ => ""
+  }
+}
+
+///|
+/// The first non-empty text value among `names`, which is how main accepts an
+/// old and a new spelling of the same field.
+fn first_text(data : @json.Json, names : Array[String]) -> String {
+  for name in names {
+    let value = json_any_text(data, name)
+    if value.length() > 0 {
+      return value
+    }
+  }
+  ""
+}
+
+///|
+/// main's `statusLabel` for a raw status string: the parent's label, falling
+/// back to `humanize` for an unknown value.
+fn status_label_text(text : String) -> String {
+  match @domain.TaskStatus::parse(parent_status_of(text)) {
+    Some(status) => status_label(status)
+    None =>
+      humanize(
+        if parent_status_of(text).length() > 0 {
+          parent_status_of(text)
+        } else {
+          "unknown"
+        },
+      )
+  }
+}
+
+///|
+/// main's `priorityLabel` for a raw priority string.
+fn priority_label_text(text : String) -> String {
+  match @domain.Priority::parse(text) {
+    Some(priority) => priority_label(priority)
+    None => humanize(if text.length() > 0 { text } else { "unknown" })
+  }
+}
+
+///|
 /// The human-readable summary line for an activity event, mirroring
-/// `renderSummary` in the original `ActivityFeed`.
-fn activity_summary(activity : Activity) -> Html {
-  match activity.kind {
+/// `renderSummary` in the original `ActivityFeed`. `None` means main renders no
+/// summary span at all.
+fn activity_summary(activity : Activity) -> Html? {
+  let kind = normalize_type(activity.kind)
+  match activity.data {
+    @json.Json::Object(_) => ()
+    _ => return None
+  }
+  match kind {
     "task.status_changed" => {
       let old = json_text(activity.data, "old")
       let new = json_text(activity.data, "new")
+      if old.length() == 0 && new.length() == 0 {
+        return None
+      }
       let reason = status_reason_label(json_text(activity.data, "reason"))
       let detail = json_text(activity.data, "detail").trim().to_owned()
-      span([
-        if reason.length() > 0 {
-          span(reason + ": ")
-        } else {
-          text("")
-        },
-        text(status_from_text(old) + " → "),
-        strong(status_from_text(new)),
-        if detail.length() > 0 {
-          span(class="activity-status-detail", " — " + detail)
-        } else {
-          text("")
-        },
-      ])
+      Some(
+        span([
+          if reason.length() > 0 {
+            span(reason + ": ")
+          } else {
+            text("")
+          },
+          text(status_from_text(old) + " → "),
+          strong(status_from_text(new)),
+          if detail.length() > 0 {
+            span(class="activity-status-detail", " — " + detail)
+          } else {
+            text("")
+          },
+        ]),
+      )
     }
     "task.priority_changed" => {
       let old = json_text(activity.data, "old")
       let new = json_text(activity.data, "new")
-      let label = fn(value : String) -> String {
-        match @domain.Priority::parse(value) {
-          Some(priority) => priority_label(priority)
-          None => value
-        }
+      if old.length() == 0 && new.length() == 0 {
+        return None
       }
-      span([text(label(old) + " → "), strong(label(new))])
+      Some(
+        span([
+          text(priority_label_text(old) + " → "),
+          strong(priority_label_text(new)),
+        ]),
+      )
+    }
+    "task.updated" => {
+      // main reads the changed field names out of `new` and lists them with
+      // their `_` turned into a space.
+      let fields = json_object_keys(activity.data, "new")
+      if fields.length() > 0 {
+        Some(span("Changed " + fields.join(", ")))
+      } else {
+        None
+      }
+    }
+    "task.created" => {
+      let status = json_text(activity.data, "status")
+      let priority = json_text(activity.data, "priority")
+      let parts : Array[String] = []
+      if status.length() > 0 {
+        parts.push(status_label_text(status))
+      }
+      if priority.length() > 0 {
+        parts.push(priority_label_text(priority) + " priority")
+      }
+      if parts.length() > 0 {
+        Some(span(parts.join(", ")))
+      } else {
+        None
+      }
+    }
+    "task.dependency_added"
+    | "task.dependency_removed"
+    | "dependency.added"
+    | "dependency.removed" => {
+      // main accepts `blocker_id`, `depends_on_id` or `id`; the port's server
+      // sends `depends_on`, so read that too.
+      let blocker = first_text(activity.data, [
+        "blocker_id", "depends_on_id", "depends_on", "id",
+      ])
+      if blocker.length() > 0 {
+        Some(span(class="activity-inline-mono", blocker))
+      } else {
+        None
+      }
     }
     "session.linked" => {
-      let url = json_text(activity.data, "url")
       let id = json_text(activity.data, "session_id")
-      if url.has_prefix("http://") || url.has_prefix("https://") {
-        a(
-          class="activity-inline-mono",
-          href=url,
-          attrs=@html.Attrs::build()
-            .attribute("target", "_blank")
-            .attribute("rel", "noopener noreferrer"),
-          id + " ↗",
+      let label = if id.length() > 0 { short_id(id) } else { "Open session" }
+      // main routes this through `safeHttpUrl`, which accepts relative and
+      // upper-case forms and rejects any other protocol.
+      let url = safe_http_url(json_text(activity.data, "url"))
+      if url.length() > 0 {
+        Some(
+          a(
+            class="activity-inline-mono",
+            href=url,
+            target=Blank,
+            rel="noopener noreferrer",
+            escape=true,
+            label + " ↗",
+          ),
         )
       } else if id.length() > 0 {
-        span(class="activity-inline-mono", id)
+        Some(span(class="activity-inline-mono", label))
       } else {
-        span("OpenCode session")
+        None
       }
     }
     "session.outcome" => {
-      let detail = json_text(activity.data, "detail")
-      let outcome = json_text(activity.data, "outcome")
-      span(if detail.length() > 0 { detail } else { outcome })
+      let detail = json_text(activity.data, "detail").trim().to_owned()
+      let outcome = json_text(activity.data, "outcome").trim().to_owned()
+      let value = if detail.length() > 0 { detail } else { outcome }
+      if value.length() > 0 {
+        Some(span(value))
+      } else {
+        None
+      }
     }
     "task.claimed" => {
       let attempt = json_text(activity.data, "attempt_id")
-      span(class="activity-inline-mono", "attempt " + attempt)
+      if attempt.length() > 0 {
+        Some(span(class="activity-inline-mono", "attempt " + short_id(attempt)))
+      } else {
+        None
+      }
     }
     "task.worktree_recorded" => {
       let worktree = json_text(activity.data, "worktree")
-      span(class="activity-inline-mono", worktree)
+      if worktree.length() > 0 {
+        Some(span(class="activity-inline-mono", worktree))
+      } else {
+        None
+      }
     }
-    _ => text("")
-  }
-}
-
-///|
-fn activity_item(activity : Activity) -> Html {
-  let message = json_text(activity.data, "message")
-  if activity.kind == "task.commented" && message.length() > 0 {
-    li(class="activity-comment-item", [
-      div(class="activity-comment-head", [
-        span(class="activity-comment-actor", activity.actor),
-        span(class="activity-comment-meta", [
-          time(
-            class="activity-comment-time",
-            format_datetime(activity.timestamp),
-          ),
-        ]),
-      ]),
-      comment_text(message),
-    ])
-  } else {
-    li(
-      class="activity-event tone-" + activity_tone(activity),
-      [
-        span(
-          class="activity-event-dot",
-          attrs=@html.Attrs::build().attribute("aria-hidden", "true"),
-          "",
-        ),
-        div(class="activity-event-body", [
-          span(class="activity-event-label", event_title(activity.kind)),
-          span(class="activity-event-summary", [activity_summary(activity)]),
-          span(class="activity-event-meta", activity.actor),
-        ]),
-      ],
-    )
-  }
-}
-
-///|
-fn banner_for(task : Task) -> (String, String, String)? {
-  match task.status {
-    @domain.Waiting(@domain.Input) =>
-      Some(
-        (
-          "Waiting for input",
-          "The OpenCode session is waiting for an answer. After 15 minutes Gilir frees its slot; answering resumes it.",
-          "",
-        ),
-      )
-    @domain.Waiting(@domain.Idle) =>
-      Some(
-        (
-          "Idle",
-          "The session stopped without moving the task to review. After 15 minutes Gilir frees its slot.",
-          "",
-        ),
-      )
-    @domain.Blocked(@domain.Timeout(@domain.Input)) =>
-      Some(
-        (
-          "Timed out waiting for input",
-          "Answer it in OpenCode and the task resumes by itself. It cannot be unblocked or reviewed meanwhile.",
-          "blocked",
-        ),
-      )
-    @domain.Blocked(@domain.Timeout(@domain.Idle)) =>
-      Some(
-        (
-          "Timed out idle",
-          "Move it to review if the work is done, or unblock it for a fresh attempt.",
-          "blocked",
-        ),
-      )
-    @domain.Failed =>
-      Some(
-        (
-          "Failed",
-          "Retry to queue a fresh attempt in the same worktree.",
-          "blocked",
-        ),
-      )
     _ => None
+  }
+}
+
+///|
+/// A banner explains a state that needs a person. `blocked` selects main's red
+/// title tone; `link` offers the last OpenCode session when there is one.
+pub struct Banner {
+  title : String
+  sub : String
+  blocked : Bool
+  link : Bool
+}
+
+///|
+/// The banner main's `banner()` derives from the status: manual blocks and
+/// reviews carry their own wording, and `blocked.timeout_*`/`waiting.*`/
+/// `failed` come from main's BANNERS table.
+fn banner(detail : TaskDetail) -> Banner? {
+  let task = detail.task
+  match task.status {
+    @domain.Blocked(@domain.Manual) =>
+      Some({
+        title: "Blocked",
+        sub: if detail.attempt is Some(_) {
+          "Unblock it to let the running session continue, or add a comment."
+        } else {
+          "This task is not dispatched until it is unblocked. Add a comment or unblock it."
+        },
+        blocked: true,
+        link: false,
+      })
+    @domain.InReview =>
+      Some({
+        title: "Ready for review",
+        sub: "Approve as-is, or describe what needs to change to re-queue for dispatch.",
+        blocked: false,
+        link: false,
+      })
+    @domain.Waiting(@domain.Input) =>
+      Some({
+        title: "Waiting for input",
+        sub: "The OpenCode session is waiting for an answer. After 15 minutes Gilir frees its slot; answering resumes it.",
+        blocked: false,
+        link: true,
+      })
+    @domain.Waiting(@domain.Idle) =>
+      Some({
+        title: "Idle",
+        sub: "The session stopped without moving the task to review. After 15 minutes Gilir frees its slot.",
+        blocked: false,
+        link: true,
+      })
+    @domain.Blocked(@domain.Timeout(@domain.Input)) =>
+      Some({
+        title: "Timed out waiting for input",
+        sub: "Answer it in OpenCode and the task resumes by itself. It cannot be unblocked or reviewed meanwhile.",
+        blocked: true,
+        link: true,
+      })
+    @domain.Blocked(@domain.Timeout(@domain.Idle)) =>
+      Some({
+        title: "Timed out idle",
+        sub: "Move it to review if the work is done, or unblock it for a fresh attempt.",
+        blocked: true,
+        link: true,
+      })
+    @domain.Failed =>
+      Some({
+        title: "Failed",
+        sub: "Retry to queue a fresh attempt in the same worktree.",
+        blocked: true,
+        link: false,
+      })
+    _ => None
+  }
+}
+
+///|
+/// The URL of the last OpenCode session, when it is safe to link (main's
+/// `safeHttpUrl`).
+fn session_url(detail : TaskDetail) -> String? {
+  if detail.sessions.length() == 0 {
+    return None
+  }
+  // main parses the value against the page and checks the protocol, so a
+  // relative or upper-case form is accepted and a `javascript:` one is not.
+  let url = safe_http_url(detail.sessions[detail.sessions.length() - 1].url)
+  if url.length() > 0 {
+    Some(url)
+  } else {
+    None
   }
 }
 
@@ -818,245 +1177,1058 @@ fn can_block(status : TaskStatus) -> Bool {
 }
 
 ///|
-fn detail_pane(model : Model, emit : @cmd.Emit[Msg]) -> Html {
-  match model.detail {
-    None => {
-      section(class="center-panel", [
-        div(class="pane-empty", [
-          h2("Select a task"),
-          p("Choose a task from the queue to inspect its body, sessions, and activity."),
-        ]),
-      ])
+fn is_timeout_input(status : TaskStatus) -> Bool {
+  status == @domain.Blocked(@domain.Timeout(@domain.Input))
+}
+
+///|
+fn is_timeout_idle(status : TaskStatus) -> Bool {
+  status == @domain.Blocked(@domain.Timeout(@domain.Idle))
+}
+
+///|
+/// main's `commentOnly`: nothing else claims the composer, so Comment is primary.
+fn comment_only(status : TaskStatus) -> Bool {
+  !can_block(status) &&
+  status != @domain.InReview &&
+  !is_blocked(status) &&
+  status != @domain.Failed
+}
+
+///|
+fn is_action(busy : Action?, action : Action) -> Bool {
+  match busy {
+    Some(current) => current == action
+    None => false
+  }
+}
+
+///|
+fn busy_label(
+  busy : Action?,
+  action : Action,
+  going : String,
+  idle : String,
+) -> String {
+  if is_action(busy, action) {
+    going
+  } else {
+    idle
+  }
+}
+
+///|
+fn composer_hint(status : TaskStatus, has_comment : Bool) -> String {
+  if (status == @domain.InReview || can_block(status)) && !has_comment {
+    if status == @domain.InReview {
+      "Add a comment to request changes"
+    } else {
+      "Explain why it is blocked"
     }
+  } else {
+    "Markdown supported · ⌘↵ to comment"
+  }
+}
+
+///|
+fn comment_id_of(activity : Activity) -> Int64? {
+  match activity.data {
+    @json.Json::Object(fields) =>
+      match fields.get("comment") {
+        Some(@json.Json::Object(comment)) =>
+          match comment.get("id") {
+            Some(@json.Json::Number(n, ..)) => Some(n.to_int64())
+            _ => None
+          }
+        _ => None
+      }
+    _ => None
+  }
+}
+
+///|
+fn live_comment(detail : TaskDetail, id : Int64) -> Comment? {
+  for comment in detail.comments {
+    if comment.id == id {
+      return Some(comment)
+    }
+  }
+  None
+}
+
+///|
+/// Whether an event is a move inside in-progress (prompt accepted, the settle
+/// debounce). main's `isSchedulerBookkeeping` hides those: the task is simply in
+/// progress throughout, so the feed would otherwise narrate noise.
+fn is_scheduler_bookkeeping(activity : Activity) -> Bool {
+  if normalize_type(activity.kind) != "task.status_changed" {
+    return false
+  }
+  match activity.data {
+    @json.Json::Object(_) =>
+      parent_status_of(json_text(activity.data, "old")) == "in-progress" &&
+      parent_status_of(json_text(activity.data, "new")) == "in-progress"
+    _ => false
+  }
+}
+
+///|
+/// main's `projectTaskActivity`: comment mutations are folded into the live
+/// comment row they belong to. main's event count reads this list, before the
+/// bookkeeping filter the component applies to rendering, so this does not hide
+/// in-progress moves. A removed comment disappears from the feed.
+fn project_activity(detail : TaskDetail) -> Array[Activity] {
+  let projected : Array[Activity] = []
+  for activity in detail.activity {
+    if activity.kind == "task.comment_edited" ||
+      activity.kind == "task.comment_removed" {
+      continue
+    }
+    if activity.kind == "task.commented" {
+      match comment_id_of(activity) {
+        Some(id) =>
+          match live_comment(detail, id) {
+            Some(_) => projected.push(activity)
+            None => continue
+          }
+        None => projected.push(activity)
+      }
+    } else {
+      projected.push(activity)
+    }
+  }
+  projected
+}
+
+///|
+fn activity_item(
+  model : Model,
+  detail : TaskDetail,
+  activity : Activity,
+  emit : @cmd.Emit[Msg],
+) -> Html {
+  if activity.kind == "task.commented" {
+    match comment_id_of(activity) {
+      Some(id) =>
+        match live_comment(detail, id) {
+          Some(comment) => return comment_item(model, activity, comment, emit)
+          None => ()
+        }
+      None => ()
+    }
+  }
+  // main trims the actor and falls back to "system" when it is blank.
+  let raw_actor = activity.actor.trim().to_owned()
+  let actor = if raw_actor.length() > 0 { raw_actor } else { "system" }
+  let body : Array[Html] = [
+    span(class="activity-event-label", event_title(activity.kind)),
+  ]
+  match activity_summary(activity) {
+    Some(summary) => body.push(span(class="activity-event-summary", [summary]))
+    None => ()
+  }
+  // A payload that is a bare string is shown verbatim in its own paragraph.
+  let raw_data = match activity.data {
+    @json.Json::String(value) =>
+      if value.trim().length() > 0 {
+        value
+      } else {
+        ""
+      }
+    _ => ""
+  }
+  if raw_data.length() > 0 {
+    body.push(p(class="activity-plain", raw_data))
+  }
+  li(class="activity-event tone-" + activity_tone(activity), [
+    span(
+      class="activity-event-dot",
+      attrs=@html.Attrs::build().attribute("aria-hidden", "true"),
+      "",
+    ),
+    div(class="activity-event-body", body),
+    span(class="activity-event-meta", [
+      text(actor + " · "),
+      time(
+        attrs=@html.Attrs::build()
+          .attribute("datetime", format_time(activity.timestamp))
+          .attribute("title", format_full_datetime(activity.timestamp)),
+        format_datetime(activity.timestamp),
+      ),
+    ]),
+  ])
+}
+
+///|
+fn comment_item(
+  model : Model,
+  activity : Activity,
+  comment : Comment,
+  emit : @cmd.Emit[Msg],
+) -> Html {
+  let editor = model.comment_editor(comment.id)
+  let mode = match editor {
+    Some(current) => Some(current.mode)
+    None => None
+  }
+  let busy = match editor {
+    Some(current) => current.busy
+    None => false
+  }
+  let draft = match editor {
+    Some(current) => current.draft
+    None => ""
+  }
+  let error = match editor {
+    Some(current) => current.error
+    None => ""
+  }
+  let id_text = comment.id.to_string()
+  let manageable = activity.actor == DASHBOARD_ACTOR && mode is None
+  // main trims the actor and falls back to "system" when it is blank.
+  let actor = if comment.actor.trim().length() > 0 {
+    comment.actor.trim().to_owned()
+  } else {
+    "system"
+  }
+  li(class="activity-comment-item", [
+    div(class="activity-comment-head", [
+      span(class="activity-comment-actor", actor),
+      span(class="activity-comment-meta", [
+        time(
+          class="activity-comment-time",
+          attrs=@html.Attrs::build()
+            .attribute("datetime", format_time(activity.timestamp))
+            .attribute("title", format_full_datetime(activity.timestamp)),
+          format_datetime(activity.timestamp),
+        ),
+        match comment.edited_at {
+          Some(edited) =>
+            span(
+              class="activity-comment-edited",
+              attrs=@html.Attrs::build().attribute(
+                "title",
+                "Edited " + format_full_datetime(edited),
+              ),
+              "· edited",
+            )
+          None => text("")
+        },
+        if manageable {
+          span(class="activity-comment-actions", [
+            button(
+              class="btn btn-ghost btn-sm",
+              type_="button",
+              attrs=@html.Attrs::build()
+                .attribute("data-comment-edit-button", id_text)
+                .attribute("aria-label", "Edit comment"),
+              on_click=emit(CommentEditStarted(comment.id, comment.message)),
+              "Edit",
+            ),
+            button(
+              class="btn btn-ghost btn-sm",
+              type_="button",
+              attrs=@html.Attrs::build()
+                .attribute("data-comment-remove-button", id_text)
+                .attribute("aria-label", "Remove comment"),
+              on_click=emit(CommentRemoveStarted(comment.id)),
+              "Remove",
+            ),
+          ])
+        } else {
+          text("")
+        },
+      ]),
+    ]),
+    if mode == Some(EditComment) {
+      form(
+        class="activity-comment-edit",
+        on_submit=emit(CommentEditSaveRequested(comment.id)),
+        [
+          label(class="sr-only", for_="comment-edit-" + id_text, "Edit comment"),
+          div(class="composer-box", [
+            textarea(
+              class="composer-textarea",
+              id="comment-edit-" + id_text,
+              rows=3,
+              value=draft,
+              disabled=busy,
+              attrs=@html.Attrs::build()
+                .attribute("data-comment-edit", id_text)
+                .attribute(
+                  "aria-invalid",
+                  if error.length() > 0 {
+                    "true"
+                  } else {
+                    "false"
+                  },
+                )
+                .attribute(
+                  "aria-describedby",
+                  if error.length() > 0 {
+                    "comment-edit-error-" + id_text
+                  } else {
+                    ""
+                  },
+                )
+                .on_keydown(fn(event) {
+                  match key_intent(event) {
+                    "mod-enter" => {
+                      event.prevent_default()
+                      emit(CommentEditSaveRequested(comment.id))
+                    }
+                    "escape" => {
+                      event.prevent_default()
+                      emit(CommentEditorClosed(comment.id))
+                    }
+                    _ => @rabbita.none
+                  }
+                }),
+              on_input=@cmd.Emit(fn(value) {
+                emit(CommentDraftChanged(comment.id, value))
+              }),
+              "",
+            ),
+            div(class="composer-toolbar", [
+              span(
+                class="composer-hint",
+                "Markdown supported · ⌘↵ to save",
+              ),
+              div(class="action-group", [
+                button(
+                  class="btn btn-ghost btn-sm",
+                  type_="button",
+                  disabled=busy,
+                  on_click=emit(CommentEditorClosed(comment.id)),
+                  "Cancel",
+                ),
+                button(
+                  class="btn btn-primary btn-sm",
+                  type_="submit",
+                  disabled=busy || draft.trim().length() == 0,
+                  if busy {
+                    "Saving…"
+                  } else {
+                    "Save"
+                  },
+                ),
+              ]),
+            ]),
+          ]),
+        ],
+      )
+    } else {
+      comment_text(comment.message)
+    },
+    if mode == Some(RemoveComment) {
+      div(
+        class="confirm-inline activity-comment-confirm",
+        attrs=@html.Attrs::build()
+          .attribute("role", "group")
+          .attribute("aria-label", "Confirm comment removal")
+          .attribute("data-comment-remove", id_text)
+          .on_keydown(fn(event) {
+            match key_intent(event) {
+              "escape" => {
+                event.prevent_default()
+                emit(CommentEditorClosed(comment.id))
+              }
+              _ => @rabbita.none
+            }
+          }),
+        [
+          span(class="confirm-text", "Remove this comment?"),
+          button(
+            class="btn btn-ghost btn-sm",
+            type_="button",
+            disabled=busy,
+            attrs=@html.Attrs::build().attribute(
+              "data-comment-remove-cancel", id_text,
+            ),
+            on_click=emit(CommentEditorClosed(comment.id)),
+            "Cancel",
+          ),
+          button(
+            class="btn btn-danger btn-sm",
+            type_="button",
+            disabled=busy,
+            on_click=emit(CommentRemoveConfirmed(comment.id)),
+            if busy {
+              "Removing…"
+            } else {
+              "Confirm remove"
+            },
+          ),
+        ],
+      )
+    } else {
+      text("")
+    },
+    if error.length() > 0 {
+      p(
+        class="field-error activity-comment-error",
+        attrs=@html.Attrs::build()
+          .attribute("id", "comment-edit-error-" + id_text)
+          .attribute("role", "alert"),
+        error,
+      )
+    } else {
+      text("")
+    },
+  ])
+}
+
+///|
+/// main's close icon: a 14px X drawn as an SVG path.
+fn close_icon() -> Html {
+  span(attrs=@html.Attrs::build().attribute("aria-hidden", "true"), [
+    @svg.svg(
+      width=14,
+      height=14,
+      view_box="0 0 16 16",
+      attrs=@svg.Attrs::build().fill("none"),
+      [
+        @svg.path(
+          d="M4 4L12 12M12 4L4 12",
+          attrs=@svg.Attrs::build()
+            .stroke("currentColor")
+            .stroke_width("1.6")
+            .stroke_linecap("round"),
+        ),
+      ],
+    ),
+  ])
+}
+
+///|
+fn detail_header(
+  model : Model,
+  task : Task,
+  key : String,
+  project_name : String,
+  emit : @cmd.Emit[Msg],
+) -> Html {
+  let title = if task.title.length() > 0 { task.title } else { "Untitled task" }
+  let editor_attrs = @html.Attrs::build()
+    .attribute(
+      "contenteditable",
+      if model.title_busy {
+        "false"
+      } else {
+        "plaintext-only"
+      },
+    )
+    .attribute("data-title-editor", "")
+    .attribute("data-placeholder", "Untitled task")
+    .attribute("role", "textbox")
+    .attribute("aria-label", "Task title")
+    .attribute("aria-multiline", "false")
+    .attribute("aria-readonly", if model.title_busy { "true" } else { "false" })
+    .attribute(
+      "aria-describedby",
+      if model.title_error.length() > 0 {
+        "task-title-error"
+      } else {
+        ""
+      },
+    )
+    .on_input(fn(_event) { emit(TitleInput) })
+    .on_keydown(fn(event) {
+      match key_intent(event) {
+        // main saves on a plain Enter; ⌘↵ must not fall through and submit
+        // anything else, so both variants save the title.
+        "enter" | "mod-enter" => {
+          event.prevent_default()
+          emit(TitleSaveRequested(event_title_text(event.as_event())))
+        }
+        "escape" => {
+          event.prevent_default()
+          emit(TitleCancelled)
+        }
+        _ => @rabbita.none
+      }
+    })
+    .on_blur(fn(event) {
+      emit(TitleSaveRequested(event_title_text(event.as_event())))
+    })
+  header(class="center-header", [
+    div(class="center-header-inner", [
+      div(class="center-head-main", [
+        if model.editing_title {
+          div(class="inline-title-edit", [
+            div(
+              class="center-title inline-title-textbox",
+              attrs=editor_attrs,
+              ([] : Array[Html]),
+            ),
+            if model.title_error.length() > 0 {
+              p(
+                class="field-error",
+                attrs=@html.Attrs::build()
+                  .attribute("id", "task-title-error")
+                  .attribute("role", "alert"),
+                model.title_error,
+              )
+            } else {
+              text("")
+            },
+          ])
+        } else {
+          button(
+            class="center-title inline-title-trigger",
+            type_="button",
+            title="Click to edit title",
+            on_click=emit(TitleEditStarted),
+            title,
+          )
+        },
+        div(class="center-meta", [
+          span(class="center-id", task.id.to_string()),
+          status_badge(task.status),
+          priority_badge(task.priority),
+          if project_name.length() > 0 {
+            span(class="center-project", project_name)
+          } else {
+            text("")
+          },
+          span([
+            text("Updated "),
+            time(
+              attrs=@html.Attrs::build()
+                .attribute("datetime", format_time(task.updated_at))
+                .attribute("title", format_full_datetime(task.updated_at)),
+              format_datetime(task.updated_at),
+            ),
+          ]),
+        ]),
+      ]),
+      div(class="center-head-actions", [
+        if !model.confirming_delete {
+          button(
+            class="btn btn-ghost btn-sm",
+            type_="button",
+            disabled=model.delete_busy,
+            attrs=@html.Attrs::build()
+              .attribute("data-delete-button", "")
+              .attribute("aria-label", "Delete task " + key),
+            on_click=emit(DeleteStarted),
+            "Delete",
+          )
+        } else {
+          text("")
+        },
+        button(
+          class="panel-icon-btn",
+          type_="button",
+          attrs=@html.Attrs::build()
+            .attribute("aria-label", "Close task")
+            .attribute("title", "Close task"),
+          on_click=emit(CloseTask),
+          [close_icon()],
+        ),
+      ]),
+    ]),
+    if model.confirming_delete {
+      div(class="center-header-inner task-delete-confirm", [
+        div(
+          class="confirm-inline",
+          attrs=@html.Attrs::build()
+            .attribute("role", "group")
+            .attribute("aria-label", "Confirm deletion of task " + key)
+            .on_keydown(fn(event) {
+              match key_intent(event) {
+                "escape" => {
+                  event.prevent_default()
+                  emit(DeleteCancelled)
+                }
+                _ => @rabbita.none
+              }
+            }),
+          [
+            span(class="confirm-text", "Delete task " + key + "?"),
+            button(
+              class="btn btn-danger btn-sm",
+              type_="button",
+              disabled=model.delete_busy,
+              attrs=@html.Attrs::build()
+                .attribute("data-confirm-delete", "")
+                .attribute("aria-label", "Confirm deletion of task " + key),
+              on_click=emit(DeleteConfirmed),
+              if model.delete_busy {
+                "Deleting…"
+              } else {
+                "Confirm delete"
+              },
+            ),
+            button(
+              class="btn btn-ghost btn-sm",
+              type_="button",
+              disabled=model.delete_busy,
+              on_click=emit(DeleteCancelled),
+              "Cancel",
+            ),
+          ],
+        ),
+      ])
+    } else {
+      text("")
+    },
+    if model.delete_error.length() > 0 {
+      div(
+        class="inline-alert task-delete-error",
+        attrs=@html.Attrs::build().attribute("role", "alert"),
+        [span(model.delete_error)],
+      )
+    } else {
+      text("")
+    },
+  ])
+}
+
+///|
+fn banner_sub(detail : TaskDetail, current : Banner) -> Array[Html] {
+  let children : Array[Html] = []
+  if detail.task.status_detail.length() > 0 {
+    children.push(
+      span(class="composer-status-detail", detail.task.status_detail),
+    )
+    children.push(text(" "))
+  }
+  children.push(text(current.sub))
+  if current.link {
+    match session_url(detail) {
+      Some(url) => {
+        children.push(text(" "))
+        children.push(
+          a(
+            href=url,
+            target=Blank,
+            rel="noopener noreferrer",
+            escape=true,
+            "Open in OpenCode ↗",
+          ),
+        )
+      }
+      None => ()
+    }
+  }
+  children
+}
+
+///|
+fn composer_section(
+  model : Model,
+  detail : TaskDetail,
+  emit : @cmd.Emit[Msg],
+) -> Html {
+  let status = detail.task.status
+  let in_review = status == @domain.InReview
+  let blocked = is_blocked(status)
+  let failed = status == @domain.Failed
+  let blockable = can_block(status)
+  let timed_out_input = is_timeout_input(status)
+  let timed_out_idle = is_timeout_idle(status)
+  let resumes = status == @domain.Blocked(@domain.Manual) &&
+    detail.attempt is Some(_)
+  let has_comment = model.comment.trim().length() > 0
+  let busy = model.action_busy
+  let any_busy = busy is Some(_)
+  section(
+    class=if blocked || failed {
+      "composer-section is-blocked"
+    } else if in_review {
+      "composer-section is-review"
+    } else {
+      "composer-section"
+    },
+    attrs=@html.Attrs::build().attribute(
+      "aria-label",
+      if blocked {
+        "Blocked task"
+      } else if in_review {
+        "Review and comment"
+      } else {
+        "Add comment"
+      },
+    ),
+    [
+      match banner(detail) {
+        Some(current) =>
+          div(class="composer-review-head", [
+            span(
+              class=if current.blocked {
+                "composer-review-title is-blocked"
+              } else {
+                "composer-review-title"
+              },
+              current.title,
+            ),
+            span(class="composer-review-sub", banner_sub(detail, current)),
+          ])
+        None => text("")
+      },
+      form(class="composer-form", on_submit=emit(CommentRequested), [
+        label(
+          class="sr-only",
+          for_="task-comment-input",
+          if blocked {
+            "Block comment"
+          } else if in_review {
+            "Review comment"
+          } else {
+            "Add a comment"
+          },
+        ),
+        div(
+          class=if in_review {
+            "composer-box is-review"
+          } else if blocked {
+            "composer-box is-blocked"
+          } else {
+            "composer-box"
+          },
+          [
+            textarea(
+              class="composer-textarea",
+              id="task-comment-input",
+              rows=3,
+              value=model.comment,
+              disabled=any_busy,
+              placeholder=if blocked {
+                "Explain what is blocked, or what unblocked this task…"
+              } else if in_review {
+                "Write review notes or explain what needs to change…"
+              } else {
+                "Add a comment or instructions for the next agent run…"
+              },
+              attrs=@html.Attrs::build()
+                .attribute("data-comment-input", "")
+                .attribute(
+                  "aria-invalid",
+                  if model.composer_error.length() > 0 {
+                    "true"
+                  } else {
+                    "false"
+                  },
+                )
+                .attribute(
+                  "aria-describedby",
+                  if model.composer_error.length() > 0 {
+                    "task-comment-error"
+                  } else {
+                    ""
+                  },
+                )
+                .on_keydown(fn(event) {
+                  match key_intent(event) {
+                    // main always consumes ⌘↵; only a non-blank composer submits
+                    // it. The control's own value is recorded first, because the
+                    // keystroke may precede the render that would carry it into
+                    // the model; gating on the last render would miss it.
+                    "mod-enter" => {
+                      event.prevent_default()
+                      let value = event_value(event.as_event())
+                      if !any_busy && value.trim().length() > 0 {
+                        @cmd.batch([
+                          emit(CommentChanged(value)),
+                          emit(CommentRequested),
+                        ])
+                      } else {
+                        @rabbita.none
+                      }
+                    }
+                    _ => @rabbita.none
+                  }
+                }),
+              on_input=@cmd.Emit(fn(value) { emit(CommentChanged(value)) }),
+              "",
+            ),
+            div(class="composer-toolbar", [
+              span(class="composer-hint", composer_hint(status, has_comment)),
+              div(class="action-group", [
+                button(
+                  class=if comment_only(status) {
+                    "btn btn-primary btn-sm"
+                  } else {
+                    "btn btn-ghost btn-sm"
+                  },
+                  type_="submit",
+                  disabled=any_busy || !has_comment,
+                  busy_label(busy, SendComment, "Sending…", "Comment"),
+                ),
+                if blockable {
+                  button(
+                    class="btn btn-secondary btn-sm",
+                    type_="button",
+                    disabled=any_busy || !has_comment,
+                    title=if has_comment {
+                      "Block this task"
+                    } else {
+                      "Explain the block first"
+                    },
+                    on_click=emit(BlockRequested),
+                    busy_label(busy, BlockTask, "Blocking…", "Block"),
+                  )
+                } else {
+                  text("")
+                },
+                if in_review {
+                  button(
+                    class="btn btn-secondary btn-sm",
+                    type_="button",
+                    disabled=any_busy || !has_comment,
+                    title=if has_comment {
+                      "Send comment and re-queue task"
+                    } else {
+                      "Write what needs to change first"
+                    },
+                    on_click=emit(ChangesRequested),
+                    busy_label(
+                      busy,
+                      AskChanges,
+                      "Requesting…",
+                      "Request changes",
+                    ),
+                  )
+                } else {
+                  text("")
+                },
+                if in_review {
+                  button(
+                    class="btn btn-primary btn-sm",
+                    type_="button",
+                    disabled=any_busy,
+                    on_click=emit(ApproveRequested),
+                    busy_label(busy, ApproveTask, "Approving…", "Approve"),
+                  )
+                } else {
+                  text("")
+                },
+                if timed_out_idle {
+                  button(
+                    class="btn btn-secondary btn-sm",
+                    type_="button",
+                    disabled=any_busy,
+                    title="The work is done: close the idle session and review it",
+                    on_click=emit(MoveRequested("in-review")),
+                    busy_label(busy, MoveTask, "Moving…", "Move to in-review"),
+                  )
+                } else {
+                  text("")
+                },
+                if failed {
+                  button(
+                    class="btn btn-primary btn-sm",
+                    type_="button",
+                    disabled=any_busy,
+                    title="Queue this task for a fresh attempt",
+                    on_click=emit(MoveRequested("todo")),
+                    busy_label(busy, MoveTask, "Re-queueing…", "Retry"),
+                  )
+                } else {
+                  text("")
+                },
+                if blocked {
+                  button(
+                    class="btn btn-primary btn-sm",
+                    type_="button",
+                    disabled=any_busy || timed_out_input,
+                    title=if timed_out_input {
+                      "Answer the pending question or permission in OpenCode instead"
+                    } else if resumes {
+                      "Clear the block and let the running session continue"
+                    } else {
+                      "Clear the block and re-queue this task"
+                    },
+                    on_click=emit(UnblockRequested),
+                    if is_action(busy, UnblockTask) {
+                      "Unblocking…"
+                    } else if resumes {
+                      "Unblock"
+                    } else {
+                      "Unblock & re-queue"
+                    },
+                  )
+                } else {
+                  text("")
+                },
+              ]),
+            ]),
+          ],
+        ),
+        if model.composer_error.length() > 0 {
+          p(
+            class="field-error",
+            attrs=@html.Attrs::build()
+              .attribute("id", "task-comment-error")
+              .attribute("role", "alert"),
+            model.composer_error,
+          )
+        } else {
+          text("")
+        },
+      ]),
+    ],
+  )
+}
+
+///|
+/// Build the activity list as keyed children so Rabbita relocates rows instead of
+/// diffing positionally (main's `keyed={(event) => event.id}`).
+fn keyed_rows(
+  model : Model,
+  detail : TaskDetail,
+  events : Array[Activity],
+  emit : @cmd.Emit[Msg],
+) -> Map[String, Html] {
+  let rows : Map[String, Html] = Map([])
+  for item in events {
+    rows[item.id.to_string()] = activity_item(model, detail, item, emit)
+  }
+  rows
+}
+
+///|
+fn activity_section(
+  model : Model,
+  detail : TaskDetail,
+  emit : @cmd.Emit[Msg],
+) -> Html {
+  // main counts `detail().activity` after comment folding but before hiding the
+  // in-progress bookkeeping, so the count can exceed the rows shown.
+  let folded = project_activity(detail)
+  let events = folded.filter(fn(activity) { !is_scheduler_bookkeeping(activity) })
+  section(
+    class="stream-section",
+    attrs=@html.Attrs::build().attribute(
+      "aria-labelledby", "stream-activity-heading",
+    ),
+    [
+      div(class="stream-section-head", [
+        h3(
+          class="stream-heading",
+          attrs=@html.Attrs::build().attribute("id", "stream-activity-heading"),
+          "Activity & comments",
+        ),
+        span(
+          class="muted-small",
+          folded.length().to_string() +
+          (if folded.length() == 1 { " event" } else { " events" }),
+        ),
+      ]),
+      // main renders an ordered list, and an empty feed says so instead of
+      // leaving a bare heading.
+      if events.length() == 0 {
+        p(class="muted-small", "No activity recorded yet.")
+      } else {
+        // Rows are keyed by activity id: polling replaces every event object and
+        // removing an earlier row must not unmount or reuse an open editor below.
+        ol(class="activity-list", keyed_rows(model, detail, events, emit))
+      },
+    ],
+  )
+}
+
+///|
+fn detail_pane(model : Model, key : String, emit : @cmd.Emit[Msg]) -> Html {
+  // A detail is only rendered for the task the URL names; a snapshot for another
+  // task (or none yet) shows the loading state instead.
+  let current = match model.detail {
+    Some(detail) =>
+      if detail.task.id.to_string() == key {
+        Some(detail)
+      } else {
+        None
+      }
+    None => None
+  }
+  match current {
+    None =>
+      // A task URL with no snapshot yet: the first detail request is in flight.
+      section(
+        class="center-panel",
+        attrs=@html.Attrs::build().attribute("aria-label", "Task stream"),
+        [
+          div(
+            class="pane-empty",
+            attrs=@html.Attrs::build().attribute("role", "status"),
+            [p("Loading task…")],
+          ),
+        ],
+      )
     Some(detail) => {
       let task = detail.task
-      let in_review = task.status == @domain.InReview
-      let blocked = is_blocked(task.status)
-      let failed = task.status == @domain.Failed
       let project_name = match project_of(model.projects, task.project_id) {
         Some(project) => project.name
         None => ""
       }
-      let banner = banner_for(task)
-      section(class="center-panel", [
-        header(class="center-header", [
-          div(class="center-header-inner", [
-            div(class="center-head-main", [
-              h2(class="center-title", task.title),
-              div(class="center-meta", [
-                span(class="center-id", task.id.to_string()),
-                status_badge(task.status),
-                priority_badge(task.priority),
-                if project_name.length() > 0 {
-                  span(class="center-project", project_name)
-                } else {
-                  text("")
-                },
-                span([
-                  text("Updated "),
-                  time(
-                    attrs=@html.Attrs::build()
-                      .attribute(
-                        "datetime",
-                        format_time(task.updated_at),
-                      )
-                      .attribute(
-                        "title",
-                        format_full_datetime(task.updated_at),
-                      ),
-                    format_datetime(task.updated_at),
-                  ),
-                ]),
-              ]),
-            ]),
-            div(class="center-head-actions", [
-              button(
-                class="panel-icon-btn",
-                attrs=@html.Attrs::build().attribute(
-                  "aria-label",
-                  "Close task",
-                ),
-                on_click=emit(CloseTask),
-                "×",
-              ),
-            ]),
-          ]),
-        ]),
-        div(class="center-scroll", [
-          div(class="stream-column", [
-            body_block(model, emit),
-            section(
-              class=if blocked || failed {
-                "composer-section is-blocked"
-              } else if in_review {
-                "composer-section is-review"
-              } else {
-                "composer-section"
-              },
-              [
-                match banner {
-                  Some((title, sub, tone)) =>
-                    div(class="composer-review-head", [
-                      span(
-                        class=if tone == "blocked" {
-                          "composer-review-title is-blocked"
-                        } else {
-                          "composer-review-title"
-                        },
-                        title,
-                      ),
-                      span(class="composer-review-sub", [
-                        if task.status_detail.length() > 0 {
-                          span(
-                            class="composer-status-detail",
-                            task.status_detail,
-                          )
-                        } else {
-                          text("")
-                        },
-                        text(sub),
-                      ]),
-                    ])
-                  None =>
-                    if blocked {
-                      div(class="composer-review-head", [
-                        span(
-                          class="composer-review-title is-blocked",
-                          "Blocked",
-                        ),
-                        span(
-                          class="composer-review-sub",
-                          if detail.attempt is Some(_) {
-                            "Unblock it to let the running session continue, or add a comment."
-                          } else {
-                            "This task is not dispatched until it is unblocked. Add a comment or unblock it."
-                          },
-                        ),
-                      ])
-                    } else if in_review {
-                      div(class="composer-review-head", [
-                        span(class="composer-review-title", "Ready for review"),
-                        span(
-                          class="composer-review-sub",
-                          "Approve as-is, or describe what needs to change to re-queue for dispatch.",
-                        ),
-                      ])
-                    } else {
-                      text("")
-                    }
-                },
-                form(class="composer-form", [
-                  div(
-                    class=if in_review {
-                      "composer-box is-review"
-                    } else if blocked {
-                      "composer-box is-blocked"
-                    } else {
-                      "composer-box"
-                    },
-                    [
-                      textarea(
-                        class="composer-textarea",
-                        placeholder=if blocked {
-                          "Explain what is blocked, or what unblocked this task…"
-                        } else if in_review {
-                          "Write review notes or explain what needs to change…"
-                        } else {
-                          "Add a comment or instructions for the next agent run…"
-                        },
-                        value=model.comment,
-                        on_input=@cmd.Emit(fn(value) {
-                          emit(CommentChanged(value))
-                        }),
-                        "",
-                      ),
-                      div(class="composer-toolbar", [
-                        span(class="composer-hint", "Markdown supported · ⌘↵ to comment"),
-                        div(class="action-group", [
-                          button(
-                            class="btn btn-ghost btn-sm",
-                            on_click=emit(CommentRequested),
-                            "Comment",
-                          ),
-                          if can_block(task.status) {
-                            button(
-                              class="btn btn-secondary btn-sm",
-                              on_click=emit(BlockRequested),
-                              "Block",
-                            )
-                          } else {
-                            text("")
-                          },
-                          if in_review {
-                            button(
-                              class="btn btn-secondary btn-sm",
-                              on_click=emit(ChangesRequested),
-                              "Request changes",
-                            )
-                          } else {
-                            text("")
-                          },
-                          if in_review {
-                            button(
-                              class="btn btn-primary btn-sm",
-                              on_click=emit(ApproveRequested),
-                              "Approve",
-                            )
-                          } else {
-                            text("")
-                          },
-                          if failed {
-                            button(
-                              class="btn btn-primary btn-sm",
-                              on_click=emit(RetryRequested),
-                              "Retry",
-                            )
-                          } else {
-                            text("")
-                          },
-                          if blocked {
-                            button(
-                              class="btn btn-primary btn-sm",
-                              on_click=emit(UnblockRequested),
-                              if detail.attempt is Some(_) {
-                                "Unblock"
-                              } else {
-                                "Unblock & re-queue"
-                              },
-                            )
-                          } else {
-                            text("")
-                          },
-                        ]),
-                      ]),
-                    ],
-                  ),
-                ]),
-              ],
+      section(
+        class="center-panel",
+        attrs=@html.Attrs::build().attribute("aria-label", "Task stream"),
+        [
+          // main's phone bar: back to the queue, and the inspector overlay.
+          div(class="mobile-back-bar", [
+            route_link("btn btn-ghost btn-sm", "/", emit, [text("← Queue")]),
+            button(
+              class="btn btn-secondary btn-sm",
+              type_="button",
+              on_click=emit(OpenMobileInspector),
+              "Inspector",
             ),
-            section(class="stream-section", [
-              div(class="stream-section-head", [
-                h3(class="stream-heading", "Activity & comments"),
-                span(
-                  class="muted-small",
-                  detail.activity.length().to_string() +
-                  (if detail.activity.length() == 1 {
-                    " event"
-                  } else {
-                    " events"
-                  }),
-                ),
-              ]),
-              ul(
-                class="activity-list",
-                detail.activity.map(fn(item) { activity_item(item) }),
-              ),
+          ]),
+          detail_header(model, task, key, project_name, emit),
+          div(class="center-scroll", [
+            div(class="stream-column", [
+              body_block(model, emit),
+              composer_section(model, detail, emit),
+              activity_section(model, detail, emit),
             ]),
           ]),
-        ]),
-      ])
+        ],
+      )
     }
   }
+}
+
+///|
+/// "Task not found": a direct link to a deleted or never-existing task. The
+/// address is kept and the queue is one click away, matching main's
+/// `TaskNotFound`.
+fn task_not_found(key : String, emit : @cmd.Emit[Msg]) -> Html {
+  section(
+    class="center-panel",
+    attrs=@html.Attrs::build().attribute("aria-label", "Task not found"),
+    [
+      div(class="mobile-back-bar", [
+        route_link("btn btn-ghost btn-sm", "/", emit, [text("← Queue")]),
+      ]),
+      div(class="pane-empty", [
+        h2("Task not found"),
+        p(key + " does not exist or was deleted."),
+        route_link("btn btn-secondary", "/", emit, [text("Back to queue")]),
+      ]),
+    ],
+  )
+}
+
+///|
+/// The 404 page for an address that is not part of the dashboard (main's
+/// `NotFoundPage`).
+fn not_found_page(emit : @cmd.Emit[Msg]) -> Html {
+  section(
+    class="center-panel",
+    attrs=@html.Attrs::build().attribute("aria-label", "Page not found"),
+    [
+      div(class="mobile-back-bar", [
+        route_link("btn btn-ghost btn-sm", "/", emit, [text("← Queue")]),
+      ]),
+      div(class="pane-empty", [
+        h2("Page not found"),
+        p("That address is not part of the Gilir dashboard."),
+        route_link("btn btn-secondary", "/", emit, [text("Back to queue")]),
+      ]),
+    ],
+  )
 }
 
 ///|
@@ -1066,20 +2238,21 @@ fn new_task_pane(model : Model, emit : @cmd.Emit[Msg]) -> Html {
       div(class="center-header-inner", [
         div(class="center-head-main", [
           h2(class="center-title", "New task"),
-          div(class="center-meta", [
-            span("Queue work for OpenCode dispatch"),
-          ]),
+          div(class="center-meta", [span("Queue work for OpenCode dispatch")]),
         ]),
         button(
           class="btn btn-secondary btn-sm",
-          on_click=emit(SetView(Queue)),
+          attrs=@html.Attrs::build().attribute("type", "button"),
+          on_click=emit(Navigate("/")),
           "Cancel",
         ),
       ]),
     ]),
     div(class="center-scroll", [
       div(class="stream-column", [
-        form(class="stack", [
+        // Submitting the form (Enter or the Create button) must not reload the
+        // page: Rabbita calls preventDefault, and Create is the submit action.
+        form(class="stack", on_submit=emit(CreateRequested), [
           div(class="field", [
             label(class="field-label", "Title"),
             input(
@@ -1100,6 +2273,7 @@ fn new_task_pane(model : Model, emit : @cmd.Emit[Msg]) -> Html {
                 [
                   button(
                     class="segmented-item active",
+                    attrs=@html.Attrs::build().attribute("type", "button"),
                     "Write",
                   ),
                 ],
@@ -1147,12 +2321,13 @@ fn new_task_pane(model : Model, emit : @cmd.Emit[Msg]) -> Html {
           div(class="form-actions", [
             button(
               class="btn btn-secondary",
-              on_click=emit(SetView(Queue)),
+              attrs=@html.Attrs::build().attribute("type", "button"),
+              on_click=emit(Navigate("/")),
               "Cancel",
             ),
             button(
               class="btn btn-primary",
-              on_click=emit(CreateRequested),
+              attrs=@html.Attrs::build().attribute("type", "submit"),
               "Create task",
             ),
           ]),
@@ -1191,13 +2366,10 @@ fn projects_view(model : Model) -> Html {
                 li(class="project-row", [
                   div(class="project-main", [
                     span(class="project-name", project.name),
-                    span(
-                      class="project-metric",
-                      [
-                        span(class="project-metric-label", "ID"),
-                        span(project.id.to_string()),
-                      ],
-                    ),
+                    span(class="project-metric", [
+                      span(class="project-metric-label", "ID"),
+                      span(project.id.to_string()),
+                    ]),
                   ]),
                 ])
               }),
@@ -1239,6 +2411,129 @@ fn projects_view(model : Model) -> Html {
 }
 
 ///|
+/// The app header: brand, service strip and the call to action. Split out so a
+/// test can check the CTA without the queue's own "New task" link matching.
+fn view_header(model : Model, emit : @cmd.Emit[Msg]) -> Html {
+  let state = if model.paused { "paused" } else { "running" }
+  let state_label = if model.paused { "Paused" } else { "Running" }
+  let slots : Array[Html] = []
+  for index in 0..<model.max_concurrency {
+    slots.push(
+      span(
+        class=if index < model.slots_used() {
+          "service-slot busy"
+        } else {
+          "service-slot"
+        },
+        attrs=@html.Attrs::build().attribute("aria-hidden", "true"),
+        "",
+      ),
+    )
+  }
+  header(class="app-header", [
+    div(class="header-inner", [
+      div(class="header-left", [
+        span(
+          class="header-divider",
+          attrs=@html.Attrs::build().attribute("aria-hidden", "true"),
+          "",
+        ),
+        div(class="brand", [
+          span(
+            class="brand-mark",
+            attrs=@html.Attrs::build().attribute("aria-hidden", "true"),
+            "",
+          ),
+          h1(class="brand-name", "Gilir"),
+        ]),
+      ]),
+      div(class="header-actions", [
+        if model.error.length() > 0 {
+          div(class="header-notice", [
+            span(
+              class="header-notice-dot",
+              attrs=@html.Attrs::build().attribute("aria-hidden", "true"),
+              "",
+            ),
+            span(model.error),
+          ])
+        } else {
+          text("")
+        },
+        div(
+          class="service-strip " + state,
+          attrs=@html.Attrs::build()
+            .attribute("role", "group")
+            .attribute("aria-label", "Dispatch service controls"),
+          [
+            span(class="service-segment service-state", [
+              span(
+                class="service-dot",
+                attrs=@html.Attrs::build().attribute("aria-hidden", "true"),
+                "",
+              ),
+              span(state_label),
+            ]),
+            span(class="service-segment service-meter", [
+              span(class="service-slots", slots),
+              span(
+                model.slots_used().to_string() +
+                "/" +
+                model.max_concurrency.to_string(),
+              ),
+            ]),
+            div(
+              class="stepper-group",
+              attrs=@html.Attrs::build()
+                .attribute("role", "group")
+                .attribute("aria-label", "Max concurrency"),
+              [
+                button(
+                  class="stepper-btn",
+                  attrs=@html.Attrs::build().attribute(
+                    "aria-label", "Decrease max concurrency",
+                  ),
+                  on_click=emit(
+                    ConcurrencyRequested(
+                      if model.max_concurrency > 1 {
+                        model.max_concurrency - 1
+                      } else {
+                        1
+                      },
+                    ),
+                  ),
+                  "−",
+                ),
+                button(
+                  class="stepper-btn",
+                  attrs=@html.Attrs::build().attribute(
+                    "aria-label", "Increase max concurrency",
+                  ),
+                  on_click=emit(ConcurrencyRequested(model.max_concurrency + 1)),
+                  "+",
+                ),
+              ],
+            ),
+            button(
+              class="service-toggle-btn",
+              on_click=emit(PauseRequested(!model.paused)),
+              if model.paused {
+                "Resume"
+              } else {
+                "Pause"
+              },
+            ),
+          ],
+        ),
+        route_link("btn btn-primary header-cta", primary_href(model), emit, [
+          text(primary_label(model)),
+        ]),
+      ]),
+    ]),
+  ])
+}
+
+///|
 fn main_view(model : Model, emit : @cmd.Emit[Msg]) -> Html {
   let visible = match model.filter {
     None => model.tasks
@@ -1247,115 +2542,19 @@ fn main_view(model : Model, emit : @cmd.Emit[Msg]) -> Html {
         task.status == filter || task.status.is_within(filter)
       })
   }
-  let state = if model.paused { "paused" } else { "running" }
-  let state_label = if model.paused { "Paused" } else { "Running" }
-  let slots : Array[Html] = []
-  for index in 0..<(model.max_concurrency) {
-    slots.push(
-      span(
-        class=if index < model.slots_used() { "service-slot busy" } else { "service-slot" },
-        attrs=@html.Attrs::build().attribute("aria-hidden", "true"),
-        "",
-      ),
-    )
-  }
   div(class="app", [
-    a(
-      class="skip-link",
-      href="#main",
-      attrs=@html.Attrs::build().attribute("target", "_self"),
-      "Skip to content",
-    ),
-    header(class="app-header", [
-      div(class="header-inner", [
-        div(class="header-left", [
-          span(class="header-divider", attrs=@html.Attrs::build().attribute("aria-hidden", "true"), ""),
-          div(class="brand", [
-            span(class="brand-mark", attrs=@html.Attrs::build().attribute("aria-hidden", "true"), ""),
-            h1(class="brand-name", "Gilir"),
-          ]),
-        ]),
-        div(class="header-actions", [
-          if model.error.length() > 0 {
-            div(class="header-notice", [
-              span(
-                class="header-notice-dot",
-                attrs=@html.Attrs::build().attribute("aria-hidden", "true"),
-                "",
-              ),
-              span(model.error),
-            ])
-          } else {
-            text("")
-          },
-          div(
-            class="service-strip " + state,
-            attrs=@html.Attrs::build()
-              .attribute("role", "group")
-              .attribute("aria-label", "Dispatch service controls"),
-            [
-              span(class="service-segment service-state", [
-                span(
-                  class="service-dot",
-                  attrs=@html.Attrs::build().attribute("aria-hidden", "true"),
-                  "",
-                ),
-                span(state_label),
-              ]),
-              span(class="service-segment service-meter", [
-                span(class="service-slots", slots),
-                span(
-                  model.slots_used().to_string() +
-                  "/" +
-                  model.max_concurrency.to_string(),
-                ),
-              ]),
-              div(
-                class="stepper-group",
-                attrs=@html.Attrs::build()
-                  .attribute("role", "group")
-                  .attribute("aria-label", "Max concurrency"),
-                [
-                  button(
-                    class="stepper-btn",
-                    attrs=@html.Attrs::build().attribute("aria-label", "Decrease max concurrency"),
-                    on_click=emit(ConcurrencyRequested(
-                      if model.max_concurrency > 1 {
-                        model.max_concurrency - 1
-                      } else {
-                        1
-                      },
-                    )),
-                    "−",
-                  ),
-                  button(
-                    class="stepper-btn",
-                    attrs=@html.Attrs::build().attribute("aria-label", "Increase max concurrency"),
-                    on_click=emit(ConcurrencyRequested(model.max_concurrency + 1)),
-                    "+",
-                  ),
-                ],
-              ),
-              button(
-                class="service-toggle-btn",
-                on_click=emit(PauseRequested(!model.paused)),
-                (if model.paused { "Resume" } else { "Pause" }),
-              ),
-            ],
-          ),
-          a(
-            class="btn btn-primary header-cta",
-            href="#",
-            attrs=@html.Attrs::build().on_click(fn(_event) {
-              emit(SetView(NewTask))
-            }),
-            "New task",
-          ),
-        ]),
-      ]),
-    ]),
+    // A fragment link must reach the browser: the captured-link listener would
+    // otherwise swallow it.
+    a(class="skip-link", href="#main", escape=true, "Skip to content"),
+    view_header(model, emit),
     main_(
-      class="workbench",
+      class=if model.route == Queue {
+        "workbench"
+      } else if model.mobile_inspector {
+        "workbench mobile-inspector-open"
+      } else {
+        "workbench mobile-center-open"
+      },
       attrs=@html.Attrs::build().attribute("id", "main"),
       [
         aside(
@@ -1383,19 +2582,25 @@ fn main_view(model : Model, emit : @cmd.Emit[Msg]) -> Html {
                 ),
                 button(
                   class="filter-icon-btn",
-                  attrs=@html.Attrs::build().attribute("aria-label", "More filters"),
+                  attrs=@html.Attrs::build().attribute(
+                    "aria-label", "More filters",
+                  ),
                   "≡",
                 ),
               ]),
             ]),
             div(
               class="queue-scroll",
-              attrs=@html.Attrs::build().attribute("aria-labelledby", "tasks-title"),
+              attrs=@html.Attrs::build().attribute(
+                "aria-labelledby", "tasks-title",
+              ),
               [
                 if model.tasks.length() == 0 {
                   div(class="queue-empty", [
                     h3("Queue is clear"),
-                    p("Create a task to place work in the local dispatch queue."),
+                    p(
+                      "Create a task to place work in the local dispatch queue.",
+                    ),
                   ])
                 } else {
                   task_list(model, visible, emit)
@@ -1403,16 +2608,13 @@ fn main_view(model : Model, emit : @cmd.Emit[Msg]) -> Html {
               ],
             ),
             footer(class="queue-panel-foot", [
-              a(
-                class=if model.view == Projects {
-                  "panel-foot-link active"
-                } else {
-                  "panel-foot-link"
+              route_link(
+                match model.route {
+                  Projects | AddRepo => "panel-foot-link active"
+                  _ => "panel-foot-link"
                 },
-                href="#",
-                attrs=@html.Attrs::build().on_click(fn(_event) {
-                  emit(SetView(Projects))
-                }),
+                footer_href(model.route),
+                emit,
                 [
                   span("Projects & Repos"),
                   span(
@@ -1426,14 +2628,32 @@ fn main_view(model : Model, emit : @cmd.Emit[Msg]) -> Html {
             ]),
           ],
         ),
-        match model.view {
-          Queue =>
-            match model.selected {
-              Some(_) => detail_pane(model, emit)
-              None => queue_overview(model, emit)
-            }
+        // The URL decides the center pane. A task route always shows the task,
+        // whichever page was open when its row was clicked.
+        match model.route {
+          Queue => queue_overview(model, emit)
           NewTask => new_task_pane(model, emit)
-          Projects => projects_view(model)
+          TaskPage(key) =>
+            if model.missing == Some(key) {
+              task_not_found(key, emit)
+            } else {
+              detail_pane(model, key, emit)
+            }
+          // The add-repository form is a separate finding; both management URLs
+          // currently render the same Projects view.
+          Projects | AddRepo => projects_view(model)
+          NotFound => not_found_page(emit)
+        },
+        // main renders the inspector whenever a task page is open and the task
+        // exists; a missing task shows only the center pane.
+        match model.route {
+          TaskPage(key) =>
+            if model.missing == Some(key) {
+              text("")
+            } else {
+              inspector_panel(model, emit)
+            }
+          _ => text("")
         },
       ],
     ),
@@ -1455,67 +2675,597 @@ fn filter_from_text(text : String) -> TaskStatus? {
 ///|
 fn queue_overview(model : Model, emit : @cmd.Emit[Msg]) -> Html {
   let reviews = model.tasks.filter(fn(task) { task.status == @domain.InReview })
-  section(class="center-panel", [
-    div(class="center-scroll", [
-      div(class="overview-shell", [
-        div(class="overview-head", [
-          h2("Dispatch queue"),
-          p(
-            "Select a task from the queue panel to inspect its body, OpenCode sessions, and activity, or queue new work.",
-          ),
-          div(class="overview-actions", [
-            button(
-              class="btn btn-primary",
-              on_click=emit(SetView(NewTask)),
-              "New task",
+  section(
+    class="center-panel",
+    attrs=@html.Attrs::build().attribute("aria-label", "Workspace overview"),
+    [
+      div(class="center-scroll", [
+        div(class="overview-shell", [
+          div(class="overview-head", [
+            h2("Dispatch queue"),
+            p(
+              "Select a task from the queue panel to inspect its body, OpenCode sessions, and activity, or queue new work.",
             ),
-          ]),
-        ]),
-        if reviews.length() > 0 {
-          div(class="overview-block", [
-            div(class="overview-block-head", [
-              h3("Ready for review"),
-              span(class="muted-small", reviews.length().to_string()),
+            div(class="overview-actions", [
+              route_link("btn btn-primary", "/tasks/new", emit, [
+                text("New task"),
+              ]),
             ]),
-            ul(
-              class="overview-list",
-              reviews.map(fn(task) {
-                li(class="overview-row", [
-                  a(
-                    class="overview-row-btn",
-                    href="/tasks/" + task.id.to_string(),
-                    attrs=@html.Attrs::build().on_click(fn(_event) {
-                      emit(Select(task.id))
-                    }),
-                    [
-                      span(
-                        class="task-group-dot status-in-review",
-                        attrs=@html.Attrs::build().attribute("aria-hidden", "true"),
-                        "",
-                      ),
-                      span(class="task-id", task.id.to_string()),
-                      span(
-                        class="overview-row-title",
-                        if task.title.trim().length() > 0 {
-                          task.title
-                        } else {
-                          "Untitled task"
-                        },
-                      ),
-                      span(
-                        class="overview-row-meta",
-                        relative_time(task.updated_at),
-                      ),
-                    ],
-                  ),
-                ])
-              }),
-            ),
-          ])
+          ]),
+          if reviews.length() > 0 {
+            div(class="overview-block", [
+              div(class="overview-block-head", [
+                h3("Ready for review"),
+                span(class="muted-small", reviews.length().to_string()),
+              ]),
+              ul(
+                class="overview-list",
+                reviews.map(fn(task) {
+                  li(class="overview-row", [
+                    route_link(
+                      "overview-row-btn",
+                      task_path(task.id.to_string()),
+                      emit,
+                      [
+                        span(
+                          class="task-group-dot status-in-review",
+                          attrs=@html.Attrs::build().attribute(
+                            "aria-hidden", "true",
+                          ),
+                          "",
+                        ),
+                        span(class="task-id", task.id.to_string()),
+                        span(
+                          class="overview-row-title",
+                          if task.title.trim().length() > 0 {
+                            task.title
+                          } else {
+                            "Untitled task"
+                          },
+                        ),
+                        span(
+                          class="overview-row-meta",
+                          relative_time(task.updated_at),
+                        ),
+                      ],
+                    ),
+                  ])
+                }),
+              ),
+            ])
+          } else {
+            text("")
+          },
+        ]),
+      ]),
+    ],
+  )
+}
+
+// ---------------------------------------------------------------------------
+// Task inspector (main's `TaskInspectorPanel`): properties, OpenCode sessions
+// and blockers. The panel is the right-hand rail; it renders only for a task
+// page whose task exists.
+
+///|
+/// main's `repoLinkedTo`: a repository belongs to a project when its
+/// `project_ids` contain it.
+fn repo_linked_to(repo : Repo, project_id : Int64) -> Bool {
+  repo.project_ids.contains(project_id)
+}
+
+///|
+/// The repositories the inspector offers: those linked to the task's project.
+fn scoped_repos(model : Model, project_id : Int64) -> Array[Repo] {
+  model.repos.filter(fn(repo) { repo_linked_to(repo, project_id) })
+}
+
+///|
+/// main's `sessionTone`: the semantic-tag class for a session state.
+fn session_tone(state : String) -> String {
+  match ascii_lower(state) {
+    "success" | "succeeded" | "completed" | "done" => "done"
+    "running" | "active" | "in-progress" => "in-progress"
+    _ => "neutral"
+  }
+}
+
+///|
+/// The leaf statuses main's `REVIEWABLE`, `QUEUEABLE` and `UNQUEUEABLE` sets
+/// name. They are matched by leaf spelling because the choice depends on the
+/// substate (`in-progress.starting` queues, `in-progress.running` reviews).
+fn reviewable(status : TaskStatus) -> Bool {
+  match status {
+    @domain.Backlog => true
+    @domain.Todo(_) => true
+    @domain.InProgress(@domain.Running) | @domain.InProgress(@domain.Settling) => true
+    @domain.Waiting(@domain.Idle) => true
+    @domain.Blocked(@domain.Timeout(@domain.Idle)) => true
+    _ => false
+  }
+}
+
+///|
+fn queueable(status : TaskStatus) -> Bool {
+  match status {
+    @domain.Backlog | @domain.Failed | @domain.Done => true
+    @domain.InProgress(@domain.Starting) => true
+    _ => false
+  }
+}
+
+///|
+fn unqueueable(status : TaskStatus) -> Bool {
+  match status {
+    @domain.Todo(_) => true
+    @domain.InProgress(@domain.Starting) => true
+    @domain.Failed | @domain.InReview | @domain.Done => true
+    _ => false
+  }
+}
+
+///|
+/// main's `statusChoiceAllowed`: which status moves a person can pick from each
+/// state. The store's state machine is authoritative; this only disables the
+/// impossible choices. `in-review -> todo` needs a message, so it goes through
+/// Request changes.
+fn status_choice_allowed(current : TaskStatus, target : String) -> Bool {
+  if parent_status(current) == target {
+    return true
+  }
+  match target {
+    "todo" => queueable(current)
+    "backlog" => unqueueable(current)
+    "in-review" => reviewable(current)
+    "done" => reviewable(current) || current == @domain.InReview
+    _ => false
+  }
+}
+
+///|
+/// Whether the inspector renders a status row at all. main hides the parents a
+/// person cannot create in (`in-progress`, `waiting`, `blocked`, `failed`)
+/// unless the current state allows moving into them.
+fn status_choice_visible(current : TaskStatus, target : String) -> Bool {
+  status_choice_allowed(current, target) ||
+  target == "todo" ||
+  target == "backlog" ||
+  target == "in-review" ||
+  target == "done"
+}
+
+///|
+/// The statuses the inspector lists, in main's order.
+fn inspector_statuses() -> Array[String] {
+  [
+    "backlog",
+    "todo",
+    "in-progress",
+    "waiting",
+    "blocked",
+    "failed",
+    "in-review",
+    "done",
+  ]
+}
+
+///|
+fn status_label_for(status : String) -> String {
+  match @domain.TaskStatus::parse(status) {
+    Some(parsed) => status_label(parsed)
+    None => status
+  }
+}
+
+///|
+fn priority_label_for(priority : String) -> String {
+  match @domain.Priority::parse(priority) {
+    Some(parsed) => priority_label(parsed)
+    None => priority
+  }
+}
+
+///|
+/// The inspector's Properties section: main's three selects.
+fn inspector_properties(
+  model : Model,
+  detail : TaskDetail,
+  emit : @cmd.Emit[Msg],
+) -> Html {
+  let task = detail.task
+  let repos = scoped_repos(model, task.project_id)
+  let current_parent = parent_status(task.status)
+  section(
+    class="rail-section",
+    attrs=@html.Attrs::build().attribute("aria-labelledby", "rail-props-heading"),
+    [
+      div(class="rail-head", [
+        h3(
+          attrs=@html.Attrs::build().attribute("id", "rail-props-heading"),
+          "Properties",
+        ),
+        if model.prop_busy {
+          span(class="rail-saving", "Saving…")
         } else {
           text("")
         },
       ]),
-    ]),
-  ])
+      div(class="stack", [
+        div(class="field", [
+          label(class="field-label", for_="inspector-status", "Status"),
+          select(
+            class="select select-sm",
+            id="inspector-status",
+            disabled=model.prop_busy,
+            on_change=@cmd.Emit(fn(value) {
+              emit(PropertyChanged("status", value))
+            }),
+            inspector_statuses()
+            .map(fn(status) {
+              (status, status_choice_visible(task.status, status))
+            })
+            .filter(fn(row) { row.1 })
+            .map(fn(row) {
+              let status = row.0
+              option(
+                value=status,
+                selected=status == current_parent,
+                disabled=status == current_parent ||
+                  !status_choice_allowed(task.status, status),
+                status_label_for(status),
+              )
+            }),
+          ),
+        ]),
+        div(class="field", [
+          label(class="field-label", for_="inspector-priority", "Priority"),
+          select(
+            class="select select-sm",
+            id="inspector-priority",
+            disabled=model.prop_busy,
+            on_change=@cmd.Emit(fn(value) {
+              emit(PropertyChanged("priority", value))
+            }),
+            ["urgent", "high", "medium", "low"].map(fn(priority) {
+              option(
+                value=priority,
+                selected=priority == task.priority.to_string(),
+                priority_label_for(priority),
+              )
+            }),
+          ),
+        ]),
+        div(class="field", [
+          label(
+            class="field-label",
+            for_="inspector-repository",
+            "Repository",
+          ),
+          select(
+            class="select select-sm",
+            id="inspector-repository",
+            disabled=model.prop_busy,
+            on_change=@cmd.Emit(fn(value) {
+              emit(PropertyChanged("repo_id", value))
+            }),
+            repos.map(fn(repo) {
+              let name = match basename(repo.path) {
+                "" => repo.path
+                name => name
+              }
+              option(
+                value=repo.id.to_string(),
+                selected=repo.id == task.repo_id,
+                title=repo.path,
+                name,
+              )
+            }),
+          ),
+        ]),
+        if model.prop_error.length() > 0 {
+          p(
+            class="field-error",
+            attrs=@html.Attrs::build().attribute("role", "alert"),
+            model.prop_error,
+          )
+        } else {
+          text("")
+        },
+      ]),
+    ],
+  )
+}
+
+///|
+/// The inspector's OpenCode sessions list: each session's id, worktree, state
+/// and creation time, plus an "Open session" link when its URL is http(s).
+fn inspector_sessions(detail : TaskDetail) -> Html {
+  section(
+    class="rail-section",
+    attrs=@html.Attrs::build().attribute(
+      "aria-labelledby",
+      "rail-sessions-heading",
+    ),
+    [
+      div(class="rail-head", [
+        h3(
+          attrs=@html.Attrs::build().attribute(
+            "id",
+            "rail-sessions-heading",
+          ),
+          "OpenCode sessions",
+        ),
+        span(class="muted-small", detail.sessions.length().to_string()),
+      ]),
+      if detail.sessions.length() > 0 {
+        ul(
+          class="flat-list",
+          detail.sessions.map(fn(session) {
+            let href = safe_http_url(session.url)
+            li(class="flat-item", [
+              div(class="session-main", [
+                span(class="session-id", session.id),
+                match session.worktree {
+                  Some(worktree) =>
+                    span(
+                      class="session-worktree",
+                      attrs=@html.Attrs::build().attribute("title", worktree),
+                      worktree,
+                    )
+                  None => text("")
+                },
+                div(class="session-meta", [
+                  span(
+                    class="semantic-tag semantic-status-" +
+                    session_tone(session.state),
+                    [
+                      span(
+                        class="semantic-dot",
+                        attrs=@html.Attrs::build().attribute(
+                          "aria-hidden",
+                          "true",
+                        ),
+                        "",
+                      ),
+                      text(
+                        humanize(
+                          if session.state.length() > 0 {
+                            session.state
+                          } else {
+                            "unknown"
+                          },
+                        ),
+                      ),
+                    ],
+                  ),
+                  time(
+                    attrs=@html.Attrs::build()
+                      .attribute("datetime", format_time(session.created_at))
+                      .attribute(
+                        "title",
+                        format_full_datetime(session.created_at),
+                      ),
+                    format_datetime(session.created_at),
+                  ),
+                ]),
+                if href.length() > 0 {
+                  a(
+                    class="session-link",
+                    href=href,
+                    target=Blank,
+                    rel="noopener noreferrer",
+                    escape=true,
+                    "Open session ↗",
+                  )
+                } else {
+                  text("")
+                },
+              ]),
+            ])
+          }),
+        )
+      } else {
+        p(class="muted-small", "No sessions recorded yet.")
+      },
+    ],
+  )
+}
+
+///|
+fn task_in(tasks : Array[Task], id : TaskId) -> Task? {
+  for task in tasks {
+    if task.id == id {
+      return Some(task)
+    }
+  }
+  None
+}
+
+///|
+/// The inspector's Blockers section: the current blockers with a Remove
+/// button, and main's "Add blocker…" picker over the project's other tasks.
+fn inspector_blockers(
+  model : Model,
+  detail : TaskDetail,
+  emit : @cmd.Emit[Msg],
+) -> Html {
+  // The picker offers the project's other tasks that are not already blockers,
+  // sorted by title (main sorts with `localeCompare`, base sensitivity).
+  let available = model.blocker_tasks
+    .filter(fn(candidate) {
+      candidate.id != detail.task.id && !detail.blockers.contains(candidate.id)
+    })
+    .copy()
+  available.sort_by(fn(left, right) {
+    ascii_lower(left.title).compare(ascii_lower(right.title))
+  })
+  let busy = model.blocker_busy.length() > 0
+  let picker = if model.blocker_load_error.length() > 0 {
+    div(
+      class="inline-alert",
+      attrs=@html.Attrs::build().attribute("role", "alert"),
+      [span(model.blocker_load_error)],
+    )
+  } else if model.blocker_loading {
+    p(class="muted-small", "Loading project tasks…")
+  } else if available.length() > 0 {
+    form(
+      class="inline-add-form",
+      on_submit=emit(BlockerAddRequested),
+      [
+        div(class="field", [
+          label(
+            class="sr-only",
+            for_="inspector-blocker",
+            "Add blocker",
+          ),
+          select(
+            class="select select-sm",
+            id="inspector-blocker",
+            disabled=busy,
+            on_change=@cmd.Emit(fn(value) {
+              emit(BlockerChoiceChanged(value))
+            }),
+            [
+              option(
+                value="",
+                selected=model.blocker_choice.length() == 0,
+                "Add blocker…",
+              ),
+              ..available.map(fn(candidate) {
+                let title = if candidate.title.trim().length() > 0 {
+                  candidate.title
+                } else {
+                  "Untitled task"
+                }
+                option(
+                  value=candidate.id.to_string(),
+                  selected=model.blocker_choice == candidate.id.to_string(),
+                  candidate.id.to_string() + " · " + title,
+                )
+              }),
+            ],
+          ),
+        ]),
+        button(
+          class="btn btn-secondary btn-sm",
+          type_="submit",
+          disabled=busy || model.blocker_choice.length() == 0,
+          if model.blocker_busy == "add" { "…" } else { "Add" },
+        ),
+      ],
+    )
+  } else {
+    p(class="muted-small", "No other tasks in this project.")
+  }
+  section(
+    class="rail-section",
+    attrs=@html.Attrs::build().attribute(
+      "aria-labelledby",
+      "rail-blockers-heading",
+    ),
+    [
+      h3(
+        attrs=@html.Attrs::build().attribute("id", "rail-blockers-heading"),
+        "Blockers",
+      ),
+      if detail.blockers.length() > 0 {
+        ul(
+          class="flat-list",
+          detail.blockers.map(fn(blocker) {
+            // main shows `title || 'Unknown task'` and names the button after
+            // the title or, when blank, the id.
+            let found_title = match task_in(model.blocker_tasks, blocker) {
+              Some(task) => task.title.trim().to_owned()
+              None => ""
+            }
+            let title = if found_title.length() > 0 {
+              found_title
+            } else {
+              "Unknown task"
+            }
+            let label = if found_title.length() > 0 {
+              found_title
+            } else {
+              blocker.to_string()
+            }
+            li(class="flat-item", [
+              div(class="blocker-main", [
+                span(class="blocker-id", blocker.to_string()),
+                span(class="blocker-title", title),
+              ]),
+              button(
+                class="btn btn-ghost btn-sm",
+                type_="button",
+                disabled=busy,
+                attrs=@html.Attrs::build().attribute(
+                  "aria-label",
+                  "Remove blocker " + label,
+                ),
+                on_click=emit(BlockerRemoveRequested(blocker)),
+                "Remove",
+              ),
+            ])
+          }),
+        )
+      } else {
+        p(class="muted-small rail-empty", "No blockers.")
+      },
+      picker,
+      if model.blocker_error.length() > 0 {
+        p(
+          class="field-error",
+          attrs=@html.Attrs::build().attribute("role", "alert"),
+          model.blocker_error,
+        )
+      } else {
+        text("")
+      },
+    ],
+  )
+}
+
+///|
+/// The task's detail when it is the one the inspector should describe.
+fn inspector_detail(model : Model) -> TaskDetail? {
+  match (model.detail, model.selected_key()) {
+    (Some(detail), Some(key)) =>
+      if detail.task.id.to_string() == key {
+        Some(detail)
+      } else {
+        None
+      }
+    _ => None
+  }
+}
+
+///|
+/// main's `TaskInspectorPanel`: the right-hand rail with a mobile "back to
+/// task" bar.
+fn inspector_panel(model : Model, emit : @cmd.Emit[Msg]) -> Html {
+  let children = match inspector_detail(model) {
+    Some(detail) => [
+      inspector_properties(model, detail, emit),
+      inspector_sessions(detail),
+      inspector_blockers(model, detail, emit),
+    ]
+    None => [
+      p(class="muted-small", "Select a task to view its metadata and sessions."),
+    ]
+  }
+  aside(
+    class="inspector-panel",
+    attrs=@html.Attrs::build().attribute("aria-label", "Task inspector"),
+    [
+      div(class="mobile-back-bar", [
+        button(
+          class="btn btn-ghost btn-sm",
+          type_="button",
+          on_click=emit(CloseMobileInspector),
+          "← Back to task",
+        ),
+      ]),
+      div(class="inspector-scroll", children),
+    ],
+  )
 }

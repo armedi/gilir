@@ -13,7 +13,9 @@ using @domain {
   type TaskDetail,
   type Comment,
   type Activity,
+  type Session,
   type DispatchAttempt,
+  type AttemptState,
   project_json,
   repo_json,
   task_json,
@@ -551,6 +553,69 @@ pub fn comment_from_json(value : @json.Json) -> Comment raise AppError {
     message: required_string(fields, "message"),
     created_at: optional_int64(fields, "created_at").unwrap_or(0L),
     edited_at: optional_int64(fields, "edited_at"),
+  }
+}
+
+///|
+pub fn session_from_json(value : @json.Json) -> Session raise AppError {
+  let fields = json_object(value)
+  let worktree = optional_string(fields, "worktree")
+  {
+    id: required_string(fields, "id"),
+    url: optional_string(fields, "url").unwrap_or(""),
+    state: optional_string(fields, "state").unwrap_or(""),
+    attempt_id: optional_string(fields, "attempt_id").unwrap_or(""),
+    worktree,
+    created_at: optional_int64(fields, "created_at").unwrap_or(0L),
+  }
+}
+
+///|
+/// The wire spelling of an attempt's lifecycle state. An unknown value is
+/// rejected rather than read as a live attempt, so a decoder bug can never make
+/// the pane claim a running session (and offer "Unblock").
+fn attempt_state_from_text(text : String) -> AttemptState raise AppError {
+  match text {
+    "reserved" => @domain.Reserved
+    "success" => @domain.Success
+    "failure" => @domain.Failure
+    "abandoned" => @domain.Abandoned
+    _ => raise Invalid("invalid attempt state \{text}")
+  }
+}
+
+///|
+pub fn attempt_from_json(value : @json.Json) -> DispatchAttempt raise AppError {
+  let fields = json_object(value)
+  let task_id = match TaskId::parse(required_string(fields, "task_id")) {
+    Some(id) => id
+    None => raise Invalid("invalid attempt task_id")
+  }
+  {
+    id: required_string(fields, "id"),
+    task_id,
+    repo_path: optional_string(fields, "repo_path").unwrap_or(""),
+    worktree: optional_string(fields, "worktree"),
+    server_url: optional_string(fields, "server_url").unwrap_or(""),
+    server_pid: optional_int64(fields, "server_pid").unwrap_or(0L),
+    // `attempt_json` always writes the state, so it is required: a decoder bug
+    // must not silently turn a finished attempt into a live one.
+    state: attempt_state_from_text(required_string(fields, "state")),
+    outcome: optional_string(fields, "outcome"),
+    detail: optional_string(fields, "detail").unwrap_or(""),
+    session_id: optional_string(fields, "session_id"),
+    created_at: optional_int64(fields, "created_at").unwrap_or(0L),
+    finished_at: optional_int64(fields, "finished_at"),
+    prompt_claimed: optional_bool(fields, "prompt_claimed").unwrap_or(false),
+    task_status: match
+      TaskStatus::parse(optional_string(fields, "task_status").unwrap_or("")) {
+      Some(status) => status
+      None => raise Invalid("invalid attempt task_status")
+    },
+    task_status_detail: optional_string(fields, "task_status_detail").unwrap_or(
+      "",
+    ),
+    task_status_since: optional_int64(fields, "task_status_since").unwrap_or(0L),
   }
 }
 
