@@ -6,6 +6,10 @@
 /// cancellation, so a requested stop is a clean exit 0; other commands keep
 /// the runtime's default disposition.
 async fn main {
+  // Read and clear the npm marker before anything else: the whole process
+  // tree inherits the environment, and a marker left behind would make the
+  // service misread its own install.
+  let _ = @cli.consume_launch_env()
   let args = @env.args()
   // `service start` re-execs this binary as the detached worker. The marker
   // is checked before CLI parsing, so the worker path is private: it is not

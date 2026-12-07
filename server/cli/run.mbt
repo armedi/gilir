@@ -91,12 +91,16 @@ pub async fn run(
         return {
           code: 0,
           stdout: json_text(@json.Json::object({
-            "version": @json.Json::string(VERSION),
+            "version": @json.Json::string(display_version()),
           })),
           stderr: "",
         }
       }
-      return { code: 0, stdout: text_block("gilir " + VERSION), stderr: "" }
+      return {
+        code: 0,
+        stdout: text_block("gilir " + display_version()),
+        stderr: "",
+      }
     }
     Execute | SelfUpdate => ()
   }

@@ -106,7 +106,16 @@ compareIdentifier, compareDigitStrings, Newer, Equal, IsPseudo, IsDirty, isLower
 | H | semver.go:290-306 `IsPseudo` | absent | Pseudo-version detection (14-digit timestamp + ≥12 lowercase-hex revision as the last prerelease identifier) missing entirely. | V14 |
 | H | semver.go:308-318 `IsDirty` | absent | `dirty` build-metadata detection (case-insensitive, dot-separated) missing entirely. | V14 |
 | M | semver.go:275-288 `Newer`,`Equal` | `model.mbt:462-464` | Main returns false when either side fails to parse (safe); port only has `is_newer`. No `Equal` (precedence equality ignoring build metadata), so the "rebuild differing only in metadata is the same release" rule cannot be expressed. | V14 |
-| M | semver.go:145-177 `String`,`itoa` | `model.mbt:388-395` | Port prints `major.minor.patch[-prerelease]`; build metadata is lost (no storage) and leading zeros already normalised away on parse, so `String(Parse("01.2.3"))` = `1.2.3` in both, but `+meta` round-trip is impossible. | V14 |
+| M | semver.go:145-177 `String`,`itoa` | `model.mbt:388-395` | Port prints `major.minor.patch[-prerelease]`; build metadata is lost (no storage) and the port normalised leading zeros away on parse (`01.2.3` → `1.2.3`; main rejects it), but `+meta` round-trip is impossible. | V14 |
+
+> **GILIR-22 resolved the rows above.** `SemVer` now lives in
+> `shared/domain/semver.mbt` and matches `internal/semver`: strict parsing
+> (no leading `v`, no whitespace, no leading zeros, no empty or illegal
+> identifiers), build metadata, `UInt64` core with overflow refusal,
+> specification ordering, and `is_pseudo`/`is_dirty`/`semver_newer`/
+> `semver_equal`. `scripts/stamp_version.sh` mirrors the same grammar. The
+> self-update eligibility gate (V3) and explicit-target validation (V4) remain
+> open; they consume `is_pseudo`/`is_dirty`/`parse`.
 
 ## `install.sh` (main: 377 L / 24 functions; port: 75 L)
 
@@ -181,3 +190,89 @@ compareIdentifier, compareDigitStrings, Newer, Equal, IsPseudo, IsDirty, isLower
 - Remaining UNVERIFIED: none material. (`isDefaultOrigin` port/spelling matrix and the `releaseFromTagURL` percent-encoding cases were checked by reading main only — the port has no counterpart at all.)
 
 All processes started for the audit (`python3 -m http.server` stand-ins on 46200/46201) were killed; no writes outside `$S/audit/selfupdate/`.
+
+## Resolution — GILIR-23
+
+The rows above record the baseline at `main` 82debe0. GILIR-23 restored the
+capabilities they list inside the port's own design. This section is the
+difference between the baseline and the current tree.
+
+**Files.** `server/updater/updater.mbt` was replaced by `release.mbt` (origin,
+redirects, SHA256SUMS, streamed download, bounded smoke test) and `install.mbt`
+(the eligibility gate, the result shape, the lock and the update itself).
+`server/version/version.mbt` gained `STAMP`/`DEV`/`display_for`/`build_version`;
+`scripts/stamp_version.sh` rewrites `STAMP` and refuses a tree where the rewrite
+would not hit exactly one declaration.
+
+**Deliberately kept from the port.** The release layout (`VERSION`,
+`SHA256SUMS`), the asset names (`gilir-macos-arm64`, `gilir-linux-x64`,
+`gilir-linux-arm64`) and the environment names (`GILIR_RELEASE_BASE`,
+`GILIR_ASSET`, `GILIR_RELEASE_ALLOW_HTTP`, plus `GILIR_INSTALL`/`GILIR_REPO` in
+the installer). Latest is resolved from the `VERSION` artifact rather than
+main's `/latest` → `/tag/v…` redirect, so a mirror works and
+`releaseFromTagURL` has no counterpart. The redirect loop keeps the port's
+RFC 3986 resolver with main's ten-hop cap. `install.sh` additionally accepts
+`GILIR_INSTALL_DIR` as a fallback alias for main's documented variable;
+`GILIR_INSTALL` wins.
+
+**Intentional differences.**
+
+- The port publishes no npm launcher, but the npm gate (marker and
+  `<cache>/gilir/<ver>/<64-hex>/<bin>`) is still implemented: a republished
+  launcher, or an old cache, can run a port binary. The npm-owned hint keeps
+  main's wording; other hints say "download the latest release" and "Reinstall
+  with install.sh" instead of naming an npm install the port cannot provide.
+- `macos/x64` is refused before any request in both tools, because `release.yml`
+  does not publish it. `normalize_os` maps `Darwin`/`darwin` to the release
+  name `macos`, and the platform table is the single source of truth.
+- A plain-HTTP *mirror* requires `GILIR_RELEASE_ALLOW_HTTP=1` in both tools.
+  Main allows any mirror scheme. The default GitHub origin is HTTPS-only on
+  every hop either way, and no opt-in opens it.
+- A `GILIR_RELEASE_BASE` that is neither `/latest/download` nor the target
+  tag's `/download/v<ver>` is refused when a version is pinned, rather than
+  serving whatever the base happens to contain.
+- Proxy environment variables are not honoured: `get_stream` accepts a proxy
+  client, but resolving `HTTPS_PROXY`/`NO_PROXY` and threading it through every
+  hop was left out of this task. `install.sh` inherits curl's proxy support, so
+  a proxied host can install but not self-update; this is the one remaining
+  V12 gap and is recorded as such rather than presented as parity.
+
+**Resolved rows.** V3, V4, V5, V12, V15, N49, N50, N51. V13 stays intentional
+(layout and names). V14 and N48 were resolved by GILIR-22.
+
+**Tests.**
+
+- `server/updater/release_wbtest.mbt` — origin canonicalisation (V3/N50), the
+  scheme rules per hop, relative/query/dot-segment/non-BMP redirects, strict
+  SHA256SUMS parsing (marker, CRLF, tab, uppercase, exact name, malformed,
+  short, non-hex, first match, exact 1 MiB cap), `release_base_for`, the lock
+  path, and the release-version rules.
+- `server/updater/install_wbtest.mbt` — the platform table, `normalize_os`/
+  `normalize_arch`, every refusal (Windows, unsupported OS, unsupported arch,
+  `macos/x64`, dev, dirty, pseudo, npm marker, npm cache shape, directory
+  target, read-only directory, empty executable), symlink resolution.
+- `server/updater/update_wbtest.mbt` — the whole update against an in-process
+  fake release server: atomic replacement, up-to-date no-op, no implicit
+  downgrade, on-disk re-check under the lock, explicit rollback, same-version
+  no-op, missing SHA256SUMS, checksum mismatch, wrong-version and non-running
+  staged binaries, a held lock, a gated refusal with zero requests, read-only
+  `--check` (including the local-build hint), `service_running` presence and the
+  exact JSON shape, symlinked install, and the streamed download cap.
+- `server/version/version_wbtest.mbt` — the `dev` fallback and one-`v` strip.
+- `scripts/e2e-selfupdate.sh` — a stamped copied binary against a local server:
+  `--check`, update, pin (`v0.5.5`), rollback, up-to-date no-op, no implicit
+  downgrade, checksum mismatch, missing SHA256SUMS, lying asset, symlinked
+  install, a `flock` held by another process, a dev build refused with no
+  request, plain HTTP refused, and the argument-validation exit.
+- `scripts/e2e-install.sh` — a fake HOME and local server: `--help`, unknown
+  argument, default `~/.local/bin`, `XDG_BIN_HOME`, `--version`/`--version=`/
+  `GILIR_VERSION` (and `vv0.5.0`/`../evil`/empty refusals), `--dir`/`--dir=`/
+  `GILIR_INSTALL`/`GILIR_INSTALL_DIR` (and precedence), `~` expansion, unset
+  `HOME`, checksum mismatch and a broken download never replacing a working
+  install, symlink and directory targets, macOS x64 refusal, Rosetta → arm64,
+  unsupported OS, plain-HTTP refusal without the opt-in, a flat base with a
+  pin, the `http://github.com/…` spelling, and the PATH-shadowing note.
+
+**Not covered here.** Release workflow changes beyond the `STAMP` rename:
+`release.yml` already stamped before building, so its existing
+`--version == gilir <tag>` package check now proves the stamp.
