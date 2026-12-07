@@ -11,7 +11,7 @@ flowchart TB
 
   subgraph server["gilir serve / gilir service start"]
     http["HTTP server<br/>POST /api/v1/rpc<br/>GET /api/v1/events"]
-    app["Command service<br/>projects, repos, tasks,<br/>comments, dependencies, review"]
+    app["Command service<br/>projects, repos, tasks,<br/>comments, dependencies, approve/request-changes"]
     store["SQLite store<br/>WAL · STRICT · append-only events"]
     watcher["Watcher<br/>passive OpenCode observation"]
     hooks["Hooks<br/>command / webhook with cursors"]
