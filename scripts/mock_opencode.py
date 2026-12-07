@@ -159,11 +159,16 @@ class Handler(BaseHTTPRequestHandler):
                         }
                     },
                 )
-            return self._send(404, {"error": "NotFound"})
+            return self._tagged_404("RouteNotFound", "no such session route")
         if path == "/api/location":
+            directory = query.get("location[directory]", state["directory"])
+            if directory in state["missing_locations"]:
+                return self._tagged_404(
+                    "LocationNotFoundError", "no such location", location=directory
+                )
             return self._send(
                 200,
-                {"directory": query.get("location[directory]", state["directory"]), "project": {"id": "prj_mock"}},
+                {"directory": directory, "project": {"id": "prj_mock"}},
             )
         if path == "/api/worktree":
             return self._send(200, state["worktrees"])
@@ -185,7 +190,7 @@ class Handler(BaseHTTPRequestHandler):
                     "data": location_items(items, directory),
                 },
             )
-        return self._send(404, {"error": "NotFound"})
+        return self._tagged_404("RouteNotFound", "no such route")
 
     def _query(self):
         query = {}
@@ -223,6 +228,7 @@ class Handler(BaseHTTPRequestHandler):
             if existing is not None:
                 return self._send(200, {"data": existing})
             directory = (body.get("location") or {}).get("directory", "")
+            now = now_ms()
             session = {
                 "id": sid,
                 # V2 nests the working directory under `location`.
@@ -230,7 +236,7 @@ class Handler(BaseHTTPRequestHandler):
                 "title": body.get("title", ""),
                 "parentID": None,
                 "running": False,
-                "time": {"idle": None},
+                "time": {"created": now, "updated": now, "idle": None},
                 "outcome": None,
             }
             state["sessions"].append(session)
@@ -262,7 +268,9 @@ class Handler(BaseHTTPRequestHandler):
                 if state["hold"] and fault is None:
                     inbox_of(sid).append(mid)
                 else:
-                    messages_of(sid)[mid] = now_ms()
+                    now = now_ms()
+                    messages_of(sid)[mid] = now
+                    session["time"]["updated"] = now
                     session["running"] = True
             save()
             if fault is not None:
@@ -295,6 +303,7 @@ class Handler(BaseHTTPRequestHandler):
                 session["outcome"] = body["outcome"]
             if "idle" in body:
                 session["time"]["idle"] = body["idle"]
+            session["time"]["updated"] = now_ms()
             if body.get("forget"):
                 state["sessions"].remove(session)
                 state["inbox"].pop(sid, None)
@@ -310,6 +319,7 @@ class Handler(BaseHTTPRequestHandler):
             session = find_session(sid)
             if session is not None:
                 session["running"] = True
+                session["time"]["updated"] = now_ms()
             save()
             return self._send(200, {"data": {"sessionID": sid}})
         if path == "/mock/pid":
@@ -322,12 +332,13 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, {"hold": state["hold"]})
         if path == "/mock/session":
             sid = body.get("id", "ses_mock")
+            now = now_ms()
             session = {
                 "id": sid,
                 "location": {"directory": body.get("directory", state["directory"])},
                 "parentID": body.get("parentID"),
                 "running": bool(body.get("running", False)),
-                "time": {"idle": None},
+                "time": {"created": now, "updated": now, "idle": None},
                 "outcome": None,
             }
             state["sessions"].append(session)
@@ -406,7 +417,7 @@ class Handler(BaseHTTPRequestHandler):
                 state["untagged404"].append(prefix)
             save()
             return self._send(200, {"untagged404": state["untagged404"]})
-        return self._send(404, {"error": "NotFound"})
+        return self._tagged_404("RouteNotFound", "no such route")
 
 
 if __name__ == "__main__":

@@ -30,7 +30,6 @@ pub async fn Watcher::tick(
     status: None,
     priority: None,
   })
-  let mut attempts = store.list_open_attempts()
   let dependencies = store.all_dependencies()
   let queue = store.queue_settings()
   // Observation shares one read of the server identity and active trees.
@@ -40,17 +39,37 @@ pub async fn Watcher::tick(
   // state is left untouched rather than guessed at.
   let pid = client.server_pid()
   let trees = client.active_trees()
-  // Re-attach tasks whose linked sessions a person continued by hand before the
-  // attempts are observed. This runs while paused too: pausing stops new
-  // dispatch, not observation. The new attempts are read back so the same tick
-  // observes and counts them.
-  let roots = @domain.reattach_roots(attempts, trees.trees.keys().to_array())
+  let server_url = client.url()
+  let existing = store.list_open_attempts()
+  for attempt in existing {
+    if !same_server_url(attempt.server_url, server_url) {
+      raise @protocol.Internal(
+        "watcher: attempt \{attempt.id} for task \{attempt.task_id.to_string()} belongs to OpenCode server \{attempt.server_url}, not \{server_url}",
+      )
+    }
+  }
+  let observed_at = now()
+  let clock = () => observed_at
+  // Observe existing attempts before any re-attachment writes. Both groups
+  // use the same active trees, session cache, server PID and clock.
+  let observed = @opencode.observe_active(
+    client,
+    trees,
+    existing,
+    pid,
+    now=clock,
+  )
+  let mut attempts = existing
+  let roots = @domain.reattach_roots(existing, trees.trees.keys().to_array())
   if roots.length() > 0 {
-    // A failure here is not a racing state machine refusal: the selection and
-    // the transition read the same rows in one transaction. Surface it rather
-    // than silently retrying a broken write every tick.
-    let resumed = store.resume_sessions(client.url(), pid, roots, Some(now()))
-    let _ = resumed
+    let resumed = store.resume_sessions(
+      server_url,
+      pid,
+      roots,
+      Some(observed_at),
+    )
+    let fresh = @opencode.observe_active(client, trees, resumed, pid, now=clock)
+    observed.attempts.push_iter(fresh.attempts.iter())
     tasks = store.list_tasks({
       project_id: None,
       repo_id: None,
@@ -59,7 +78,6 @@ pub async fn Watcher::tick(
     })
     attempts = store.list_open_attempts()
   }
-  let observed = @opencode.observe_active(client, trees, attempts, pid, now~)
   // Uncertainty does not change the evidence about the session link. It only
   // holds capacity until a receipt is observed or the reservation is gone.
   let live : Set[String] = Set([])
@@ -67,7 +85,7 @@ pub async fn Watcher::tick(
     if attempt.state == @domain.AttemptState::Reserved &&
       attempt.task_status == @domain.InProgress(@domain.Starting) &&
       attempt.server_pid == pid &&
-      attempt.server_url == client.url() &&
+      same_server_url(attempt.server_url, server_url) &&
       observed.attempt(attempt.id) is Some(item) &&
       item.awaits_prompt() {
       live.insert(attempt.id)
@@ -95,7 +113,6 @@ pub async fn Watcher::tick(
   // One tick is one observation: every scheduler trigger below is stamped with
   // this time, so settle and wait timers run on the watcher's clock rather than
   // whenever a write happens to land.
-  let observed_at = now()
   let plan = @domain.reconcile(snapshot, observation, observed_at)
   for decision in plan.decisions {
     match decision {
@@ -197,7 +214,7 @@ pub async fn Watcher::tick(
     guard attempt.state == @domain.AttemptState::Reserved &&
       attempt.task_status == @domain.InProgress(@domain.Starting) &&
       attempt.server_pid == pid &&
-      attempt.server_url == client.url() &&
+      same_server_url(attempt.server_url, server_url) &&
       observation.attempt(attempt.id) is Some(item) &&
       item.awaits_prompt() &&
       !item.own_tree_active else {
@@ -233,11 +250,21 @@ pub async fn Watcher::tick(
     in_review_blockers: [],
   }
   if @domain.reconcile(fresh, observation, observed_at).will_reserve() {
-    if store.reserve(client.url(), pid) is Some(attempt) {
+    if store.reserve(server_url, pid) is Some(attempt) {
       self.bootstrap(store, client, attempt, observation)
     }
   }
   plan
+}
+
+///|
+/// An attempt may have stored its origin before URLs were canonicalized.
+fn same_server_url(left : String, right : String) -> Bool {
+  if left == right {
+    return true
+  }
+  let origin = @opencode.parse_origin(left) catch { _ => return false }
+  origin.to_string() == right
 }
 
 ///|
@@ -255,30 +282,44 @@ pub(all) struct RuntimeStatus {
 pub const TICK_INTERVAL_MS : Int32 = 1000
 
 ///|
+/// Resolve the client per tick and retry once when the connector refreshes
+/// credentials. Both passes use the same watcher's pending prompt state.
+pub async fn Watcher::tick_once(
+  self : Watcher,
+  store : @store.Store,
+  connector : @opencode.Connector,
+) -> RuntimeStatus {
+  try {
+    let plan = self.tick(store, connector.client()) catch {
+      error =>
+        if connector.failed(error) {
+          self.tick(store, connector.client())
+        } else {
+          raise error
+        }
+    }
+    match plan.fail {
+      Some(ObservationUnavailable(reason~)) =>
+        { occupied: None, error: connector.redact(reason), }
+      _ => { occupied: Some(plan.occupied), error: "", }
+    }
+  } catch {
+    error =>
+      { occupied: None, error: connector.redact(@opencode.describe(error)), }
+  }
+}
+
+///|
 /// Run the watcher until the server cancels it on shutdown.
 pub async fn run(
   store : @store.Store,
-  client : @opencode.Client,
+  connector : @opencode.Connector,
   interval_ms : Int32,
   publish : (RuntimeStatus) -> Unit,
 ) -> Unit {
   let watcher = Watcher::new()
   while true {
-    let status : RuntimeStatus = try {
-      let plan = watcher.tick(store, client)
-      match plan.fail {
-        Some(ObservationUnavailable(reason~)) =>
-          { occupied: None, error: reason, }
-        _ => { occupied: Some(plan.occupied), error: "", }
-      }
-    } catch {
-      @protocol.AppError::_ as error =>
-        { occupied: None, error: error.message(), }
-      @opencode.OpenCodeError::_ as error =>
-        { occupied: None, error: error.message(), }
-      error => { occupied: None, error: error.to_string(), }
-    }
-    publish(status)
+    publish(watcher.tick_once(store, connector))
     @async.sleep(interval_ms)
   }
 }

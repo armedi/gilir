@@ -1,93 +1,82 @@
 ///|
-/// Codec tests for the OpenCode V2 wire shapes.
-///
-/// These pin the exact envelopes the reference V2 client used, because a
-/// plausible-looking but wrong shape (a string pid, an array of active
-/// sessions, a flat create response) silently makes every watcher tick fail
-/// closed. The HTTP round trip itself is covered by `scripts/e2e-opencode.sh`,
-/// which runs against a mock server.
-test "V2 object responses are wrapped in data" {
-  let info = @json.parse("{\"pid\":4242}") catch { _ => fail("bad json") }
-  assert_eq(json_int(info, "pid"), Some(4242L))
-  let wrapped = @json.parse("{\"data\":{\"id\":\"ses_1\"}}") catch {
-    _ => fail("bad json")
-  }
-  assert_eq(json_string(data_of(wrapped), "id"), Some("ses_1"))
+async test "V2 object responses are wrapped in data" {
+  with_fixture(
+    "",
+    replies([
+      ("GET /api/info", "{\"pid\":4242}"),
+      ("GET /api/session/ses_1", session_json("ses_1", "", "")),
+    ]),
+    async fn(client, _, _) {
+      assert_eq(client.server_pid(), 4242L)
+      assert_eq(client.session("ses_1").id, "ses_1")
+    },
+  )
 }
 
 ///|
-test "active sessions are a map of id to state" {
-  let value = @json.parse(
-    "{\"data\":{\"ses_a\":{\"type\":\"running\"},\"ses_b\":{\"type\":\"running\"}}}",
-  ) catch {
-    _ => fail("bad json")
-  }
-  let ids : Array[String] = []
-  match field(value, "data") {
-    Some(@json.Json::Object(entries)) =>
-      for entry in entries {
-        if json_string(entry.1, "type") == Some("running") {
-          ids.push(entry.0)
-        }
-      }
-    _ => fail("active sessions must be an object")
-  }
-  ids.sort()
-  assert_eq(ids.length(), 2)
-  assert_eq(ids[0], "ses_a")
-  // An array shape, which is what a naive client might assume, is not V2.
-  let wrong = @json.parse("{\"data\":[{\"id\":\"ses_a\"}]}") catch {
-    _ => fail("bad json")
-  }
-  // `Wrong` parses fine as JSON, but its `data` is an array, which the V2
-  // client rejects when it expects an object.
-  match field(wrong, "data") {
-    Some(@json.Json::Array(_)) => ()
-    _ => fail("test fixture should be an array")
-  }
-}
-
-///|
-test "prompt request and response carry the caller-chosen ids" {
-  let request = @json.Json::object({
-    "id": @json.Json::string("msg_gilir_att-1"),
-    "text": @json.Json::string("brief"),
+async test "active sessions are a map of id to state" {
+  let routes = replies([
+    (
+      "GET /api/session/active", "{\"data\":{\"ses_b\":{\"type\":\"running\"},\"ses_a\":{\"type\":\"running\"}}}",
+    ),
+  ])
+  with_fixture("", routes, async fn(client, _, _) {
+    assert_eq(client.active_sessions(), ["ses_a", "ses_b"])
+    routes["GET /api/session/active"] = Reply::ok(
+      "{\"data\":[{\"id\":\"ses_a\"}]}",
+    )
+    try client.active_sessions() catch {
+      Failure(message) => assert_true(message.contains("missing data"))
+      error => raise error
+    } noraise {
+      _ => fail("an array is not an active-session map")
+    }
   })
-  assert_eq(json_string(request, "id"), Some("msg_gilir_att-1"))
-  let response = @json.parse(
-    "{\"data\":{\"id\":\"msg_gilir_att-1\",\"sessionID\":\"ses_gilir_att-1\",\"type\":\"user\"}}",
-  ) catch {
-    _ => fail("bad json")
-  }
-  let data = data_of(response)
-  assert_eq(json_string(data, "id"), Some("msg_gilir_att-1"))
-  assert_eq(json_string(data, "sessionID"), Some("ses_gilir_att-1"))
-  assert_eq(json_string(data, "type"), Some("user"))
 }
 
 ///|
-test "location responses must resolve the exact directory" {
-  let value = @json.parse(
-    "{\"directory\":\"/tmp/repo\",\"project\":{\"id\":\"prj_1\"}}",
-  ) catch {
-    _ => fail("bad json")
-  }
-  assert_eq(json_string(value, "directory"), Some("/tmp/repo"))
-  match field(value, "project") {
-    Some(project) => assert_eq(json_string(project, "id"), Some("prj_1"))
-    None => fail("project is required")
-  }
+async test "prompt request and response carry the caller-chosen ids" {
+  let routes = replies([
+    (
+      "POST /api/session/ses_gilir_att-1/prompt", "{\"data\":{\"id\":\"msg_gilir_att-1\",\"sessionID\":\"ses_gilir_att-1\",\"type\":\"user\"}}",
+    ),
+  ])
+  with_fixture("", routes, async fn(client, seen, _) {
+    client.prompt("ses_gilir_att-1", "msg_gilir_att-1", "brief")
+    let request = @json.parse(seen[0].body)
+    assert_eq(optional_string(request, "id"), Some("msg_gilir_att-1"))
+    assert_eq(optional_string(request, "text"), Some("brief"))
+  })
+}
+
+///|
+async test "location responses must resolve the exact directory" {
+  let routes = replies([
+    (
+      "GET /api/location", "{\"directory\":\"/tmp/repo\",\"project\":{\"id\":\"prj_1\"}}",
+    ),
+  ])
+  with_fixture("", routes, async fn(client, _, _) {
+    assert_eq(client.project_id("/tmp//repo"), "prj_1")
+    try client.project_id("/tmp/other") catch {
+      Failure(message) =>
+        assert_true(
+          message.contains("resolved \"/tmp/repo\", want \"/tmp/other\""),
+        )
+      error => raise error
+    } noraise {
+      _ => fail("the project belongs to a different directory")
+    }
+  })
 }
 
 ///|
 test "session links use the base64 origin and the session id" {
-  let client = Client::new({ url: "http://127.0.0.1:44547", password: "", })
-  let link = client.link("ses_abc")
-  assert_true(link.has_prefix("http://127.0.0.1:44547/server/"))
-  assert_true(link.has_suffix("/session/ses_abc"))
-  // The origin component is standard padded base64, not raw.
-  let expected = base64_encode("http://127.0.0.1:44547")
-  assert_true(link.contains(expected))
+  let client = Client::new("http://127.0.0.1:44547", "")
+  assert_eq(
+    client.link("ses_abc"),
+    "http://127.0.0.1:44547/server/aHR0cDovLzEyNy4wLjAuMTo0NDU0Nw/session/ses_abc",
+  )
 }
 
 ///|
@@ -95,22 +84,19 @@ test "base64 and percent encoding are exact" {
   assert_eq(base64_encode("a"), "YQ==")
   assert_eq(base64_encode("ab"), "YWI=")
   assert_eq(base64_encode("abc"), "YWJj")
-  assert_eq(encode_query("/tmp/x y"), "%2Ftmp%2Fx%20y")
-  assert_eq(encode_path("/tmp/ses_1"), "/tmp/ses_1")
-  assert_eq(encode_path("ses 1"), "ses%201")
+  assert_eq(query_escape("/tmp/x y"), "%2Ftmp%2Fx+y")
+  assert_eq(escape_segment("/tmp/ses_1"), "%2Ftmp%2Fses_1")
+  assert_eq(escape_segment("ses 1"), "ses%201")
 }
 
 ///|
 test "UTF-8 lengths and encodings count bytes, not code units" {
-  // `String::length()` counts UTF-16 units; the HTTP layer needs bytes.
-  assert_eq(utf8_length("café"), 5)
-  assert_eq(utf8_length("details: café"), 14)
-  assert_eq(utf8_length("日本"), 6)
-  assert_eq(utf8_length("😀"), 4)
-  assert_eq(utf8_length("plain"), 5)
-  // Percent encoding escapes the UTF-8 bytes of é (0xC3 0xA9).
-  assert_eq(encode_query("café"), "caf%C3%A9")
-  assert_eq(encode_path("/tmp/café"), "/tmp/caf%C3%A9")
-  // Base64 is over bytes: "é" is two bytes, so one padded quantum.
+  assert_eq(@utf8.encode("café").length(), 5)
+  assert_eq(@utf8.encode("details: café").length(), 14)
+  assert_eq(@utf8.encode("日本").length(), 6)
+  assert_eq(@utf8.encode("😀").length(), 4)
+  assert_eq(@utf8.encode("plain").length(), 5)
+  assert_eq(query_escape("café"), "caf%C3%A9")
+  assert_eq(escape_segment("/tmp/café"), "%2Ftmp%2Fcaf%C3%A9")
   assert_eq(base64_encode("é"), "w6k=")
 }

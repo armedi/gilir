@@ -32,7 +32,7 @@ async fn Watcher::bootstrap(
   let task_id = attempt.task_id
   let title = "Gilir task " + task_id.to_string()
   let session = client.create_session(session_id, title, worktree) catch {
-    (error : @opencode.OpenCodeError) =>
+    @opencode.OpenCodeError::_ as error =>
       match error {
         DirectoryMismatch(got~, ..) => {
           self.fail_bootstrap(
@@ -55,6 +55,7 @@ async fn Watcher::bootstrap(
           raise error
         }
       }
+    error => raise error
   }
   let _ = session
   store.link_session(attempt.id, session_id, client.link(session_id), worktree) catch {
@@ -89,7 +90,7 @@ async fn Watcher::bootstrap(
     return
   }
   client.prompt(session_id, message_id, text) catch {
-    (error : @opencode.OpenCodeError) => {
+    @opencode.OpenCodeError::_ as error => {
       if self.rejected(store, attempt, "send prompt", error) {
         return
       }
@@ -103,6 +104,7 @@ async fn Watcher::bootstrap(
       }
       raise error
     }
+    error => raise error
   }
   self.uncertain.remove(attempt.id)
   // A move racing the acknowledgement wins. The observer will settle the
@@ -160,13 +162,10 @@ fn ready(
 }
 
 ///|
-/// Whether a session tree runs on the server right now. An unreadable server
-/// counts as running so the attempt waits rather than guessing.
-async fn running(
-  client : @opencode.Client,
-  session_id : String,
-) -> Bool noraise {
-  let trees = client.active_trees() catch { _ => return true }
+/// Whether a session tree runs right now. A failed read prevents sending and
+/// reaches the connector so it can refresh credentials or schedule discovery.
+async fn running(client : @opencode.Client, session_id : String) -> Bool {
+  let trees = client.active_trees()
   match trees.trees.get(session_id) {
     Some(members) => members.length() > 0
     None => false
@@ -293,19 +292,18 @@ async fn Watcher::worktree(
     }
     None => {
       let project = client.project_id(attempt.repo_path) catch {
-        (error : @protocol.AppError) =>
-          match error {
-            NotFound(_) => {
-              self.fail_bootstrap(
-                store,
-                attempt,
-                "OpenCode does not know repository " +
-                attempt.repo_path +
-                "; re-add it to a running OpenCode server",
-              )
-              return None
-            }
-            _ => raise error
+        error =>
+          if @opencode.is_location_not_found(error) {
+            self.fail_bootstrap(
+              store,
+              attempt,
+              "OpenCode does not know repository " +
+              attempt.repo_path +
+              "; re-add it to a running OpenCode server",
+            )
+            return None
+          } else {
+            raise error
           }
       }
       let directories : Array[String] = []
@@ -350,12 +348,13 @@ async fn Watcher::worktree(
             name,
             from=attempt.repo_path,
           ) catch {
-            (error : @opencode.OpenCodeError) => {
+            @opencode.OpenCodeError::_ as error => {
               if self.rejected(store, attempt, "create worktree", error) {
                 return None
               }
               raise error
             }
+            error => raise error
           }
           created.directory
         }

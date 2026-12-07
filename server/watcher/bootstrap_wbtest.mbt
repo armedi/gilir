@@ -88,7 +88,7 @@ async fn with_fake(
         _ => ()
       }
     })
-    let client = @opencode.Client::new({ url: base, password: "", })
+    let client = @opencode.Client::new(base, "")
     body(client)
     server.close()
   })
@@ -227,6 +227,45 @@ async test "an auth or rate-limit refusal is retried, not failed" {
       assert_eq(env_status(env, 0), @domain.InProgress(@domain.Starting))
     }
     let _ = run_tick(watcher, env, client) catch { _ => fail("retry") }
+    assert_eq(env_status(env, 0), @domain.InProgress(@domain.Running))
+  })
+}
+
+///|
+async test "a prompt 401 refreshes credentials and retries the same bootstrap" {
+  let dir = @fs.tmpdir(prefix="gilir-watcher-prompt-auth-")
+  defer @fs.rmdir(dir, recursive=true)
+  let env = watcher_env(dir, 1, 1)
+  defer env.store.close()
+  with_fake(env, async fn(client) {
+    let reads = Ref(0)
+    let discovery : @opencode.Discovery = {
+      url: () => client.url(),
+      password: () => {
+        reads.val = reads.val + 1
+        if reads.val == 1 {
+          "old"
+        } else {
+          "new"
+        }
+      },
+    }
+    let connector = @opencode.Connector::new(Some(discovery), {
+      url: None,
+      password: None,
+    })
+    env.oc.prompt_fault = "401"
+    let status = Watcher::new().tick_once(env.store, connector)
+    assert_eq(status.error, "")
+    assert_eq(reads.val, 2)
+    assert_eq(env.oc.prompt_attempts, 2)
+    assert_eq(env.oc.worktree_requests.length(), 1)
+    assert_eq(env.oc.sessions.length(), 1)
+    let attempt = env.store.list_open_attempts()[0]
+    assert_eq(
+      env.oc.prompts[0].message_id,
+      @domain.attempt_message_id(attempt.id),
+    )
     assert_eq(env_status(env, 0), @domain.InProgress(@domain.Running))
   })
 }

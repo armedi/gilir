@@ -1,7 +1,4 @@
-/// OpenCode V2 client and managed-service discovery.
-///
-/// Discovery never starts OpenCode: it reads `opencode service status` /
-/// `service get password`, or `GILIR_OPENCODE_URL` + `OPENCODE_PASSWORD`.
+/// The OpenCode V2 client endpoints.
 ///
 /// Every write except worktree creation is idempotent by construction: Gilir
 /// chooses the session and message IDs, and OpenCode returns the existing row
@@ -18,649 +15,263 @@ pub const SETTLE_TIMEOUT_MS : Int64 = 10_000L
 pub const WAIT_TIMEOUT_MS : Int64 = 900_000L
 
 ///|
-/// UTF-8 byte length of a string.
-fn utf8_length(text : String) -> Int32 {
-  // Count the UTF-8 encoding directly, which is exact for surrogate pairs.
-  let bytes = @utf8.encode(text)
-  bytes.length()
-}
-
-///|
-/// The UTF-8 bytes of a string.
-fn utf8_bytes(text : String) -> Bytes {
-  @utf8.encode(text)
-}
-
-///|
-/// Base64 (standard alphabet, padded). The web UI link encodes the origin this
-/// way, so the encoding must be exact.
-fn base64_encode(text : String) -> String {
-  let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
-  // Base64 works over UTF-8 bytes, not characters.
-  let encoded = utf8_bytes(text)
-  let bytes : Array[Int32] = []
-  for i = 0; i < encoded.length(); i = i + 1 {
-    bytes.push(encoded[i].to_int())
+/// Strictly parse a JSON integer literal: an optional sign and decimal digits,
+/// with no fraction or exponent, bounded to Int64. main unmarshals the pid into
+/// `*int64`, which fails for `7.5`, `1e2` and overflow.
+fn parse_integer_literal(text : String) -> Int64? {
+  if text.length() == 0 {
+    return None
   }
-  let out = StringBuilder()
-  let mut i = 0
-  while i < bytes.length() {
-    let a = bytes[i]
-    let b = if i + 1 < bytes.length() { bytes[i + 1] } else { 0 }
-    let c = if i + 2 < bytes.length() { bytes[i + 2] } else { 0 }
-    out.write_char(alphabet.get_char((a >> 2) & 0x3F).unwrap())
-    out.write_char(
-      alphabet.get_char((((a & 0x03) << 4) | (b >> 4)) & 0x3F).unwrap(),
-    )
-    if i + 1 < bytes.length() {
-      out.write_char(
-        alphabet.get_char((((b & 0x0F) << 2) | (c >> 6)) & 0x3F).unwrap(),
-      )
-    } else {
-      out.write_char('=')
-    }
-    if i + 2 < bytes.length() {
-      out.write_char(alphabet.get_char(c & 0x3F).unwrap())
-    } else {
-      out.write_char('=')
-    }
-    i = i + 3
+  let mut index = 0
+  let mut negative = false
+  let first = char_at(text, 0)
+  if first == '+' || first == '-' {
+    negative = first == '-'
+    index = 1
   }
-  out.to_string()
-}
-
-///|
-/// Percent-encode one value over its UTF-8 bytes (RFC 3986 unreserved
-/// characters stay bare). Encoding UTF-16 code units would corrupt any path
-/// with a non-ASCII character.
-fn encode_query(text : String) -> String {
-  let out = StringBuilder()
-  let digits = "0123456789ABCDEF"
-  let bytes = utf8_bytes(text)
-  for i = 0; i < bytes.length(); i = i + 1 {
-    let value = bytes[i].to_int()
-    let bare = (value >= 0x61 && value <= 0x7A) ||
-      (value >= 0x41 && value <= 0x5A) ||
-      (value >= 0x30 && value <= 0x39) ||
-      value == 0x2D ||
-      value == 0x5F ||
-      value == 0x2E ||
-      value == 0x7E
-    if bare {
-      out.write_char(Int32::unsafe_to_char(value))
-    } else {
-      out.write_char('%')
-      out.write_char(digits.get_char((value >> 4) & 0xF).unwrap())
-      out.write_char(digits.get_char(value & 0xF).unwrap())
-    }
+  if index >= text.length() {
+    return None
   }
-  out.to_string()
-}
-
-///|
-/// Percent-encode one path segment, additionally keeping `/` bare so absolute
-/// directories survive.
-fn encode_path(text : String) -> String {
-  let out = StringBuilder()
-  let digits = "0123456789ABCDEF"
-  let bytes = utf8_bytes(text)
-  for i = 0; i < bytes.length(); i = i + 1 {
-    let value = bytes[i].to_int()
-    let bare = (value >= 0x61 && value <= 0x7A) ||
-      (value >= 0x41 && value <= 0x5A) ||
-      (value >= 0x30 && value <= 0x39) ||
-      value == 0x2D ||
-      value == 0x5F ||
-      value == 0x2E ||
-      value == 0x7E ||
-      value == 0x2F
-    if bare {
-      out.write_char(Int32::unsafe_to_char(value))
-    } else {
-      out.write_char('%')
-      out.write_char(digits.get_char((value >> 4) & 0xF).unwrap())
-      out.write_char(digits.get_char(value & 0xF).unwrap())
+  let mut value = 0L
+  while index < text.length() {
+    let code = char_at(text, index).to_int()
+    if code < '0'.to_int() || code > '9'.to_int() {
+      return None
     }
-  }
-  out.to_string()
-}
-
-///|
-pub(all) struct Discovery {
-  url : String
-  password : String
-}
-
-///|
-/// The loopback origin of the managed or external service. Credentials never
-/// appear here.
-fn first_http_line(text : String) -> String? {
-  for line in text.split("\n") {
-    let trimmed = line.trim().to_owned()
-    if trimmed.has_prefix("http://") || trimmed.has_prefix("https://") {
-      return Some(trimmed)
+    let digit = (code - '0'.to_int()).to_int64()
+    if value > (9223372036854775807L - digit) / 10L {
+      return None
     }
+    value = value * 10L + digit
+    index = index + 1
   }
-  None
+  if negative {
+    Some(0L - value)
+  } else {
+    Some(value)
+  }
 }
 
 ///|
-pub async fn discover() -> Discovery raise @protocol.AppError {
-  let env_url = @env.get_env_var("GILIR_OPENCODE_URL")
-  let env_password = @env.get_env_var("OPENCODE_PASSWORD").unwrap_or("")
-  match env_url {
-    Some(url) if url.trim().length() > 0 =>
-      { url: url.trim().to_owned(), password: env_password, }
-    _ => {
-      let (code, stdout, stderr) = @process.collect_output("opencode", [
-        "service", "status",
-      ]) catch {
-        _ =>
-          raise @protocol.Internal(
-            "the opencode CLI is not installed: install OpenCode or set GILIR_OPENCODE_URL and OPENCODE_PASSWORD",
-          )
-      }
-      let output = stdout.text() catch { _ => "" }
-      let errors = stderr.text() catch { _ => "" }
-      let url = match first_http_line(output) {
-        Some(value) => value
-        None =>
-          if output.contains("stopped") || output.contains("not running") {
-            raise @protocol.Conflict(
-              "OpenCode is not running: start it with \"opencode service start\"",
-            )
+/// The process ID reported by `GET /api/info`. The pid is top-level; a wrapped
+/// `{"data":{"pid":n}}` is rejected, and a non-integer number is a malformed
+/// response rather than a rounded pid.
+pub async fn Client::server_pid(self : Client) -> Int64 raise Error {
+  let info = self.call(@http.RequestMethod::Get, "/api/info", None)
+  let pid = match field(info, "pid") {
+    Some(@json.Json::Number(number, repr~)) => {
+      let parsed = match repr {
+        Some(text) => parse_integer_literal(text)
+        None => {
+          // Without a source literal the value must be exactly representable
+          // as an integer; `to_int64` truncates, so compare after conversion.
+          let truncated = number.to_int64()
+          if truncated.to_double() == number {
+            Some(truncated)
           } else {
-            let detail = if errors.trim().length() > 0 {
-              errors
-            } else {
-              output
-            }
-            raise @protocol.Internal(
-              "opencode service status failed (exit \{code}): \{detail}",
-            )
+            None
           }
+        }
       }
-      let (password_code, password_out, _) = @process.collect_output(
-        "opencode",
-        ["service", "get", "password"],
-      ) catch {
-        _ => raise @protocol.Internal("opencode service password unavailable")
+      match parsed {
+        Some(value) => Some(value)
+        None => raise Failure("opencode: GET /api/info: malformed response")
       }
-      let password = (password_out.text() catch { _ => "" }).trim().to_owned()
-      if password_code != 0 || password.length() == 0 {
-        raise @protocol.Internal(
-          "opencode service get password returned no password (exit \{password_code})",
-        )
-      }
-      { url, password, }
     }
-  }
-}
-
-///|
-pub struct Client {
-  base : String
-  password : String
-}
-
-///|
-pub fn Client::new(discovery : Discovery) -> Client {
-  { base: discovery.url, password: discovery.password, }
-}
-
-///|
-/// The service origin, without credentials or a trailing slash.
-pub fn Client::url(self : Client) -> String {
-  // Strip the scheme, then cut at the first `/` after the authority so
-  // `http://host:1/` keeps its origin instead of collapsing to `http:`.
-  let start = if self.base.has_prefix("https://") {
-    8
-  } else if self.base.has_prefix("http://") {
-    7
-  } else {
-    0
-  }
-  let mut end = self.base.length()
-  for i = start; i < self.base.length(); i = i + 1 {
-    if self.base.get_char(i).unwrap() == '/' {
-      end = i
-      break
-    }
-  }
-  self.base[:end].to_owned()
-}
-
-///|
-/// The web UI link for a session: `<origin>/server/<base64(origin)>/session/<id>`.
-pub fn Client::link(self : Client, session_id : String) -> String {
-  let origin = self.url()
-  origin +
-  "/server/" +
-  base64_encode(origin) +
-  "/session/" +
-  encode_path(session_id)
-}
-
-///|
-fn Client::headers(self : Client) -> Map[@http.CaseInsensitiveString, String] {
-  let headers : Map[@http.CaseInsensitiveString, String] = Map([])
-  headers[@http.CaseInsensitiveString("accept")] = "application/json"
-  if self.password.length() > 0 {
-    headers[@http.CaseInsensitiveString("authorization")] = "Basic " +
-      base64_encode("opencode:" + self.password)
-  }
-  headers
-}
-
-///|
-/// One answered HTTP exchange. OpenCode tags its error bodies with a `_tag`
-/// field that identifies what the 404 is about (`SessionNotFoundError`,
-/// `MessageNotFoundError`, `LocationNotFoundError`, ...), so callers can tell a
-/// deleted row from a route or a server the client does not understand.
-pub(all) struct HttpResponse {
-  code : Int32
-  tag : String
-  message : String
-  body : @json.Json
-}
-
-///|
-/// The `_tag`/`message` OpenCode reports in a non-2xx body, truncated like
-/// main does. A body that is not an object, or does not name them, yields empty
-/// strings, which read as "untagged".
-fn error_tag(value : @json.Json) -> (String, String) {
-  let tag = json_string(value, "_tag").unwrap_or("")
-  let message = json_string(value, "message").unwrap_or("")
-  // The tag is compared exactly, so it is only length-bounded, never trimmed:
-  // a whitespace-padded tag is not the tagged 404 main recognises.
-  (truncate(tag, 100), truncate(message.trim().to_owned(), 300))
-}
-
-///|
-/// Send one request and return its status, tag and body. Transport failures
-/// are raised; caller-specific handling of non-2xx responses happens above it.
-async fn Client::exchange_typed(
-  self : Client,
-  verb : @http.RequestMethod,
-  path : String,
-  payload : @json.Json?,
-) -> HttpResponse raise OpenCodeError {
-  let headers = self.headers()
-  // `@http.request` writes a `Json` body as empty; send the serialized string
-  // so OpenCode actually receives the payload.
-  let body : String = match payload {
-    Some(value) => value.stringify()
-    None => ""
-  }
-  headers[@http.CaseInsensitiveString("content-type")] = "application/json"
-  // The HTTP client only writes a body when Content-Length is supplied; without
-  // it the request goes out empty and OpenCode creates a blank session.
-  // Content-Length is a byte count. `String::length()` counts UTF-16 code
-  // units, so a non-ASCII title would send a short length and truncate the
-  // JSON body.
-  headers[@http.CaseInsensitiveString("content-length")] = utf8_length(body).to_string()
-  let (response, data) = @http.request(
-    self.url() + path,
-    verb,
-    headers,
-    body,
-  ) catch {
-    _ => raise OpenCodeError::Failure(message="OpenCode is not reachable")
-  }
-  let text = data.text() catch { _ => "" }
-  let parsed = @json.parse(text) catch { _ => @json.null }
-  let (tag, message) = if response.code >= 200 && response.code < 300 {
-    ("", "")
-  } else {
-    error_tag(parsed)
-  }
-  {
-    code: response.code,
-    tag,
-    message,
-    body: parsed,
-  }
-}
-
-///|
-let auth_help = "cannot authenticate to OpenCode: check OPENCODE_PASSWORD or the managed service password"
-
-///|
-/// Keep read errors compatible with callers that classify tagged 404s.
-async fn Client::exchange(
-  self : Client,
-  verb : @http.RequestMethod,
-  path : String,
-  payload : @json.Json?,
-) -> HttpResponse raise @protocol.AppError {
-  let response = self.exchange_typed(verb, path, payload) catch {
-    (error : OpenCodeError) => raise @protocol.Internal(error.message())
-  }
-  if response.code == 401 || response.code == 403 {
-    raise @protocol.Internal(auth_help)
-  }
-  response
-}
-
-///|
-/// The `opencode: ...` text for a failed exchange, matching main's formatting.
-fn describe_http(
-  verb : @http.RequestMethod,
-  path : String,
-  response : HttpResponse,
-) -> String {
-  let error : OpenCodeError = Status(
-    verb=method_name(verb),
-    path~,
-    code=response.code,
-    tag=response.tag,
-    detail=response.message,
-  )
-  error.message()
-}
-
-///|
-/// The status a tagged 404 reports, or `None` for any other answer. Only a
-/// tagged 404 means "this row is gone"; an untagged 404 is a routing or server
-/// problem and must fail like any other error.
-fn tagged_404(response : HttpResponse, tag : String) -> Bool {
-  response.code == 404 && response.tag == tag
-}
-
-///|
-async fn Client::request(
-  self : Client,
-  verb : @http.RequestMethod,
-  path : String,
-  payload : @json.Json?,
-) -> @json.Json raise @protocol.AppError {
-  let response = self.exchange(verb, path, payload)
-  if response.code == 404 {
-    // A tagged 404 is the documented "this row is gone" answer. Callers use it
-    // to distinguish a deleted session from an unreadable server.
-    raise @protocol.NotFound("OpenCode 404 for \{path}")
-  }
-  if response.code < 200 || response.code >= 300 {
-    raise @protocol.Internal(describe_http(verb, path, response))
-  }
-  response.body
-}
-
-///|
-/// A JSON write whose non-2xx responses keep their status code, so the watcher
-/// can tell a definitive refusal from a transient one. A body `_tag`/`message`
-/// is folded into the detail for the human-readable error.
-async fn Client::write(
-  self : Client,
-  verb : @http.RequestMethod,
-  path : String,
-  payload : @json.Json?,
-) -> @json.Json raise OpenCodeError {
-  let response = self.exchange_typed(verb, path, payload)
-  let code = response.code
-  if code >= 200 && code < 300 {
-    return response.body
-  }
-  if code == 401 || code == 403 {
-    // The server refused the credentials outright: say how to fix them rather
-    // than only naming the status. This is not definitive, so the caller still
-    // retries after a credential rotation.
-    raise OpenCodeError::Status(
-      verb=method_name(verb),
-      path~,
-      code~,
-      tag="AuthenticationError",
-      detail=auth_help,
-    )
-  }
-  let (tag, detail) = error_tag(data_of(response.body))
-  raise OpenCodeError::Status(verb=method_name(verb), path~, code~, tag~, detail~)
-}
-
-///|
-fn method_name(verb : @http.RequestMethod) -> String {
-  match verb {
-    @http.RequestMethod::Get => "GET"
-    @http.RequestMethod::Post => "POST"
-    @http.RequestMethod::Put => "PUT"
-    @http.RequestMethod::Patch => "PATCH"
-    @http.RequestMethod::Delete => "DELETE"
-    @http.RequestMethod::Head => "HEAD"
-    @http.RequestMethod::Options => "OPTIONS"
-    @http.RequestMethod::Connect => "CONNECT"
-    @http.RequestMethod::Trace => "TRACE"
-  }
-}
-
-///|
-fn truncate(text : String, limit : Int32) -> String {
-  if text.length() <= limit {
-    text
-  } else {
-    text[:limit].to_owned() + "…"
-  }
-}
-
-///|
-fn field(value : @json.Json, name : String) -> @json.Json? {
-  match value {
-    @json.Json::Object(fields) => fields.get(name)
     _ => None
   }
-}
-
-///|
-/// Unwrap `{ "data": ... }`, the envelope every V2 object response uses.
-fn data_of(value : @json.Json) -> @json.Json {
-  field(value, "data").unwrap_or(value)
-}
-
-///|
-fn json_string(value : @json.Json, name : String) -> String? {
-  match field(value, name) {
-    Some(@json.Json::String(text)) => Some(text)
-    _ => None
-  }
-}
-
-///|
-fn json_int(value : @json.Json, name : String) -> Int64? {
-  match field(value, name) {
-    Some(@json.Json::Number(number, ..)) => Some(number.to_int64())
-    _ => None
-  }
-}
-
-///|
-/// The process ID reported by `GET /api/info`.
-pub async fn Client::server_pid(
-  self : Client,
-) -> Int64 raise @protocol.AppError {
-  // Main reads the pid at the top level of `/api/info` (unwrapped) and requires
-  // a positive integer. Accepting a wrapped or fractional pid would let an
-  // unreadable identity look like a live server and mask a restart.
-  let info = self.request(@http.RequestMethod::Get, "/api/info", None)
-  match field(info, "pid") {
-    Some(@json.Json::Number(value, ..)) =>
-      if value < 1.0 || value > 9007199254740992.0 ||
-        value != value.floor() {
-        raise @protocol.Internal(
-          "OpenCode /api/info returned an invalid pid",
-        )
+  match pid {
+    Some(value) =>
+      if value > 0L {
+        value
       } else {
-        value.to_int64()
+        raise Failure("opencode: GET /api/info: missing or invalid pid")
       }
-    Some(_) =>
-      raise @protocol.Internal("OpenCode /api/info returned an invalid pid")
-    None => raise @protocol.Internal("OpenCode /api/info is missing pid")
+    None => raise Failure("opencode: GET /api/info: missing or invalid pid")
   }
 }
 
 ///|
-/// Active sessions keyed by ID, as reported by `GET /api/session/active`. The
-/// response is `{"data": {"<sessionID>": {"type": "running"}}}`.
-pub(all) struct ActiveSessions {
-  ids : Array[String]
-}
-
-///|
-pub async fn Client::active_sessions(
-  self : Client,
-) -> ActiveSessions raise @protocol.AppError {
-  let value = self.request(
-    @http.RequestMethod::Get,
-    "/api/session/active",
-    None,
-  )
+/// Active sessions keyed by ID, as reported by `GET /api/session/active`.
+async fn Client::active_sessions(self : Client) -> Array[String] raise Error {
+  let value = self.call(@http.RequestMethod::Get, "/api/session/active", None)
   let ids : Array[String] = []
   match field(value, "data") {
-    None =>
-      raise @protocol.Internal("OpenCode /api/session/active is missing data")
+    None | Some(@json.Json::Null) =>
+      raise Failure("opencode: GET /api/session/active: missing data")
     Some(@json.Json::Object(entries)) =>
       for entry in entries {
         let (id, state) = entry
         if !id.has_prefix("ses") {
-          raise @protocol.Internal(
-            "OpenCode active session \{id} has an invalid id",
-          )
+          raise Failure("opencode: active session has invalid id " + quote(id))
         }
-        match json_string(state, "type") {
+        match optional_string(state, "type") {
           Some("running") => ids.push(id)
           Some(other) =>
-            raise @protocol.Internal(
-              "OpenCode active session \{id} has unknown state \{other}",
+            raise Failure(
+              "opencode: active session " +
+              id +
+              " has unknown state " +
+              quote(other),
             )
           None =>
-            raise @protocol.Internal(
-              "OpenCode active session \{id} has no state",
+            raise Failure(
+              "opencode: active session " +
+              id +
+              " has unknown state " +
+              quote(""),
             )
         }
       }
-    Some(_) =>
-      raise @protocol.Internal(
-        "OpenCode /api/session/active data is not an object",
-      )
+    Some(_) => raise Failure("opencode: GET /api/session/active: missing data")
   }
   ids.sort()
-  { ids, }
+  ids
 }
 
 ///|
+/// A session as the scheduler needs it. Times are epoch milliseconds.
 pub(all) struct SessionInfo {
   id : String
-  directory : String
   parent_id : String?
-  idle_at : Int64?
+  title : String
+  directory : String
   outcome : String?
+  created_at : Int64
+  updated_at : Int64
+  busy_at : Int64?
+  idle_at : Int64?
 }
 
 ///|
-fn session_from(value : @json.Json) -> SessionInfo raise @protocol.AppError {
-  let id = match json_string(value, "id") {
+/// Decode one `sessionInfo`. `"parentID":""` is a root; a non-empty parent must
+/// look like a session id, the time and location blocks are required, and the
+/// outcome is one of the known values.
+pub fn session_from(value : @json.Json) -> SessionInfo raise Error {
+  guard value is @json.Json::Object(_) else { raise Failure("missing data") }
+  let id = match optional_string(value, "id") {
     Some(id) => id
-    None => raise @protocol.Internal("OpenCode session has no id")
+    None => raise Failure("missing data")
   }
   if !id.has_prefix("ses") {
-    raise @protocol.Internal("OpenCode session \{id} has an invalid id")
+    raise Failure("invalid session id " + quote(id))
   }
-  // V2 reports the directory under `location` and the idle timestamp under
-  // `time`; older fixtures used top-level `directory`/`idleAt`, so accept both.
-  let directory = json_string(value, "directory").unwrap_or("")
-  let directory = if directory.length() > 0 {
-    directory
-  } else {
-    match field(value, "location") {
-      Some(location) => json_string(location, "directory").unwrap_or("")
-      None => ""
-    }
-  }
-  let idle_at = match json_int(value, "idleAt") {
-    Some(ts) => Some(ts)
-    None =>
-      match field(value, "time") {
-        Some(time) => json_int(time, "idle")
-        None => None
-      }
-  }
-  let parent_id = match json_string(value, "parentID") {
-    // An empty parentID is a root in OpenCode, not a parent to fetch.
-    Some(parent) =>
-      if parent.trim().length() > 0 {
-        Some(parent)
-      } else {
-        None
-      }
+  let parent_id = match optional_string(value, "parentID") {
     None => None
+    Some(text) =>
+      if text.length() == 0 {
+        None
+      } else if !text.has_prefix("ses") {
+        raise Failure("invalid parent id " + quote(text))
+      } else {
+        Some(text)
+      }
+  }
+  let time = match field(value, "time") {
+    Some(@json.Json::Object(_) as time) => time
+    _ => raise Failure("missing session time")
+  }
+  let created_at = match optional_millis(time, "created") {
+    Some(value) => value
+    None => raise Failure("missing session time")
+  }
+  let updated_at = match optional_millis(time, "updated") {
+    Some(value) => value
+    None => raise Failure("missing session time")
+  }
+  let busy_at = millis_or_zero(time, "busy")
+  let idle_at = millis_or_zero(time, "idle")
+  let location = match field(value, "location") {
+    Some(@json.Json::Object(_) as location) => location
+    _ => raise Failure("missing session location")
+  }
+  let directory = match optional_string(location, "directory") {
+    Some(text) if text.length() > 0 => text
+    _ => raise Failure("missing session location")
+  }
+  let outcome = match optional_string(value, "outcome") {
+    None => None
+    Some(text) =>
+      if text.length() == 0 {
+        None
+      } else {
+        match text {
+          "succeeded" | "failed" | "interrupted" => Some(text)
+          _ => raise Failure("unknown session outcome " + quote(text))
+        }
+      }
   }
   {
     id,
-    directory,
     parent_id,
+    title: optional_string(value, "title").unwrap_or(""),
+    directory,
+    outcome,
+    created_at,
+    updated_at,
+    busy_at,
     idle_at,
-    outcome: json_string(value, "outcome"),
   }
 }
 
 ///|
-/// Request one object, treating only OpenCode's tagged 404 for `tag` as
-/// `NotFound`. An untagged or differently-tagged 404 is an unreadable server or
-/// route, so it fails like any other error instead of masquerading as a
-/// missing row.
-async fn Client::request_tagged(
-  self : Client,
-  verb : @http.RequestMethod,
-  path : String,
-  payload : @json.Json?,
-  tag : String,
-) -> @json.Json raise @protocol.AppError {
-  let response = self.exchange(verb, path, payload)
-  if tagged_404(response, tag) {
-    raise @protocol.NotFound("OpenCode 404 for \{path}")
+/// A `time` member that may be absent, `null` or `0`; the last two mean "not
+/// reported".
+fn millis_or_zero(value : @json.Json, name : String) -> Int64? raise Error {
+  match optional_millis(value, name) {
+    Some(ts) => if ts <= 0L { None } else { Some(ts) }
+    None => None
   }
-  if response.code < 200 || response.code >= 300 {
-    raise @protocol.Internal(describe_http(verb, path, response))
-  }
-  response.body
 }
 
 ///|
-/// `GET /api/session/<id>`. A missing session is a `NotFound` so the watcher
-/// can distinguish a vanished session from an unreadable server.
+/// `GET /api/session/<id>`.
 pub async fn Client::session(
   self : Client,
   session_id : String,
-) -> SessionInfo raise @protocol.AppError {
+) -> SessionInfo raise Error {
   if !session_id.has_prefix("ses") {
-    raise @protocol.Invalid("invalid OpenCode session id")
+    raise Failure(
+      "opencode: session id " + quote(session_id) + " must start with \"ses\"",
+    )
   }
-  let value = self.request_tagged(
-    @http.RequestMethod::Get,
-    "/api/session/" + encode_path(session_id),
-    None,
-    "SessionNotFoundError",
-  )
-  let info = session_from(data_of(value))
-  // A reply for another session would let a stale or wrong row attach itself
-  // to this tree, so identity is checked before anything caches it.
+  let path = "/api/session/" + escape_segment(session_id)
+  let value = self.call(@http.RequestMethod::Get, path, None)
+  let data = match field(value, "data") {
+    Some(@json.Json::Object(_) as data) => data
+    _ => raise Failure("opencode: GET " + path + ": missing data")
+  }
+  let info = session_from(data) catch {
+    e => raise Failure("opencode: GET " + path + ": " + error_message(e))
+  }
   if info.id != session_id {
-    raise @protocol.Internal(
-      "OpenCode returned session \{info.id}, expected \{session_id}",
+    raise Failure(
+      "opencode: GET " + path + ": returned session " + quote(info.id),
     )
   }
   info
 }
 
 ///|
-/// The root of a session tree by walking `parentID` upward. A cycle or an
-/// over-deep chain fails closed rather than looping.
+/// The root of a session tree by walking `parentID` upward. A cycle, an
+/// over-deep chain or a missing ancestor fails closed rather than looping.
 pub async fn Client::session_root(
   self : Client,
   session_id : String,
   cache : Map[String, SessionInfo],
-) -> String raise @protocol.AppError {
+) -> String raise Error {
+  let seen : Map[String, Bool] = Map([])
   let mut current = session_id
-  let mut depth = 0
-  while depth < 64 {
+  for _depth = 0; _depth < 64; _depth = _depth + 1 {
+    if seen.get(current).unwrap_or(false) {
+      raise Failure(
+        "opencode: session " +
+        session_id +
+        " has a parent cycle through " +
+        current,
+      )
+    }
+    seen[current] = true
     let info = match cache.get(current) {
       Some(cached) => cached
       None => {
@@ -671,38 +282,32 @@ pub async fn Client::session_root(
     }
     match info.parent_id {
       None => return info.id
-      Some(parent) => {
-        current = parent
-        depth = depth + 1
-      }
+      Some(parent) => current = parent
     }
   }
-  raise @protocol.Internal("OpenCode session \{session_id} has a parent cycle")
+  raise Failure(
+    "opencode: session " + session_id + " is nested more than 64 levels deep",
+  )
 }
 
 ///|
 /// Active session trees as root -> active members, plus every session fetched
 /// on the way. A stale active entry that is already gone contributes nothing
-/// instead of failing the whole tick.
+/// instead of failing the whole tick; any other error, including an untagged
+/// 404, fails the call.
 pub(all) struct ActiveTrees {
   trees : Map[String, Array[String]]
   sessions : Map[String, SessionInfo]
 }
 
 ///|
-pub async fn Client::active_trees(
-  self : Client,
-) -> ActiveTrees raise @protocol.AppError {
-  let active = self.active_sessions()
+pub async fn Client::active_trees(self : Client) -> ActiveTrees raise Error {
+  let ids = self.active_sessions()
   let sessions : Map[String, SessionInfo] = Map([])
   let trees : Map[String, Array[String]] = Map([])
-  for id in active.ids {
+  for id in ids {
     let root = self.session_root(id, sessions) catch {
-      (error : @protocol.AppError) =>
-        match error {
-          NotFound(_) => continue
-          _ => raise error
-        }
+      e => if is_session_not_found(e) { continue } else { raise e }
     }
     let members = trees.get(root).unwrap_or([])
     let next = members.copy()
@@ -713,8 +318,7 @@ pub async fn Client::active_trees(
 }
 
 ///|
-/// Pending forms in a directory (`GET /api/form`). A location OpenCode does
-/// not know has no pending items.
+/// Pending forms in a directory (`GET /api/form`).
 pub(all) struct PendingForm {
   id : String
   session_id : String
@@ -722,70 +326,7 @@ pub(all) struct PendingForm {
 }
 
 ///|
-pub fn location_data(
-  value : @json.Json,
-) -> Array[@json.Json] raise @protocol.AppError {
-  match field(value, "data") {
-    Some(@json.Json::Array(items)) => items
-    None =>
-      raise @protocol.Internal("OpenCode location response is missing data")
-    Some(_) =>
-      raise @protocol.Internal("OpenCode location data is not an array")
-  }
-}
-
-///|
-async fn Client::location(
-  self : Client,
-  endpoint : String,
-  directory : String,
-) -> Array[@json.Json] raise @protocol.AppError {
-  if !directory.has_prefix("/") {
-    raise @protocol.Invalid("OpenCode location directory must be absolute")
-  }
-  let path = endpoint + "?location%5Bdirectory%5D=" + encode_query(directory)
-  let response = self.exchange(@http.RequestMethod::Get, path, None)
-  // Only the tagged LocationNotFoundError means OpenCode does not know this
-  // directory, which reads as "no pending items". An untagged 404 is a broken
-  // route or server and must fail, otherwise a real outage looks quiet.
-  if tagged_404(response, "LocationNotFoundError") {
-    return []
-  }
-  if response.code < 200 || response.code >= 300 {
-    raise @protocol.Internal(
-      describe_http(@http.RequestMethod::Get, path, response),
-    )
-  }
-  location_data(response.body)
-}
-
-///|
-pub async fn Client::location_forms(
-  self : Client,
-  directory : String,
-) -> Array[PendingForm] raise @protocol.AppError {
-  let items : Array[PendingForm] = []
-  for entry in self.location("/api/form", directory) {
-    let id = json_string(entry, "id").unwrap_or("")
-    let session_id = json_string(entry, "sessionID").unwrap_or("")
-    if !id.has_prefix("frm_") {
-      raise @protocol.Internal("OpenCode form \{id} has an invalid id")
-    }
-    // Forms with a non-session owner (MCP elicitations use "global") are not
-    // owned by any session tree, so no task waits on them.
-    if !session_id.has_prefix("ses") {
-      continue
-    }
-    items.push({
-      id,
-      session_id,
-      title: json_string(entry, "title").unwrap_or(""),
-    })
-  }
-  items
-}
-
-///|
+/// Pending permission requests in a directory (`GET /api/permission/request`).
 pub(all) struct PendingPermission {
   id : String
   session_id : String
@@ -795,42 +336,107 @@ pub(all) struct PendingPermission {
 }
 
 ///|
+/// Read one location-scoped `{"location":..., "data":[...]}` response. A
+/// tagged `LocationNotFoundError` is "no pending items"; any other 404 is an
+/// error.
+async fn Client::location_get(
+  self : Client,
+  endpoint : String,
+  directory : String,
+) -> Array[@json.Json]? raise Error {
+  if !is_absolute(directory) {
+    raise Failure(
+      "opencode: location directory " + quote(directory) + " is not absolute",
+    )
+  }
+  let path = endpoint +
+    "?location%5Bdirectory%5D=" +
+    query_escape(clean_path(directory))
+  let value = self.call(@http.RequestMethod::Get, path, None) catch {
+    e => if is_location_not_found(e) { return None } else { raise e }
+  }
+  match field(value, "data") {
+    Some(@json.Json::Array(items)) => Some(items)
+    None | Some(@json.Json::Null) =>
+      raise Failure("opencode: GET " + path + ": missing data")
+    Some(_) => raise Failure("opencode: GET " + path + ": malformed data")
+  }
+}
+
+///|
+/// Pending forms. Forms not owned by a session (MCP elicitations use the
+/// `global` owner) are skipped because no session tree waits on them.
+pub async fn Client::location_forms(
+  self : Client,
+  directory : String,
+) -> Array[PendingForm] raise Error {
+  let items : Array[PendingForm] = []
+  let entries = match self.location_get("/api/form", directory) {
+    Some(entries) => entries
+    None => return items
+  }
+  for entry in entries {
+    let id = optional_string(entry, "id").unwrap_or("")
+    let session_id = optional_string(entry, "sessionID").unwrap_or("")
+    if !id.has_prefix("frm_") {
+      raise Failure("opencode: invalid form id " + quote(id))
+    }
+    if !session_id.has_prefix("ses") {
+      continue
+    }
+    items.push({
+      id,
+      session_id,
+      title: optional_string(entry, "title").unwrap_or(""),
+    })
+  }
+  items
+}
+
+///|
 pub async fn Client::location_permissions(
   self : Client,
   directory : String,
-) -> Array[PendingPermission] raise @protocol.AppError {
+) -> Array[PendingPermission] raise Error {
   let items : Array[PendingPermission] = []
-  for entry in self.location("/api/permission/request", directory) {
-    let id = json_string(entry, "id").unwrap_or("")
-    let session_id = json_string(entry, "sessionID").unwrap_or("")
-    let action = json_string(entry, "action").unwrap_or("")
+  let entries = match self.location_get("/api/permission/request", directory) {
+    Some(entries) => entries
+    None => return items
+  }
+  for entry in entries {
+    let id = optional_string(entry, "id").unwrap_or("")
+    let session_id = optional_string(entry, "sessionID").unwrap_or("")
+    let action = optional_string(entry, "action").unwrap_or("")
     if !id.has_prefix("per") {
-      raise @protocol.Internal("OpenCode permission \{id} has an invalid id")
+      raise Failure("opencode: invalid permission id " + quote(id))
     }
     if !session_id.has_prefix("ses") {
-      raise @protocol.Internal(
-        "OpenCode permission \{id} has an invalid session id",
+      raise Failure(
+        "opencode: permission " +
+        id +
+        " has invalid session id " +
+        quote(session_id),
       )
     }
     if action.length() == 0 {
-      raise @protocol.Internal("OpenCode permission \{id} has no action")
+      raise Failure("opencode: permission " + id + " has no action")
     }
     let resources : Array[String] = []
     match field(entry, "resources") {
+      None | Some(@json.Json::Null) => ()
       Some(@json.Json::Array(values)) =>
         for value in values {
           match value {
             @json.Json::String(text) => resources.push(text)
             _ =>
-              raise @protocol.Internal(
-                "OpenCode permission \{id} has a non-string resource",
+              raise Failure(
+                "opencode: permission " + id + " has a non-string resource",
               )
           }
         }
-      Some(@json.Json::Null) | None => ()
       Some(_) =>
-        raise @protocol.Internal(
-          "OpenCode permission \{id} resources are not an array",
+        raise Failure(
+          "opencode: permission " + id + " resources are not an array",
         )
     }
     items.push({
@@ -838,7 +444,7 @@ pub async fn Client::location_permissions(
       session_id,
       action,
       resources,
-      message: json_string(entry, "message").unwrap_or(""),
+      message: optional_string(entry, "message").unwrap_or(""),
     })
   }
   items
@@ -849,20 +455,24 @@ pub async fn Client::location_permissions(
 pub async fn Client::running_shells(
   self : Client,
   directory : String,
-) -> Array[String] raise @protocol.AppError {
+) -> Array[String] raise Error {
   let items : Array[String] = []
-  for entry in self.location("/api/shell", directory) {
-    let id = json_string(entry, "id").unwrap_or("")
-    let status_ = json_string(entry, "status").unwrap_or("")
+  let entries = match self.location_get("/api/shell", directory) {
+    Some(entries) => entries
+    None => return items
+  }
+  for entry in entries {
+    let id = optional_string(entry, "id").unwrap_or("")
+    let status = optional_string(entry, "status").unwrap_or("")
     if !id.has_prefix("sh_") {
-      raise @protocol.Internal("OpenCode shell \{id} has an invalid id")
+      raise Failure("opencode: invalid shell id " + quote(id))
     }
-    match status_ {
+    match status {
       "running" => items.push(id)
       "exited" | "timeout" | "killed" => ()
       other =>
-        raise @protocol.Internal(
-          "OpenCode shell \{id} has unknown status \{other}",
+        raise Failure(
+          "opencode: shell " + id + " has unknown status " + quote(other),
         )
     }
   }
@@ -874,21 +484,23 @@ pub async fn Client::running_shells(
 pub async fn Client::inbox(
   self : Client,
   session_id : String,
-) -> Array[String] raise @protocol.AppError {
+) -> Array[String] raise Error {
   if !session_id.has_prefix("ses") {
-    raise @protocol.Invalid("invalid OpenCode session id")
+    raise Failure(
+      "opencode: session id " + quote(session_id) + " must start with \"ses\"",
+    )
   }
-  let value = self.request_tagged(
-    @http.RequestMethod::Get,
-    "/api/session/" + encode_path(session_id) + "/inbox",
-    None,
-    "SessionNotFoundError",
-  )
+  let path = "/api/session/" + escape_segment(session_id) + "/inbox"
+  let value = self.call(@http.RequestMethod::Get, path, None)
+  let entries = match field(value, "data") {
+    Some(@json.Json::Array(items)) => items
+    _ => raise Failure("opencode: GET " + path + ": missing data")
+  }
   let ids : Array[String] = []
-  for entry in location_data(value) {
-    let id = json_string(entry, "id").unwrap_or("")
+  for entry in entries {
+    let id = optional_string(entry, "id").unwrap_or("")
     if !id.has_prefix("msg_") {
-      raise @protocol.Internal("OpenCode inbox entry \{id} has an invalid id")
+      raise Failure("opencode: GET " + path + ": invalid inbox id " + quote(id))
     }
     ids.push(id)
   }
@@ -896,68 +508,60 @@ pub async fn Client::inbox(
 }
 
 ///|
-/// The creation time (Unix ms) of a delivered user message, or `None` when the
-/// session exists but has not delivered that message yet (OpenCode's tagged
-/// `MessageNotFoundError`). A vanished session raises `NotFound` so the caller
-/// can fail the attempt instead of reading "not delivered".
+/// The creation time (epoch ms) of a delivered user message. A message still
+/// queued in the inbox is a tagged 404; check `is_message_not_found`.
 pub async fn Client::message_created_at(
   self : Client,
   session_id : String,
   message_id : String,
-) -> Int64? raise @protocol.AppError {
+) -> Int64 raise Error {
   if !session_id.has_prefix("ses") {
-    raise @protocol.Invalid("invalid OpenCode session id")
+    raise Failure(
+      "opencode: session id " + quote(session_id) + " must start with \"ses\"",
+    )
   }
   if !message_id.has_prefix("msg_") {
-    raise @protocol.Invalid("invalid OpenCode message id")
+    raise Failure(
+      "opencode: message id " + quote(message_id) + " must start with \"msg_\"",
+    )
   }
   let path = "/api/session/" +
-    encode_path(session_id) +
+    escape_segment(session_id) +
     "/message/" +
-    encode_path(message_id)
-  let response = self.exchange(@http.RequestMethod::Get, path, None)
-  if tagged_404(response, "MessageNotFoundError") {
-    return None
-  }
-  if tagged_404(response, "SessionNotFoundError") {
-    raise @protocol.NotFound("OpenCode 404 for \{path}")
-  }
-  if response.code < 200 || response.code >= 300 {
-    raise @protocol.Internal(
-      describe_http(@http.RequestMethod::Get, path, response),
-    )
-  }
-  // The reply must be a `data`-wrapped user message; an unwrapped or wrongly
-  // typed body is not evidence of delivery.
-  let message = match field(response.body, "data") {
-    Some(@json.Json::Object(_) as value) => value
+    escape_segment(message_id)
+  let value = self.call(@http.RequestMethod::Get, path, None)
+  let data = match field(value, "data") {
+    Some(@json.Json::Object(_) as data) => data
     _ =>
-      raise @protocol.Internal(
-        "OpenCode /api/session message response is missing data",
+      raise Failure(
+        "opencode: GET " + path + ": response is not user message " + message_id,
       )
   }
-  if json_string(message, "id") != Some(message_id) ||
-    json_string(message, "type") != Some("user") {
-    raise @protocol.Internal(
-      "OpenCode did not report user message \{message_id}",
-    )
+  let id = optional_string(data, "id").unwrap_or("")
+  let kind = optional_string(data, "type").unwrap_or("")
+  let time = match field(data, "time") {
+    Some(@json.Json::Object(_) as time) => time
+    _ =>
+      raise Failure(
+        "opencode: GET " + path + ": response is not user message " + message_id,
+      )
   }
-  let created = match field(message, "time") {
-    Some(time) => json_int(time, "created")
-    None => None
-  }
-  match created {
-    Some(at) =>
-      if at < 0L || at > 9007199254740992L {
-        raise @protocol.Internal(
-          "OpenCode message \{message_id} has an invalid creation time",
-        )
+  let created_at = optional_millis(time, "created")
+  match created_at {
+    Some(ts) =>
+      if id == message_id && kind == "user" {
+        ts
       } else {
-        Some(at)
+        raise Failure(
+          "opencode: GET " +
+          path +
+          ": response is not user message " +
+          message_id,
+        )
       }
     None =>
-      raise @protocol.Internal(
-        "OpenCode message \{message_id} has no creation time",
+      raise Failure(
+        "opencode: GET " + path + ": response is not user message " + message_id,
       )
   }
 }
@@ -967,56 +571,81 @@ pub async fn Client::message_created_at(
 pub async fn Client::project_id(
   self : Client,
   directory : String,
-) -> String raise @protocol.AppError {
-  if !directory.has_prefix("/") {
-    raise @protocol.Invalid("OpenCode location directory must be absolute")
-  }
-  let value = self.request(
-    @http.RequestMethod::Get,
-    "/api/location?location%5Bdirectory%5D=" + encode_query(directory),
-    None,
-  )
-  let resolved = match json_string(value, "directory") {
-    Some(path) => path
-    None => raise @protocol.Internal("OpenCode /api/location has no directory")
-  }
-  if resolved != directory {
-    raise @protocol.Internal(
-      "OpenCode resolved \{resolved}, expected \{directory}",
+) -> String raise Error {
+  if !is_absolute(directory) {
+    raise Failure(
+      "opencode: location directory " + quote(directory) + " is not absolute",
     )
   }
-  match field(value, "project") {
-    Some(project) =>
-      match json_string(project, "id") {
-        Some(id) if id.length() > 0 => id
-        _ =>
-          raise @protocol.Internal(
-            "OpenCode /api/location is missing the project id",
-          )
+  let cleaned = clean_path(directory)
+  let path = "/api/location?location%5Bdirectory%5D=" + query_escape(cleaned)
+  let value = self.call(@http.RequestMethod::Get, path, None)
+  let project = match field(value, "project") {
+    Some(@json.Json::Object(_) as project) => project
+    _ =>
+      raise Failure(
+        "opencode: GET /api/location: missing project for " + quote(cleaned),
+      )
+  }
+  let project_id = optional_string(project, "id").unwrap_or("")
+  if project_id.length() == 0 {
+    raise Failure(
+      "opencode: GET /api/location: missing project for " + quote(cleaned),
+    )
+  }
+  let resolved = optional_string(value, "directory")
+  match resolved {
+    Some(text) =>
+      if clean_path(text) == cleaned {
+        project_id
+      } else {
+        raise Failure(
+          "opencode: GET /api/location: resolved " +
+          quote(text) +
+          ", want " +
+          quote(cleaned),
+        )
       }
     None =>
-      raise @protocol.Internal("OpenCode /api/location is missing the project")
+      raise Failure(
+        "opencode: GET /api/location: resolved \"\", want " + quote(cleaned),
+      )
   }
 }
 
 ///|
+/// One sandbox worktree of a project.
 pub(all) struct Worktree {
   directory : String
   strategy : String
 }
 
 ///|
-fn worktree_from(value : @json.Json) -> Worktree raise @protocol.AppError {
-  match json_string(value, "directory") {
-    Some(directory) =>
-      if !directory.has_prefix("/") {
-        raise @protocol.Internal(
-          "OpenCode worktree directory \{directory} is not absolute",
-        )
-      } else {
-        { directory, strategy: json_string(value, "strategy").unwrap_or(""), }
-      }
-    None => raise @protocol.Internal("OpenCode worktree has no directory")
+fn worktree_from(
+  value : @json.Json,
+  verb : String,
+  path : String,
+) -> Worktree raise Error {
+  let directory = match optional_string(value, "directory") {
+    Some(text) => text
+    None =>
+      raise Failure(
+        "opencode: " + verb + " " + path + ": invalid worktree directory",
+      )
+  }
+  if !is_absolute(directory) {
+    raise Failure(
+      "opencode: " +
+      verb +
+      " " +
+      path +
+      ": invalid worktree directory " +
+      quote(directory),
+    )
+  }
+  {
+    directory: clean_path(directory),
+    strategy: optional_string(value, "strategy").unwrap_or(""),
   }
 }
 
@@ -1025,22 +654,20 @@ fn worktree_from(value : @json.Json) -> Worktree raise @protocol.AppError {
 pub async fn Client::list_worktrees(
   self : Client,
   project_id : String,
-) -> Array[Worktree] raise @protocol.AppError {
-  if project_id.trim().length() == 0 {
-    raise @protocol.Invalid("OpenCode worktree list requires a project ID")
+) -> Array[Worktree] raise Error {
+  let project_id = project_id.trim().to_owned()
+  if project_id.length() == 0 {
+    raise Failure("opencode: worktree list requires a project ID")
   }
-  let value = self.request(
-    @http.RequestMethod::Get,
-    "/api/worktree?projectID=" + encode_query(project_id),
-    None,
-  )
+  let path = "/api/worktree?projectID=" + query_escape(project_id)
+  let value = self.call(@http.RequestMethod::Get, path, None)
   let items : Array[Worktree] = []
   match value {
     @json.Json::Array(entries) =>
       for entry in entries {
-        items.push(worktree_from(entry))
+        items.push(worktree_from(entry, "GET", path))
       }
-    _ => raise @protocol.Internal("OpenCode /api/worktree is not an array")
+    _ => raise Failure("opencode: GET " + path + ": malformed data")
   }
   items
 }
@@ -1048,76 +675,68 @@ pub async fn Client::list_worktrees(
 ///|
 /// Create a sandbox worktree for the project. `name` selects the directory
 /// slug so a retry can find an earlier creation through `list_worktrees`;
-/// OpenCode itself suffixes duplicates rather than being idempotent. `from` is
-/// the checkout the worktree starts at, so a task whose repository is a linked
-/// worktree of the project does not start from the project's canonical
-/// checkout.
+/// OpenCode suffixes duplicates rather than being idempotent. The call runs the
+/// project's setup script, so it uses the longer timeout. An explicit
+/// `from` starts the worktree from that checkout.
 pub async fn Client::create_worktree(
   self : Client,
   project_id : String,
   name : String,
-  from~ : String,
-) -> Worktree raise OpenCodeError {
-  if project_id.trim().length() == 0 {
-    raise OpenCodeError::Failure(
-      message="OpenCode worktree creation requires a project ID",
-    )
+  from? : String,
+) -> Worktree raise Error {
+  let project_id = project_id.trim().to_owned()
+  let name = name.trim().to_owned()
+  if project_id.length() == 0 {
+    raise Failure("opencode: worktree creation requires a project ID")
   }
-  if name.trim().length() == 0 {
-    raise OpenCodeError::Failure(
-      message="OpenCode worktree creation requires a name",
-    )
+  if name.length() == 0 {
+    raise Failure("opencode: worktree creation requires a name")
   }
-  if from.trim().length() == 0 {
-    raise OpenCodeError::Failure(
-      message="OpenCode worktree creation requires a source checkout",
-    )
+  let fields = {
+    "projectID": @json.Json::string(project_id),
+    "name": @json.Json::string(name),
   }
-  if !from.has_prefix("/") {
-    raise OpenCodeError::Failure(
-      message="OpenCode worktree source \"" + from + "\" is not absolute",
-    )
+  if from is Some(directory) {
+    if directory.length() == 0 {
+      raise Failure("opencode: worktree creation requires a source checkout")
+    }
+    if !is_absolute(directory) {
+      raise Failure(
+        "opencode: worktree source " + quote(directory) + " is not absolute",
+      )
+    }
+    fields["from"] = @json.Json::string(clean_path(directory))
   }
-  let value = self.write(
+  let value = self.call(
     @http.RequestMethod::Post,
     "/api/worktree",
-    Some(
-      @json.Json::object({
-        "projectID": @json.Json::string(project_id),
-        "name": @json.Json::string(name),
-        "from": @json.Json::string(clean_path(from)),
-      }),
-    ),
+    Some(@json.Json::object(fields)),
+    timeout_ms=CREATE_WORKTREE_TIMEOUT_MS,
   )
-  let worktree = try {
-    worktree_from(data_of(value))
-  } catch {
-    (error : @protocol.AppError) =>
-      raise OpenCodeError::Failure(message=error.message())
-  }
-  worktree
+  worktree_from(value, "POST", "/api/worktree")
 }
 
 ///|
 /// Create a root session with a caller-chosen ID. OpenCode returns the existing
-/// session for a repeated ID, so retries are safe. A returned session in a
-/// different directory is a `DirectoryMismatch`: the attempt cannot use a
-/// checkout that belongs to another run.
+/// session for a repeated ID, so retries are safe.
 pub async fn Client::create_session(
   self : Client,
   id : String,
   title : String,
   directory : String,
-) -> SessionInfo raise OpenCodeError {
+) -> SessionInfo raise Error {
   if !id.has_prefix("ses") {
-    raise OpenCodeError::Failure(message="invalid OpenCode session id")
-  }
-  if !directory.has_prefix("/") {
-    raise OpenCodeError::Failure(
-      message="OpenCode session directory must be absolute",
+    raise Failure(
+      "opencode: session id " + quote(id) + " must start with \"ses\"",
     )
   }
-  let value = self.write(
+  if !is_absolute(directory) {
+    raise Failure(
+      "opencode: session directory " + quote(directory) + " is not absolute",
+    )
+  }
+  let cleaned = clean_path(directory)
+  let value = self.call(
     @http.RequestMethod::Post,
     "/api/session",
     Some(
@@ -1125,32 +744,38 @@ pub async fn Client::create_session(
         "id": @json.Json::string(id),
         "title": @json.Json::string(title),
         "location": @json.Json::object({
-          "directory": @json.Json::string(clean_path(directory)),
+          "directory": @json.Json::string(cleaned),
         }),
       }),
     ),
   )
-  let session = try {
-    session_from(data_of(value))
-  } catch {
-    (error : @protocol.AppError) =>
-      raise OpenCodeError::Failure(message=error.message())
+  let data = match field(value, "data") {
+    Some(@json.Json::Object(_) as data) => data
+    _ => raise Failure("opencode: POST /api/session: missing data")
+  }
+  let session = session_from(data) catch {
+    e => raise Failure("opencode: POST /api/session: " + error_message(e))
   }
   if session.id != id {
-    raise OpenCodeError::Failure(
-      message="OpenCode created session \{session.id}, expected \{id}",
+    raise Failure(
+      "opencode: POST /api/session: returned session " +
+      quote(session.id) +
+      ", want " +
+      quote(id),
     )
   }
-  if session.parent_id != None {
-    raise OpenCodeError::Failure(
-      message="OpenCode created a child session, expected a root",
-    )
+  match session.parent_id {
+    Some(parent) =>
+      raise Failure(
+        "opencode: POST /api/session: session " +
+        id +
+        " is a child of " +
+        parent,
+      )
+    None => ()
   }
-  if clean_path(session.directory) != clean_path(directory) {
-    raise OpenCodeError::DirectoryMismatch(
-      got=session.directory,
-      want=directory,
-    )
+  if clean_path(session.directory) != cleaned {
+    raise DirectoryMismatch(got=session.directory, want=cleaned)
   }
   session
 }
@@ -1163,16 +788,21 @@ pub async fn Client::prompt(
   session_id : String,
   message_id : String,
   text : String,
-) -> Unit raise OpenCodeError {
+) -> Unit raise Error {
   if !session_id.has_prefix("ses") {
-    raise OpenCodeError::Failure(message="invalid OpenCode session id")
+    raise Failure(
+      "opencode: session id " + quote(session_id) + " must start with \"ses\"",
+    )
   }
   if !message_id.has_prefix("msg_") {
-    raise OpenCodeError::Failure(message="invalid OpenCode message id")
+    raise Failure(
+      "opencode: message id " + quote(message_id) + " must start with \"msg_\"",
+    )
   }
-  let value = self.write(
+  let path = "/api/session/" + escape_segment(session_id) + "/prompt"
+  let value = self.call(
     @http.RequestMethod::Post,
-    "/api/session/" + encode_path(session_id) + "/prompt",
+    path,
     Some(
       @json.Json::object({
         "id": @json.Json::string(message_id),
@@ -1180,37 +810,25 @@ pub async fn Client::prompt(
       }),
     ),
   )
-  let confirmed = data_of(value)
-  if json_string(confirmed, "id") != Some(message_id) ||
-    json_string(confirmed, "sessionID") != Some(session_id) ||
-    json_string(confirmed, "type") != Some("user") {
-    raise OpenCodeError::Failure(
-      message="OpenCode did not confirm user message \{message_id}",
+  let data = match field(value, "data") {
+    Some(@json.Json::Object(_) as data) => data
+    _ =>
+      raise Failure(
+        "opencode: POST " +
+        path +
+        ": response does not confirm user message " +
+        message_id,
+      )
+  }
+  let id = optional_string(data, "id").unwrap_or("")
+  let session = optional_string(data, "sessionID").unwrap_or("")
+  let kind = optional_string(data, "type").unwrap_or("")
+  if id != message_id || session != session_id || kind != "user" {
+    raise Failure(
+      "opencode: POST " +
+      path +
+      ": response does not confirm user message " +
+      message_id,
     )
-  }
-}
-
-///|
-/// Normalize a path the way main's `filepath.Clean` does before comparing it:
-/// collapse `.`/`..` and repeated or trailing separators. A relative path is
-/// only trimmed.
-fn clean_path(path : String) -> String {
-  if !path.has_prefix("/") {
-    return path.trim().to_owned()
-  }
-  let segments : Array[String] = []
-  for part in path.split("/") {
-    if part.length() == 0 || part == "." {
-      continue
-    }
-    if part == ".." {
-      let _ = segments.pop()
-    } else {
-      segments.push(part.to_owned())
-    }
-  }
-  match segments.length() {
-    0 => "/"
-    _ => "/" + segments.join("/")
   }
 }

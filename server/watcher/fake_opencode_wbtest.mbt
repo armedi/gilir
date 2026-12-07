@@ -79,6 +79,8 @@ fn FakeOC::session_json(
       "directory": @json.Json::string(session.directory),
     }),
     "time": @json.Json::object({
+      "created": @json.Json::number(1.0),
+      "updated": @json.Json::number(1.0),
       "idle": if session.idle_at > 0L {
         @json.Json::number(session.idle_at.to_double())
       } else {

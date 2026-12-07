@@ -16,7 +16,7 @@ using @domain {
 pub async fn observe(
   client : Client,
   attempts : Array[DispatchAttempt],
-) -> OpenCodeObservation raise @protocol.AppError {
+) -> OpenCodeObservation {
   let pid = client.server_pid()
   let active = client.active_trees()
   observe_active(client, active, attempts, pid)
@@ -42,8 +42,8 @@ pub async fn observe_active(
   active : ActiveTrees,
   attempts : Array[DispatchAttempt],
   server_pid : Int64,
-  now~ : (() -> Int64) = @async.now,
-) -> OpenCodeObservation raise @protocol.AppError {
+  now~ : () -> Int64 = @async.now,
+) -> OpenCodeObservation {
   let observations : Array[AttemptObservation] = []
   let clock = now()
   // One session cache for the whole tick, so walking several trees does not
@@ -72,7 +72,7 @@ async fn observe_attempt(
   server_pid : Int64,
   now : Int64,
   cache : Map[String, SessionInfo],
-) -> AttemptObservation raise @protocol.AppError {
+) -> AttemptObservation {
   let mut observation = @domain.AttemptObservation::new(attempt.id)
   let elapsed = now - attempt.task_status_since
   observation = {
@@ -85,12 +85,18 @@ async fn observe_attempt(
   // the link is persisted, so there is no `session_id` to look up yet. The slot
   // must be counted from that tree, otherwise `max_concurrency` admits another
   // task while this one works.
-  let deterministic_running = tree_running(active, @domain.attempt_session_id(attempt.id))
+  let deterministic_running = tree_running(
+    active,
+    @domain.attempt_session_id(attempt.id),
+  )
   let sid = match attempt.session_id {
-    None => {
+    None =>
       // Bootstrap order is create, link, prompt: unlinked means unprompted.
-      return { ..observation, link: Unlinked, own_tree_active: deterministic_running, }
-    }
+      return {
+        ..observation,
+        link: Unlinked,
+        own_tree_active: deterministic_running,
+      }
     Some(value) => value
   }
   // A linked session id must be an OpenCode session id. A corrupted row fails
@@ -112,10 +118,11 @@ async fn observe_attempt(
   observation = { ..observation, own_tree_active, }
 
   let missing = client.inbox(sid) catch {
-    (error : @protocol.AppError) =>
-      match error {
-        NotFound(_) => return vanished(client, attempt, observation)
-        _ => raise error
+    error =>
+      if is_session_not_found(error) {
+        return vanished(client, attempt, observation)
+      } else {
+        raise error
       }
   }
   // A resumed attempt is linked to a session a person continued by hand, not
@@ -130,13 +137,14 @@ async fn observe_attempt(
       // to start.
       link = Queued
     } else {
-      let delivered : Int64? = try {
-        client.message_created_at(sid, message_id)
-      } catch {
-        (error : @protocol.AppError) =>
-          match error {
-            NotFound(_) => return vanished(client, attempt, observation)
-            _ => raise error
+      let delivered = Some(client.message_created_at(sid, message_id)) catch {
+        error =>
+          if is_session_not_found(error) {
+            return vanished(client, attempt, observation)
+          } else if is_message_not_found(error) {
+            None
+          } else {
+            raise error
           }
       }
       // Neither queued nor delivered: the session never received the task.
@@ -151,13 +159,12 @@ async fn observe_attempt(
   let info = match cache.get(sid) {
     Some(cached) => cached
     None => {
-      let fetched : SessionInfo = try {
-        client.session(sid)
-      } catch {
-        (error : @protocol.AppError) =>
-          match error {
-            NotFound(_) => return vanished(client, attempt, observation)
-            _ => raise error
+      let fetched : SessionInfo = client.session(sid) catch {
+        error =>
+          if is_session_not_found(error) {
+            return vanished(client, attempt, observation)
+          } else {
+            raise error
           }
       }
       fetched
@@ -187,12 +194,9 @@ async fn observe_attempt(
   let work = tree_work(client, directory, sid, members, cache)
   // A queued item is work the server will deliver, unless the server restarted
   // under it: then only a running tree proves the run goes on.
-  let busy = work.busy || (missing.length() > 0 && attempt.server_pid == server_pid)
-  {
-    ..observation,
-    busy,
-    waiting_for: work.waiting_for,
-  }
+  let busy = work.busy ||
+    (missing.length() > 0 && attempt.server_pid == server_pid)
+  { ..observation, busy, waiting_for: work.waiting_for, }
 }
 
 ///|
@@ -206,7 +210,13 @@ async fn vanished(
   observation : AttemptObservation,
 ) -> AttemptObservation noraise {
   let busy = shells_running(client, attempt.worktree)
-  { ..observation, link: Vanished, own_tree_active: false, active: false, busy, }
+  {
+    ..observation,
+    link: Vanished,
+    own_tree_active: false,
+    active: false,
+    busy,
+  }
 }
 
 ///|
@@ -223,20 +233,13 @@ fn tree_running(active : ActiveTrees, root : String) -> Bool {
 /// cheap, conservative probe used when the root session has vanished: an
 /// unreadable directory with shells unknown counts as running so a live command
 /// is never cut off by a task failure.
-async fn shells_running(
-  client : Client,
-  worktree : String?,
-) -> Bool noraise {
+async fn shells_running(client : Client, worktree : String?) -> Bool noraise {
   match worktree {
     None | Some("") => false
     Some(directory) => {
       // An unreadable location is not proof the shells stopped, so any error
       // reads as "might still run".
-      let running = try {
-        Some(client.running_shells(directory))
-      } catch {
-        _ => None
-      }
+      let running = Some(client.running_shells(directory)) catch { _ => None }
       match running {
         Some(shells) => shells.length() > 0
         None => true
@@ -255,7 +258,7 @@ async fn tree_work(
   root : String,
   members : Array[String],
   cache : Map[String, SessionInfo],
-) -> TreeWork raise @protocol.AppError {
+) -> TreeWork {
   let shells = client.running_shells(directory)
   let forms = client.location_forms(directory)
   let permissions = client.location_permissions(directory)
@@ -300,12 +303,13 @@ async fn in_tree(
   session_id : String,
   root : String,
   cache : Map[String, SessionInfo],
-) -> Bool raise @protocol.AppError {
+) -> Bool {
   let owner = client.session_root(session_id, cache) catch {
-    (error : @protocol.AppError) =>
-      match error {
-        NotFound(_) => return false
-        _ => raise error
+    error =>
+      if is_session_not_found(error) {
+        return false
+      } else {
+        raise error
       }
   }
   owner == root
@@ -347,7 +351,11 @@ fn waiting_on(waiting : Array[String]) -> String? {
     1 => Some("Waiting on " + waiting[0])
     count =>
       Some(
-        "Waiting on " + waiting[0] + " (and " + (count - 1).to_string() + " more)",
+        "Waiting on " +
+        waiting[0] +
+        " (and " +
+        (count - 1).to_string() +
+        " more)",
       )
   }
 }

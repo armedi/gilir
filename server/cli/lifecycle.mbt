@@ -200,7 +200,9 @@ async fn start_service(
   @fs.write_file(path, record_json(record).stringify()) catch {
     _ => raise @protocol.Internal("cannot write service.json")
   }
-  // Give the server a moment to bind, then verify it is alive.
+  // Give the server a moment to bind, then verify it is alive. Startup may
+  // first discover the URL and password (up to 10s for each CLI call) before
+  // it binds, so the readiness window must cover both calls.
   @async.sleep(300)
   if !is_service(record) {
     raise @protocol.Internal("service exited during startup; see \{log}")
@@ -209,7 +211,7 @@ async fn start_service(
   // `service status` cannot race the listener coming up.
   let mut ready = false
   let mut tries = 0
-  while !ready && tries < 100 {
+  while !ready && tries < 500 {
     let probe = try {
       let (response, _) = @http.get(record.url + "/api/v1/health")
       response.code == 200

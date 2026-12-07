@@ -470,14 +470,14 @@ fn session_json(session : FakeSession) -> @json.Json {
     Some(outcome) => fields["outcome"] = @json.Json::string(outcome)
     None => ()
   }
-  match session.idle {
-    Some(idle) =>
-      fields["time"] = @json.Json::object({
-        "idle": @json.Json::number(idle.to_double()),
-      })
-    None =>
-      fields["time"] = @json.Json::object({ "idle": @json.null })
-  }
+  fields["time"] = @json.Json::object({
+    "created": @json.Json::number(1.0),
+    "updated": @json.Json::number(1.0),
+    "idle": match session.idle {
+      Some(idle) => @json.Json::number(idle.to_double())
+      None => @json.null
+    },
+  })
   @json.Json::object(fields)
 }
 
@@ -633,7 +633,7 @@ setup(
   })
   @async.sleep(150)
   let url = "http://127.0.0.1:" + port.to_string()
-  let client = @opencode.Client::new({ url, password: "pw", })
+  let client = @opencode.Client::new(url, "pw")
   ({ dir, store, fake, client, watcher: Watcher::new(), url, tasks, offset: 0L }, bound)
 }
 
@@ -669,8 +669,7 @@ async fn Env::tick_error(self : Env) -> String {
     let _ = self.tick()
     "no error"
   } catch {
-    @protocol.AppError::_ as error => error.message()
-    error => error.to_string()
+    error => @opencode.error_message(error)
   }
 }
 
