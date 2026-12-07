@@ -24,11 +24,10 @@ fn memory_model() -> Model {
 ///|
 test "filters and routes update purely" {
   let emit = no_emit()
-  let (model, _) = update(initial(), SetFilter(Some(@domain.InReview)), emit)
-  match model.filter {
-    Some(status) => assert_eq(status, @domain.InReview)
-    None => fail("expected a filter")
-  }
+  let (model, _) = update(initial(), SetFilter(Status, "in-review"), emit)
+  assert_eq(model.filters.status, "in-review")
+  // A status change that is not the row's own group requests a filtered list.
+  assert_true(model.tasks_query == model.filters)
   let (model, _) = update(model, UrlChanged("/projects"), emit)
   assert_eq(model.route, Projects)
 }
@@ -58,23 +57,11 @@ test "creating with an empty repository list is refused locally" {
 ///|
 test "loaded tasks replace the queue" {
   let emit = no_emit()
-  let task : @domain.Task = {
-    id: @domain.TaskId::new(1).unwrap(),
-    project_id: 1L,
-    repo_id: 1L,
-    title: "First",
-    body: "",
-    status: @domain.Todo(@domain.Queued),
-    status_detail: "",
-    status_since: 0L,
-    priority: @domain.Medium,
-    worktree: None,
-    created_at: 0L,
-    updated_at: 0L,
-  }
-  let (model, _) = update(initial(), TasksLoaded([task]), emit)
+  let query = (initial()).filters
+  let (model, _) = update(initial(), TasksLoaded(query, [queue_task(1, "todo.queued", "medium", 0L)]), emit)
   assert_eq(model.tasks.length(), 1)
   assert_eq(model.tasks[0].title, "First")
+  assert_false(model.tasks_loading)
 }
 
 ///|
@@ -691,9 +678,25 @@ test "the failed and idle moves ask for a plain status change" {
 ///|
 test "delete confirms, cancels and tombstones the task" {
   let task = action_task(1, @domain.Todo(@domain.Queued))
-  let (listed, _) = update(initial(), TasksLoaded([task]), no_emit())
+  // The queue rows are the lenient `QueueTask` shape; the delete path filters
+  // them by canonical id like every other row list.
+  let rows : Array[QueueTask] = [
+    {
+      id: task.id.to_string(),
+      project_id: Some(task.project_id),
+      repo_id: Some(task.repo_id),
+      title: task.title,
+      status: "todo.queued",
+      status_detail: "",
+      status_since: Some(0L),
+      priority: "medium",
+      updated_at: Some(10L),
+      worktree: None,
+    },
+  ]
+  let (listed, _) = update(initial(), TasksLoaded(empty_filters(), rows), no_emit())
   let model = loaded(opened(1), action_detail(task))
-  let model = { ..model, tasks: listed.tasks, }
+  let model = { ..model, tasks: listed.tasks, project_tasks: listed.tasks, }
   let (model, _) = update(model, DeleteStarted, no_emit())
   assert_true(model.confirming_delete)
   let (model, _) = update(model, DeleteCancelled, no_emit())
@@ -1113,4 +1116,28 @@ test "a pre-save poll cannot flash the old title back after a rename" {
   }
   // The rename advanced the editor baseline, so an older snapshot is stale too.
   assert_eq(model.body_editor.base_updated_at, 20L)
+}
+
+///|
+test "the tick does not supersede an outstanding task list request" {
+  let emit = no_emit()
+  let (model, _) = update(initial(), SetFilter(Status, "todo"), emit)
+  assert_true(model.tasks_pending)
+  // A five-second tick must leave the pending list request alone: the transport
+  // would abort it on the same slot, and a slow server would never answer.
+  let (model, cmd) = update(model, EventTick, emit)
+  assert_true(model.tasks_pending)
+  assert_true(model.tasks_query == model.filters)
+  let _ = cmd
+  // Once the reply lands, a tick asks for a fresh list again.
+  let (model, _) = update(model, TasksLoaded(model.filters, []), emit)
+  assert_false(model.tasks_pending)
+  let (model, _) = update(model, EventTick, emit)
+  assert_true(model.tasks_pending)
+}
+
+///|
+test "a refresh marks the list pending so a tick cannot abort it" {
+  let (model, _) = update(initial(), Refresh, no_emit())
+  assert_true(model.tasks_pending)
 }

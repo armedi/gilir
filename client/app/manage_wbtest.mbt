@@ -15,20 +15,39 @@ fn manage_project(id : Int64, name : String) -> Project {
 }
 
 ///|
-fn manage_task(id : Int32, project_id : Int64) -> Task {
+///|
+/// A queue row for the metric counts. The projects screen counts the
+/// unfiltered `task.list`, which decodes into this lenient shape.
+fn manage_task(id : Int32, project_id : Int64) -> QueueTask {
   {
-    id: @domain.TaskId::new(id).unwrap(),
-    project_id,
-    repo_id: 1L,
+    id: "GILIR-" + id.to_string(),
+    project_id: Some(project_id),
+    repo_id: Some(1L),
     title: "Task " + id.to_string(),
-    body: "",
-    status: @domain.Todo(@domain.Queued),
+    status: "todo.queued",
     status_detail: "",
-    status_since: 0L,
-    priority: @domain.Medium,
+    status_since: Some(0L),
+    priority: "medium",
+    updated_at: Some(0L),
     worktree: None,
-    created_at: 0L,
-    updated_at: 0L,
+  }
+}
+
+///|
+/// A queue row for the rendered list. The queue rows are the lenient
+/// `QueueTask` shape, since the list is decoded without dropping unknown values.
+fn manage_queue_row(id : Int32, project_id : Int64) -> QueueTask {
+  {
+    id: "GILIR-" + id.to_string(),
+    project_id: Some(project_id),
+    repo_id: Some(1L),
+    title: "Task " + id.to_string(),
+    status: "todo.queued",
+    status_detail: "",
+    status_since: Some(0L),
+    priority: "medium",
+    updated_at: Some(0L),
+    worktree: None,
   }
 }
 
@@ -69,6 +88,13 @@ fn index_of(html : String, needle : String) -> Int raise {
 /// "Connect your first repository" form rather than the dispatch overview.
 test "first run shows the onboarding in the sidebar and the center" {
   let (model, _) = update(manage_model(), ReposLoaded([]), no_emit())
+  // The queue panel shows its loading state until the list answers, so settle
+  // it with an empty list the way the server would (GILIR-31's panel).
+  let (model, _) = update(
+    model,
+    TasksLoaded(model.filters, []),
+    no_emit(),
+  )
   let html = manage_render(model)
   assert_true(html.contains("No repositories connected"))
   assert_true(html.contains("Connect a local Git repository to start queuing work."))
@@ -550,7 +576,7 @@ test "project metrics count repos and tasks with main's singular forms" {
   )
   let (model, _) = update(
     model,
-    TasksLoaded([
+    ProjectTasksLoaded([
       manage_task(1, 1L),
       manage_task(2, 1L),
       manage_task(3, 1L),
@@ -604,18 +630,36 @@ test "the metrics button scopes the queue and the project select clears it" {
   )
   let (model, _) = update(
     model,
-    TasksLoaded([manage_task(1, 1L), manage_task(2, 2L)]),
+    ProjectTasksLoaded([manage_task(1, 1L), manage_task(2, 2L)]),
     no_emit(),
   )
+  // Before the jump the queue shows both rows; the metrics button then scopes
+  // the queue to beta, and the project select is the way back.
+  let (model, _) = update(
+    model,
+    TasksLoaded(model.filters, [manage_queue_row(1, 1L), manage_queue_row(2, 2L)]),
+    no_emit(),
+  )
+  assert_true(manage_render(model).contains(">beta</option>"))
   let (jumped, _) = update(model, ViewProjectTasks(2L), no_emit())
-  assert_eq(jumped.project_filter, Some(2L))
+  assert_eq(jumped.filters.project, "2")
+  // The filtered list is what the server returns for the new query.
+  let (jumped, _) = update(
+    jumped,
+    TasksLoaded(jumped.filters, [manage_queue_row(2, 2L)]),
+    no_emit(),
+  )
   let html = manage_render(jumped)
   // The beta task stays, the alpha task is out of scope.
   assert_true(html.contains("Task 2"))
   assert_false(html.contains("Task 1<"))
-  assert_true(html.contains(">beta</option>"))
   let (cleared, _) = update(jumped, ProjectFilterChanged(None), no_emit())
-  assert_eq(cleared.project_filter, None)
+  assert_eq(cleared.filters.project, "")
+  let (cleared, _) = update(
+    cleared,
+    TasksLoaded(cleared.filters, [manage_queue_row(1, 1L), manage_queue_row(2, 2L)]),
+    no_emit(),
+  )
   assert_true(manage_render(cleared).contains("Task 1"))
 }
 
@@ -731,9 +775,9 @@ test "removing the scoped project clears the project filter" {
     [manage_project(1L, "alpha"), manage_project(2L, "beta")],
   )
   let (scoped, _) = update(model, ViewProjectTasks(2L), no_emit())
-  assert_eq(scoped.project_filter, Some(2L))
+  assert_eq(scoped.filters.project, "2")
   let (gone, _) = update(scoped, ProjectsLoaded([manage_project(1L, "alpha")]), no_emit())
-  assert_eq(gone.project_filter, None)
+  assert_eq(gone.filters.project, "")
 }
 
 ///|
@@ -742,7 +786,7 @@ test "a still-present project keeps the queue scope" {
   let model = manage_loaded(manage_model(), [], [manage_project(1L, "alpha")])
   let (scoped, _) = update(model, ViewProjectTasks(1L), no_emit())
   let (still, _) = update(scoped, ProjectsLoaded([manage_project(1L, "alpha")]), no_emit())
-  assert_eq(still.project_filter, Some(1L))
+  assert_eq(still.filters.project, "1")
 }
 
 ///|

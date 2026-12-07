@@ -1,33 +1,33 @@
 ///|
-fn repo(id : Int64, path : String, projects : Array[Int64]) -> Repo {
+fn nt_repo(id : Int64, path : String, projects : Array[Int64]) -> Repo {
   { id, path, project_ids: projects }
 }
 
 ///|
-fn project(id : Int64, name : String) -> Project {
+fn nt_project(id : Int64, name : String) -> Project {
   { id, name }
 }
 
 ///|
 /// One repository, one linked project ("alpha").
 fn single_project_repos() -> Array[Repo] {
-  [repo(1L, "/srv/alpha", [1L])]
+  [nt_repo(1L, "/srv/alpha", [1L])]
 }
 
 ///|
 fn single_project_projects() -> Array[Project] {
-  [project(1L, "alpha")]
+  [nt_project(1L, "alpha")]
 }
 
 ///|
 /// A repository shared by two projects, plus a single-project one.
 fn multi_project_repos() -> Array[Repo] {
-  [repo(1L, "/srv/alpha", [1L, 2L]), repo(2L, "/srv/beta", [3L])]
+  [nt_repo(1L, "/srv/alpha", [1L, 2L]), nt_repo(2L, "/srv/beta", [3L])]
 }
 
 ///|
 fn multi_project_projects() -> Array[Project] {
-  [project(1L, "alpha"), project(2L, "beta"), project(3L, "gamma")]
+  [nt_project(1L, "alpha"), nt_project(2L, "beta"), nt_project(3L, "gamma")]
 }
 
 ///|
@@ -143,7 +143,7 @@ test "corrupt and stale drafts fall back to the defaults" {
   assert_eq(form.priority, @domain.Medium)
   assert_eq(form.repo_id, Some(1L))
   // Main compares id strings, so "03" must not alias repository 3.
-  let repos3 = [repo(3L, "/srv/three", [1L])]
+  let repos3 = [nt_repo(3L, "/srv/three", [1L])]
   let padded = NewTaskDraft::from_json(@json.parse(
     "{\"repo_id\":\"03\"}",
   ) catch {
@@ -435,7 +435,7 @@ test "the repository fallback runs before the stored project is claimed" {
 
 ///|
 test "a stored project the fallback repository does not link is cleared" {
-  let repos = [repo(1L, "/srv/alpha", [1L]), repo(2L, "/srv/beta", [3L])]
+  let repos = [nt_repo(1L, "/srv/alpha", [1L]), nt_repo(2L, "/srv/beta", [3L])]
   let projects = multi_project_projects()
   let stored = NewTaskDraft::from_json(@json.parse(
     "{\"repo_id\":\"99\",\"project_id\":\"2\"}",

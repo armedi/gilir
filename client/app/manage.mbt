@@ -329,14 +329,19 @@ pub fn repos_per_project(repos : Array[Repo]) -> Map[Int64, Int] {
 }
 
 ///|
+///|
 /// main's `taskCountFor`: tasks per project, ignoring tasks with no project.
-/// The port's `model.tasks` is the unfiltered list and already excludes
-/// tombstones, so no extra request is needed, unlike main which fetches an
-/// unfiltered `task.list` because its queue list is filtered server-side.
-pub fn tasks_per_project(tasks : Array[Task]) -> Map[Int64, Int] {
+/// The counts come from `model.project_tasks`, the unfiltered `task.list` the
+/// screen fetches for itself, because the queue's own list is filtered
+/// server-side (GILIR-31) and a metric must not follow a filter.
+pub fn tasks_per_project(tasks : Array[QueueTask]) -> Map[Int64, Int] {
   let counts : Map[Int64, Int] = Map([])
   for task in tasks {
-    counts[task.project_id] = counts.get(task.project_id).unwrap_or(0) + 1
+    match task.project_id {
+      Some(project_id) =>
+        counts[project_id] = counts.get(project_id).unwrap_or(0) + 1
+      None => ()
+    }
   }
   counts
 }

@@ -46,14 +46,14 @@ Test coverage: main has 304 Go test functions + 94 dashboard tests; the port has
 | D6 | H ✔ | Task delete (with confirm) absent. | `TaskDetailPane.jsx:718-785` | absent |
 | D7 | H | Inline title editing absent. | `TaskDetailPane.jsx:254-312,648-692` | `view.mbt:829` |
 | D8 | H | Comment edit/remove UI absent. | `ActivityFeed.jsx:190-440` | `view.mbt:715-747` |
-| D9 | H | Filters reduced to status only (no project/repo/priority, no reset, inert “≡”). | `Filters.jsx` | `view.mbt:1351-1373`, `app.mbt:123` |
+| D9 | H ✔ | Filters reduced to status only (no project/repo/priority, no reset, inert “≡”). | `Filters.jsx` | `queue.mbt`, `view.mbt` (`queue_filters`) |
 | D10 | H | New-task repo `<select>` has no bound value and `repo_text` starts empty → can't create with a single repo without changing the select. | `NewTaskPane.jsx:274-289` | `view.mbt:1102-1121`, `app.mbt:208,766-772` |
 | D11 | H | New-task form lacks status/priority/project/preview; tasks default to backlog instead of todo. | `NewTaskPane.jsx:19-27,139-364` | `app.mbt:776-783` |
 | D12 | H | Forms have no `on_submit` and buttons lack `type="button"` → native form submit/reload. | `NewTaskPane.jsx:191`, `TaskDetailPane.jsx:1036` | `view.mbt:932-1142` |
 | D13 | H | Mobile layout broken: no `mobile-center-open`/back bars; CSS hides center panel <860px. | `App.jsx:177-182,851-860` | `view.mbt:1341-1343` |
-| D14 | M | Task order within groups: main sorts priority → updated_at desc → id. | `utils.js:218-252` | `view.mbt:313-327` |
-| D15 | M | Queue groups don't collapse (Done collapsed by default on main). | `TaskList.jsx:110-206` | `view.mbt:338-361` |
-| D16 | M | Empty/loading/error states (no repos, no matches + clear filters, Retry banners, “Task unavailable”, not-found) missing. | `TaskListPanel.jsx`, `TaskPage.jsx`, `App.jsx:551-561,815-849` | `view.mbt:806-814,1379-1387` |
+| D14 | M ✔ | Task order within groups: main sorts priority → updated_at desc → id. | `utils.js:218-252` | `queue.mbt` (`compare_queue_tasks`) |
+| D15 | M ✔ | Queue groups don't collapse (Done collapsed by default on main). | `TaskList.jsx:110-206` | `queue.mbt` (`group_collapsed`), `view.mbt` (`group_section`) |
+| D16 | M | Empty/loading/error states (no repos, no matches + clear filters, Retry banners, “Task unavailable”, not-found) missing. | `TaskListPanel.jsx`, `TaskPage.jsx`, `App.jsx:551-561,815-849` | queue empty/loading/error and the filtered-empty center pane are done (`task_list_panel`, `queue_overview`); the task detail “Task unavailable”/Retry banner is still absent |
 | D17 | M | New-task and per-task comment drafts not persisted/restored properly. | `drafts.js`, `NewTaskPane.jsx:63-123`, `TaskDetailPane.jsx:180-451` | `app.mbt:197-220,789-793,904` |
 | D18 | M | Toast notices absent; watcher_error ignored (no warning banner). | `App.jsx:184-232`, `Header.jsx:176-181` | `app.mbt:355-383` |
 | D19 | M | Header: no warning/unknown state, no “Add repository” CTA, no busy-disable. | `Header.jsx:80-117,259-261` | `view.mbt:1234-1337` |
@@ -99,10 +99,10 @@ showed errors.
 
 | # | Sev | Finding |
 |---|---|---|
-| U10 | M | No “All projects” select (only status). Missing sr-only labels and the `aria-label="Queue filters"` region. |
-| U11 | M | Rows show `alpha alpha` / `beta beta` (repo repeated after the project name of the same name). |
-| U12 | M | Done group isn't collapsed by default; groups have no chevrons and can't collapse. |
-| U13 | H ✔ | First run (no repos): main shows “No repositories connected” + Add repository in the sidebar and a “Connect your first repository” form in the center. The port shows “Queue is clear” and the generic “Dispatch queue” landing. |
+| U10 | M ✔ | No “All projects” select (only status). Missing sr-only labels and the `aria-label="Queue filters"` region. |
+| U11 | M ✔ | Rows show `alpha alpha` / `beta beta` (repo repeated after the project name of the same name). |
+| U12 | M ✔ | Done group isn't collapsed by default; groups have no chevrons and can't collapse. |
+| U13 | H ✔ | First run (no repos): main shows “No repositories connected” + Add repository in the sidebar and a “Connect your first repository” form in the center. The port showed “Queue is clear” and the generic “Dispatch queue” landing. |
 | U14 | M | Clicking a task row while Projects & Repos is open highlights the row, but the center panel stays on Projects. The task never opens. |
 
 **Task detail**
@@ -333,7 +333,7 @@ per-area reports also add detail to the IDs above. ✔ = re-checked by hand.
 | N55 | M | Approve and unblock messages are dropped by the client. |
 | N56 | M | A late poll drops the whole detail snapshot, freezing activity and blockers. |
 | N57 | M | No request timeout/abort/supersede (main 15 s) and no network vs timeout error classification. Non-JSON error bodies aren't handled. |
-| N58 | M | Unknown status/priority hides the task row (main: neutral tone). Invalid timestamps render as 1970 (main `-`). Rows are replaced on every poll (no row-identity merge). |
+| N58 | M ✔ | Unknown status/priority hides the task row (main: neutral tone). Invalid timestamps render as 1970 (main `-`). Rows are replaced on every poll (no row-identity merge). |
 | N59 | M | Draft storage keys and shapes differ from main (`gilir.draft.v2.task-body.GILIR-n` vs `gilir:draft:v2:task-body:<id>`). No new-task, add-repo, new-project or comment drafts, and corrupt drafts aren't detected. |
 | N60 | M | Markdown: pipe tables without a leading pipe render as a paragraph, alignment is lost, and the `div.md-table` wrapper has no CSS. Relative/`mailto:`/protocol-relative/`data:` links are dropped and `title` is lost. Checkbox offset collection can't fail, so the fail-closed guarantee is gone. |
 | N61 | L | Activity titles, id truncation, `system` fallback, copy-button timing and focus restore, list `start=`, quote escaping, `#root` vs `#app`, missing ids/labels/aria wiring. See the `web_*` reports. |

@@ -1,10 +1,10 @@
 ///|
-fn alpha_repo() -> Repo {
+fn composer_alpha_repo() -> Repo {
   { id: 1L, path: "/srv/alpha", project_ids: [1L], }
 }
 
 ///|
-fn beta_repo() -> Repo {
+fn composer_beta_repo() -> Repo {
   { id: 2L, path: "/srv/beta", project_ids: [3L], }
 }
 
@@ -12,7 +12,7 @@ fn beta_repo() -> Repo {
 fn composer_model() -> Model {
   let (model, _) = update(
     memory_model(),
-    ReposLoaded([alpha_repo()]),
+    ReposLoaded([composer_alpha_repo()]),
     no_emit(),
   )
   let (model, _) = update(
@@ -93,13 +93,13 @@ test "repositories arriving after the composer opens restore the draft once" {
     new_task_draft_key(),
     "{\"title\":\"late\",\"repo_id\":\"2\"}",
   )
-  let (model, _) = update(model, ReposLoaded([alpha_repo(), beta_repo()]), emit)
+  let (model, _) = update(model, ReposLoaded([composer_alpha_repo(), composer_beta_repo()]), emit)
   assert_false(model.composer.awaiting_repos)
   assert_eq(model.composer.form.repo_id, Some(2L))
   assert_eq(model.composer.form.title, "late")
   // A later poll must not undo the user's choice.
   let (model, _) = update(model, FormChanged(FormRepo("1")), emit)
-  let (model, _) = update(model, ReposLoaded([alpha_repo(), beta_repo()]), emit)
+  let (model, _) = update(model, ReposLoaded([composer_alpha_repo(), composer_beta_repo()]), emit)
   assert_eq(model.composer.form.repo_id, Some(1L))
 }
 
@@ -214,7 +214,7 @@ test "the stored draft repository survives until the list arrives" {
     json_field(@json.parse(stored) catch { _ => fail("draft") }, "title"),
     Some("kept"),
   )
-  let (model, _) = update(model, ReposLoaded([alpha_repo(), beta_repo()]), emit)
+  let (model, _) = update(model, ReposLoaded([composer_alpha_repo(), composer_beta_repo()]), emit)
   assert_eq(model.composer.form.repo_id, Some(2L))
   assert_eq(model.composer.form.title, "kept")
 }
@@ -222,7 +222,7 @@ test "the stored draft repository survives until the list arrives" {
 ///|
 test "a repository poll that adds a project link completes the selection" {
   let emit = no_emit()
-  let repos = [alpha_repo(), beta_repo()]
+  let repos = [composer_alpha_repo(), composer_beta_repo()]
   let (model, _) = update(memory_model(), ReposLoaded(repos), emit)
   let (model, _) = update(
     model,
@@ -238,7 +238,7 @@ test "a repository poll that adds a project link completes the selection" {
   // until the next project response.
   let shared : Array[Repo] = [
     { id: 1L, path: "/srv/alpha", project_ids: [1L, 2L], },
-    beta_repo(),
+    composer_beta_repo(),
   ]
   let (model, _) = update(model, ReposLoaded(shared), emit)
   assert_eq(model.composer.form.project_id, Some(1L))

@@ -40,6 +40,7 @@ using @html {
   text,
   select,
   option,
+  optgroup,
   label,
   time,
   form,
@@ -156,9 +157,26 @@ pub struct CommentEditor {
 
 ///|
 pub struct Model {
-  tasks : Array[Task]
+  /// The queue rows for the current filter query, decoded leniently so an
+  /// unknown status or priority still renders. The detail pane keeps the typed
+  /// `@domain.Task`.
+  tasks : Array[QueueTask]
+  /// The query the rows above belong to, so a reply for an older query can be
+  /// dropped even when no request is outstanding.
+  tasks_query : QueueFilters
+  tasks_loading : Bool
+  /// Whether a `task.list` request is still outstanding. The automatic tick
+  /// must not supersede it: the transport aborts the previous request on the
+  /// same slot, so a server slower than the tick would never answer and the
+  /// panel would stay loading forever.
+  tasks_pending : Bool
+  /// A task-list failure, shown in the queue's own banner and kept apart from
+  /// `error`, which feeds the header and the composer.
+  tasks_error : String?
   projects : Array[Project]
   repos : Array[Repo]
+  projects_loaded : Bool
+  repos_loaded : Bool
   detail : TaskDetail?
   /// The address shown, parsed from the URL. The URL is the single source of
   /// truth for the page and the selected task.
@@ -183,17 +201,28 @@ pub struct Model {
   /// never reused, so a tombstoned id short-circuits to "Task not found"
   /// without a request.
   deleted : Array[String]
-  filter : TaskStatus?
-  /// The project the queue is scoped to, from the Projects card's metrics
-  /// button. `None` is "All projects". GILIR-30's management screen sets it;
-  /// GILIR-29's composer scope reads it as its preferred project.
-  project_filter : Int64?
+  /// The queue filters. Empty strings mean "no filter", matching main. The
+  /// project half is also the composer's preferred project (GILIR-29's
+  /// `new_task_scope`) and the scope the Projects card's metrics button sets
+  /// (GILIR-30), so both features read one source.
+  filters : QueueFilters
+  /// Whether the "More filters" panel was opened by the user. The panel also
+  /// shows while a repository or priority filter is set, matching main's
+  /// `showExtra = moreOpen || extraCount > 0`.
+  more_filters : Bool
+  /// Group collapse overrides, keyed by parent status.
+  collapsed : Map[String, Bool]
   /// The new-task composer, including its own form-local error. The URL decides
   /// whether it is shown; the form itself is restored when the composer route
   /// opens (GILIR-29).
   composer : Composer
   /// Draft storage. The browser wraps `localStorage`; tests capture a map.
   store : DraftStore
+  /// The unfiltered task rows the Projects card counts from. main's projects
+  /// screen fetches its own unfiltered `task.list` because the queue's list is
+  /// filtered server-side; the port does the same so a metric never changes
+  /// because of a queue filter.
+  project_tasks : Array[QueueTask]
   error : String
   busy : Bool
   paused : Bool
@@ -270,7 +299,10 @@ pub struct Model {
 ///|
 pub(all) enum Msg {
   Refresh
-  TasksLoaded(Array[Task])
+  /// A filtered `task.list` reply, tagged with the query it answered.
+  TasksLoaded(QueueFilters, Array[QueueTask])
+  /// A `task.list` failure, tagged with the query it answered.
+  TasksFailed(QueueFilters, String)
   ProjectsLoaded(Array[Project])
   ReposLoaded(Array[Repo])
   ServiceLoaded(QueueSettings, occupied~ : Int32?)
@@ -281,7 +313,16 @@ pub(all) enum Msg {
   /// Request a navigation to a path; the effect pushes it and reports back
   /// through `UrlChanged`.
   Navigate(String)
-  SetFilter(TaskStatus?)
+  /// Set one of the four queue filters.
+  SetFilter(FilterField, String)
+  /// Clear every queue filter.
+  ClearFilters
+  /// Open or close the "More filters" panel.
+  ToggleMoreFilters
+  /// Collapse or expand one queue group.
+  ToggleGroup(String)
+  /// Retry the task list without reloading the other lists.
+  TasksRetry
   /// Switch the center pane. The URL stays the source of truth: this applies
   /// the route the view names and pushes its path, so the back button works.
   SetView(View)
@@ -383,6 +424,19 @@ pub(all) enum Msg {
   /// The Projects card's metrics button: scope the queue to one project.
   ViewProjectTasks(Int64)
   ProjectFilterChanged(Int64?)
+  /// The unfiltered task list the Projects card counts from, or its failure.
+  ProjectTasksLoaded(Array[QueueTask])
+  ProjectTasksFailed(String)
+}
+
+///|
+/// One of the four queue filters, so a single message can set any of them.
+#derive(Eq, @debug.Debug)
+pub(all) enum FilterField {
+  Project
+  Repo
+  Status
+  Priority
 }
 
 ///|
@@ -397,8 +451,14 @@ fn field(value : @json.Json, name : String) -> @json.Json? {
 fn initial_with(store : DraftStore) -> Model {
   {
     tasks: [],
+    tasks_query: empty_filters(),
+    tasks_loading: true,
+    tasks_pending: false,
+    tasks_error: None,
     projects: [],
     repos: [],
+    projects_loaded: false,
+    repos_loaded: false,
     detail: None,
     route: Queue,
     visit: 0,
@@ -406,13 +466,15 @@ fn initial_with(store : DraftStore) -> Model {
     missing: None,
     detail_pending: false,
     deleted: [],
-    filter: None,
-    project_filter: None,
+    filters: empty_filters(),
+    more_filters: false,
+    collapsed: Map([]),
     // The new-task draft is read when the composer route opens, not here: the
     // original restores it on mount so a filter change can shape the defaults
     // first.
     composer: empty_composer(),
     store,
+    project_tasks: [],
     error: "",
     busy: false,
     paused: false,
@@ -477,11 +539,52 @@ pub fn Model::selected(self : Model) -> TaskId? {
 }
 
 ///|
-/// The new-task scope. The original derives it from the queue filters. Only the
-/// status filter contributes today; the queue-filter task fills in the project,
-/// repository and priority fields (GILIR-31 wires `project_filter` through).
+/// The new-task scope: main's `NewTaskPage` derives its defaults from the queue
+/// filters, so the composer opens on the project, repository, status and
+/// priority the queue is scoped to (GILIR-29 with GILIR-31's filters).
 pub fn Model::new_task_scope(self : Model) -> NewTaskScope {
-  { project: None, repo: None, status: self.filter, priority: None, }
+  {
+    project: filter_id(self.filters.project),
+    repo: filter_id(self.filters.repo),
+    status: filter_status(self.filters.status),
+    priority: filter_priority(self.filters.priority),
+  }
+}
+
+///|
+/// A filter's id text as a number, or `None` when unset or malformed.
+fn filter_id(value : String) -> Int64? {
+  if value.length() == 0 {
+    return None
+  }
+  let id = @string.parse_int64(value) catch { _ => 0L }
+  if id > 0L {
+    Some(id)
+  } else {
+    None
+  }
+}
+
+///|
+/// A status filter as the typed status it names, if any. The composer only uses
+/// it when it is one of its four creatable leaves, which `new_task_defaults`
+/// checks.
+fn filter_status(value : String) -> TaskStatus? {
+  if value.length() == 0 {
+    return None
+  }
+  match @domain.StatusFilter::parse(value) {
+    Some(filter) => Some(filter.leaf())
+    None => None
+  }
+}
+
+///|
+fn filter_priority(value : String) -> Priority? {
+  if value.length() == 0 {
+    return None
+  }
+  Priority::parse(value)
 }
 
 ///|
@@ -526,8 +629,12 @@ pub fn Model::forget_task(self : Model, key : String) -> Model {
     next.push(key)
     next
   }
-  let tasks = self.tasks.filter(fn(task) { task.id.to_string() != key })
-  let next = { ..self, deleted, tasks, }
+  // Only the deleted task's own pane is invalidated (GILIR-26/27's rule): the
+  // queue row leaves every list it appears in, and `project_tasks` keeps the
+  // projects metrics honest.
+  let tasks = self.tasks.filter(fn(task) { task.id != key })
+  let project_tasks = self.project_tasks.filter(fn(task) { task.id != key })
+  let next = { ..self, deleted, tasks, project_tasks }
   if next.selected_key() == Some(key) {
     {
       ..next,
@@ -685,20 +792,6 @@ pub fn created_path(id : String?) -> String? {
 }
 
 ///|
-fn task_array(value : @json.Json) -> Array[Task] {
-  let items : Array[Task] = []
-  match value {
-    @json.Json::Array(entries) =>
-      for entry in entries {
-        let task = @protocol.task_from_json(entry) catch { _ => continue }
-        items.push(task)
-      }
-    _ => ()
-  }
-  items
-}
-
-///|
 fn project_array(value : @json.Json) -> Array[Project] {
   let items : Array[Project] = []
   match value {
@@ -724,6 +817,60 @@ fn repo_array(value : @json.Json) -> Array[Repo] {
     _ => ()
   }
   items
+}
+
+///|
+/// Request the filtered task list. The reply is tagged with `filters`, so a
+/// reply for a query the user has already left is dropped even when no request
+/// is outstanding. A failure lands in the queue's own banner, not the global
+/// error that the header and composer share.
+fn cmd_tasks(filters : QueueFilters, emit : @cmd.Emit[Msg]) -> @cmd.Cmd {
+  rpc_cmd(
+    "task.list",
+    filters.args(),
+    slot="task.list",
+    fn(result) {
+      match result {
+        Ok(value) => emit(TasksLoaded(filters, queue_tasks(value, [])))
+        Err(error) => emit(TasksFailed(filters, error_text(error.message)))
+      }
+    },
+  )
+}
+
+///|
+/// Decode a `task.list` payload as the typed `@domain.Task` rows the inspector's
+/// blocker picker needs. A row that does not decode is skipped: the picker is a
+/// convenience and main's `blockerSource` degrades the same way.
+fn task_array(value : @json.Json) -> Array[Task] {
+  let items : Array[Task] = []
+  match value {
+    @json.Json::Array(entries) =>
+      for entry in entries {
+        let task = @protocol.task_from_json(entry) catch { _ => continue }
+        items.push(task)
+      }
+    _ => ()
+  }
+  items
+}
+
+///|
+/// Load the unfiltered task list for the Projects card's metrics. main fetches
+/// its own `task.list {}` while the projects screen is open, because the queue's
+/// list is filtered server-side; a metric must not change with a filter.
+fn cmd_project_tasks(emit : @cmd.Emit[Msg]) -> @cmd.Cmd {
+  rpc_cmd(
+    "task.list",
+    @json.Json::object({}),
+    slot="task.list.projects",
+    fn(result) {
+      match result {
+        Ok(value) => emit(ProjectTasksLoaded(queue_tasks(value, [])))
+        Err(error) => emit(ProjectTasksFailed(error_text(error.message)))
+      }
+    },
+  )
 }
 
 ///|
@@ -784,24 +931,16 @@ fn reload_lists(
   @rabbita.batch(reloads)
 }
 
-fn cmd_load(emit : @cmd.Emit[Msg]) -> @cmd.Cmd {
+///|
+/// Load the projects, repositories and queue status. The task list loads
+/// through `cmd_tasks` so every caller has to pass the filters, and the
+/// projects metrics through `cmd_project_tasks`.
+fn cmd_lists(emit : @cmd.Emit[Msg]) -> @cmd.Cmd {
   // Each list request owns its slot, so a poll supersedes the previous poll of
-  // the same list instead of racing it. Projects and repositories go through
-  // their own loaders (GILIR-30) because the management screen reloads each
-  // list separately and needs the list's own failure arm.
-  let tasks = rpc_cmd(
-    "task.list",
-    @json.Json::object({}),
-    slot="task.list",
-    fn(result) {
-      match result {
-        Ok(value) => emit(TasksLoaded(task_array(value)))
-        Err(error) => emit(Failed(error.message))
-      }
-    },
-  )
+  // the same list instead of racing it.
   let projects = cmd_list_projects(emit)
   let repos = cmd_list_repos(emit)
+  let project_tasks = cmd_project_tasks(emit)
   let status = rpc_cmd(
     "service.status",
     @json.Json::object({}),
@@ -836,7 +975,13 @@ fn cmd_load(emit : @cmd.Emit[Msg]) -> @cmd.Cmd {
       }
     },
   )
-  @rabbita.batch([tasks, projects, repos, status])
+  @rabbita.batch([projects, repos, project_tasks, status])
+}
+
+///|
+/// The full refresh: every list plus the filtered task list.
+fn cmd_load(model : Model, emit : @cmd.Emit[Msg]) -> @cmd.Cmd {
+  @rabbita.batch([cmd_lists(emit), cmd_tasks(model.filters, emit)])
 }
 
 ///|
@@ -1671,36 +1816,122 @@ fn save_new_task_draft(store : DraftStore, form : NewTaskForm) -> Unit {
 }
 
 ///|
+/// Apply main's filter hygiene and, when the query changed, reset the rows and
+/// reload. main's `TaskList` owns the collapse overrides and unmounts when a
+/// new query empties the list, so a query change drops them; a same-query
+/// refresh keeps them.
+fn with_filters(model : Model, next : QueueFilters, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) {
+  let filters = sanitize_filters(
+    next,
+    model.projects,
+    model.repos,
+    model.projects_loaded,
+    model.repos_loaded,
+  )
+  if filters == model.filters {
+    return ({ ..model, filters }, @rabbita.none)
+  }
+  // A new query clears the rows so the panel never shows another filter's
+  // results while the request is in flight. It also drops every collapse
+  // override, so Done starts collapsed again and other groups reopen.
+  let base = {
+    ..model,
+    filters,
+    collapsed: Map([]),
+    tasks: [],
+    tasks_query: filters,
+    tasks_loading: true,
+    tasks_pending: true,
+    tasks_error: None,
+  }
+  (base, cmd_tasks(filters, emit))
+}
+
+///|
+fn with_filter_field(
+  model : Model,
+  field : FilterField,
+  value : String,
+  emit : @cmd.Emit[Msg],
+) -> (Model, @cmd.Cmd) {
+  let next = match field {
+    Project => { ..model.filters, project: value, repo: "" }
+    Repo => { ..model.filters, repo: value }
+    Status => { ..model.filters, status: value }
+    Priority => { ..model.filters, priority: value }
+  }
+  with_filters(model, next, emit)
+}
+
+///|
 fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) {
   match msg {
     Refresh => {
       // One refresh path: lists plus the open detail, whichever triggered it.
-      let base = { ..model, busy: true, error: "", }
+      // A refresh asks for a fresh list, so it is pending like a query change.
+      let base = { ..model, busy: true, error: "", tasks_pending: true, }
       let (base, detail) = request_detail(base, emit, force=true)
-      (base, @rabbita.batch([cmd_load(emit), detail]))
+      (base, @rabbita.batch([cmd_load(base, emit), detail]))
     }
-    TasksLoaded(tasks) => {
+    TasksLoaded(query, rows) => {
+      // A reply for a query the user already left must not replace the rows.
+      if query != model.filters {
+        return (model, @rabbita.none)
+      }
       // Tombstoned ids never come back, whatever a pre-delete payload says.
       let tasks = if model.deleted.length() == 0 {
-        tasks
+        rows
       } else {
-        tasks.filter(fn(task) { !model.deleted.contains(task.id.to_string()) })
+        rows.filter(fn(task) { !model.deleted.contains(task.id) })
       }
-      ({ ..model, tasks, busy: false, }, @rabbita.none)
+      // main's `sortTasks` runs on every reply; sorting here keeps the
+      // invariant even when rows arrive from a test or a replayed payload.
+      let tasks = sort_queue_tasks(tasks)
+      (
+        {
+          ..model,
+          tasks,
+          tasks_query: query,
+          tasks_loading: false,
+          tasks_pending: false,
+          tasks_error: None,
+          busy: false,
+        },
+        @rabbita.none,
+      )
+    }
+    TasksFailed(query, message) => {
+      if query != model.filters {
+        return (model, @rabbita.none)
+      }
+      // Rows already on screen stay; the banner says they are stale.
+      (
+        {
+          ..model,
+          tasks_loading: false,
+          tasks_pending: false,
+          tasks_error: Some(message),
+          busy: false,
+        },
+        @rabbita.none,
+      )
     }
     ProjectsLoaded(projects) => {
-      // A project that disappeared must lose its row state, and a queue scoped
-      // to a project that no longer exists would stay filtered with no option
-      // selected, so the scope resets with it (GILIR-30).
-      let project_filter = match model.project_filter {
-        Some(id) =>
-          if projects.any(fn(project) { project.id == id }) {
-            model.project_filter
-          } else {
-            None
-          }
-        None => None
-      }
+      // Apply GILIR-31's filter hygiene against the list that just arrived. A
+      // project that disappeared clears itself from the filters (and from the
+      // composer's scope), so the queue never stays scoped to nothing.
+      let filters = sanitize_filters(
+        model.filters,
+        projects,
+        model.repos,
+        true,
+        model.repos_loaded,
+      )
+      let (model, cmd) = with_filters(
+        { ..model, projects, projects_loaded: true },
+        filters,
+        emit,
+      )
       // main's composer tracks the project list (GILIR-29), so a project
       // arriving later can complete the auto-selection it deferred.
       let composer = if model.route == NewTask {
@@ -1718,13 +1949,13 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
       }
       let next = {
         ..model,
-        projects,
         composer,
-        projects_load: Ready,
-        project_filter,
+        projects,
+        projects_loaded: true,
         // The reload that a project command triggered lands here: every project
         // row and the create form drop their busy state now, with the new list
         // on screen.
+        projects_load: Ready,
         project_rows: model.project_rows.map(fn(_id, state) {
           settled_project_row(state)
         }),
@@ -1738,17 +1969,35 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
         .filter(fn(entry) { was_renaming(entry.1) })
         .map(fn(entry) { entry.0 })
         .collect()
-      let cmd = if renamed.length() == 1 {
+      let focus = if renamed.length() == 1 {
         manage_focus_cmd(selector_for("data-project-rename", renamed[0]))
       } else {
         @rabbita.none
       }
       (
-        { ..next, project_rows: pruned.project_rows, repo_rows: pruned.repo_rows },
-        cmd,
+        {
+          ..next,
+          project_rows: pruned.project_rows,
+          repo_rows: pruned.repo_rows,
+        },
+        @rabbita.batch([cmd, focus]),
       )
     }
     ReposLoaded(repos) => {
+      // GILIR-31's hygiene: a selected repository that disappeared clears, and a
+      // repository no longer linked to the selected project clears with it.
+      let filters = sanitize_filters(
+        model.filters,
+        model.projects,
+        repos,
+        model.projects_loaded,
+        true,
+      )
+      let (model, cmd) = with_filters(
+        { ..model, repos, repos_loaded: true },
+        filters,
+        emit,
+      )
       // The original mounts the composer only once repositories exist, so the
       // first arrival re-runs the restore (GILIR-29). Later arrivals are polls:
       // re-running them would undo the user's choice. The restore also re-runs
@@ -1773,18 +2022,19 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
       }
       let next = {
         ..model,
-        repos,
         composer,
-        repos_load: Ready,
+        repos,
+        repos_loaded: true,
         // The reload that a repository command (or a successful add) triggered
         // lands here, so rows and the add form settle against the new list.
+        repos_load: Ready,
         repo_rows: model.repo_rows.map(fn(_id, state) { settled_repo_row(state) }),
         add_repo: { ..model.add_repo, busy: false },
       }
       let pruned = next.prune_manage_rows()
       // First run: the form only mounts once the empty list has arrived, so
       // focus the path input now (main passes `autofocus` to the queue form).
-      let cmd = if model.route == Queue &&
+      let focus = if model.route == Queue &&
         model.repos_load != Ready &&
         repos.length() == 0 {
         focus_add_repo_path_cmd()
@@ -1792,10 +2042,30 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
         @rabbita.none
       }
       (
-        { ..next, repo_rows: pruned.repo_rows, project_rows: pruned.project_rows },
-        cmd,
+        {
+          ..next,
+          repo_rows: pruned.repo_rows,
+          project_rows: pruned.project_rows,
+        },
+        @rabbita.batch([cmd, focus]),
       )
     }
+    SetFilter(field, value) => with_filter_field(model, field, value, emit)
+    ClearFilters => with_filters(model, empty_filters(), emit)
+    ToggleMoreFilters => ({ ..model, more_filters: !model.more_filters }, @rabbita.none)
+    ToggleGroup(status) => {
+      let collapsed = model.collapsed.copy()
+      let next = !group_collapsed(model.collapsed, status, model.filters.status)
+      collapsed.set(status, next)
+      ({ ..model, collapsed }, @rabbita.none)
+    }
+    TasksRetry =>
+      // main's `refreshTasks` only refetches: a retry with the same query keeps
+      // the rows and the loader state, and just clears the banner.
+      (
+        { ..model, tasks_error: None, tasks_pending: true },
+        cmd_tasks(model.filters, emit),
+      )
     ReposFailed(error) =>
       (
         {
@@ -1826,12 +2096,41 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
     RepoRow(id, msg) => update_repo_row(model, id, msg, emit)
     ProjectRow(id, msg) => update_project_row(model, id, msg, emit)
     ViewProjectTasks(id) => {
-      // main's metrics button scopes the queue to the project and goes there.
-      let scoped = { ..model, project_filter: Some(id) }
+      // main's metrics button scopes the queue to that project and goes there:
+      // the queue's project filter is the scope, so one filter serves both the
+      // sidebar and the composer's defaults.
+      let (scoped, filters_cmd) = with_filter_field(
+        model,
+        Project,
+        id.to_string(),
+        emit,
+      )
       let (base, detail) = apply_route(scoped, Queue, emit)
-      (base, @rabbita.batch([detail, history_cmd(emit, "/")]))
+      (
+        base,
+        @rabbita.batch([filters_cmd, detail, history_cmd(emit, "/")]),
+      )
     }
-    ProjectFilterChanged(project) => ({ ..model, project_filter: project }, @rabbita.none)
+    ProjectFilterChanged(project) => {
+      let value = match project {
+        Some(id) => id.to_string()
+        None => ""
+      }
+      with_filter_field(model, Project, value, emit)
+    }
+    ProjectTasksLoaded(tasks) => {
+      // Tombstoned ids never come back, whatever a pre-delete payload says.
+      let tasks = if model.deleted.length() == 0 {
+        tasks
+      } else {
+        tasks.filter(fn(task) { !model.deleted.contains(task.id) })
+      }
+      ({ ..model, project_tasks: tasks }, @rabbita.none)
+    }
+    ProjectTasksFailed(_message) =>
+      // A failed metric fetch must not wedge anything: main resets the counts to
+      // empty and the rows still render with zero.
+      ({ ..model, project_tasks: [] }, @rabbita.none)
     ServiceLoaded(settings, occupied~) =>
       (
         {
@@ -1986,7 +2285,6 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
         Some(target) => (model, history_cmd(emit, target))
         None => (model, @rabbita.none)
       }
-    SetFilter(filter) => ({ ..model, filter, }, @rabbita.none)
     SetView(view) => {
       // The URL is the source of truth: the route is applied now (so the view,
       // the composer's restored draft and the selection switch together) and the
@@ -2075,7 +2373,7 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
         busy: false,
       }
       if model.route != NewTask {
-        (cleared, cmd_load(emit))
+        (cleared, cmd_load(cleared, emit))
       } else {
         let path = match created_path(id) {
           Some(path) => path
@@ -2084,7 +2382,10 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
         // Replace the composer entry so Back cannot reopen a submitted form.
         (
           cleared,
-          @rabbita.batch([cmd_load(emit), history_cmd(emit, path, replace=true)]),
+          @rabbita.batch([
+            cmd_load(cleared, emit),
+            history_cmd(emit, path, replace=true),
+          ]),
         )
       }
     }
@@ -2229,7 +2530,7 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
         (
           base,
           @rabbita.batch([
-            cmd_load(emit),
+            cmd_load(base, emit),
             detail,
             history_cmd(emit, "/", replace=true),
           ]),
@@ -2237,7 +2538,7 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
       } else {
         // Another task's pane is unaffected, so its in-flight reply is left
         // alone; only the deleted row leaves this snapshot.
-        (base, cmd_load(emit))
+        (base, cmd_load(base, emit))
       }
     }
     DeleteFailed(key, visit, message) =>
@@ -2333,7 +2634,7 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
         // pre-save poll would otherwise flash the old title back. The queue
         // sidebar shows titles, so it is refreshed with the same reply.
         let (base, detail) = request_detail(base, emit, force=true)
-        (base, @rabbita.batch([cmd_load(emit), detail]))
+        (base, @rabbita.batch([cmd_load(base, emit), detail]))
       }
     TitleSaveFailed(key, visit, message) =>
       if visit != model.visit || model.selected_key() != Some(key) {
@@ -2552,12 +2853,23 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
     // version scanned task-list rows for a numeric id they never carry.
     EventTick => {
       // Polling must refresh the open detail too, or blockers and comments go
-      // stale whenever SSE is unavailable. It does not force: a request still in
-      // flight is left to finish, so a server slower than the tick can answer.
+      // stale whenever SSE is unavailable. Neither list forces: a request still
+      // in flight is left to finish, so a server slower than the tick can
+      // answer instead of being aborted every five seconds.
       let (model, detail) = request_detail(model, emit)
-      (model, @rabbita.batch([cmd_load(emit), detail]))
+      if model.tasks_pending {
+        (
+          model,
+          @rabbita.batch([cmd_lists(emit), detail]),
+        )
+      } else {
+        (
+          { ..model, tasks_pending: true, tasks_error: None },
+          @rabbita.batch([cmd_load(model, emit), detail]),
+        )
+      }
     }
-    EventsSeen(id) => ({ ..model, last_event: id, }, cmd_load(emit))
+    EventsSeen(id) => ({ ..model, last_event: id, }, cmd_load(model, emit))
     CommentChanged(value) => {
       // The draft follows the composer for the task that is loaded. Polls for
       // the same task never touch it, so typing is never clobbered (GILIR-29),
@@ -2792,7 +3104,7 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
         emit,
         force=true,
       )
-      (next, @rabbita.batch([cmd_load(emit), detail_cmd]))
+      (next, @rabbita.batch([cmd_load(next, emit), detail_cmd]))
     }
     BlockerWriteFailed(task_id, message) =>
       match model.detail {
@@ -3079,7 +3391,7 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
         // A live change can create, rename or delete a task the picker lists.
         let base = { ..model, last_event: id, blocker_reload: true, }
         let (base, detail) = request_detail(base, emit, force=true)
-        (base, @rabbita.batch([cmd_load(emit), detail]))
+        (base, @rabbita.batch([cmd_load(base, emit), detail]))
       } else {
         (model, @rabbita.none)
       }
@@ -3179,7 +3491,7 @@ fn app() -> @rabbita.Val[Html] {
         parse_route(current_path()),
         emit,
       )
-      (model, @rabbita.batch([cmd_load(emit), detail]))
+      (model, @rabbita.batch([cmd_load(model, emit), detail]))
     },
     update~,
     subscriptions~,

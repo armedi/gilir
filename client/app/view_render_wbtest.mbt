@@ -37,21 +37,8 @@ test "an unknown address shows the page not found view" {
 
 ///|
 test "task rows and the queue CTA are real links" {
-  let task : @domain.Task = {
-    id: @domain.TaskId::new(1).unwrap(),
-    project_id: 1L,
-    repo_id: 1L,
-    title: "First",
-    body: "",
-    status: @domain.Todo(@domain.Queued),
-    status_detail: "",
-    status_since: 0L,
-    priority: @domain.Medium,
-    worktree: None,
-    created_at: 0L,
-    updated_at: 0L,
-  }
-  let (model, _) = update(initial(), TasksLoaded([task]), no_emit())
+  let query = (initial()).filters
+  let (model, _) = update(initial(), TasksLoaded(query, [queue_task(1, "todo.queued", "medium", 0L)]), no_emit())
   let html = render(model)
   assert_true(html.contains("href=\"/projects\""))
   assert_true(html.contains("href=\"/tasks/GILIR-1\""))

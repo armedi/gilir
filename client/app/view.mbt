@@ -1,48 +1,28 @@
 ///|
-/// Status label helpers mirroring the original dashboard's `utils.js`/`tone.js`.
-/// The HTML classes and their CSS live in the untouched original stylesheet, so
-/// the view must emit exactly the same class names the SolidJS app did.
+/// One typed wrapper folder: the string tables live in `queue.mbt` (GILIR-31),
+/// and these helpers adapt a typed status or priority to them. They replace the
+/// duplicates this branch used to carry, so there is exactly one definition of
+/// each label/rank rule in the package.
+///|
+/// The typed status's top-level state, for the queue's grouping key.
 fn parent_status(status : TaskStatus) -> String {
-  match status {
-    @domain.Backlog => "backlog"
-    @domain.Todo(_) => "todo"
-    @domain.InProgress(_) => "in-progress"
-    @domain.Waiting(_) => "waiting"
-    @domain.Blocked(_) => "blocked"
-    @domain.Failed => "failed"
-    @domain.InReview => "in-review"
-    @domain.Done => "done"
-  }
+  parent_status_text(status.to_string())
 }
 
 ///|
+/// Status label helpers mirroring the original dashboard's `utils.js`/`tone.js`.
+/// The string tables in `queue.mbt` are the single source of truth (they also
+/// cover unknown values); these typed wrappers serve the detail pane. The HTML
+/// classes and their CSS live in the untouched original stylesheet, so the view
+/// must emit exactly the same class names the SolidJS app did.
+///|
 fn status_label(status : TaskStatus) -> String {
-  match status {
-    @domain.Backlog => "Backlog"
-    @domain.Todo(_) => "Todo"
-    @domain.InProgress(_) => "In progress"
-    @domain.Waiting(_) => "Waiting"
-    @domain.Blocked(_) => "Blocked"
-    @domain.Failed => "Failed"
-    @domain.InReview => "In review"
-    @domain.Done => "Done"
-  }
+  status_label_text(status.to_string())
 }
 
 ///|
 fn substate_label(status : TaskStatus) -> String {
-  match status {
-    @domain.Todo(@domain.ChangesRequested) => "Changes requested"
-    @domain.Todo(@domain.Unblocked) => "Unblocked"
-    @domain.InProgress(@domain.Starting) => "Starting"
-    @domain.InProgress(@domain.Running) => "Running"
-    @domain.InProgress(@domain.Settling) => "Settling"
-    @domain.Waiting(@domain.Input) => "Needs input"
-    @domain.Waiting(@domain.Idle) => "Idle"
-    @domain.Blocked(@domain.Timeout(@domain.Input)) => "Timed out (input)"
-    @domain.Blocked(@domain.Timeout(@domain.Idle)) => "Timed out (idle)"
-    _ => ""
-  }
+  substate_label_text(status.to_string())
 }
 
 ///|
@@ -65,22 +45,7 @@ fn is_blocked(status : TaskStatus) -> Bool {
 
 ///|
 fn priority_label(priority : Priority) -> String {
-  match priority {
-    @domain.Urgent => "Urgent"
-    @domain.High => "High"
-    @domain.Medium => "Medium"
-    @domain.Low => "Low"
-  }
-}
-
-///|
-fn priority_bars(priority : Priority) -> Int32 {
-  match priority {
-    @domain.Urgent => 4
-    @domain.High => 3
-    @domain.Medium => 2
-    @domain.Low => 1
-  }
+  priority_label_text(priority.to_string())
 }
 
 ///|
@@ -112,61 +77,31 @@ fn priority_badge(priority : Priority) -> Html {
 }
 
 ///|
-/// The four-bar priority mark that leads a queue row.
-fn priority_mark(priority : Priority) -> Html {
-  let bars = priority_bars(priority)
-  let cells : Array[Html] = []
-  for index in 0..<4 {
-    let on = index < bars
-    cells.push(
-      span(
-        class=if on { "priority-bar on" } else { "priority-bar" },
-        attrs=@html.Attrs::build().attribute("aria-hidden", "true"),
-        "",
-      ),
-    )
-  }
-  span(
-    class="priority-mark priority-" + priority.to_string(),
-    attrs=@html.Attrs::build().attribute(
-      "title",
-      "Priority: " + priority_label(priority),
-    ),
-    [..cells, span(class="sr-only", "Priority: " + priority_label(priority))],
-  )
-}
-
-///|
 fn basename(path : String) -> String {
   let text = path.trim().to_owned()
   let mut end = text.length()
   while end > 0 {
-    let ch = text.get_char(end - 1).unwrap()
-    if ch == '/' || ch == '\\' {
-      end = end - 1
-    } else {
-      break
+    match text.get_char(end - 1) {
+      Some(ch) =>
+        if ch == '/' || ch == '\\' {
+          end = end - 1
+        } else {
+          break
+        }
+      // A trailing surrogate offset is not a char boundary; stop stripping.
+      None => break
     }
   }
   let trimmed = text[:end].to_owned()
+  // `iter2` walks UTF-16 offsets with their chars, so a surrogate pair is one
+  // step and a separator search never lands between its halves.
   let mut start = 0
-  for i = 0; i < trimmed.length(); i = i + 1 {
-    let ch = trimmed.get_char(i).unwrap()
+  for offset, ch in trimmed.iter2() {
     if ch == '/' || ch == '\\' {
-      start = i + 1
+      start = offset + ch.utf16_len()
     }
   }
   trimmed[start:].to_owned()
-}
-
-///|
-fn repo_of(repos : Array[Repo], id : Int64) -> Repo? {
-  for repo in repos {
-    if repo.id == id {
-      return Some(repo)
-    }
-  }
-  None
 }
 
 ///|
@@ -180,28 +115,10 @@ fn project_of(projects : Array[Project], id : Int64) -> Project? {
 }
 
 ///|
-fn repo_name(repos : Array[Repo], id : Int64) -> String {
-  match repo_of(repos, id) {
-    Some(repo) =>
-      match basename(repo.path) {
-        "" => "Repo #" + id.to_string()
-        name => name
-      }
-    None => "Repo #" + id.to_string()
-  }
-}
-
-///|
-fn substate_tone(status : TaskStatus) -> String {
-  match status {
-    @domain.Todo(@domain.ChangesRequested) => "changes"
-    @domain.Todo(@domain.Unblocked) => "custom"
-    @domain.Waiting(@domain.Input) => "waiting"
-    @domain.Waiting(@domain.Idle) => "waiting"
-    @domain.Blocked(@domain.Timeout(@domain.Input)) => "blocked"
-    @domain.Blocked(@domain.Timeout(@domain.Idle)) => "blocked"
-    _ => ""
-  }
+/// The typed repository lookup the detail pane and composer use, over the same
+/// `repo_for_id` the queue rows use.
+fn repo_of(repos : Array[Repo], id : Int64) -> Repo? {
+  repo_for_id(repos, Some(id))
 }
 
 ///|
@@ -227,6 +144,28 @@ fn route_link(
     }),
     children,
   )
+}
+
+///|
+/// A queue row link: `route_link` plus `aria-current="page"` on the selected
+/// row, so assistive tech names the open task the way main's `TaskRow` does.
+fn row_link(
+  href : String,
+  current : Bool,
+  emit : @cmd.Emit[Msg],
+  children : Array[Html],
+) -> Html {
+  let attrs = @html.Attrs::build().on_click(fn(event) {
+    if event.get_meta_key() || event.get_ctrl_key() {
+      @rabbita.none
+    } else {
+      emit(Navigate(href))
+    }
+  })
+  if current {
+    attrs.attribute("aria-current", "page") |> ignore
+  }
+  a(class="task-row-open", href~, attrs~, children)
 }
 
 ///|
@@ -259,172 +198,288 @@ fn footer_href(route : Route) -> String {
 }
 
 ///|
-fn task_row(
-  task : Task,
+/// The four-bar priority mark that leads a queue row. An unknown priority
+/// renders no filled bars and a `priority-neutral` tone, matching main.
+fn priority_mark_text(priority : String) -> Html {
+  let bars = priority_bars_text(priority)
+  let cells : Array[Html] = []
+  for index in 0..<4 {
+    let on = index < bars
+    cells.push(
+      span(
+        class=if on { "priority-bar on" } else { "priority-bar" },
+        attrs=@html.Attrs::build().attribute("aria-hidden", "true"),
+        "",
+      ),
+    )
+  }
+  span(
+    class="priority-mark priority-" + known_priority(priority),
+    attrs=@html.Attrs::build().attribute(
+      "title",
+      "Priority: " + priority_label_text(priority),
+    ),
+    [
+      ..cells,
+      span(class="sr-only", "Priority: " + priority_label_text(priority)),
+    ],
+  )
+}
+
+///|
+fn repo_for_id(repos : Array[Repo], id : Int64?) -> Repo? {
+  match id {
+    Some(wanted) => {
+      for repo in repos {
+        if repo.id == wanted {
+          return Some(repo)
+        }
+      }
+      None
+    }
+    None => None
+  }
+}
+
+///|
+fn project_for_id(projects : Array[Project], id : Int64?) -> Project? {
+  match id {
+    Some(wanted) => {
+      for project in projects {
+        if project.id == wanted {
+          return Some(project)
+        }
+      }
+      None
+    }
+    None => None
+  }
+}
+
+///|
+/// The repo name main shows in a row: the path's basename when there is one,
+/// else the path itself, and `Repo #<id>` only when the repo is unknown.
+fn queue_repo_label(repos : Array[Repo], id : Int64?) -> String {
+  match repo_for_id(repos, id) {
+    Some(repo) =>
+      match basename(repo.path) {
+        "" => repo.path
+        name => name
+      }
+    None =>
+      match id {
+        Some(value) => "Repo #" + value.to_string()
+        None => "Repo #-"
+      }
+  }
+}
+
+///|
+fn queue_task_row(
+  task : QueueTask,
   selected : TaskId?,
   projects : Array[Project],
   repos : Array[Repo],
   emit : @cmd.Emit[Msg],
 ) -> Html {
   let active = match selected {
-    Some(id) => id == task.id
+    Some(id) => id.to_string() == task.id
     None => false
   }
   let mut classes = "task-row"
   if active {
     classes = classes + " selected"
   }
-  if is_blocked(task.status) {
+  if is_blocked_text(task.status) {
     classes = classes + " is-blocked"
   }
-  let repo = repo_of(repos, task.repo_id)
-  let repo_label = repo_name(repos, task.repo_id)
-  let project_name = match project_of(projects, task.project_id) {
-    Some(project) => project.name
-    None => ""
+  let repo = repo_for_id(repos, task.repo_id)
+  let repo_label = queue_repo_label(repos, task.repo_id)
+  let project_name = match project_for_id(projects, task.project_id) {
+    Some(project) => Some(project.name)
+    None => None
   }
   let name = if task.title.trim().length() > 0 {
     task.title
   } else {
     "Untitled task"
   }
-  let tone = substate_tone(task.status)
-  li(class=classes, [
-    route_link("task-row-open", task_path(task.id.to_string()), emit, [
-      span(class="task-row-top", [
-        priority_mark(task.priority),
-        span(class="task-id", task.id.to_string()),
-        span(class="task-title", name),
-      ]),
-      span(class="task-row-meta", [
-        span(class="task-row-sub", [
-          if project_name.length() > 0 {
-            span(project_name)
-          } else {
-            text("")
-          },
-          if project_name.length() > 0 && project_name != repo_label {
-            span(
-              attrs=@html.Attrs::build().attribute("aria-hidden", "true"),
-              "/",
-            )
-          } else {
-            text("")
-          },
-          span(
-            class="task-repo-mono",
-            attrs=@html.Attrs::build().attribute(
-              "title",
-              match repo {
-                Some(found) => found.path
-                None => ""
-              },
-            ),
-            repo_label,
-          ),
-          if tone.length() > 0 {
-            span(
-              class="substate-inline tone-" + tone,
-              attrs=@html.Attrs::build().attribute("title", task.status_detail),
-              substate_label(task.status),
-            )
-          } else {
-            text("")
-          },
-        ]),
-        time(
-          class="task-time",
-          attrs=@html.Attrs::build()
-            .attribute("datetime", format_time(task.updated_at))
-            .attribute("title", format_time(task.updated_at)),
-          relative_time(task.updated_at),
-        ),
-      ]),
-    ]),
-  ])
-}
-
-///|
-fn task_groups() -> Array[(String, String)] {
-  [
-    ("waiting", "Waiting"),
-    ("in-review", "In review"),
-    ("in-progress", "In progress"),
-    ("blocked", "Blocked"),
-    ("failed", "Failed"),
-    ("todo", "Todo"),
-    ("backlog", "Backlog"),
-    ("done", "Done"),
-  ]
-}
-
-///|
-fn group_tasks(tasks : Array[Task]) -> Array[(String, String, Array[Task])] {
-  let groups : Array[(String, String, Array[Task])] = []
-  for (status, label) in task_groups() {
-    let members : Array[Task] = []
-    for task in tasks {
-      if parent_status(task.status) == status {
-        members.push(task)
-      }
-    }
-    if members.length() > 0 {
-      groups.push((status, label, members))
-    }
+  let tone = substate_tone_text(task.status)
+  let repo_title = match repo {
+    Some(found) => Some(found.path)
+    None => None
   }
-  groups
-}
-
-///|
-fn task_list(
-  model : Model,
-  visible : Array[Task],
-  emit : @cmd.Emit[Msg],
-) -> Html {
-  div(
-    class="task-list",
+  let repo_attrs = @html.Attrs::build()
+  match repo_title {
+    Some(path) => repo_attrs.attribute("title", path) |> ignore
+    None => ()
+  }
+  let repo_span = span(class="task-repo-mono", attrs=repo_attrs, repo_label)
+  // main hides the repo when its name equals the project's, so a repo that
+  // shares the project name does not read "alpha alpha".
+  let show_repo_with_separator = match project_name {
+    Some(project) => project != repo_label
+    None => false
+  }
+  let sub_children : Array[Html] = []
+  match project_name {
+    Some(project) => sub_children.push(span(project))
+    None => ()
+  }
+  if show_repo_with_separator {
+    sub_children.push(
+      span(attrs=@html.Attrs::build().attribute("aria-hidden", "true"), "/"),
+    )
+    sub_children.push(repo_span)
+  } else if project_name is None {
+    sub_children.push(repo_span)
+  }
+  if tone.length() > 0 {
+    let sub_attrs = @html.Attrs::build()
+    if task.status_detail.length() > 0 {
+      // main passes `status_detail || undefined`, so an empty detail has no
+      // tooltip rather than an empty `title`.
+      sub_attrs.attribute("title", task.status_detail) |> ignore
+    }
+    sub_children.push(
+      span(
+        class="substate-inline tone-" + tone,
+        attrs=sub_attrs,
+        substate_label_text(task.status),
+      ),
+    )
+  }
+  let time_html = match task.updated_at {
+    Some(timestamp) =>
+      time(
+        class="task-time",
+        attrs=@html.Attrs::build()
+          .attribute("datetime", format_time(timestamp))
+          .attribute("title", format_full_datetime(timestamp)),
+        relative_time(timestamp),
+      )
+    None =>
+      // main's `timeAttribute`/`formatFullDateTime`: an invalid timestamp has
+      // no `datetime`, an "Unknown time" tooltip and a `-` label.
+      time(
+        class="task-time",
+        attrs=@html.Attrs::build().attribute("title", "Unknown time"),
+        "-",
+      )
+  }
+  li(
+    class=classes,
     [
-      ..group_tasks(visible).map(fn(group) {
-        let (status, label, members) = group
-        section(class="task-group", [
-          h3(class="task-group-heading", [
-            button(
-              class="task-group-toggle",
-              attrs=@html.Attrs::build().attribute("aria-expanded", "true"),
-              [
-                span(
-                  class="task-group-chevron",
-                  attrs=@html.Attrs::build().attribute("aria-hidden", "true"),
-                  "",
-                ),
-                span(
-                  class="task-group-dot status-" + status,
-                  attrs=@html.Attrs::build().attribute("aria-hidden", "true"),
-                  "",
-                ),
-                span(class="task-group-label", label),
-                span(class="task-group-count", members.length().to_string()),
-              ],
-            ),
+      row_link(
+        task_path(task.id),
+        active,
+        emit,
+        [
+          span(class="task-row-top", [
+            priority_mark_text(task.priority),
+            span(class="task-id", task.id),
+            span(class="task-title", name),
           ]),
-          div([
-            ul(
-              class="task-rows",
-              members.map(fn(task) {
-                task_row(
-                  task,
-                  model.selected(),
-                  model.projects,
-                  model.repos,
-                  emit,
-                )
-              }),
-            ),
-          ]),
-        ])
-      }),
+          span(class="task-row-meta", [span(class="task-row-sub", sub_children), time_html]),
+        ],
+      ),
     ],
   )
+}
+
+///|
+/// A group section. The heading button carries the collapse contract:
+/// `aria-expanded` follows the state, and `aria-controls` points at the panel
+/// that `hidden` removes from the flow.
+fn group_section(
+  group : QueueGroup,
+  model : Model,
+  emit : @cmd.Emit[Msg],
+) -> Html {
+  let collapsed = group_collapsed(
+    model.collapsed,
+    group.status,
+    model.filters.status,
+  )
+  let heading_id = "task-group-" + group.status + "-heading"
+  let panel_id = "task-group-" + group.status + "-panel"
+  let rows : Map[String, Html] = Map([])
+  for index, task in group.tasks {
+    let mut key = task.id
+    if key.length() == 0 || rows.contains(key) {
+      key = "row-" + index.to_string()
+    }
+    rows.set(
+      key,
+      queue_task_row(task, model.selected(), model.projects, model.repos, emit),
+    )
+  }
+  section(
+    class="task-group",
+    attrs=@html.Attrs::build().attribute("aria-labelledby", heading_id),
+    [
+      h3(class="task-group-heading", [
+        button(
+          id=heading_id,
+          class="task-group-toggle",
+          attrs=@html.Attrs::build()
+            .attribute("type", "button")
+            .attribute("aria-expanded", if collapsed { "false" } else { "true" })
+            .attribute("aria-controls", panel_id),
+          on_click=emit(ToggleGroup(group.status)),
+          [
+            span(
+              class=if collapsed {
+                "task-group-chevron collapsed"
+              } else {
+                "task-group-chevron"
+              },
+              attrs=@html.Attrs::build().attribute("aria-hidden", "true"),
+              [
+                @svg.svg(
+                  width=12,
+                  height=12,
+                  view_box="0 0 12 12",
+                  [
+                    @svg.path(
+                      d="M4.25 2.75L7.75 6L4.25 9.25",
+                      stroke="currentColor",
+                      stroke_width=1,
+                      fill="none",
+                    ),
+                  ],
+                ),
+              ],
+            ),
+            span(
+              class="task-group-dot status-" + group.status,
+              attrs=@html.Attrs::build().attribute("aria-hidden", "true"),
+              "",
+            ),
+            span(class="task-group-label", group.label),
+            span(class="task-group-count", group.tasks.length().to_string()),
+          ],
+        ),
+      ]),
+      div(
+        id=panel_id,
+        hidden=collapsed,
+        [ul(class="task-rows", rows)],
+      ),
+    ],
+  )
+}
+
+///|
+fn task_list(model : Model, emit : @cmd.Emit[Msg]) -> Html {
+  // Sections are keyed by their parent status: a refresh can add an earlier
+  // group (a new Waiting row above Todo), and positional reconciliation would
+  // reuse the Todo section for Waiting and tear its rows down.
+  let sections : Map[String, Html] = Map([])
+  for group in group_queue_tasks(model.tasks) {
+    sections.set(group.status, group_section(group, model, emit))
+  }
+  div(class="task-list", sections)
 }
 
 ///|
@@ -705,42 +760,6 @@ fn json_object_keys(data : @json.Json, name : String) -> Array[String] {
 }
 
 ///|
-fn ascii_upper_char(ch : Char) -> Char {
-  if ch >= 'a' && ch <= 'z' {
-    (ch.to_int() - 32).unsafe_to_char()
-  } else {
-    ch
-  }
-}
-
-///|
-/// main's `humanize`: `_`, `.` and `-` become spaces, the text is trimmed and
-/// its first letter upper-cased. An empty value says "Unknown".
-fn humanize(value : String) -> String {
-  let raw = value.trim().to_owned()
-  let mut buffer = ""
-  let mut last_space = false
-  for i = 0; i < raw.length(); i = i + 1 {
-    let ch = raw.get_char(i).unwrap()
-    if ch == '_' || ch == '.' || ch == '-' {
-      if !last_space {
-        buffer = buffer + " "
-        last_space = true
-      }
-    } else {
-      buffer = buffer + ch.to_string()
-      last_space = ch == ' '
-    }
-  }
-  let text = buffer.trim().to_owned()
-  if text.length() == 0 {
-    return "Unknown"
-  }
-  let first = ascii_upper_char(text.get_char(0).unwrap())
-  first.to_string() + text[1:].to_owned()
-}
-
-///|
 /// main's `normalizeType`: a known type is used verbatim, and any other type has
 /// its `_` turned into `.` so an older `task.dependency_added` spelling and the
 /// `task.dependency.added` style both resolve.
@@ -890,32 +909,6 @@ fn first_text(data : @json.Json, names : Array[String]) -> String {
     }
   }
   ""
-}
-
-///|
-/// main's `statusLabel` for a raw status string: the parent's label, falling
-/// back to `humanize` for an unknown value.
-fn status_label_text(text : String) -> String {
-  match @domain.TaskStatus::parse(parent_status_of(text)) {
-    Some(status) => status_label(status)
-    None =>
-      humanize(
-        if parent_status_of(text).length() > 0 {
-          parent_status_of(text)
-        } else {
-          "unknown"
-        },
-      )
-  }
-}
-
-///|
-/// main's `priorityLabel` for a raw priority string.
-fn priority_label_text(text : String) -> String {
-  match @domain.Priority::parse(text) {
-    Some(priority) => priority_label(priority)
-    None => humanize(if text.length() > 0 { text } else { "unknown" })
-  }
 }
 
 ///|
@@ -2691,21 +2684,318 @@ fn view_header(model : Model, emit : @cmd.Emit[Msg]) -> Html {
 }
 
 ///|
+/// The queue filter bar and the "More filters" panel, ported from
+/// `Filters.jsx`. Fixed ids keep the sr-only labels associated with their
+/// selects across re-renders; every option carries an explicit `selected` so a
+/// reset moves the control back, which a property-setting `select` would not do
+/// on its own.
+fn queue_filters(model : Model, emit : @cmd.Emit[Msg]) -> Html {
+  let filters = model.filters
+  let extra = filters.extra_count()
+  let show_extra = model.more_filters || extra > 0
+  let more_label = if extra > 0 {
+    "More filters (" + extra.to_string() + " active)"
+  } else {
+    "More filters"
+  }
+  // main supplies projects and repositories in creation order; the port's store
+  // returns them by name and path, so order them by id for the option lists.
+  let projects = projects_in_id_order(model.projects)
+  let repos = repos_in_id_order(model.repos)
+  let (grouped, groups) = repo_groups(projects, repos, filters.project)
+  let mut repo_count = 0
+  for group in groups {
+    repo_count = repo_count + group.repos.length()
+  }
+  let project_options : Array[Html] = [
+    option(value="", selected=filters.project.length() == 0, "All projects"),
+  ]
+  for project in projects {
+    let value = project.id.to_string()
+    project_options.push(option(value~, selected=filters.project == value, project.name))
+  }
+  let status_options : Array[Html] = [
+    option(value="", selected=filters.status.length() == 0, "All statuses"),
+  ]
+  for (status, label) in queue_groups() {
+    status_options.push(option(value=status, selected=filters.status == status, label))
+  }
+  let repo_options : Array[Html] = [
+    option(value="", selected=filters.repo.length() == 0, "All repos"),
+  ]
+  for group in groups {
+    let repo_children : Array[Html] = []
+    for repo in group.repos {
+      let value = repo.id.to_string()
+      repo_children.push(
+        option(
+          value~,
+          title=repo.path,
+          selected=filters.repo == value,
+          match basename(repo.path) {
+            "" => repo.path
+            name => name
+          },
+        ),
+      )
+    }
+    if grouped {
+      repo_options.push(optgroup(label=group.label, repo_children))
+    } else {
+      for child in repo_children {
+        repo_options.push(child)
+      }
+    }
+  }
+  let priority_options : Array[Html] = [
+    option(value="", selected=filters.priority.length() == 0, "All priorities"),
+  ]
+  for priority in ["urgent", "high", "medium", "low"] {
+    priority_options.push(
+      option(
+        value=priority,
+        selected=filters.priority == priority,
+        priority_label_text(priority),
+      ),
+    )
+  }
+  let extra_panel : Array[Html] = []
+  if show_extra {
+    extra_panel.push(
+      div(class="extra-filters", [
+        div(class="extra-filters-row", [
+          div([
+            label(
+              class="sr-only",
+              attrs=@html.Attrs::build().attribute("for", "queue-filter-repo"),
+              "Repository",
+            ),
+            repo_select(filters, repo_count, repo_options, emit),
+          ]),
+          div([
+            label(
+              class="sr-only",
+              attrs=@html.Attrs::build().attribute("for", "queue-filter-priority"),
+              "Priority",
+            ),
+            select(
+              id="queue-filter-priority",
+              class="select filter-control",
+              attrs=@html.Attrs::build().value_prop(filters.priority),
+              on_change=@cmd.Emit(fn(value) { emit(SetFilter(Priority, value)) }),
+              priority_options,
+            ),
+          ]),
+        ]),
+        div(class="extra-filters-foot", [
+          if filters.has_filters() {
+            button(
+              class="btn btn-ghost btn-sm",
+              attrs=@html.Attrs::build().attribute("type", "button"),
+              on_click=emit(ClearFilters),
+              "Reset",
+            )
+          } else {
+            text("")
+          },
+        ]),
+      ]),
+    )
+  }
+  let bar : Array[Html] = [
+    label(
+      class="sr-only",
+      attrs=@html.Attrs::build().attribute("for", "queue-filter-project"),
+      "Project",
+    ),
+    select(
+      id="queue-filter-project",
+      class="select queue-scope-select",
+      attrs=@html.Attrs::build().value_prop(filters.project),
+      on_change=@cmd.Emit(fn(value) { emit(SetFilter(Project, value)) }),
+      project_options,
+    ),
+    label(
+      class="sr-only",
+      attrs=@html.Attrs::build().attribute("for", "queue-filter-status"),
+      "Status",
+    ),
+    select(
+      id="queue-filter-status",
+      class="select queue-scope-select",
+      attrs=@html.Attrs::build().value_prop(filters.status),
+      on_change=@cmd.Emit(fn(value) { emit(SetFilter(Status, value)) }),
+      status_options,
+    ),
+    button(
+      class=if show_extra { "filter-icon-btn active" } else { "filter-icon-btn" },
+      attrs=@html.Attrs::build()
+        .attribute("type", "button")
+        .attribute("aria-expanded", if show_extra { "true" } else { "false" })
+        .attribute("aria-label", more_label)
+        .attribute("title", more_label),
+      on_click=emit(ToggleMoreFilters),
+      [
+        @svg.svg(
+          width=14,
+          height=14,
+          view_box="0 0 16 16",
+          [
+            @svg.path(
+              d="M2.5 4.25H13.5M4.5 8H11.5M6.5 11.75H9.5",
+              stroke="currentColor",
+              fill="none",
+            ),
+          ],
+        ),
+        if extra > 0 {
+          span(class="filter-count", extra.to_string())
+        } else {
+          text("")
+        },
+      ],
+    ),
+  ]
+  // The refresh spinner shows while a same-query refresh keeps rows on screen.
+  if model.tasks_loading && model.tasks.length() > 0 {
+    bar.push(
+      span(
+        class="task-refresh",
+        attrs=@html.Attrs::build().attribute("role", "status"),
+        [span(class="sr-only", "Refreshing tasks")],
+      ),
+    )
+  }
+  div(
+    class="queue-panel-top",
+    attrs=@html.Attrs::build().attribute("aria-label", "Queue filters"),
+    [div(class="queue-panel-bar", bar), ..extra_panel],
+  )
+}
+
+///|
+/// The repository filter select. It is disabled with an explanatory tooltip
+/// when the project scope has no repositories, matching main's `repoCount === 0`
+/// branch; the title is only set in that case.
+fn repo_select(
+  filters : QueueFilters,
+  repo_count : Int32,
+  options : Array[Html],
+  emit : @cmd.Emit[Msg],
+) -> Html {
+  let attrs = @html.Attrs::build().value_prop(filters.repo)
+  if repo_count == 0 {
+    attrs.attribute("title", "No repositories match this project") |> ignore
+  }
+  select(
+    id="queue-filter-repo",
+    class="select filter-control",
+    disabled=repo_count == 0,
+    attrs~,
+    on_change=@cmd.Emit(fn(value) { emit(SetFilter(Repo, value)) }),
+    options,
+  )
+}
+
+///|
+/// The queue list panel, ported from `TaskListPanel.jsx`: the error banner,
+/// the loading state, the grouped list or the matching empty state. `#tasks`
+/// and `aria-busy` are the panel's stable identity for assistive tech.
+fn task_list_panel(model : Model, emit : @cmd.Emit[Msg]) -> Html {
+  let has_rows = model.tasks.length() > 0
+  let has_repos = model.repos.length() > 0
+  // Keyed by role so the banner, loader, list and empty state never reconcile
+  // into one another and tear down the rows (and their focus) on a refresh.
+  let children : Map[String, Html] = Map([])
+  match model.tasks_error {
+    Some(message) =>
+      children.set(
+        "banner",
+        div(
+          class="banner warning",
+          attrs=@html.Attrs::build().attribute("role", "alert"),
+          [
+            span(
+              (if has_rows {
+                "Live updates paused. "
+              } else {
+                "Could not load tasks. "
+              }) +
+              message,
+            ),
+            button(
+              class="btn btn-ghost btn-sm",
+              attrs=@html.Attrs::build().attribute("type", "button"),
+              on_click=emit(TasksRetry),
+              "Retry",
+            ),
+          ],
+        ),
+      )
+    None => ()
+  }
+  if model.tasks_loading && !has_rows && has_repos {
+    children.set(
+      "loading",
+      div(
+        class="queue-loading",
+        attrs=@html.Attrs::build().attribute("role", "status"),
+        "Loading tasks…",
+      ),
+    )
+  }
+  if has_rows {
+    children.set("list", task_list(model, emit))
+  }
+  if !model.tasks_loading && !has_rows {
+    if !has_repos {
+      children.set(
+        "empty",
+        div(class="queue-empty", [
+          h3("No repositories connected"),
+          p("Connect a local Git repository to start queuing work."),
+          route_link("btn btn-primary btn-sm", "/projects/repos/new", emit, [
+            text("Add repository"),
+          ]),
+        ]),
+      )
+    } else if model.filters.has_filters() {
+      children.set(
+        "empty",
+        div(class="queue-empty", [
+          h3("No matching tasks"),
+          p("Widen your active filters to see other tasks in the queue."),
+          button(
+            class="btn btn-secondary btn-sm",
+            attrs=@html.Attrs::build().attribute("type", "button"),
+            on_click=emit(ClearFilters),
+            "Clear filters",
+          ),
+        ]),
+      )
+    } else {
+      children.set(
+        "empty",
+        div(class="queue-empty", [
+          h3("Queue is clear"),
+          p("Create a task to place work in the local dispatch queue."),
+          route_link("btn btn-primary btn-sm", "/tasks/new", emit, [text("New task")]),
+        ]),
+      )
+    }
+  }
+  div(
+    id="tasks",
+    class="queue-scroll",
+    attrs=@html.Attrs::build()
+      .attribute("aria-labelledby", "tasks-title")
+      .attribute("aria-busy", if model.tasks_loading { "true" } else { "false" }),
+    children,
+  )
+}
+
+///|
 fn main_view(model : Model, emit : @cmd.Emit[Msg]) -> Html {
-  // Two independent scopes: the status filter and the project the Projects
-  // card's metrics button jumped to.
-  let scoped = match model.project_filter {
-    None => model.tasks
-    Some(project_id) =>
-      model.tasks.filter(fn(task) { task.project_id == project_id })
-  }
-  let visible = match model.filter {
-    None => scoped
-    Some(filter) =>
-      scoped.filter(fn(task) {
-        task.status == filter || task.status.is_within(filter)
-      })
-  }
   div(class="app", [
     // A fragment link must reach the browser: the captured-link listener would
     // otherwise swallow it.
@@ -2729,95 +3019,11 @@ fn main_view(model : Model, emit : @cmd.Emit[Msg]) -> Html {
           class="queue-panel",
           attrs=@html.Attrs::build().attribute("aria-label", "Queue sidebar"),
           [
-            div(class="queue-panel-top", [
-              div(class="queue-panel-bar", [
-                // The project scope the Projects card's metrics button set.
-                // Without a way back the queue would stay filtered forever, so
-                // this select is the escape hatch main's full filter panel has.
-                select(
-                  class="select queue-scope-select",
-                  attrs=@html.Attrs::build().attribute("aria-label", "Project"),
-                  on_change=@cmd.Emit(fn(value) {
-                    let parsed = @string.parse_int64(value) catch { _ => -1L }
-                    emit(
-                      ProjectFilterChanged(if parsed > 0L { Some(parsed) } else { None }),
-                    )
-                  }),
-                  [
-                    option(
-                      value="",
-                      selected=model.project_filter is None,
-                      "All projects",
-                    ),
-                    ..model.projects.map(fn(project) {
-                      option(
-                        value=project.id.to_string(),
-                        selected=model.project_filter == Some(project.id),
-                        project.name,
-                      )
-                    }),
-                  ],
-                ),
-                select(
-                  class="select queue-scope-select",
-                  on_change=@cmd.Emit(fn(value) {
-                    emit(SetFilter(filter_from_text(value)))
-                  }),
-                  [
-                    option(value="", "All statuses"),
-                    option(value="waiting", "Waiting"),
-                    option(value="in-review", "In review"),
-                    option(value="in-progress", "In progress"),
-                    option(value="blocked", "Blocked"),
-                    option(value="failed", "Failed"),
-                    option(value="todo", "Todo"),
-                    option(value="backlog", "Backlog"),
-                    option(value="done", "Done"),
-                  ],
-                ),
-                button(
-                  class="filter-icon-btn",
-                  attrs=@html.Attrs::build().attribute(
-                    "aria-label", "More filters",
-                  ),
-                  "≡",
-                ),
-              ]),
-            ]),
-            div(
-              class="queue-scroll",
-              attrs=@html.Attrs::build().attribute(
-                "aria-labelledby", "tasks-title",
-              ),
-              [
-                if model.tasks.length() == 0 {
-                  // First run (GILIR-30): an empty list that is known to be
-                  // loaded points at the add-repository form, because a queue
-                  // with no repository cannot accept any work.
-                  let empty : Array[Html] = if model.repos_load == Ready &&
-                    model.repos.length() == 0 {
-                    [
-                      h3("No repositories connected"),
-                      p("Connect a local Git repository to start queuing work."),
-                      route_link(
-                        "btn btn-primary btn-sm",
-                        "/projects/repos/new",
-                        emit,
-                        [text("Add repository")],
-                      ),
-                    ]
-                  } else {
-                    [
-                      h3("Queue is clear"),
-                      p("Create a task to place work in the local dispatch queue."),
-                    ]
-                  }
-                  div(class="queue-empty", empty)
-                } else {
-                  task_list(model, visible, emit)
-                },
-              ],
-            ),
+            // GILIR-31's filter bar, panel and first-run states; the
+            // `ProjectFilterChanged` path keeps working because the project
+            // select is the queue's project filter.
+            queue_filters(model, emit),
+            task_list_panel(model, emit),
             footer(class="queue-panel-foot", [
               route_link(
                 match model.route {
@@ -2873,22 +3079,13 @@ fn main_view(model : Model, emit : @cmd.Emit[Msg]) -> Html {
 }
 
 ///|
-fn filter_from_text(text : String) -> TaskStatus? {
-  match text {
-    "" => None
-    value =>
-      match @domain.StatusFilter::parse(value) {
-        Some(filter) => Some(filter.leaf())
-        None => None
-      }
-  }
-}
-
-///|
+/// The queue landing view. When the filters hide everything it says so and
+/// offers Clear filters, matching main's `QueuePage`.
 fn queue_overview(model : Model, emit : @cmd.Emit[Msg]) -> Html {
   // First run: main's `QueuePage` shows the add-repository form in the center
-  // while no repository is connected, so a brand new database has a way
-  // forward that does not require the CLI.
+  // while no repository is connected, so a brand new database has a way forward
+  // that does not require the CLI (GILIR-30). It wins over the filtered-empty
+  // state because a queue with no repository cannot hold any task at all.
   if model.repos_load == Ready && model.repos.length() == 0 {
     return section(
       class="center-panel",
@@ -2912,7 +3109,24 @@ fn queue_overview(model : Model, emit : @cmd.Emit[Msg]) -> Html {
       ],
     )
   }
-  let reviews = model.tasks.filter(fn(task) { task.status == @domain.InReview })
+  // Queue rows keep their raw status text (GILIR-31), so `in-review` is a
+  // string here rather than the typed `@domain.InReview`.
+  let reviews = model.tasks.filter(fn(task) { task.status == "in-review" })
+  // main's `QueuePage`: when the filters hide everything the center says so and
+  // offers to reset them.
+  let filtered_empty = model.filters.has_filters() && model.tasks.length() == 0
+  let actions : Array[Html] = if filtered_empty {
+    [
+      button(
+        class="btn btn-secondary",
+        attrs=@html.Attrs::build().attribute("type", "button"),
+        on_click=emit(ClearFilters),
+        "Clear filters",
+      ),
+    ]
+  } else {
+    [route_link("btn btn-primary", "/tasks/new", emit, [text("New task")])]
+  }
   section(
     class="center-panel",
     attrs=@html.Attrs::build().attribute("aria-label", "Workspace overview"),
@@ -2920,15 +3134,15 @@ fn queue_overview(model : Model, emit : @cmd.Emit[Msg]) -> Html {
       div(class="center-scroll", [
         div(class="overview-shell", [
           div(class="overview-head", [
-            h2("Dispatch queue"),
+            h2(if filtered_empty { "No matching tasks" } else { "Dispatch queue" }),
             p(
-              "Select a task from the queue panel to inspect its body, OpenCode sessions, and activity, or queue new work.",
+              if filtered_empty {
+                "Adjust or reset your filters in the queue panel to inspect other tasks."
+              } else {
+                "Select a task from the queue panel to inspect its body, OpenCode sessions, and activity, or queue new work."
+              },
             ),
-            div(class="overview-actions", [
-              route_link("btn btn-primary", "/tasks/new", emit, [
-                text("New task"),
-              ]),
-            ]),
+            div(class="overview-actions", actions),
           ]),
           if reviews.length() > 0 {
             div(class="overview-block", [
@@ -2940,33 +3154,29 @@ fn queue_overview(model : Model, emit : @cmd.Emit[Msg]) -> Html {
                 class="overview-list",
                 reviews.map(fn(task) {
                   li(class="overview-row", [
-                    route_link(
-                      "overview-row-btn",
-                      task_path(task.id.to_string()),
-                      emit,
-                      [
-                        span(
-                          class="task-group-dot status-in-review",
-                          attrs=@html.Attrs::build().attribute(
-                            "aria-hidden", "true",
-                          ),
-                          "",
-                        ),
-                        span(class="task-id", task.id.to_string()),
-                        span(
-                          class="overview-row-title",
-                          if task.title.trim().length() > 0 {
-                            task.title
-                          } else {
-                            "Untitled task"
-                          },
-                        ),
-                        span(
-                          class="overview-row-meta",
-                          relative_time(task.updated_at),
-                        ),
-                      ],
-                    ),
+                    route_link("overview-row-btn", task_path(task.id), emit, [
+                      span(
+                        class="task-group-dot status-in-review",
+                        attrs=@html.Attrs::build().attribute("aria-hidden", "true"),
+                        "",
+                      ),
+                      span(class="task-id", task.id),
+                      span(
+                        class="overview-row-title",
+                        if task.title.trim().length() > 0 {
+                          task.title
+                        } else {
+                          "Untitled task"
+                        },
+                      ),
+                      span(
+                        class="overview-row-meta",
+                        match task.updated_at {
+                          Some(timestamp) => relative_time(timestamp)
+                          None => "-"
+                        },
+                      ),
+                    ]),
                   ])
                 }),
               ),

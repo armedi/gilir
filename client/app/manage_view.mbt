@@ -425,7 +425,7 @@ fn project_row(
   let state = model.project_row(project.id)
   let busy = state.busy is Some(_)
   let repo_count = repos_per_project(model.repos).get(project.id).unwrap_or(0)
-  let task_count = tasks_per_project(model.tasks).get(project.id).unwrap_or(0)
+  let task_count = tasks_per_project(model.project_tasks).get(project.id).unwrap_or(0)
   let jumpable = repo_count > 0 || task_count > 0
   let name = project.name
   li(
