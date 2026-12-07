@@ -213,6 +213,86 @@ test "dispatch eligibility requires clear dependencies" {
 }
 
 ///|
+/// The planner's candidate order mirrors the store's selection query: priority,
+/// then the changes/unblocked bonus, then fewer blockers in review, then task
+/// order. This keeps `will_reserve` and the reservation itself agreeing.
+test "dispatch order prefers fewer in-review blockers then task order" {
+  let make = fn(id : Int32, status : TaskStatus, priority : Priority) {
+    let task : Task = {
+      id: TaskId::new(id).unwrap(),
+      project_id: 1L,
+      repo_id: 1L,
+      title: "candidate",
+      body: "",
+      status,
+      status_detail: "",
+      status_since: 0L,
+      priority,
+      worktree: None,
+      created_at: 0L,
+      updated_at: 0L,
+    }
+    task
+  }
+  let blocker_one = TaskId::new(10).unwrap()
+  let blocker_two = TaskId::new(11).unwrap()
+  let blocker_task_one = make(10, InReview, Low)
+  let blocker_task_two = make(11, InReview, Low)
+  let blocked = make(3, Todo(Queued), Medium)
+  let plain = make(4, Todo(Queued), Medium)
+  let edges : Array[Dependency] = [
+    { task_id: blocked.id, depends_on: blocker_one },
+    { task_id: blocked.id, depends_on: blocker_two },
+  ]
+  let statuses : Array[(TaskId, TaskStatus)] = [
+    (blocked.id, Todo(Queued)),
+    (plain.id, Todo(Queued)),
+    (blocker_one, InReview),
+    (blocker_two, InReview),
+  ]
+  let snapshot : StoreSnapshot = {
+    tasks: [blocked, plain, blocker_task_one, blocker_task_two],
+    attempts: [],
+    dependencies: edges,
+    queue: { paused: false, max_concurrency: 1, updated_at: 0L, },
+    in_review_blockers: [],
+  }
+  let observation : OpenCodeObservation = {
+    health: Available,
+    attempts: [],
+    server_pid: None,
+  }
+  // Both are eligible (blockers are in review), but the plain task has zero
+  // in-review blockers and so outranks the doubly blocked one.
+  assert_true(
+    dispatch_eligible(edges, statuses, blocked, []),
+  )
+  let plan = reconcile(snapshot, observation, 0L)
+  assert_eq(plan.reserve_task, Some(plain.id))
+  // Priority still wins over the blocker count.
+  let urgent_blocked = make(5, Todo(Queued), Urgent)
+  let urgent_edges : Array[Dependency] = [
+    { task_id: urgent_blocked.id, depends_on: blocker_task_one.id },
+  ]
+  let urgent_snapshot : StoreSnapshot = {
+    ..snapshot,
+    tasks: [urgent_blocked, plain, blocker_task_one, blocker_task_two],
+    dependencies: urgent_edges,
+  }
+  let urgent_plan = reconcile(urgent_snapshot, observation, 0L)
+  assert_eq(urgent_plan.reserve_task, Some(urgent_blocked.id))
+  // A changes-requested task beats a plain one of the same priority.
+  let changes = make(6, Todo(ChangesRequested), Medium)
+  let changes_snapshot : StoreSnapshot = {
+    ..snapshot,
+    tasks: [changes, make(7, Todo(Queued), Medium)],
+    dependencies: [],
+  }
+  let changes_plan = reconcile(changes_snapshot, observation, 0L)
+  assert_eq(changes_plan.reserve_task, Some(changes.id))
+}
+
+///|
 test "watcher fails closed when observation is unavailable" {
   let snapshot : StoreSnapshot = {
     tasks: [],

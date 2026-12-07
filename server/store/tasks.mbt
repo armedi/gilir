@@ -34,7 +34,7 @@ fn task_from_row(stmt : @sqlite3.Statement) -> Task raise AppError {
     status_detail: column_text(stmt, 6),
     status_since: column_timestamp(stmt, 7),
     priority: column_priority(stmt, 8),
-    worktree: column_opt_text(stmt, 9),
+    worktree: column_opt_worktree(stmt, 9),
     created_at: column_timestamp(stmt, 10),
     updated_at: column_timestamp(stmt, 11),
   }
@@ -46,17 +46,20 @@ pub fn Store::task_by_id(self : Store, id : TaskId) -> Task raise AppError {
     "SELECT seq, project_id, repo_id, title, body, status, status_detail, status_since, priority, worktree, created_at, updated_at FROM tasks WHERE seq = ?",
   )
   bind_int(stmt, 1, id.value.to_int64())
-  let result : Task? = try {
-    if stmt.step() {
-      Some(task_from_row(stmt))
-    } else {
-      None
-    }
+  let present = try {
+    stmt.step()
   } catch {
     error => {
       Store::finalize(stmt)
       raise @protocol.Internal(read_failure(error, "sqlite: task read failed"))
     }
+  }
+  // Convert the row after finalizing so a corrupt column (such as a non-leaf
+  // status) raises its own specific error instead of a generic read failure.
+  let result : Task? = if present {
+    Some(task_from_row(stmt))
+  } else {
+    None
   }
   Store::finalize(stmt)
   match result {
@@ -239,6 +242,9 @@ pub fn Store::delete_task(
     let edges = self.prepare("DELETE FROM task_dependencies WHERE task_id = ?")
     bind_int(edges, 1, id.value.to_int64())
     step_write(edges, "dependency delete")
+    // A deleted task releases its reserved worktree name; nothing will record a
+    // directory for it.
+    self.clear_worktree_name(id)
     let stmt = self.prepare("DELETE FROM tasks WHERE seq = ?")
     bind_int(stmt, 1, id.value.to_int64())
     step_restricted_delete(
@@ -507,6 +513,11 @@ pub fn Store::update_task(
       bind_int(stmt, 6, now)
       bind_int(stmt, 7, id.value.to_int64())
       step_write(stmt, "task update")
+      if repo_changed {
+        // A reserved worktree name belongs to the old repository's checkout;
+        // the next dispatch reserves a fresh one.
+        self.clear_worktree_name(id)
+      }
       next = {
         ..next,
         title: next_title,
@@ -1229,26 +1240,6 @@ fn Store::activity_for_task(
     id.value.to_int64(),
     None,
   )
-}
-
-///|
-/// Fire a watcher trigger against a task in its own transaction.
-pub fn Store::fire(
-  self : Store,
-  actor : String,
-  id : TaskId,
-  trigger : Trigger,
-) -> Task raise AppError {
-  let actor = match @domain.normalize_actor(actor) {
-    Some(value) => value
-    None => raise @protocol.Invalid("actor must be non-empty")
-  }
-  let mut result = self.task_by_id(id)
-  self.with_tx(fn() raise AppError {
-    let task = self.task_by_id(id)
-    result = self.apply_trigger(actor, task, trigger, Store::now())
-  })
-  result
 }
 
 ///|

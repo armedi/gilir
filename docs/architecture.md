@@ -63,9 +63,18 @@ flowchart TB
    `@domain.SessionResumed` moves the task to `in-progress.running`. This runs
    while paused too, and may exceed `max_concurrency`, which only holds back new
    reservations.
-4. The shell applies the decisions and, for a reservation, creates the worktree,
-   the session and the first prompt, then fires `PromptAccepted`. The same tick
-   reports the slot count and its health to `service.status`.
+4. The shell applies the decisions. Every scheduler trigger goes through
+   `Store::transition_attempt`, which re-reads the attempt and task inside its
+   transaction, accepts only the scheduler's triggers, and stamps the tick's
+   observation time. A reservation is chosen by the store itself, inside the
+   write transaction, in the same order the planner used: priority, then the
+   changes-requested/unblocked bonus, then fewer blockers currently in review,
+   then task order.
+5. For a reservation the shell creates the worktree, the session and the first
+   prompt, then fires `PromptAccepted`. The worktree directory name is a task
+   title slug reserved per task and OpenCode project, so a retry reuses it
+   instead of creating a second directory. The same tick reports the slot count
+   and its health to `service.status`.
 
 ## Invariants
 

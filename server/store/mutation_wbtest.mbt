@@ -349,17 +349,18 @@ async test "a timed-out input refuses moves and names its session" {
     status: Some(Todo(Queued)),
     priority: None,
   })
-  let attempt = store.reserve("http://127.0.0.1:1", 1L, task.id).unwrap()
+  let attempt = store.reserve("http://127.0.0.1:1", 1L).unwrap()
+  let worktree = store.set_task_worktree(attempt.id, dir + "/wt-wait")
   store.link_session(
     attempt.id,
     "ses_wait_" + attempt.id,
     "http://oc/session/ses_wait_" + attempt.id,
-    "active",
+    worktree,
   )
-  store.mark_prompt_claimed(attempt.id)
-  let _ = store.fire("system", task.id, PromptAccepted)
-  let _ = store.fire("system", task.id, PendingInput(Some("Waiting on permission: bash")))
-  let _ = store.fire("system", task.id, WaitTimeout)
+  assert_true(store.claim_prompt(attempt.id))
+  let _ = store.transition_attempt(attempt.id, PromptAccepted, None)
+  let _ = store.transition_attempt(attempt.id, PendingInput(Some("Waiting on permission: bash")), None)
+  let _ = store.transition_attempt(attempt.id, WaitTimeout, None)
   assert_eq(store.task_by_id(task.id).status, Blocked(Timeout(Input)))
 
   let expected = "task \{task.id.to_string()} cannot move to in-review: session ses_wait_\{attempt.id} is still waiting for input; answer it in OpenCode (http://oc/session/ses_wait_\{attempt.id}) or stop that session first"
@@ -396,9 +397,9 @@ async test "a scheduler-owned task refuses a human move with main's hint" {
     status: Some(Todo(Queued)),
     priority: None,
   })
-  let attempt = store.reserve("http://127.0.0.1:1", 1L, task.id).unwrap()
-  store.mark_prompt_claimed(attempt.id)
-  let _ = store.fire("system", task.id, PromptAccepted)
+  let attempt = store.reserve("http://127.0.0.1:1", 1L).unwrap()
+  assert_true(store.claim_prompt(attempt.id))
+  let _ = store.transition_attempt(attempt.id, PromptAccepted, None)
   let caught = mutation_error(fn() raise @protocol.AppError {
     let _ = store.update_task(
       "user",
@@ -412,8 +413,8 @@ async test "a scheduler-owned task refuses a human move with main's hint" {
     "task \{task.id.to_string()} is in-progress.running; the scheduler owns it until its OpenCode session settles (block it to take it back)",
   )
   // A status with no scheduled path is the generic move error.
-  let _ = store.finish_attempt(attempt.id, Abandoned, "test")
-  let _ = store.fire("system", task.id, SessionFailed(Some("boom")))
+  // A failed latest attempt fails its scheduler-owned task.
+  let _ = store.finish_attempt(attempt.id, Failure, "boom")
   let generic = mutation_error(fn() raise @protocol.AppError {
     let _ = store.update_task(
       "user",

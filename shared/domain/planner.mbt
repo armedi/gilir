@@ -337,25 +337,50 @@ fn decision_for(
 }
 
 ///|
-fn candidate_key(task : Task) -> (Int32, Int32, Int32) {
+/// Order candidates the way the store's selection query does: strict priority,
+/// then `todo.changes_requested`/`todo.unblocked`, then fewer direct blockers
+/// currently in review, then task order.
+fn candidate_key(
+  task : Task,
+  edges : Array[Dependency],
+  statuses : Array[(TaskId, TaskStatus)],
+) -> (Int32, Int32, Int32, Int32) {
   let changes_bonus = match task.status {
     Todo(ChangesRequested) | Todo(Unblocked) => 0
     _ => 1
   }
-  (task.priority.rank(), changes_bonus, task.id.value)
+  let mut in_review = 0
+  for edge in edges {
+    if edge.task_id == task.id {
+      for pair in statuses {
+        if pair.0 == edge.depends_on && pair.1 == InReview {
+          in_review = in_review + 1
+        }
+      }
+    }
+  }
+  (task.priority.rank(), changes_bonus, in_review, task.id.value)
 }
 
 ///|
-fn better_candidate(left : Task, right : Task) -> Bool {
-  let a = candidate_key(left)
-  let b = candidate_key(right)
+fn better_candidate(
+  left : Task,
+  right : Task,
+  edges : Array[Dependency],
+  statuses : Array[(TaskId, TaskStatus)],
+) -> Bool {
+  let a = candidate_key(left, edges, statuses)
+  let b = candidate_key(right, edges, statuses)
   if a.0 != b.0 {
     return a.0 < b.0
   }
   if a.1 != b.1 {
     return a.1 < b.1
   }
-  a.2 < b.2
+  if a.2 != b.2 {
+    return a.2 < b.2
+  }
+  a.3 < b.3
 }
 
 ///|
@@ -417,7 +442,12 @@ pub fn reconcile(
             match candidate {
               None => candidate = Some(task)
               Some(current) =>
-                if better_candidate(task, current) {
+                if better_candidate(
+                  task,
+                  current,
+                  snapshot.dependencies,
+                  statuses,
+                ) {
                   candidate = Some(task)
                 }
             }

@@ -577,27 +577,29 @@ test "the schema rejects invalid values and accepts valid ones" {
     "INSERT INTO sessions (id, url, state, attempt_id, worktree, created_at) VALUES ('ses_ok', 'http://oc/s', 'active', 'ok', NULL, 1)",
   )
   let blank_link = error_of(() => {
-    store.link_session("ok", " ", "http://oc/s", "active")
+    store.link_session("ok", " ", "http://oc/s", "/tmp/wt")
   })
   assert_true(blank_link is Some(@protocol.Invalid(_)))
   // SQLite's `trim` strips only plain spaces, so a tab-only id or URL would
   // pass the CHECK. The store trims like main before it binds.
   let tab_link = error_of(() => {
-    store.link_session("ok", "\t", "http://oc/s", "active")
+    store.link_session("ok", "\t", "http://oc/s", "/tmp/wt")
   })
   assert_true(tab_link is Some(@protocol.Invalid(_)))
   let blank_url = error_of(() => {
-    store.link_session("ok", "ses_tab", "\u{00A0}", "active")
+    store.link_session("ok", "ses_tab", "\u{00A0}", "/tmp/wt")
   })
   assert_true(blank_url is Some(@protocol.Invalid(_)))
   // A trimmed value is stored trimmed.
-  store.link_session(" ok ", " ses_trim ", " http://oc/s ", "active")
-  let sessions = store.sessions_for_task(task.id)
+  let live = store.reserve("http://oc", 1L).unwrap()
+  let worktree = store.set_task_worktree(live.id, "/tmp/wt-trim")
+  store.link_session(" " + live.id + " ", " ses_trim ", " http://oc/s ", worktree)
+  let sessions = store.sessions_for_task(live.task_id)
   assert_eq(sessions[sessions.length() - 1].id, "ses_trim")
   // An unknown attempt is a not-found, not a silent no-op that validated
   // nothing.
   let missing = error_of(() => {
-    store.link_session("missing", "ses_x", "http://oc/s", "active")
+    store.link_session("missing", "ses_x", "http://oc/s", "/tmp/wt")
   })
   assert_true(missing is Some(@protocol.NotFound(_)))
 }
@@ -651,9 +653,11 @@ test "corrupt timestamps are rejected on read" {
   )
   assert_eq(store.queue_settings().updated_at, max_timestamp)
   // An attempt read keeps the diagnostic instead of replacing it.
-  let queued = new_task(store, repo, "attempt clock")
-  let _ = store.reserve("http://127.0.0.1:1", 1L, queued.id)
-  store.exec("UPDATE tasks SET status_since = 0 WHERE seq = \{queued.id.value}")
+  let _ = new_task(store, repo, "attempt clock")
+  let attempt = store.reserve("http://127.0.0.1:1", 1L).unwrap()
+  store.exec(
+    "UPDATE tasks SET status_since = 0 WHERE seq = \{attempt.task_id.value}",
+  )
   assert_true(
     error_of(() => {
       let _ = store.list_open_attempts()
@@ -669,14 +673,15 @@ async test "attempt ids are random and survive reopening" {
   let path = dir + "/store.sqlite"
   let (store, repo) = seeded_store(path)
   let first = new_task(store, repo, "first")
-  let attempt = store.reserve("http://127.0.0.1:1", 1L, first.id).unwrap()
+  let attempt = store.reserve("http://127.0.0.1:1", 1L).unwrap()
   assert_true(is_lower_hex(attempt.id, 32))
   store.close()
   let reopened = Store::open(path)
   defer reopened.close()
   assert_eq(reopened.open_attempt_for_task(first.id).unwrap().id, attempt.id)
   let second = new_task(reopened, repo, "second")
-  let next = reopened.reserve("http://127.0.0.1:1", 1L, second.id).unwrap()
+  let next = reopened.reserve("http://127.0.0.1:1", 1L).unwrap()
+  assert_eq(next.task_id, second.id)
   assert_true(is_lower_hex(next.id, 32))
   assert_true(next.id != attempt.id)
 }
