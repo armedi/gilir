@@ -245,14 +245,15 @@ async fn run_command(
   event_id : Int64,
   capture : OutputCapture,
 ) -> Int32 raise {
+  // Reject before any descriptor exists: a retried bad hook must not leak.
+  if argv_has_nul(argv) {
+    raise @protocol.Internal(command_start_error(-22, argv[0]))
+  }
   let (stdin_read, stdin_write) = @pipe.pipe() catch {
     _ =>
       raise @protocol.Internal(
         "hook \"\{config.name}\": cannot create the stdin pipe",
       )
-  }
-  if argv_has_nul(argv) {
-    raise @protocol.Internal(command_start_error(-22, argv[0]))
   }
   let (output_read, output_write) = @pipe.pipe() catch {
     _ => {

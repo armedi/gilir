@@ -257,6 +257,18 @@ test "a launch identity is the pid plus its captured start time" {
 }
 
 ///|
+async test "a readable /proc yields a stable start time" {
+  // Where `/proc` exists the identity must carry a start time, or a reused pid
+  // could never be told apart from the child it replaced.
+  if !@fs.can_read("/proc/self/stat") {
+    return
+  }
+  let first = @sys.start_time(@sys.getpid())
+  assert_true(first is Some(_))
+  assert_eq(@sys.start_time(@sys.getpid()), first)
+}
+
+///|
 test "queue results print updated_at as RFC 3339, other shapes pass through" {
   let value = @json.parse(
     "{\"paused\":true,\"max_concurrency\":3,\"updated_at\":1796564824060}",

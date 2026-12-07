@@ -242,7 +242,7 @@ long long gilir_start_time(long pid) {
   long long start = -1;
   if (sscanf(close + 1,
              " %c %ld %*d %*d %*d %*d %*d %*d %*d %*d %*d %*d %*d %*d %*d %*d "
-             "%*d %*d %*d %*lld",
+             "%*d %*d %*d %lld",
              &state, &ppid, &start) != 3) {
     return -1;
   }
