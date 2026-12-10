@@ -10,3 +10,5 @@ pkg.generated.mbti
 /server/embedded/favicon_svg.mbt
 /server/embedded/fonts_css.mbt
 /server/embedded/fonts_woff2.mbt
+mise.local.toml
+.mise.local.toml
