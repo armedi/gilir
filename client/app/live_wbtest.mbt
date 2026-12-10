@@ -108,6 +108,20 @@ test "a reconnect reloads to close the missed-change gap" {
 }
 
 ///|
+/// Mount reads nothing itself: the stream's first frame or first failure
+/// issues the page's one initial load, and later failures do not repeat it.
+test "the first load waits for the stream's first frame or failure" {
+  assert_false(initial().booted)
+  let (opened, _) = update(initial(), LiveOpened, no_emit())
+  assert_true(opened.booted)
+  let (failed, cmd) = update(initial(), LiveFailed("down"), no_emit())
+  assert_true(failed.booted)
+  assert_false(@debug.to_string(cmd) == "[]")
+  let (_, again) = update(failed, LiveFailed("down"), no_emit())
+  assert_eq(@debug.to_string(again), "[]")
+}
+
+///|
 test "a queue-status failure is the last banner level" {
   let model = live_apply(initial(), ServiceFailed("status down"))
   assert_eq(model.warning(), Some(("Queue status unavailable.", "status down")))

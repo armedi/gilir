@@ -1604,9 +1604,9 @@ fn close_icon() -> Html {
 /// The phone-only bar above a task: back to the queue, and the inspector
 /// overlay switch. Hidden at desktop widths by the stylesheet.
 fn task_mobile_bar(emit : @cmd.Emit[Msg]) -> Html {
-  div(class="mobile-back-bar", [
+  div(class="mobile-back-bar task-mobile-bar", [
     button(
-      class="btn btn-ghost btn-sm",
+      class="btn btn-ghost btn-sm mobile-queue-back",
       attrs=@html.Attrs::build().attribute("type", "button"),
       on_click=emit(Navigate("/")),
       "← Queue",
@@ -2868,7 +2868,7 @@ fn view_header(model : Model, emit : @cmd.Emit[Msg]) -> Html {
         // page where there is an inspector to toggle.
         if show_inspector(model) {
           span(
-            class="header-divider",
+            class="header-divider inspector-toggle-divider",
             attrs=@html.Attrs::build().attribute("aria-hidden", "true"),
             "",
           )
@@ -2878,9 +2878,9 @@ fn view_header(model : Model, emit : @cmd.Emit[Msg]) -> Html {
         if show_inspector(model) {
           button(
             class=if model.right_open {
-              "panel-icon-btn desktop-panel-toggle active"
+              "panel-icon-btn desktop-panel-toggle inspector-toggle active"
             } else {
-              "panel-icon-btn desktop-panel-toggle"
+              "panel-icon-btn desktop-panel-toggle inspector-toggle"
             },
             attrs=icon_into(
               @html.Attrs::build()

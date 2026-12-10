@@ -808,6 +808,35 @@ test "a failed delete keeps the confirmation and its error" {
 }
 
 ///|
+/// The server publishes `task.deleted` before the delete answers, so a live
+/// frame during the delete must not re-read a pane that is about to 404. A
+/// failed delete re-reads it instead, picking up any change the frame carried.
+test "a live event during the open task's delete does not re-read it" {
+  let model = loaded(
+    opened(1),
+    action_detail(action_task(1, @domain.Todo(@domain.Queued))),
+  )
+  let (model, _) = update(model, DeleteStarted, no_emit())
+  let (model, _) = update(model, DeleteConfirmed, no_emit())
+  let seq = model.detail_seq
+  let (model, _) = update(
+    model,
+    ServerEvent(event_frame(5L, "task.deleted", @json.Json::object({}))),
+    no_emit(),
+  )
+  assert_eq(model.last_event, 5L)
+  assert_eq(model.detail_seq, seq)
+  assert_false(model.detail_pending)
+  let (model, _) = update(
+    model,
+    DeleteFailed("GILIR-1", model.visit, "dependents exist"),
+    no_emit(),
+  )
+  assert_true(model.detail_seq > seq)
+  assert_true(model.detail_pending)
+}
+
+///|
 test "the title editor trims, collapses and follows main's save rules" {
   assert_eq(normalize_title("  a\r\n\nb  "), "a b")
   // A surrogate pair survives the whitespace collapse; only newline runs

@@ -2871,6 +2871,37 @@ p {
   .workbench.mobile-inspector-open .center-panel {
     display: none;
   }
+
+  /* The side rail is hidden here, so the header's rail toggle would do
+     nothing; the task's Inspector button opens the overlay instead. */
+  .inspector-toggle,
+  .inspector-toggle-divider {
+    display: none;
+  }
+}
+
+/* Tablet widths keep the queue panel but drop the inspector rail: show the
+   phone bars that open and close the inspector overlay, minus the queue link
+   (the queue is still on screen). */
+@media (min-width: 861px) and (max-width: 1100px) {
+  .task-mobile-bar,
+  .inspector-back-bar {
+    display: flex;
+  }
+
+  .task-mobile-bar {
+    justify-content: flex-end;
+  }
+
+  .task-mobile-bar .mobile-queue-back {
+    display: none;
+  }
+
+  /* The overlay takes the center pane's place beside the queue panel. */
+  .workbench.mobile-inspector-open .inspector-panel {
+    flex: 1;
+    width: auto !important;
+  }
 }
 
 @media (max-width: 860px) {

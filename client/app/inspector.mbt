@@ -10,7 +10,7 @@ fn inspector_panel(model : Model, emit : @cmd.Emit[Msg]) -> Html {
       .attribute("aria-label", "Task inspector")
       .style("width", model.right_width.to_string() + "px"),
     [
-      div(class="mobile-back-bar", [
+      div(class="mobile-back-bar inspector-back-bar", [
         button(
           class="btn btn-ghost btn-sm",
           attrs=@html.Attrs::build().attribute("type", "button"),

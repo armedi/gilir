@@ -232,6 +232,9 @@ pub struct Model {
   service_error : String?
   /// The live-update stream is down. Shown ahead of a watcher warning.
   live_error : String?
+  /// The first full load has been issued. Mount defers it to the live stream's
+  /// first frame (or its first failure), so a page load reads its lists once.
+  booted : Bool
   /// Per-list refresh failures. Each list owns its own banner so a failing
   /// project fetch cannot masquerade as a task or service error. The task list's
   /// banner is `tasks_error` above (GILIR-31's query-tagged arm writes it).
@@ -751,6 +754,7 @@ fn initial_with(store : DraftStore) -> Model {
     service: None,
     service_error: None,
     live_error: None,
+    booted: false,
     projects_error: None,
     repos_error: None,
     started_at: 0L,
@@ -2946,10 +2950,13 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
       if visit != model.visit || model.selected_key() != Some(key) {
         (model, @rabbita.none)
       } else {
-        (
+        // Live events skipped the pane while the delete ran, so re-read it.
+        let (base, detail) = request_detail(
           { ..model, delete_busy: false, delete_error: error_text(message), },
-          focus_cmd("[data-confirm-delete]"),
+          emit,
+          force=true,
         )
+        (base, @rabbita.batch([detail, focus_cmd("[data-confirm-delete]")]))
       }
     TitleEditStarted =>
       match model.detail {
@@ -3299,15 +3306,24 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
       // while it was down would never be delivered. Reload once on every open:
       // the server fixes the cursor before it sends headers, so this closes the
       // gap main closed by comparing `after` with the fresh revision.
-      let (base, detail) = request_detail({ ..model, live_error: None }, emit, force=true)
+      // This is also the page's first load: mount issues none of its own, so
+      // the lists are read once instead of once on mount and again here.
+      let (base, detail) = request_detail({ ..model, live_error: None, booted: true }, emit, force=true)
       ({ ..base, service_error: None }, @rabbita.batch([cmd_load(base, emit), detail]))
     }
-    LiveFailed(message) => (
+    LiveFailed(message) => {
       // The stream reconnects on its own 1 s -> 15 s backoff. The banner offers
       // an immediate Retry rather than waiting out the delay.
-      { ..model, live_error: Some(error_text(message)) },
-      @rabbita.none,
-    )
+      let failed = { ..model, live_error: Some(error_text(message)) }
+      if model.booted {
+        (failed, @rabbita.none)
+      } else {
+        // The stream never delivered a frame, so the deferred first load must
+        // not wait for it: read the lists and the open task now.
+        let (base, detail) = request_detail({ ..failed, booted: true }, emit, force=true)
+        (base, @rabbita.batch([cmd_load(base, emit), detail]))
+      }
+    }
     LiveIdle => reload_failed(model, emit)
     ServiceEvent(text) => {
       let parsed = @json.parse(text) catch { _ => @json.null }
@@ -3945,8 +3961,15 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
       if id > model.last_event {
         // A live change can create, rename or delete a task the picker lists.
         let base = { ..model, last_event: id, blocker_reload: true, }
-        let (base, detail) = request_detail(base, emit, force=true)
-        (base, @rabbita.batch([cmd_load(base, emit), detail]))
+        if model.delete_busy {
+          // The open task is being deleted, and the server publishes the
+          // deletion before it answers: re-reading the pane now would only
+          // 404. `DeleteDone` closes it; `DeleteFailed` re-reads it.
+          (base, cmd_load(base, emit))
+        } else {
+          let (base, detail) = request_detail(base, emit, force=true)
+          (base, @rabbita.batch([cmd_load(base, emit), detail]))
+        }
       } else {
         (model, @rabbita.none)
       }
@@ -4058,13 +4081,15 @@ fn start_events(emit : @cmd.Emit[Msg]) -> @sub.Sub {
 fn app() -> @rabbita.Val[Html] {
   let (model, emit) = @rabbita.create_state_with_init(
     init=fn(emit) {
-      // A direct load or refresh restores the view from the URL.
-      let (model, detail) = apply_route(
+      // A direct load or refresh restores the view from the URL. The reads
+      // wait for the live stream: its first frame (`LiveOpened`) or first
+      // failure (`LiveFailed`) issues them, so they are not sent twice.
+      let (model, _) = apply_route(
         initial(),
         parse_route(current_path()),
         emit,
       )
-      (model, @rabbita.batch([cmd_load(model, emit), detail]))
+      (model, @rabbita.none)
     },
     update~,
     subscriptions~,
