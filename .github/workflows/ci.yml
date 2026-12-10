@@ -25,7 +25,8 @@ jobs:
       # A committed tree must be unstamped, so a local build reports dev and
       # self-update refuses it. The release workflow stamps its own copy.
       - name: Assert the tree is unstamped
-        run: grep -qx 'pub const STAMP : String = ""' server/version/version.mbt
+        run: |
+          grep -qx 'pub const STAMP : String = ""' server/version/version.mbt
       - name: Check
         run: moon check
       - name: Test
