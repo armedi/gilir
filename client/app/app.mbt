@@ -2348,7 +2348,7 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
         project_rows: model.project_rows.map(fn(_id, state) {
           settled_project_row(state)
         }),
-        new_project: { ..model.new_project, busy: false, open: false },
+        new_project: { ..model.new_project, busy: false },
       }
       let pruned = next.prune_manage_rows()
       // A finished rename hands focus back to its Rename button, the way main's

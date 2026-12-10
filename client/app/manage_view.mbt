@@ -43,6 +43,7 @@ pub fn add_repo_form(
   let error_shown = draft.error.length() > 0
   form(
     class="stack",
+    on_submit=emit(AddRepo(Submitted)),
     attrs=if error_shown {
       @html.Attrs::build().attribute("aria-describedby", "add-repo-error")
     } else {
@@ -60,6 +61,7 @@ pub fn add_repo_form(
           class="input input-mono",
           value=draft.path,
           placeholder="/Users/you/code/project",
+          on_input=@cmd.Emit(fn(value) { emit(AddRepo(PathChanged(value))) }),
           attrs=@html.Attrs::build()
             .attribute("type", "text")
             .attribute("data-add-repo-path", "")
@@ -67,8 +69,7 @@ pub fn add_repo_form(
             .attribute("autocomplete", "off")
             .attribute("autocapitalize", "off")
             .attribute("spellcheck", "false")
-            .attribute("aria-required", "true")
-            .on_input(fn(event) { emit(AddRepo(PathChanged(input_value(event)))) }),
+            .attribute("aria-required", "true"),
         ),
         p(
           class="field-hint",
@@ -149,6 +150,7 @@ pub fn new_project_form(model : Model, emit : @cmd.Emit[Msg]) -> Html {
   let error_shown = draft.error.length() > 0
   form(
     class="stack",
+    on_submit=emit(NewProject(Submitted)),
     attrs=if error_shown {
       @html.Attrs::build().attribute("aria-describedby", "new-project-error")
     } else {
@@ -166,14 +168,12 @@ pub fn new_project_form(model : Model, emit : @cmd.Emit[Msg]) -> Html {
           class="input",
           value=draft.name,
           placeholder="Payments",
+          on_input=@cmd.Emit(fn(value) { emit(NewProject(NameChanged(value))) }),
           attrs=@html.Attrs::build()
             .attribute("type", "text")
             .attribute("data-new-project-name", "")
             .disabled(busy)
-            .attribute("autocomplete", "off")
-            .on_input(fn(event) {
-              emit(NewProject(NameChanged(input_value(event))))
-            }),
+            .attribute("autocomplete", "off"),
         ),
       ]),
       if error_shown {
@@ -463,6 +463,9 @@ fn project_row(
                   id="rename-" + project.id.to_string(),
                   class="input rename-input",
                   value=state.draft,
+                  on_input=@cmd.Emit(fn(value) {
+                    emit(ProjectRow(project.id, DraftChanged(value)))
+                  }),
                   attrs=@html.Attrs::build()
                     .attribute("type", "text")
                     .disabled(busy)
@@ -471,10 +474,7 @@ fn project_row(
                       project.id.to_string(),
                     )
                     .attribute("aria-label", "Rename project " + name)
-                    .attribute("autocomplete", "off")
-                    .on_input(fn(event) {
-                      emit(ProjectRow(project.id, DraftChanged(input_value(event))))
-                    }),
+                    .attribute("autocomplete", "off"),
                 ),
                 button(
                   class="btn btn-primary btn-sm",

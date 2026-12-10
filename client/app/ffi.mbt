@@ -573,24 +573,8 @@ extern "js" fn js_focus_select_selector(selector : String) -> Unit =
   #|}
 
 ///|
-/// The text an input currently holds. `Attrs::on_input` hands over the raw
-/// `InputEvent`, and the value lives on its target, so read it here rather than
-/// letting the view reach into the DOM.
-extern "js" fn js_input_value(event : @dom.InputEvent) -> String =
-  #|(event) => {
-  #|  if (!event || !event.target) return ''
-  #|  const value = event.target.value
-  #|  return typeof value === 'string' ? value : ''
-  #|}
-
-///|
 pub fn focus_select_selector(selector : String) -> Unit {
   js_focus_select_selector(selector)
-}
-
-///|
-pub fn input_value(event : @dom.InputEvent) -> String {
-  js_input_value(event)
 }
 
 ///|

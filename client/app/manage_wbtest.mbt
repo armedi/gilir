@@ -34,24 +34,6 @@ fn manage_task(id : Int32, project_id : Int64) -> QueueTask {
 }
 
 ///|
-/// A queue row for the rendered list. The queue rows are the lenient
-/// `QueueTask` shape, since the list is decoded without dropping unknown values.
-fn manage_queue_row(id : Int32, project_id : Int64) -> QueueTask {
-  {
-    id: "GILIR-" + id.to_string(),
-    project_id: Some(project_id),
-    repo_id: Some(1L),
-    title: "Task " + id.to_string(),
-    status: "todo.queued",
-    status_detail: "",
-    status_since: Some(0L),
-    priority: "medium",
-    updated_at: Some(0L),
-    worktree: None,
-  }
-}
-
-///|
 /// A model whose drafts live in a captured map, so a test can seed and inspect
 /// exactly what the browser's `localStorage` would hold.
 fn manage_model() -> Model {
@@ -543,6 +525,10 @@ test "the new-project draft is a bare string and success closes the form" {
   assert_true(model.new_project.open)
   let (model, _) = update(model, NewProject(NameChanged("Payments")), no_emit())
   assert_eq(model.store.read(new_project_draft_key()).unwrap(), "\"Payments\"")
+  // A background poll must not close the form while the user is typing.
+  let (model, _) = update(model, ProjectsLoaded([manage_project(2L, "alpha")]), no_emit())
+  assert_true(model.new_project.open)
+  assert_eq(model.new_project.name, "Payments")
   let (model, _) = update(model, NewProject(Submitted), no_emit())
   assert_true(model.new_project.busy)
   let (model, _) = update(model, NewProject(CreateOk), no_emit())
@@ -637,7 +623,7 @@ test "the metrics button scopes the queue and the project select clears it" {
   // the queue to beta, and the project select is the way back.
   let (model, _) = update(
     model,
-    TasksLoaded(model.filters, [manage_queue_row(1, 1L), manage_queue_row(2, 2L)]),
+    TasksLoaded(model.filters, [manage_task(1, 1L), manage_task(2, 2L)]),
     no_emit(),
   )
   assert_true(manage_render(model).contains(">beta</option>"))
@@ -646,7 +632,7 @@ test "the metrics button scopes the queue and the project select clears it" {
   // The filtered list is what the server returns for the new query.
   let (jumped, _) = update(
     jumped,
-    TasksLoaded(jumped.filters, [manage_queue_row(2, 2L)]),
+    TasksLoaded(jumped.filters, [manage_task(2, 2L)]),
     no_emit(),
   )
   let html = manage_render(jumped)
@@ -657,7 +643,7 @@ test "the metrics button scopes the queue and the project select clears it" {
   assert_eq(cleared.filters.project, "")
   let (cleared, _) = update(
     cleared,
-    TasksLoaded(cleared.filters, [manage_queue_row(1, 1L), manage_queue_row(2, 2L)]),
+    TasksLoaded(cleared.filters, [manage_task(1, 1L), manage_task(2, 2L)]),
     no_emit(),
   )
   assert_true(manage_render(cleared).contains("Task 1"))
@@ -848,8 +834,142 @@ test "a busy add form ignores path edits" {
   let (model, _) = update(model, AddRepo(PathChanged("/srv/other")), no_emit())
   assert_eq(model.add_repo.path, "/srv/alpha")
 }
-test "dbg cmd" {
-  let (model, _) = update(manage_model(), UrlChanged("/projects/repos/new"), no_emit())
-  let (_closed, cmd) = update(model, AddRepo(Toggled(false)), no_emit())
-  println(@debug.to_string(cmd))
+
+///|
+/// Minimal DOM shim for mounting `projects_view` via `@rabbita.elmish` and
+/// dispatching plain `input`/`submit` events in Node tests.
+extern "js" fn js_install_fake_dom() -> Unit =
+  #|() => {
+  #|  const keys = ['window', 'document', 'Element', 'HTMLElement', 'HTMLInputElement', 'InputEvent']
+  #|  globalThis.__gilirSavedDom = Object.fromEntries(keys.map((k) => [k, globalThis[k]]))
+  #|  class FakeNode {
+  #|    constructor(tag) {
+  #|      this.tagName = tag ? tag.toUpperCase() : ''
+  #|      this.childNodes = []
+  #|      this.parentNode = null
+  #|      this.listeners = new Map()
+  #|      this.style = {}
+  #|      this.value = ''
+  #|    }
+  #|    appendChild(child) { return this.insertBefore(child, null) }
+  #|    insertBefore(child, ref) {
+  #|      if (child.tagName === '#FRAGMENT') {
+  #|        for (const c of [...child.childNodes]) this.insertBefore(c, ref)
+  #|        return child
+  #|      }
+  #|      child.parentNode = this
+  #|      const i = ref ? this.childNodes.indexOf(ref) : -1
+  #|      if (i < 0) this.childNodes.push(child)
+  #|      else this.childNodes.splice(i, 0, child)
+  #|      return child
+  #|    }
+  #|    setAttribute(name, value) { if (name === 'id') this.id = String(value) }
+  #|    addEventListener(type, fn) {
+  #|      if (!this.listeners.has(type)) this.listeners.set(type, [])
+  #|      this.listeners.get(type).push(fn)
+  #|    }
+  #|    dispatch(type, event) {
+  #|      event.target = this
+  #|      event.currentTarget = this
+  #|      for (const fn of [...(this.listeners.get(type) || [])]) fn(event)
+  #|    }
+  #|  }
+  #|  class FakeElement extends FakeNode {}
+  #|  class FakeInput extends FakeElement {}
+  #|  class FakeInputEvent {}
+  #|  const root = new FakeElement('div')
+  #|  root.id = 'root'
+  #|  const makeNode = (tag) => String(tag).toLowerCase() === 'input' ? new FakeInput(tag) : new FakeElement(tag)
+  #|  const findById = (node, id) => {
+  #|    if (node.id === id) return node
+  #|    for (const c of node.childNodes) { const hit = findById(c, id); if (hit) return hit }
+  #|    return null
+  #|  }
+  #|  globalThis.Element = FakeElement
+  #|  globalThis.HTMLElement = FakeElement
+  #|  globalThis.HTMLInputElement = FakeInput
+  #|  globalThis.InputEvent = FakeInputEvent
+  #|  globalThis.document = {
+  #|    getElementById: (id) => findById(root, id),
+  #|    createElement: makeNode,
+  #|    createElementNS: (_ns, tag) => makeNode(tag),
+  #|    createTextNode: () => new FakeNode('#TEXT'),
+  #|    createComment: () => new FakeNode('#COMMENT'),
+  #|    createDocumentFragment: () => new FakeNode('#FRAGMENT'),
+  #|  }
+  #|  globalThis.window = {
+  #|    location: { href: 'http://127.0.0.1/projects' },
+  #|    queueMicrotask: (fn) => fn(),
+  #|    requestAnimationFrame: () => 0,
+  #|  }
+  #|}
+
+///|
+extern "js" fn js_restore_fake_dom() -> Unit =
+  #|() => {
+  #|  const saved = globalThis.__gilirSavedDom
+  #|  if (!saved) return
+  #|  for (const [k, v] of Object.entries(saved)) globalThis[k] = v
+  #|  delete globalThis.__gilirSavedDom
+  #|}
+
+///|
+/// Set `value` on `#id`, fire a plain `input` event (not `InputEvent`), then
+/// submit its enclosing `<form>`. Returns whether `preventDefault()` ran.
+extern "js" fn js_input_and_submit(id : String, value : String) -> Bool =
+  #|(id, value) => {
+  #|  const el = globalThis.document.getElementById(id)
+  #|  if (!el) throw new Error('missing input #' + id)
+  #|  el.value = value
+  #|  el.dispatch('input', { defaultPrevented: false, preventDefault() { this.defaultPrevented = true } })
+  #|  let form = el
+  #|  while (form && form.tagName !== 'FORM') form = form.parentNode
+  #|  if (!form) throw new Error('missing form for #' + id)
+  #|  const submit = { defaultPrevented: false, preventDefault() { this.defaultPrevented = true } }
+  #|  form.dispatch('submit', submit)
+  #|  return submit.defaultPrevented
+  #|}
+
+///|
+/// Every management form must handle plain `input` events without crashing and
+/// intercept `submit` with `preventDefault()` to emit its submitted message.
+test "management forms handle plain input and prevent default submit" {
+  js_install_fake_dom()
+  defer js_restore_fake_dom()
+  let received : Array[String] = []
+  let model = manage_loaded(
+    manage_model(),
+    [manage_repo(1L, "/srv/alpha", [1L])],
+    [manage_project(1L, "alpha")],
+  )
+  let (model, _) = update(model, UrlChanged("/projects/repos/new"), no_emit())
+  let (model, _) = update(model, NewProject(Toggled(true)), no_emit())
+  let (model, _) = update(model, ProjectRow(1L, RenameStarted), no_emit())
+  @rabbita.elmish(
+    model~,
+    view=fn(m, emit) { projects_view(m, emit) },
+    update=fn(m, msg, _emit) {
+      match msg {
+        AddRepo(PathChanged(v)) => received.push("repo:path:" + v)
+        AddRepo(Submitted) => received.push("repo:submit")
+        NewProject(NameChanged(v)) => received.push("project:name:" + v)
+        NewProject(Submitted) => received.push("project:submit")
+        ProjectRow(1L, DraftChanged(v)) => received.push("rename:draft:" + v)
+        ProjectRow(1L, RenameSubmitted) => received.push("rename:submit")
+        _ => ()
+      }
+      (m, @rabbita.none)
+    },
+  ).mount("root")
+  assert_true(js_input_and_submit("add-repo-path", "/srv/beta"))
+  assert_true(js_input_and_submit("new-project-name", "Payments"))
+  assert_true(js_input_and_submit("rename-1", "alpha-2"))
+  assert_eq(received, [
+    "repo:path:/srv/beta",
+    "repo:submit",
+    "project:name:Payments",
+    "project:submit",
+    "rename:draft:alpha-2",
+    "rename:submit",
+  ])
 }
