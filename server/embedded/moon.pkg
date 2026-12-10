@@ -1,0 +1,82 @@
+rule(
+  name: "embed-css",
+  command: ":embed --name embedded_styles_css -i $input -o $output",
+)
+
+dev_build(
+  rule: "embed-css",
+  input: "../../client/styles.css",
+  output: "styles_css.mbt",
+)
+
+rule(name: "embed-app", command: "sh ../scripts/embed_app.sh $output")
+
+// The release JS bundle is an input, so any rebuild re-embeds a newer bundle.
+// Build it first with `scripts/build_assets.sh`.
+dev_build(
+  rule: "embed-app",
+  input: [
+    "assets.mbt",
+    "../../_build/js/release/build/gilir/client/app/app.js",
+  ],
+  output: "app_js.mbt",
+)
+
+// The HTML shell is main's `web/index.html`, served from `/` and `/index.html`.
+rule(
+  name: "embed-html",
+  command: ":embed --text --name embedded_index_html -i $input -o $output",
+)
+
+dev_build(
+  rule: "embed-html",
+  input: "../../client/index.html",
+  output: "index_html.mbt",
+)
+
+// The favicon is main's `web/src/assets/favicon.svg`, served at fixed path.
+rule(
+  name: "embed-favicon",
+  command: ":embed --text --name embedded_favicon_svg -i $input -o $output",
+)
+
+dev_build(
+  rule: "embed-favicon",
+  input: "../../client/assets/favicon.svg",
+  output: "favicon_svg.mbt",
+)
+
+// The vendored font stylesheet. Concatenated ahead of `client/styles.css` in
+// `styles_css()` so the byte-identical stylesheet keeps its single response.
+rule(
+  name: "embed-fonts-css",
+  command: ":embed --text --name embedded_fonts_css -i $input -o $output",
+)
+
+dev_build(
+  rule: "embed-fonts-css",
+  input: "../../client/assets/fonts/fonts.css",
+  output: "fonts_css.mbt",
+)
+
+// The font bodies, one `Bytes` constant per file, embedded by the script so the
+// static handler can serve them without a UTF-8 round trip.
+rule(name: "embed-fonts", command: "sh ../scripts/embed_fonts.sh $output")
+
+dev_build(
+  rule: "embed-fonts",
+  input: [
+    "../../scripts/embed_fonts.sh",
+    "../../client/assets/fonts/instrument-sans-latin-ext-wght-normal.woff2",
+    "../../client/assets/fonts/instrument-sans-latin-wght-normal.woff2",
+    "../../client/assets/fonts/jetbrains-mono-cyrillic-ext-wght-normal.woff2",
+    "../../client/assets/fonts/jetbrains-mono-cyrillic-wght-normal.woff2",
+    "../../client/assets/fonts/jetbrains-mono-greek-wght-normal.woff2",
+    "../../client/assets/fonts/jetbrains-mono-latin-ext-wght-normal.woff2",
+    "../../client/assets/fonts/jetbrains-mono-latin-wght-normal.woff2",
+    "../../client/assets/fonts/jetbrains-mono-vietnamese-wght-normal.woff2",
+  ],
+  output: "fonts_woff2.mbt",
+)
+
+supported_targets = "native"

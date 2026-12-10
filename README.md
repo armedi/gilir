@@ -10,72 +10,83 @@ Gilir is a task queue for coding agents. Tasks live in a SQLite database owned
 by a single background service. The service dispatches ready tasks to an
 OpenCode V2 server, serves a web dashboard (loopback by default), and runs
 hooks; the `gilir` CLI is an HTTP client for that service and never opens
-SQLite itself. Each dispatch gets its own new session. A task that goes through
-several review cycles keeps every earlier session in its history.
+SQLite itself. Each dispatch gets its own new session, and a task that goes
+through several review cycles keeps every earlier session in its history.
+
+This repository is the MoonBit port. It implements the same features,
+behavior and UI as the Go server + SolidJS dashboard on `main`, with a few
+deliberate design choices of its own (see [Port design](#port-design)): the
+implementation is MoonBit end to end.
+
+```
+shared/   target-agnostic domain and protocol (ADTs, JSON codecs, proofs)
+server/   native service: SQLite, HTTP/SSE, watcher, hooks, CLI, self-update
+client/   JS dashboard built with Rabbita (Elm/TEA)
+```
 
 ## Install
 
-Prebuilt binaries are available for macOS and Linux on x64 and arm64. Node.js is
-not required for this path:
+GitHub Releases provides binaries for Linux (x86-64 and ARM64) and macOS
+(Apple Silicon; there is no macOS x64 build).
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/armedi/gilir/main/install.sh | sh
 ```
 
-The script installs the matching release binary, verifies its SHA-256 against the
-release's `SHA256SUMS`, and replaces `<dir>/gilir` atomically. The default `<dir>`
-is `$XDG_BIN_HOME` or `~/.local/bin`; it needs no `sudo` and prints a `PATH` hint
-when the directory is not on `PATH`. Choose a different version or directory with
-flags or environment variables:
+The installer takes the same options as main's:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/armedi/gilir/main/install.sh |
-  sh -s -- --version 0.4.0 --dir "$HOME/bin"
+# pin a release, and choose where the binary goes
+curl -fsSL .../install.sh | sh -s -- --version 0.6.0 --dir "$HOME/bin"
 
-GILIR_VERSION=0.4.0 GILIR_INSTALL_DIR="$HOME/bin" sh install.sh
+sh install.sh --help
 ```
 
+| Option | Environment | Meaning |
+|---|---|---|
+| `--version <v>` | `GILIR_VERSION` | Install a specific release (default: latest) |
+| `--dir <path>` | `GILIR_INSTALL`, `GILIR_INSTALL_DIR` | Install `<path>/gilir` (default: `$XDG_BIN_HOME` or `~/.local/bin`) |
+| `-h`, `--help` | | Show the usage block |
+
+The installer resolves `latest` from the release's `VERSION` artifact, verifies
+the download against `SHA256SUMS`, tests that the binary runs, and only then
+replaces `<dir>/gilir` atomically. A broken download never replaces a working
+install. `GILIR_RELEASE_BASE` points at a mirror; a plain-HTTP mirror also needs
+`GILIR_RELEASE_ALLOW_HTTP=1`, which never applies to the GitHub origin.
+
 Re-run the command to upgrade, then `gilir service restart` if the service is
-running. To uninstall, delete `gilir` from that directory (`~/.local/bin/gilir`
-by default). Releases before `SHA256SUMS` existed are verified against the
-per-asset digest the GitHub API reports, so v0.4.0 installs too.
+running. To uninstall, delete `gilir` from that directory
+(`~/.local/bin/gilir` by default).
 
 Once installed, `gilir` can update itself in place:
 
 ```sh
 gilir self-update              # latest release, upgrades only
 gilir self-update --check      # report only; changes nothing
-gilir self-update 0.3.5        # pin or roll back to one release
+gilir self-update 0.5.0        # pin or roll back to one release
+gilir self-update --json       # the result as JSON
 ```
 
-`self-update` downloads the matching release asset, verifies it against the
-release's `SHA256SUMS`, runs it once to confirm it works, and replaces the
-binary atomically. It never stops or restarts the service: if one is running it
-reminds you to run `gilir service restart`. It refuses on Windows, on
-non-release builds (`go build`, `go install`, `dev`), and on npm-managed
-installs, pointing at the right command instead. It is a human-only maintenance
-command: it replaces the binary under a running service, so coding agents should
-not run it unprompted.
+`self-update` replaces a binary that was installed from a release: it checks
+that the running binary names a release (a local `moon build` reports `dev` and
+is refused), downloads the platform asset from GitHub Releases, verifies it
+against `SHA256SUMS`, smoke-tests `--version`, and atomically replaces the
+binary. A per-install lock serializes concurrent runs, and the version on disk
+is re-read under that lock so a second run cannot downgrade a newer install. It
+never downgrades implicitly; an explicit version may.
 
-Windows is not covered by this script. Use npm below, or download
-`gilir-win32-<arch>.exe` and `SHA256SUMS` from the release and compare
-`(Get-FileHash .\gilir-win32-x64.exe).Hash` with the file's line for that binary.
+A symlinked install replaces the file the link points at, leaving the link in
+place. If the managed service is running, the result says to run
+`gilir service restart`. It is a human-only maintenance command: it replaces
+the binary under a running service, so coding agents should not run it
+unprompted.
 
-Or install the npm launcher (macOS, Linux, and Windows):
+The default origin is HTTPS-only, redirects included. `GILIR_RELEASE_BASE`
+points at a different release base; a plain-HTTP mirror needs
+`GILIR_RELEASE_ALLOW_HTTP=1`.
 
-```sh
-npm install -g @armedi/gilir
-```
-
-The installed command is `gilir` and requires Node.js 22 or newer. `npm install`
-downloads and verifies the matching binary from GitHub Releases. If install
-scripts are disabled or the download fails, the launcher tries on first run.
-The binary includes the dashboard and is cached for offline use. Supported
-platforms are macOS, Linux, and Windows on x64 and arm64.
-
-Both paths install the same binary. Do not keep both on `PATH`: the first
-`gilir` found wins, and the other copy goes stale. Uninstall the npm one with
-`npm uninstall -g @armedi/gilir` when switching to the script.
+There is no npm launcher or Windows build in the port; those are `main`-only
+paths.
 
 ### Agent skill
 
@@ -91,50 +102,29 @@ the installed binary, so it stays in step with the version you run.
 
 ## Build
 
-Requirements: Go 1.24+, Node.js `^22.18.0 || ^24.11.0 || >=26.0.0`, and pnpm
-10.34.9 (the version pinned by `web/package.json`; Corepack or a global Vite+
-`vp env` can provide it). The web build installs the Vite+ 1.8.0 CLI as a
-development dependency.
+Requirements: the MoonBit toolchain (with `z3`, `cvc5` or `alt-ergo` for
+`moon prove`) and Node.js for the dashboard build.
 
 ```sh
-(cd web && pnpm install --frozen-lockfile --prod=false && pnpm build)   # writes web/dist
-go build -tags=embedweb -o gilir ./cmd/gilir
+./scripts/build_assets.sh
+moon check
+moon test
+moon -C shared prove
+moon build server/cmd/main --target native --release
 ```
 
-For a Go-only install, `go install github.com/armedi/gilir/cmd/gilir@latest`
-builds without an embedded dashboard.
+`./scripts/build_assets.sh` compiles the Rabbita dashboard and embeds it in
+`server/embedded`, so a single `gilir` executable serves both the API and the
+web UI. Run it once before the first native check, test or build in a fresh
+checkout; later rebuilds pick up a rebuilt bundle automatically.
 
-The explicit `--prod=false` keeps the Vite+ development dependencies installed
-when `NODE_ENV=production`. Run the CLI from that install as `pnpm exec vp` in
-`web` when you need it directly.
+`moon prove` must run from a workspace member, not the workspace root. Stamp a
+release with `scripts/stamp_version.sh <version>`; `server/version` is the single
+source both `gilir --version` and `self-update` read.
 
 Put `gilir` on your `PATH`. The service prompts each agent to run `gilir show
-GILIR-<n>`, so the binary must also be available where the OpenCode
-server runs its agents, with `GILIR_URL` pointing at the service when it is not
-using the default address.
-
-### Publish a release
-
-Set the version in the root `package.json`, then tag that commit as
-`v<version>` and push the tag. From macOS or Linux, build the assets, upload
-them to GitHub Releases, and publish the npm launcher from the same checkout:
-
-```sh
-npm run build:release
-tag="v$(node -p 'require("./package.json").version')" && gh release create "$tag" --verify-tag --generate-notes npm/dist/"$tag"/gilir-* npm/dist/"$tag"/SHA256SUMS
-npm publish
-```
-
-`npm run build:release` embeds the dashboard in the six binaries, stamps each
-with `package.json`'s version so `gilir --version` reports it, records their
-SHA-256 checksums in `npm/release.json` for the npm launcher, and writes the
-same checksums as `npm/dist/v<version>/SHA256SUMS` for `install.sh`. Upload all
-of them from the same build so every checksum matches the uploaded binaries; the
-`--check` step and `install.sh` both refuse a build or release without a matching
-`SHA256SUMS`. Use `npm pack` to inspect the launcher package locally without
-publishing. The package ships the npm launcher, its downloader, and
-`release.json`; `install.sh` is served from `main`, so
-installer fixes do not need a release.
+GILIR-<n>`, so the binary must also be available where the OpenCode server runs
+its agents, with `GILIR_URL` pointing at the service when it is not the default.
 
 ## Run
 
@@ -156,7 +146,7 @@ GILIR_URL=http://127.0.0.1:9000 gilir list
 `gilir serve` runs the HTTP API, dashboard, watcher, and hooks in the current
 process. It logs to `stderr`, writes nothing to `stdout`, and exits 0 on
 `SIGINT`/`SIGTERM`. It refuses `--json`, takes `--host`, `--port`, and `--db`,
-and holds `<GILIR_DB>.lock` while it runs. It never touches the managed-service
+and holds `<db>.lock` while it runs. It never touches the managed-service
 files, so several `gilir serve` instances may run alongside the managed service
 as long as each uses its own database and port.
 
@@ -165,15 +155,21 @@ as long as each uses its own database and port.
 `--port`, or `--db` overrides them. The managed service is a singleton per
 user: its state, log, and operation lock live in the Gilir data directory
 (`<dataDir>/gilir/service.json`, `service.log`, `service.lock`, where `dataDir`
-is `$XDG_DATA_HOME`/`~/.local/share` on Unix and `%LOCALAPPDATA%` on Windows).
-`service.json` records the canonical `db_path`; `service status` and
-`service start` report it. One managed service runs per user: a second start is
-a no-op only when the requested `--host`, `--port`, and resolved `--db` match
-the running one, and otherwise asks you to run `gilir service stop` first.
+is an absolute `$XDG_DATA_HOME` or `~/.local/share`). `service.json` records the
+canonical `db_path`; `service status` and `service start` report it. One managed
+service runs per user: a second start is a no-op only when the requested
+`--host`, `--port`, and resolved `--db` match the running one, and otherwise
+asks you to run `gilir service stop` first.
 
 Open <http://127.0.0.1:44547>. To reach the dashboard from another machine,
 bind a wildcard address and visit `http://<machine-ip>:44547` or
 `http://<hostname>:44547`.
+
+Gilir accepts any `Host` (LAN names, wildcard binds, and reverse proxies all
+work) and defends against cross-site requests with the `Origin` header: a
+request that carries an `Origin` must have it match the request's own scheme
+and host. Tailscale Serve forwards a matching loopback `Origin`, so it needs no
+extra setting.
 
 There is no authentication and the API can create, change, and delete tasks,
 and dispatched tasks run OpenCode agents on this machine. Treat an exposed port
@@ -211,13 +207,17 @@ an address the service accepts. If the service binds `[::1]` specifically, set
 The schema is not migrated. A database file from any other schema version is
 refused at startup with an error naming the version; delete the file and
 restart the service to recreate it. Task history is not carried across schema
-versions.
+versions. In particular, a database written by the Go server on `main` is
+refused: stop the old service, move or remove its file (and any `-wal`/`-shm`
+siblings), and Gilir creates a fresh one.
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `GILIR_URL` | `http://127.0.0.1:44547` | HTTP origin of the service for every stateful CLI command. Host-local `service` lifecycle and queue-control commands ignore it. `http://` and `https://` are accepted; credentials, paths, queries, and fragments are rejected. It never chooses the service bind address. |
-| `GILIR_DB` | `${XDG_DATA_HOME:-$HOME/.local/share}/gilir/gilir.sqlite` (Windows: `%LOCALAPPDATA%\gilir\gilir.sqlite`) | Database file for the background service. If missing, it is created with mode 0600 in a 0700 directory. An existing file keeps its mode. CLI commands never open it. The `--db` flag on `gilir serve`, `service start`, and `service restart` overrides it. |
-| `GILIR_WEB_DIR` | Embedded dashboard, or `web/dist` for Go-only builds | Override the static web bundle. If the selected directory has no `index.html`, Gilir serves only the API. |
+| `GILIR_DB` | `${XDG_DATA_HOME:-$HOME/.local/share}/gilir/gilir.sqlite` | Database file for the background service. If missing, it is created with mode 0600 in a 0700 directory. An existing file keeps its mode. CLI commands never open it. The `--db` flag on `gilir serve`, `service start`, and `service restart` overrides it. |
+| `GILIR_SERVICE_PORT` | the `--port` flag | Default port for a new managed instance. |
+| `GILIR_SERVICE_DB` | `GILIR_DB` or the default path | Default database for a new managed instance; `--db` still wins. |
+| `GILIR_WEB_DIR` | Embedded dashboard | Serve an external bundle from disk. The directory must contain `index.html`; without it (or an embedded bundle) Gilir runs the API only and web routes answer `404 web interface not available`. |
 | `GILIR_OPENCODE_URL` | discovered from `opencode service status` | OpenCode V2 server. It must be on loopback. Set it to pin an explicit server. |
 | `OPENCODE_PASSWORD` | discovered from `opencode service get password` | Sent as HTTP Basic auth (user `opencode`). Set it to pin an explicit password. |
 | `GILIR_HOOKS` | unset | Path to a hook config file used by the service (see below). |
@@ -229,9 +229,9 @@ By default Gilir discovers the local managed OpenCode service through the
 `opencode` CLI: `opencode service status` for the URL and `opencode service get
 password` for the Basic auth password. Nothing needs to be set. Gilir never
 starts OpenCode; when it is not running the Gilir service stays up, dispatches
-nothing, and `gilir service status` reports `OpenCode is not running`. It
-connects on its own once OpenCode starts, and re-reads the password if the
-service restarts and rotates it.
+nothing, and `gilir service status` reports the watcher error. It connects on
+its own once OpenCode starts, and re-reads the password if the service restarts
+and rotates it.
 
 To pin an explicit server or password, set `GILIR_OPENCODE_URL` and/or
 `OPENCODE_PASSWORD`. Each unset variable is still discovered. This is useful
@@ -244,8 +244,8 @@ read -rsp 'OpenCode password: ' OPENCODE_PASSWORD && echo && export OPENCODE_PAS
 
 The CLI and API still work when OpenCode cannot be reached. In that case
 `gilir service status` shows `occupied: null` and a `watcher_error`. Once
-connected, each dispatched task shows a session link in the dashboard. The
-link opens the session in OpenCode Web.
+connected, each dispatched task shows a session link in the dashboard that
+opens the session in OpenCode Web.
 
 ## CLI
 
@@ -272,11 +272,13 @@ gilir list --project 1 --status todo
 gilir show GILIR-1                               # task, blockers, sessions, activity
 gilir show GILIR-1 --json
 gilir depend GILIR-2 GILIR-1                     # GILIR-2 waits for GILIR-1
+gilir undepend GILIR-2 GILIR-1
 gilir comment GILIR-1 "Repro in **ledger_test.go**" --actor agent:me
-gilir block GILIR-1 --message "Waiting on **ledger**"   # stop dispatch, keep dependents held
-gilir unblock GILIR-1 --message "Migration landed"      # optionally re-queue immediately
 gilir edit-comment GILIR-1 12 "Narrowed to **rounding**" --actor agent:me
 gilir remove-comment GILIR-1 12 --actor agent:me
+gilir update GILIR-1 --title "Fix rounding in ledger" --priority high
+gilir block GILIR-1 --message "Waiting on **ledger**"   # stop dispatch, keep dependents held
+gilir unblock GILIR-1 --message "Migration landed"      # optionally re-queue immediately
 gilir approve GILIR-1                            # or: gilir request-changes GILIR-1 --message "Add tests"
 gilir service status
 gilir service pause
@@ -375,8 +377,8 @@ always the exact leaf, such as `todo.changes_requested` or `waiting.input`, and
   to `blocked.timeout_input` or `blocked.timeout_idle` and frees its slot, with
   a comment explaining what OpenCode was waiting on. Gilir never interrupts,
   aborts or prompts the session; when the session continues (the question is
-  answered, someone types into it), the task returns to
-  `in-progress.running` by itself.
+  answered, someone types into it), the task returns to `in-progress.running`
+  by itself.
 - Gilir never moves a task to `in-review`. The agent must run
   `gilir update GILIR-<n> --status in-review --actor "agent:<session_id>"` when
   the work is ready; the dispatch prompt and `gilir skill` say so. When the
@@ -423,21 +425,15 @@ always the exact leaf, such as `todo.changes_requested` or `waiting.input`, and
 Each task owns one OpenCode worktree, created on its first dispatch through
 `POST /api/worktree` and passed to the session as its location. Gilir reserves
 a short name from the task title before creation, adding `-2`, `-3`, and so on
-if the name is taken. It records the directory in SQLite before it creates
-the session. Title edits, review cycles, and retries preserve the worktree,
-and the agent picks its own branch inside it — Gilir does not create or track
-branches.
+if the name is taken. It records the directory in SQLite before it creates the
+session. Title edits, review cycles, and retries preserve the worktree, and the
+agent picks its own branch inside it — Gilir does not create or track branches.
 
 If a recorded worktree has disappeared or is no longer a directory by the time
 the task resumes, the attempt fails with an error naming the path instead of
 silently creating a replacement. Restore it, or recreate the task. Gilir never
 deletes worktrees, not even when a task is `done` or deleted; clean them up
 yourself.
-
-Gilir never migrates a database across schema versions: a file from any other
-version is refused at startup naming that version. The worktree rules below
-describe a database that carries task history; after a schema change the file is
-recreated empty.
 
 An existing OpenCode session under the next attempt's deterministic ID but in
 another directory fails the attempt closed, so a stale session stays visible
@@ -464,11 +460,51 @@ is optional. It defaults to the task, dependency and session events.
 - `task.commented` carries a person's wording under `data.message`; `body` is
   reserved for `task.body`. `task.created` records only `repo_id`, `title`,
   `status` and `priority`, and `task.updated` carries `old.body`/`new.body`. A
-  handler that needs the task text should read it by `task_id`; that returns the
-  current body, not the value at creation, which no event preserves.
+  handler that needs the task text should read it by `task_id`; that returns
+  the current body, not the value at creation, which no event preserves.
 - Failures are retried with backoff (up to 30s apart) and logged to stderr. A
   failing hook blocks only its own later events. To skip an event, fix the
   handler so it succeeds.
 - Command hooks run with `GILIR_ACTOR=hook:<name>` and the service's own
   `GILIR_URL`, and OpenCode passwords are removed from their environment. A
   `gilir` change made from a hook is not delivered back to that same hook.
+
+## Port design
+
+The port keeps main's features and behavior but not its mechanisms. These are
+deliberate and are not parity gaps:
+
+- The typed command API is `POST /api/v1/rpc` with live updates over SSE at
+  `GET /api/v1/events` (replayed from `Last-Event-ID`), instead of main's
+  `/api/v1/command` and `web.changes` stream.
+- SQLite uses the port's own fresh, idiomatic schema (`STRICT` tables, WAL). A
+  database written by the Go server is refused instead of migrated.
+- Timestamps on the wire are epoch milliseconds.
+- Release asset names follow the port (`gilir-macos-arm64`, `gilir-linux-x64`,
+  `gilir-linux-arm64`), and `server/version` stamps the version.
+
+## Development
+
+```sh
+./scripts/build_assets.sh  # dashboard bundle, needed once before native builds
+moon check                 # all modules
+moon test                  # shared wasm, client js, server native
+moon -C shared prove       # formal obligations
+moon fmt
+```
+
+End-to-end scripts (also run by CI):
+
+```sh
+scripts/e2e.sh            # serve + CLI CRUD + RPC + Origin + SSE
+scripts/e2e-service.sh    # managed singleton, bind conflicts, SIGTERM
+scripts/e2e-selfupdate.sh # redirects, checksum, HTTPS, replacement
+scripts/e2e-opencode.sh   # V2 bootstrap, review feedback, non-ASCII titles
+scripts/e2e-recovery.sh   # resume a bootstrap interrupted by a restart
+scripts/e2e-resume.sh     # re-attach a session a person continued by hand
+```
+
+`moon.work` lists the three workspace members. `shared/domain` holds the pure
+state machine, DAG, watcher planner and hook cursor; `shared/protocol` holds
+the command/result surface. `server/` uses SQLite WAL with `STRICT` tables and
+event replay for SSE (`GET /api/v1/events`, `Last-Event-ID`).

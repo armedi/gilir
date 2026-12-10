@@ -1,0 +1,74 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            os: linux
+            arch: x64
+          - runner: ubuntu-24.04-arm
+            os: linux
+            arch: arm64
+          - runner: macos-15
+            os: macos
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      # Use the published stable toolchain, as in CI.
+      - uses: hustcer/setup-moonbit@v1
+      - name: Update MoonBit package index
+        run: moon update
+      - name: Stamp version
+        run: scripts/stamp_version.sh "${GITHUB_REF_NAME#v}"
+      - name: Build and embed dashboard
+        run: ./scripts/build_assets.sh
+      - name: Build service
+        run: moon build server/cmd/main --target native --release
+      - name: Package
+        run: |
+          bin="$(find _build/native/release/build/gilir/server/cmd/main -maxdepth 1 -type f -perm -111 | head -1)"
+          test -n "$bin"
+          cp "$bin" "gilir-${{ matrix.os }}-${{ matrix.arch }}"
+          chmod 0755 "gilir-${{ matrix.os }}-${{ matrix.arch }}"
+          # The stamped binary must report the tag it was built from.
+          out="$("./gilir-${{ matrix.os }}-${{ matrix.arch }}" --version)"
+          test "$out" = "gilir ${GITHUB_REF_NAME#v}" || {
+            echo "version mismatch: $out" >&2
+            exit 1
+          }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gilir-${{ matrix.os }}-${{ matrix.arch }}
+          path: gilir-${{ matrix.os }}-${{ matrix.arch }}
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Checksums and version
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          printf '%s\n' "$tag" > dist/VERSION
+          cd dist
+          sha256sum gilir-* > SHA256SUMS
+          cat SHA256SUMS
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true

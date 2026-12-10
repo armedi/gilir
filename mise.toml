@@ -1,0 +1,240 @@
+# Task runner and dev workflow configuration for mise (https://mise.jdx.dev).
+#
+# MoonBit (`moon`) and `z3` are not in the mise registry yet; install them
+# separately (MoonBit toolchain + z3/cvc5/alt-ergo for `moon prove`).
+# Put personal overrides (e.g. GILIR_DEV_PORT, GILIR_OPENCODE_URL) in
+# `mise.local.toml` (gitignored).
+
+[vars]
+dev_host = "127.0.0.1"
+dev_port = "44548"
+dev_dir = ".dev-data"
+dev_db = ".dev-data/dev.sqlite"
+
+# ---------------------------------------------------------------------------
+# Assets & Builds
+# ---------------------------------------------------------------------------
+
+[tasks.assets]
+description = "Build and embed the Rabbita dashboard JS bundle (cached by sources/outputs)"
+sources = [
+  "client/**/*.mbt",
+  "client/**/moon.pkg",
+  "client/moon.mod",
+  "client/index.html",
+  "client/styles.css",
+  "client/assets/**/*",
+  "shared/**/*.mbt",
+  "shared/**/moon.pkg",
+  "shared/moon.mod",
+  "scripts/build_assets.sh",
+  "scripts/embed_app.sh",
+  "scripts/embed_fonts.sh",
+]
+outputs = [
+  "_build/js/release/build/gilir/client/app/app.js",
+  "server/embedded/app_js.mbt",
+  "server/embedded/styles_css.mbt",
+  "server/embedded/index_html.mbt",
+  "server/embedded/favicon_svg.mbt",
+  "server/embedded/fonts_css.mbt",
+  "server/embedded/fonts_woff2.mbt",
+]
+run = "./scripts/build_assets.sh"
+
+[tasks.build]
+description = "Build the native gilir debug binary"
+depends = ["assets"]
+run = "moon build server/cmd/main --target native"
+
+[tasks."build:release"]
+description = "Build the native gilir release binary"
+depends = ["assets"]
+run = "moon build server/cmd/main --target native --release"
+
+# ---------------------------------------------------------------------------
+# Dev Server & CLI (via `moon run`, isolated from default port 44547 & DB)
+# ---------------------------------------------------------------------------
+
+[tasks.serve]
+description = "Run gilir in foreground serve mode against an isolated dev DB (via moon run)"
+alias = "dev"
+depends = ["assets"]
+raw = true
+raw_args = true
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+
+host="${GILIR_DEV_HOST:-{{ vars.dev_host }}}"
+port="${GILIR_DEV_PORT:-{{ vars.dev_port }}}"
+db="${GILIR_DEV_DB:-${GILIR_DB:-{{ vars.dev_db }}}}"
+
+has_host=0
+has_port=0
+has_db=0
+for arg in ${@+"$@"}; do
+  case "$arg" in
+    --host|--host=*) has_host=1 ;;
+    --port|--port=*) has_port=1 ;;
+    --db|--db=*) has_db=1 ;;
+    --help) has_host=1; has_port=1; has_db=1 ;;
+  esac
+done
+
+args=()
+[ "$has_host" -eq 0 ] && args+=(--host "$host")
+[ "$has_port" -eq 0 ] && args+=(--port "$port")
+[ "$has_db" -eq 0 ] && args+=(--db "$db")
+
+exec moon run server/cmd/main -- serve ${args[@]+"${args[@]}"} ${@+"$@"}
+'''
+
+[tasks.cli]
+description = "Run gilir CLI commands against the dev server (via moon run)"
+alias = "gilir"
+depends = ["assets"]
+raw = true
+raw_args = true
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+
+host="${GILIR_DEV_HOST:-{{ vars.dev_host }}}"
+port="${GILIR_DEV_PORT:-{{ vars.dev_port }}}"
+export GILIR_URL="${GILIR_URL:-http://${host}:${port}}"
+exec moon run server/cmd/main -- ${@+"$@"}
+'''
+
+[tasks."dev:service"]
+description = "Run isolated managed `gilir service <cmd>` under .dev-data (via moon run)"
+depends = ["assets"]
+raw = true
+raw_args = true
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+
+dev_dir="{{ config_root }}/{{ vars.dev_dir }}"
+mkdir -p "$dev_dir"
+export XDG_DATA_HOME="$dev_dir"
+export GILIR_SERVICE_PORT="${GILIR_SERVICE_PORT:-${GILIR_DEV_PORT:-{{ vars.dev_port }}}}"
+export GILIR_SERVICE_DB="${GILIR_SERVICE_DB:-${GILIR_DEV_DB:-{{ config_root }}/{{ vars.dev_db }}}}"
+exec moon run server/cmd/main -- service ${@+"$@"}
+'''
+
+[tasks."dev:reset"]
+description = "Remove the disposable .dev-data directory (dev DB, locks, isolated service state)"
+run = 'rm -rf "{{ config_root }}/{{ vars.dev_dir }}"'
+
+# ---------------------------------------------------------------------------
+# Checks, Tests, Proofs & Formatting
+# ---------------------------------------------------------------------------
+
+[tasks.check]
+description = "Type-check all MoonBit workspace packages"
+depends = ["assets"]
+raw_args = true
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+exec moon check ${@+"$@"}
+'''
+
+[tasks.test]
+description = "Run MoonBit tests across shared (wasm), client (js), and server (native)"
+depends = ["assets"]
+raw_args = true
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+exec moon test ${@+"$@"}
+'''
+
+[tasks.prove]
+description = "Run MoonBit formal proofs in shared/ (requires z3, cvc5, or alt-ergo)"
+raw_args = true
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+exec moon -C shared prove ${@+"$@"}
+'''
+
+[tasks.fmt]
+description = "Format all MoonBit sources"
+run = "moon fmt"
+
+[tasks."fmt:check"]
+description = "Verify MoonBit source formatting without modifying files"
+run = "moon fmt --check"
+
+[tasks.verify]
+description = "Fast local verification: assets, check, test, prove, fmt:check"
+run = [
+  { task = "assets" },
+  { task = "check" },
+  { task = "test" },
+  { task = "prove" },
+  { task = "fmt:check" },
+]
+
+# ---------------------------------------------------------------------------
+# End-to-End Suites & Full CI Parity
+# ---------------------------------------------------------------------------
+
+[tasks."e2e:core"]
+description = "E2E: serve, CLI CRUD, RPC, Origin checks, SSE, and dashboard assets"
+run = "./scripts/e2e.sh"
+
+[tasks."e2e:service"]
+description = "E2E: managed service singleton, bind conflicts, and SIGTERM"
+run = "./scripts/e2e-service.sh"
+
+[tasks."e2e:selfupdate"]
+description = "E2E: self-update redirects, checksum verification, HTTPS, replacement"
+run = "./scripts/e2e-selfupdate.sh"
+
+[tasks."e2e:install"]
+description = "E2E: install.sh verification"
+run = "./scripts/e2e-install.sh"
+
+[tasks."e2e:opencode"]
+description = "E2E: OpenCode V2 bootstrap, review feedback, non-ASCII titles"
+run = "./scripts/e2e-opencode.sh"
+
+[tasks."e2e:observe"]
+description = "E2E: passive watcher observation rules against mock OpenCode"
+run = "./scripts/e2e-observe.sh"
+
+[tasks."e2e:recovery"]
+description = "E2E: resume a bootstrap interrupted by a service restart"
+run = "./scripts/e2e-recovery.sh"
+
+[tasks."e2e:resume"]
+description = "E2E: re-attach a session a person continued by hand"
+run = "./scripts/e2e-resume.sh"
+
+[tasks.e2e]
+description = "Run all end-to-end test suites sequentially"
+run = [
+  { task = "e2e:core" },
+  { task = "e2e:service" },
+  { task = "e2e:selfupdate" },
+  { task = "e2e:install" },
+  { task = "e2e:opencode" },
+  { task = "e2e:observe" },
+  { task = "e2e:recovery" },
+  { task = "e2e:resume" },
+]
+
+[tasks.ci]
+description = "Run the full GitHub Actions CI verification sequence locally"
+run = [
+  { task = "assets" },
+  "grep -qx 'pub const STAMP : String = \"\"' server/version/version.mbt",
+  { task = "check" },
+  { task = "test" },
+  { task = "prove" },
+  { task = "build:release" },
+  { task = "e2e" },
+]

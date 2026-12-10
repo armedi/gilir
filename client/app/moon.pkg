@@ -1,0 +1,19 @@
+import {
+  "gilir/shared/domain",
+  "gilir/shared/protocol",
+  "gilir/client/markdown",
+  "moonbit-community/rabbita",
+  "moonbit-community/rabbita/html",
+  "moonbit-community/rabbita/cmd",
+  "moonbit-community/rabbita/sub",
+  "moonbit-community/rabbita/dom",
+  "moonbit-community/rabbita/svg",
+  "moonbitlang/core/json",
+  "moonbitlang/core/string",
+  "moonbitlang/core/debug",
+  "moonbitlang/core/encoding/utf8",
+}
+
+pkgtype(kind: "executable")
+
+supported_targets = "js"
