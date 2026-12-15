@@ -309,6 +309,13 @@ async test "flag placement and actor precedence" {
       "ok\n",
     ),
     (
+      ["service", "reload"],
+      "user",
+      "service.reload",
+      obj([]),
+      "ok\n",
+    ),
+    (
       ["service", "status"],
       "user",
       "service.status",
@@ -630,6 +637,10 @@ async test "skill prints the manual and its json payload" {
     "### Writing task bodies",
     "gilir block \"$task_id\" --message",
     "gilir request-changes '<task_id>' --message",
+    "gilir service reload",
+    "$XDG_DATA_HOME/gilir/hooks/",
+    "GILIR_HOOKS",
+    "SIGKILL",
   ] {
     assert_true(plain.stdout.contains(want), msg="skill missing \{want}")
   }
@@ -821,6 +832,7 @@ async test "help dispatches per command and group" {
         "start [--host <host>] [--port <port>] [--db <path>]",
         "stop",
         "restart [--host <host>] [--port <port>] [--db <path>]",
+        "reload",
         "status",
         "pause",
         "resume",

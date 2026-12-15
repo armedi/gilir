@@ -421,6 +421,13 @@ pub fn command_specs() -> Array[Spec] {
       build=Some(fn(_positionals, flags) raise Usage { build_serve_args(flags) }),
     ),
     spec(
+      "service reload",
+      wire="service.reload",
+      usage="gilir service reload",
+      summary="Reload hook configuration in the running managed service.",
+      build=Some(fn(_positionals, _flags) { @json.Json::object(Map([])) }),
+    ),
+    spec(
       "service status",
       wire="service.status",
       usage="gilir service status",

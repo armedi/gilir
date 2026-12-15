@@ -214,6 +214,7 @@ async test "an exiting worker cannot claim another instance's record" {
   defer @fs.rmdir(dir, recursive=true)
   let paths : ServicePaths = {
     dir,
+    hooks_dir: dir + "/hooks",
     state: dir + "/service.json",
     log: dir + "/service.log",
     op_lock: dir + "/service.lock",

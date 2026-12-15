@@ -162,6 +162,30 @@ async fn serve_until_stopped(
 }
 
 ///|
+/// Resolve the active hook configurations: explicit `GILIR_HOOKS` always wins
+/// (single JSON array file); otherwise managed `gilir service` loads drop-in
+/// `*.json` hook objects from `<data dir>/hooks/`, while standalone `gilir serve`
+/// stays isolated with no hooks.
+async fn load_service_hooks(
+  managed : Bool,
+) -> Array[@hooks.HookConfig] raise @protocol.AppError {
+  match @env.get_env_var("GILIR_HOOKS") {
+    Some(path) if path.trim().length() > 0 =>
+      @hooks.load_configs(path) catch {
+        (error : @protocol.AppError) =>
+          raise @protocol.Invalid("GILIR_HOOKS: \{error.message()}")
+      }
+    _ =>
+      if managed {
+        let paths = service_paths()
+        @hooks.load_dir_configs(paths.hooks_dir)
+      } else {
+        []
+      }
+  }
+}
+
+///|
 /// Startup in main's order: hooks validation, OpenCode connection, database
 /// preparation and lock, store, hook cursors, web UI resolution, HTTP bind,
 /// then (managed only) the private control listener and the published record,
@@ -174,14 +198,7 @@ async fn serve_body(
 ) -> Unit raise @protocol.AppError {
   // Hooks are configuration, not service state: a bad hooks file must fail
   // startup before the service creates a database or takes its lock.
-  let hook_configs = match @env.get_env_var("GILIR_HOOKS") {
-    Some(path) if path.trim().length() > 0 =>
-      @hooks.load_configs(path) catch {
-        (error : @protocol.AppError) =>
-          raise @protocol.Invalid("GILIR_HOOKS: \{error.message()}")
-      }
-    _ => []
-  }
+  let hook_configs = load_service_hooks(managed)
   // Resolve the OpenCode connection before the store and lock, as main does: a
   // bad explicit URL fails startup without creating a database file, and a
   // stopped service is reported immediately while the watcher keeps retrying in
@@ -247,12 +264,13 @@ async fn serve_body(
   } else {
     None
   }
+  let reloader = @hooks.Reloader::new()
   @async.with_task_group(fn(group) {
     group.spawn_bg(async fn() { bound.serve(app, store) })
     if control is Some((server, token)) {
       group.spawn_bg(async fn() {
         server.run_forever((request, _body, conn) => {
-          if handle_control(token, request, conn) {
+          if handle_control(token, reloader, managed, request, conn) {
             group.return_immediately(())
           }
         }) catch {
@@ -269,7 +287,7 @@ async fn serve_body(
       })
     })
     group.spawn_bg(async fn() {
-      @hooks.run_to_stderr(store, hook_configs, url)
+      @hooks.run_reloadable_to_stderr(store, hook_configs, url, reloader)
     })
     eprintln(
       "gilir: service listening on \{bound_addr}, local URL \{url} (database \{db_path}, OpenCode \{opencode_endpoint(overrides)}, \{web_note}, \{hook_configs.length()} hooks)",
@@ -334,11 +352,13 @@ async fn start_control(
 }
 
 ///|
-/// Serve one control request. Only `POST /v1/stop` with the record's bearer
-/// token stops the service; the token is compared in constant time. Returns
-/// whether the caller should stop.
+/// Serve one control request. `POST /v1/stop` stops the service and
+/// `POST /v1/reload` reloads hooks in place; both require the record's bearer
+/// token compared in constant time. Returns whether the caller should stop.
 async fn handle_control(
   token : String,
+  reloader : @hooks.Reloader,
+  managed : Bool,
   request : @http.Request,
   conn : @http.ServerConnection,
 ) -> Bool noraise {
@@ -348,7 +368,8 @@ async fn handle_control(
     Some(at) => request.path[:at].to_owned()
     None => request.path
   })
-  let (status, reason, headers, body, stop) = if path != "/v1/stop" {
+  let (status, reason, headers, body, stop) = if path != "/v1/stop" &&
+    path != "/v1/reload" {
     (
       404,
       "Not Found",
@@ -370,7 +391,9 @@ async fn handle_control(
       .get(@http.CaseInsensitiveString("authorization"))
       .unwrap_or(""),
     )
-    if constant_time_equal(presented, "Bearer " + token) {
+    if !constant_time_equal(presented, "Bearer " + token) {
+      (403, "Forbidden", [], "", false)
+    } else if path == "/v1/stop" {
       (
         200,
         "OK",
@@ -379,7 +402,46 @@ async fn handle_control(
         true,
       )
     } else {
-      (403, "Forbidden", [], "", false)
+      let reloaded : Result[Array[String], @protocol.AppError] = try {
+        let configs = load_service_hooks(managed)
+        let names = reloader.reload(configs)
+        Ok(names)
+      } catch {
+        (error : @protocol.AppError) => Err(error)
+      }
+      match reloaded {
+        Ok(names) => {
+          eprintln("gilir: reloaded \{names.length()} hooks")
+          let payload = @json.Json::object({
+            "reloaded": @json.Json::boolean(true),
+            "count": @json.Json::number(names.length().to_double()),
+            "hooks": @json.Json::array(names.map(@json.Json::string)),
+          })
+          (
+            200,
+            "OK",
+            [("content-type", "application/json")],
+            payload.stringify() + "\n",
+            false,
+          )
+        }
+        Err(error) => {
+          let code = match error {
+            @protocol.AppError::Invalid(_) => (400, "Bad Request")
+            _ => (500, "Internal Server Error")
+          }
+          let payload = @json.Json::object({
+            "error": @json.Json::string(error.message()),
+          })
+          (
+            code.0,
+            code.1,
+            [("content-type", "application/json")],
+            payload.stringify() + "\n",
+            false,
+          )
+        }
+      }
     }
   }
   let extra : Map[@http.CaseInsensitiveString, String] = Map([])

@@ -908,6 +908,43 @@ fn short_id(value : String) -> String {
 }
 
 ///|
+/// Format an actor for display, shortening machine session IDs such as
+/// `agent:ses_gilir_<hex>` to `agent · <6-char prefix>` while returning the
+/// full raw actor as an optional tooltip title.
+fn format_actor(raw : String) -> (String, String?) {
+  let trimmed = raw.trim().to_owned()
+  if trimmed.length() == 0 {
+    return ("system", None)
+  }
+  if trimmed.has_prefix("agent:") {
+    let rest = trimmed[6:].to_owned()
+    if rest.length() == 0 {
+      return ("agent", Some(trimmed))
+    }
+    let token = if rest.has_prefix("ses_gilir_") {
+      rest[10:].to_owned()
+    } else if rest.has_prefix("ses_") {
+      rest[4:].to_owned()
+    } else {
+      rest
+    }
+    let short = if token.length() > 8 {
+      token[:6].to_owned()
+    } else if token.length() > 0 {
+      token
+    } else {
+      rest
+    }
+    return ("agent · " + short, Some(trimmed))
+  }
+  if trimmed.length() > 22 {
+    (short_id(trimmed), Some(trimmed))
+  } else {
+    (trimmed, None)
+  }
+}
+
+///|
 /// main's `asText`: a JSON scalar as text, `""` when it is not a string.
 fn json_any_text(data : @json.Json, name : String) -> String {
   match data {
@@ -952,7 +989,6 @@ fn activity_summary(activity : Activity) -> Html? {
         return None
       }
       let reason = status_reason_label(json_text(activity.data, "reason"))
-      let detail = json_text(activity.data, "detail").trim().to_owned()
       Some(
         span([
           if reason.length() > 0 {
@@ -962,11 +998,6 @@ fn activity_summary(activity : Activity) -> Html? {
           },
           text(status_from_text(old) + " → "),
           strong(status_from_text(new)),
-          if detail.length() > 0 {
-            span(class="activity-status-detail", " — " + detail)
-          } else {
-            text("")
-          },
         ]),
       )
     }
@@ -1301,6 +1332,25 @@ fn project_activity(detail : TaskDetail) -> Array[Activity] {
 }
 
 ///|
+fn activity_status_detail(activity : Activity) -> String {
+  if normalize_type(activity.kind) != "task.status_changed" {
+    return ""
+  }
+  match activity.data {
+    @json.Json::Object(_) => json_text(activity.data, "detail").trim().to_owned()
+    _ => ""
+  }
+}
+
+///|
+fn actor_attrs(title : String?) -> @html.Attrs {
+  match title {
+    Some(full) => @html.Attrs::build().attribute("title", full)
+    None => @html.Attrs::build()
+  }
+}
+
+///|
 fn activity_item(
   model : Model,
   detail : TaskDetail,
@@ -1317,15 +1367,38 @@ fn activity_item(
       None => ()
     }
   }
-  // main trims the actor and falls back to "system" when it is blank.
-  let raw_actor = activity.actor.trim().to_owned()
-  let actor = if raw_actor.length() > 0 { raw_actor } else { "system" }
+  let (actor_label, actor_title) = format_actor(activity.actor)
   let body : Array[Html] = [
     span(class="activity-event-label", event_title(activity.kind)),
   ]
   match activity_summary(activity) {
     Some(summary) => body.push(span(class="activity-event-summary", [summary]))
     None => ()
+  }
+  let content : Array[Html] = [
+    div(class="activity-event-head", [
+      div(class="activity-event-body", body),
+      span(class="activity-event-meta", [
+        span(
+          class="activity-event-actor",
+          attrs=actor_attrs(actor_title),
+          actor_label,
+        ),
+        text(" · "),
+        time(
+          attrs=@html.Attrs::build()
+            .attribute("datetime", format_time(activity.timestamp))
+            .attribute("title", format_full_datetime(activity.timestamp)),
+          format_datetime(activity.timestamp),
+        ),
+      ]),
+    ]),
+  ]
+  let status_detail = activity_status_detail(activity)
+  if status_detail.length() > 0 {
+    content.push(
+      div(class="activity-status-detail", [markdown_html(status_detail, false)]),
+    )
   }
   // A payload that is a bare string is shown verbatim in its own paragraph.
   let raw_data = match activity.data {
@@ -1338,7 +1411,7 @@ fn activity_item(
     _ => ""
   }
   if raw_data.length() > 0 {
-    body.push(p(class="activity-plain", raw_data))
+    content.push(p(class="activity-plain", raw_data))
   }
   li(class="activity-event tone-" + activity_tone(activity), [
     span(
@@ -1346,16 +1419,7 @@ fn activity_item(
       attrs=@html.Attrs::build().attribute("aria-hidden", "true"),
       "",
     ),
-    div(class="activity-event-body", body),
-    span(class="activity-event-meta", [
-      text(actor + " · "),
-      time(
-        attrs=@html.Attrs::build()
-          .attribute("datetime", format_time(activity.timestamp))
-          .attribute("title", format_full_datetime(activity.timestamp)),
-        format_datetime(activity.timestamp),
-      ),
-    ]),
+    div(class="activity-event-content", content),
   ])
 }
 
@@ -1385,15 +1449,14 @@ fn comment_item(
   }
   let id_text = comment.id.to_string()
   let manageable = activity.actor == DASHBOARD_ACTOR && mode is None
-  // main trims the actor and falls back to "system" when it is blank.
-  let actor = if comment.actor.trim().length() > 0 {
-    comment.actor.trim().to_owned()
-  } else {
-    "system"
-  }
+  let (actor_label, actor_title) = format_actor(comment.actor)
   li(class="activity-comment-item", [
     div(class="activity-comment-head", [
-      span(class="activity-comment-actor", actor),
+      span(
+        class="activity-comment-actor",
+        attrs=actor_attrs(actor_title),
+        actor_label,
+      ),
       span(class="activity-comment-meta", [
         time(
           class="activity-comment-time",

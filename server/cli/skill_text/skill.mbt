@@ -116,9 +116,38 @@ pub fn skill_markdown() -> String {
     #|  The audit history survives.
     #|- Queue controls run only on the machine hosting the service, never through a
     #|  remote `GILIR_URL`: `gilir service status`, `gilir service pause`,
-    #|  `gilir service resume`, `gilir service concurrency 2`.
+    #|  `gilir service resume`, `gilir service concurrency 2`, `gilir service reload`.
     #|- `gilir self-update` replaces the binary under the running service. When a
     #|  task needs a newer release, tell the human rather than running it.
+    #|
+    #|### Hooks
+    #|
+    #|Managed `gilir service` loads one hook object per `*.json` file from
+    #|`$XDG_DATA_HOME/gilir/hooks/` (default `~/.local/share/gilir/hooks/`);
+    #|non-`.json` files are ignored. After adding, editing, or removing a file, run
+    #|`gilir service reload` on the host. Standalone `gilir serve` loads hooks only
+    #|when `GILIR_HOOKS` points to a JSON array file (which overrides the default
+    #|folder if set on `gilir service`).
+    #|
+    #|```json
+    #|{"name": "watcher", "events": ["task.status_changed"], "command": ["/path/to/hook.sh"]}
+    #|```
+    #|
+    #|- Fields: `name` (cursor key, unique across files), optional `events`
+    #|  (defaults to task/dependency/session events), and exactly one of `command`
+    #|  (argv array, no shell, event JSON on stdin) or `url` (HTTP POST).
+    #|- Envelope: `{"id", "timestamp", "actor", "type", "data"}`. For
+    #|  `task.status_changed`, `data` has `task_id`, `old`, `new`, `reason`, `detail`.
+    #|  Other key events: `task.commented`, `session.outcome`.
+    #|- **30s timeout and process-group kill:** Finish synchronously within 30s —
+    #|  trigger long work via an async HTTP/API call before exiting 0. Gilir runs
+    #|  command hooks in their own process group and sends `SIGKILL` to the group on
+    #|  exit, terminating backgrounded children.
+    #|- New hooks start at the latest event (no history replay). Delivery is
+    #|  at-least-once with backoff retry (blocking only that hook's cursor). Command
+    #|  hooks receive `GILIR_ACTOR=hook:<name>`, `GILIR_EVENT_ID`, and the service's
+    #|  own `GILIR_URL` (OpenCode passwords stripped), and never receive their own
+    #|  writes back.
     #|
     #|### Writing task bodies
     #|

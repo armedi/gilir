@@ -1370,10 +1370,6 @@ p {
   font-weight: 550;
 }
 
-.activity-status-detail {
-  color: var(--muted);
-}
-
 .priority-mark {
   display: inline-flex;
   align-items: flex-end;
@@ -2037,8 +2033,23 @@ p {
   background: var(--danger);
 }
 
-.activity-event-body {
+.activity-event-content {
   flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.activity-event-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 12px;
+}
+
+.activity-event-body {
+  flex: 1 1 auto;
   min-width: 0;
   display: flex;
   flex-wrap: wrap;
@@ -2064,11 +2075,37 @@ p {
 
 .activity-event-meta {
   margin-left: auto;
-  flex: none;
+  flex: 0 1 auto;
+  max-width: 100%;
   color: var(--muted);
   font-size: var(--text-sm);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
+}
+
+.activity-status-detail {
+  padding: 8px 12px;
+  border-left: 2px solid var(--border-strong);
+  background: var(--surface-subtle);
+  border-radius: 0 6px 6px 0;
+  color: var(--ink-secondary);
+}
+
+.activity-event.tone-accent .activity-status-detail {
+  border-left-color: var(--accent);
+}
+
+.activity-event.tone-review .activity-status-detail {
+  border-left-color: var(--status-review);
+}
+
+.activity-event.tone-danger .activity-status-detail {
+  border-left-color: var(--danger);
+}
+
+.activity-status-detail .markdown {
+  font-size: var(--text-sm);
+  line-height: 1.5;
 }
 
 .activity-comment-item {
@@ -2998,5 +3035,20 @@ p {
 
   .field-row {
     grid-template-columns: 1fr;
+  }
+
+  .activity-event-head {
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .activity-event-meta {
+    margin-left: 0;
+    white-space: normal;
+  }
+
+  .activity-comment-head {
+    flex-wrap: wrap;
+    gap: 4px 10px;
   }
 }

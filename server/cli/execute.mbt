@@ -43,6 +43,7 @@ pub async fn execute(
         )
       })
     "service.stop" => stop_service()
+    "service.reload" => reload_service()
     "service.status" => query_service_status()
     "service.pause" =>
       update_service_queue(

@@ -7,6 +7,7 @@
 /// One hook from the service's hooks file. `name` is the hook's stable
 /// identity: it keys the persisted cursor and the `hook:<name>` actor events
 /// written by the hook itself carry, so renaming a hook starts a new cursor.
+#derive(Eq)
 pub struct HookConfig {
   name : String
   events : Array[String]
@@ -14,6 +15,7 @@ pub struct HookConfig {
 }
 
 ///|
+#derive(Eq)
 pub(all) enum HookDestination {
   Command(Array[String])
   Webhook(String)
@@ -31,6 +33,61 @@ pub async fn load_configs(
     _ => raise @protocol.Invalid("hooks file \{path}: cannot read the file")
   }
   parse_configs(path, text)
+}
+
+///|
+/// Load and validate every `*.json` drop-in hook file from `dir`, in sorted
+/// order. Each file holds a single hook object; non-`.json` files and
+/// subdirectories are ignored, and a missing directory yields no hooks.
+pub async fn load_dir_configs(
+  dir : String,
+) -> Array[HookConfig] raise @protocol.AppError {
+  let present = @fs.exists(dir) catch {
+    @os_error.OSError(_, context~) => raise @protocol.Invalid(context)
+    _ => raise @protocol.Invalid("hooks directory \{dir}: cannot inspect directory")
+  }
+  if !present {
+    return []
+  }
+  let dir_kind = @fs.kind(dir, follow_symlink=true) catch {
+    @os_error.OSError(_, context~) => raise @protocol.Invalid(context)
+    _ => raise @protocol.Invalid("hooks directory \{dir}: cannot inspect directory")
+  }
+  if dir_kind != @fs.FileKind::Directory {
+    raise @protocol.Invalid("hooks directory \{dir}: not a directory")
+  }
+  let entries = @fs.readdir(dir, include_hidden=false, sort=true) catch {
+    @os_error.OSError(_, context~) => raise @protocol.Invalid(context)
+    _ => raise @protocol.Invalid("hooks directory \{dir}: cannot read directory")
+  }
+  let configs : Array[HookConfig] = []
+  for entry in entries {
+    if !entry.has_suffix(".json") {
+      continue
+    }
+    let path = dir + "/" + entry
+    let entry_kind = @fs.kind(path, follow_symlink=true) catch {
+      @os_error.OSError(_, context~) => raise @protocol.Invalid(context)
+      _ => raise @protocol.Invalid("hooks file \{path}: cannot inspect file")
+    }
+    if entry_kind == @fs.FileKind::Directory {
+      continue
+    }
+    let text = @fs.read_file(path).text() catch {
+      @os_error.OSError(_, context~) => raise @protocol.Invalid(context)
+      _ => raise @protocol.Invalid("hooks file \{path}: cannot read the file")
+    }
+    let config = parse_single_config(path, text)
+    for previous in configs {
+      if previous.name == config.name {
+        raise @protocol.Invalid(
+          "hooks directory \{dir}: duplicate name \"\{config.name}\" in \{path}",
+        )
+      }
+    }
+    configs.push(config)
+  }
+  configs
 }
 
 ///|
@@ -489,6 +546,32 @@ fn top_level_array_end(text : String) -> Int? {
     }
   }
   None
+}
+
+///|
+/// Parse and validate a single drop-in hook file (one JSON object). Exposed
+/// for tests that exercise the rules without touching the filesystem.
+fn parse_single_config(
+  path : String,
+  text : String,
+) -> HookConfig raise @protocol.AppError {
+  let trimmed = text.trim()
+  if trimmed.length() == 0 || code_unit(trimmed, 0) != '{'.to_int() {
+    raise @protocol.Invalid("hooks file \{path}: must be a JSON object")
+  }
+  match top_level_array_end(text) {
+    Some(end) =>
+      if text[end:].trim().length() > 0 {
+        raise @protocol.Invalid(
+          "hooks file \{path}: unexpected data after JSON object",
+        )
+      }
+    None => ()
+  }
+  let value = @json.parse(text) catch {
+    _ => raise @protocol.Invalid("hooks file \{path}: invalid JSON")
+  }
+  parse_hook(path, 0, value)
 }
 
 ///|
