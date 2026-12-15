@@ -516,11 +516,54 @@ test "event rows show the actor and the time" {
       actor="agent:x",
     ),
   ])
-  assert_true(html.contains(">agent:x · <time"))
+  assert_true(html.contains("title=\"agent:x\""))
+  assert_true(html.contains(">agent · x</span> · <time"))
   let blank = feed_html([
     action_activity(2, "task.claimed", "{\"attempt_id\":\"a2\"}", actor="  "),
   ])
-  assert_true(blank.contains(">system · <time"))
+  assert_true(blank.contains(">system</span> · <time"))
+}
+
+///|
+test "long agent session actors are shortened with full id in title" {
+  let full = "agent:ses_gilir_ca6e21646e3f832f9b766efab5eb6086"
+  let event_html = feed_html([
+    action_activity(1, "task.claimed", "{\"attempt_id\":\"a1\"}", actor=full),
+  ])
+  assert_true(event_html.contains("title=\"" + full + "\""))
+  assert_true(event_html.contains(">agent · ca6e21</span>"))
+  assert_false(event_html.contains(">" + full + "<"))
+  let detail = action_detail(
+    action_task(1, @domain.TaskStatus::InProgress(@domain.Running)),
+    comments=[action_comment(1, "hi", actor=full)],
+    activity=[
+      action_activity(
+        2,
+        "task.commented",
+        "{\"comment\":{\"id\":1,\"message\":\"hi\"}}",
+        actor=full,
+      ),
+    ],
+  )
+  let comment_html = render(loaded(opened(1), detail))
+  assert_true(comment_html.contains("title=\"" + full + "\""))
+  assert_true(comment_html.contains(">agent · ca6e21</span>"))
+}
+
+///|
+test "status detail renders as a separate markdown block below the header" {
+  let html = feed_html([
+    action_activity(
+      1,
+      "task.status_changed",
+      "{\"old\":\"in-progress.running\",\"new\":\"blocked.manual\",\"reason\":\"blocked\",\"detail\":\"**Done** (`abc123`)\"}",
+      actor="agent:ses_gilir_ca6e21646e3f832f9b766efab5eb6086",
+    ),
+  ])
+  assert_true(html.contains("class=\"activity-event-head\""))
+  assert_true(html.contains("class=\"activity-status-detail\""))
+  assert_true(html.contains("<strong>Done</strong>"))
+  assert_true(html.contains("<code>abc123</code>"))
 }
 
 ///|
