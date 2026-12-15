@@ -99,9 +99,9 @@ npx skills add armedi/gilir
 
 The `gilir` skill points agents at `gilir skill`, which prints the manual
 embedded in the installed binary, so it stays in step with the version you run.
-The package also includes the user-invoked `gilir:overnight` skill for
-autonomous multi-day task babysitting (`gilir:overnight [instructions]` and
-`gilir:overnight stop`).
+The package also includes the user-invoked `gilir-overnight` skill for
+autonomous multi-day task babysitting (`gilir-overnight [instructions]` and
+`gilir-overnight stop`).
 
 ## Build
 
