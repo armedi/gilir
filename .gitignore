@@ -12,3 +12,6 @@ pkg.generated.mbti
 /server/embedded/fonts_woff2.mbt
 mise.local.toml
 .mise.local.toml
+node_modules/
+/npm/
+/web/
