@@ -97,8 +97,11 @@ mentions gilir or a `GILIR-<n>` task:
 npx skills add armedi/gilir
 ```
 
-The skill points agents at `gilir skill`, which prints the manual embedded in
-the installed binary, so it stays in step with the version you run.
+The `gilir` skill points agents at `gilir skill`, which prints the manual
+embedded in the installed binary, so it stays in step with the version you run.
+The package also includes the user-invoked `gilir:overnight` skill for
+autonomous multi-day task babysitting (`gilir:overnight [instructions]` and
+`gilir:overnight stop`).
 
 ## Build
 
@@ -281,6 +284,7 @@ gilir block GILIR-1 --message "Waiting on **ledger**"   # stop dispatch, keep de
 gilir unblock GILIR-1 --message "Migration landed"      # optionally re-queue immediately
 gilir approve GILIR-1                            # or: gilir request-changes GILIR-1 --message "Add tests"
 gilir service status
+gilir service reload                               # hot-reload hooks without restarting
 gilir service pause
 gilir service resume
 gilir service concurrency 2
@@ -441,10 +445,19 @@ instead of blocking the queue.
 
 ## Hooks
 
-`GILIR_HOOKS` points to a JSON array. Each hook has a `name` and exactly one
-of `command` (an argv array, run without a shell, that receives the event on
-stdin) or `url` (receives a POST with the event as the JSON body). `events`
-is optional. It defaults to the task, dependency and session events.
+Managed `gilir service` loads drop-in `*.json` files from
+`$XDG_DATA_HOME/gilir/hooks/` (default `~/.local/share/gilir/hooks/`), one hook
+object per file; non-`.json` files are ignored. Add, edit, or remove a file and
+run `gilir service reload` to apply changes in place without restarting the
+service.
+
+```json
+{"name": "notify", "events": ["task.commented", "task.status_changed"], "command": ["/usr/local/bin/notify-gilir"]}
+```
+
+Standalone `gilir serve` loads hooks only when `GILIR_HOOKS` points to a JSON
+array file (setting `GILIR_HOOKS` on `gilir service` also overrides the default
+folder):
 
 ```json
 [
@@ -452,6 +465,15 @@ is optional. It defaults to the task, dependency and session events.
   {"name": "ci", "url": "http://127.0.0.1:9000/gilir"}
 ]
 ```
+
+Each hook has a `name` and exactly one of `command` (an argv array, run without
+a shell, that receives the event on stdin) or `url` (receives a POST with the
+event as the JSON body). `events` is optional. It defaults to the task,
+dependency and session events.
+
+- Command hooks have a 30s delivery timeout and run in their own process group,
+  which Gilir kills (`SIGKILL`) when the hook exits. Finish synchronously
+  before exiting 0; do not background work with `&`, `nohup`, or `disown`.
 
 - A new hook starts at the current latest event. It does not replay history.
 - Delivery is at least once. A per-hook cursor advances only after success, so

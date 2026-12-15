@@ -198,6 +198,122 @@ async fn worker(
 }
 
 ///|
+/// Handle for hot-reloading a running set of hook workers without restarting
+/// the service.
+pub struct Reloader {
+  priv requests : @async.Queue[
+    (Array[HookConfig], @async.Queue[Result[Array[String], @protocol.AppError]]),
+  ]
+}
+
+///|
+pub fn Reloader::new() -> Reloader {
+  { requests: @async.Queue(kind=Unbounded) }
+}
+
+///|
+/// Replace the running hook set with `configs`. New hooks start at the latest
+/// activity; removed hooks are cancelled; changed hooks are restarted while
+/// keeping their persisted cursor; unchanged hooks keep running undisturbed.
+pub async fn Reloader::reload(
+  self : Reloader,
+  configs : Array[HookConfig],
+) -> Array[String] raise @protocol.AppError {
+  let reply : @async.Queue[Result[Array[String], @protocol.AppError]] = @async.Queue(
+    kind=Unbounded,
+  )
+  self.requests.put((configs, reply)) catch {
+    _ => raise @protocol.Internal("hook runner is not active")
+  }
+  let outcome = reply.get() catch {
+    _ => raise @protocol.Internal("hook runner is not active")
+  }
+  match outcome {
+    Ok(names) => names
+    Err(error) => raise error
+  }
+}
+
+///|
+/// Run one worker per hook and process live reload requests until cancelled.
+pub async fn run_reloadable(
+  store : @store.Store,
+  initial : Array[HookConfig],
+  service_url : String,
+  reloader : Reloader,
+  report : (String) -> Unit,
+) -> Unit {
+  @async.with_task_group(async fn(group) {
+    let active : Map[String, (HookConfig, @async.Task[Unit])] = Map([])
+    let apply = fn(
+      configs : Array[HookConfig],
+    ) -> Result[Array[String], @protocol.AppError] {
+      for config in configs {
+        let init : Result[Unit, @protocol.AppError] = try {
+          initialize_cursor(store, config)
+          Ok(())
+        } catch {
+          error => Err(error)
+        }
+        match init {
+          Ok(_) => ()
+          Err(error) => return Err(error)
+        }
+      }
+      let desired : Map[String, HookConfig] = Map([])
+      for config in configs {
+        desired[config.name] = config
+      }
+      let to_stop : Array[String] = []
+      for name, entry in active {
+        match desired.get(name) {
+          Some(next) if next == entry.0 => ()
+          _ => to_stop.push(name)
+        }
+      }
+      for name in to_stop {
+        match active.get(name) {
+          Some((_, task)) => {
+            task.cancel()
+            active.remove(name)
+          }
+          None => ()
+        }
+      }
+      let names : Array[String] = []
+      for config in configs {
+        names.push(config.name)
+        if !active.contains(config.name) {
+          let task = group.spawn(no_wait=true, async fn() {
+            worker(store, config, service_url, report)
+          })
+          active[config.name] = (config, task)
+        }
+      }
+      Ok(names)
+    }
+    let _ = apply(initial)
+    while true {
+      let (next_configs, reply) = reloader.requests.get()
+      reply.put(apply(next_configs))
+    }
+  })
+}
+
+///|
+/// `run_reloadable` with the service's stderr reporting.
+pub async fn run_reloadable_to_stderr(
+  store : @store.Store,
+  initial : Array[HookConfig],
+  service_url : String,
+  reloader : Reloader,
+) -> Unit {
+  run_reloadable(store, initial, service_url, reloader, fn(message) {
+    eprintln("gilir: \{message}")
+  })
+}
+
+///|
 /// Run one worker per hook until cancelled. A failure is reported on stderr
 /// through `report` and retried rather than dropping the event.
 pub async fn run(

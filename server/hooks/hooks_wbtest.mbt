@@ -818,3 +818,112 @@ async test "hook cursors follow the shared event feed" {
   let stale = store.activity_after(latest, 100)
   assert_eq(stale.length(), 0)
 }
+
+///|
+async test "load_dir_configs reads single-object json drop-ins and ignores other files" {
+  let root = @fs.tmpdir(prefix="gilir-hooks-dir-")
+  defer @fs.rmdir(root, recursive=true)
+  // Missing directory yields no hooks.
+  let missing = load_dir_configs(root + "/missing")
+  assert_eq(missing.length(), 0)
+  let hooks_dir = root + "/hooks"
+  @fs.mkdir(hooks_dir, permission=0o755)
+  @fs.mkdir(hooks_dir + "/subdir.json", permission=0o755)
+  @fs.write_file(hooks_dir + "/helper.sh", "#!/bin/sh\nexit 0\n")
+  @fs.write_file(hooks_dir + "/notes.log", "ignored\n")
+  @fs.write_file(
+    hooks_dir + "/b-second.json",
+    "{\"name\":\"second\",\"events\":[\"task.status_changed\"],\"command\":[\"/bin/true\"]}\n",
+  )
+  @fs.write_file(
+    hooks_dir + "/a-first.json",
+    "{\"name\":\"first\",\"url\":\"http://127.0.0.1:9000/hook\"}\n",
+  )
+  let configs = load_dir_configs(hooks_dir)
+  assert_eq(configs.length(), 2)
+  assert_eq(configs[0].name, "first")
+  assert_eq(configs[1].name, "second")
+  // An array in a drop-in file is rejected.
+  @fs.write_file(
+    hooks_dir + "/c-bad.json",
+    "[{\"name\":\"arr\",\"command\":[\"/bin/true\"]}]\n",
+  )
+  let array_err = try {
+    let _ = load_dir_configs(hooks_dir)
+    ""
+  } catch {
+    error => error.message()
+  }
+  assert_true(array_err.contains("must be a JSON object"), msg=array_err)
+  @fs.remove(hooks_dir + "/c-bad.json")
+  // Duplicate hook names across files fail validation.
+  @fs.write_file(
+    hooks_dir + "/c-dup.json",
+    "{\"name\":\"first\",\"command\":[\"/bin/true\"]}\n",
+  )
+  let dup_err = try {
+    let _ = load_dir_configs(hooks_dir)
+    ""
+  } catch {
+    error => error.message()
+  }
+  assert_true(dup_err.contains("duplicate name \"first\""), msg=dup_err)
+}
+
+///|
+async test "run_reloadable adds, updates and removes hooks without restarting" {
+  let (store, task) = seeded_store("gilir-hook-reload-")
+  defer store.close()
+  let log_a = new_log(store, "hook-a")
+  let log_b = new_log(store, "hook-b")
+  let server_a = @http.Server::Server(@socket.Addr::parse("127.0.0.1:0"))
+  let server_b = @http.Server::Server(@socket.Addr::parse("127.0.0.1:0"))
+  let url_a = "http://127.0.0.1:\{server_a.addr.port()}/a"
+  let url_b = "http://127.0.0.1:\{server_b.addr.port()}/b"
+  let config_a : HookConfig = {
+    name: "hook-a",
+    events: ["task.commented"],
+    destination: Webhook(url_a),
+  }
+  let config_b : HookConfig = {
+    name: "hook-b",
+    events: ["task.commented"],
+    destination: Webhook(url_b),
+  }
+  let reloader = Reloader::new()
+  let reports : Array[String] = []
+  @async.with_task_group(async fn(group) {
+    group.spawn_bg(no_wait=true, () => {
+      server_a.run_forever((req, body, conn) => {
+        record_webhook(log_a, req, body, conn)
+      })
+    })
+    group.spawn_bg(no_wait=true, () => {
+      server_b.run_forever((req, body, conn) => {
+        record_webhook(log_b, req, body, conn)
+      })
+    })
+    group.spawn_bg(no_wait=true, () => {
+      run_reloadable(store, [config_a], "http://127.0.0.1:1", reloader, fn(m) {
+        reports.push(m)
+      })
+    })
+    eventually("hook-a cursor initialized", () => {
+      let (_, ok) = store.hook_cursor("hook-a") catch { _ => (0L, false) }
+      ok
+    })
+    let _ = store.comment("agent:test", task.id, "before-reload")
+    eventually("hook-a receives first comment", () => log_a.requests.length() == 1)
+    assert_eq(log_b.requests.length(), 0)
+    // Reload: remove hook-a, add hook-b (starts at latest event, no replay).
+    let names = reloader.reload([config_b])
+    assert_eq(names, ["hook-b"])
+    let _ = store.comment("agent:test", task.id, "after-reload")
+    eventually("hook-b receives second comment", () => log_b.requests.length() == 1)
+    assert_true(log_b.requests[0].body.contains("after-reload"))
+    assert_false(log_b.requests[0].body.contains("before-reload"))
+    // hook-a was cancelled and must not have received the second comment.
+    assert_eq(log_a.requests.length(), 1)
+  })
+  assert_eq(reports.length(), 0)
+}

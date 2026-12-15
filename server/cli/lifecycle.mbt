@@ -464,6 +464,86 @@ async fn query_service_status() -> @json.Json raise @protocol.AppError {
 }
 
 ///|
+/// Ask the running managed service to reload its hook configuration in place
+/// over the private control endpoint.
+async fn reload_service() -> @json.Json raise @protocol.AppError {
+  let paths = service_paths()
+  guard read_record(paths) is Some(record) else {
+    raise @protocol.Conflict(
+      "gilir service is not running; start it with \"gilir service start\"",
+    )
+  }
+  if !database_lock_held(record.db_path) {
+    raise @protocol.Conflict(
+      "gilir service is not running (stale state file \{paths.state}); start it with \"gilir service start\"",
+    )
+  }
+  let live = try {
+    Some(probe_status(record.url))
+  } catch {
+    error =>
+      raise @protocol.Internal(
+        "gilir service is not responding at \{record.url}: \{error_text(error)}",
+      )
+  }
+  match live {
+    Some(live) if live.instance == record.instance => ()
+    _ =>
+      raise @protocol.Conflict(
+        "gilir service at \{record.url} is not the one recorded in \{paths.state}; run \"gilir service status\"",
+      )
+  }
+  let headers : Map[@http.CaseInsensitiveString, String] = Map([])
+  headers[@http.CaseInsensitiveString("authorization")] = "Bearer " +
+    record.token
+  let url = "http://127.0.0.1:\{record.control_port}/v1/reload"
+  let answer = try {
+    @async.with_timeout_opt(REQUEST_TIMEOUT_MS, async fn() {
+      let client = @http.post_stream(url, headers~)
+      defer client.close()
+      let response = client.end_request()
+      let text = read_bounded(client, MAX_RESPONSE_BYTES)
+      (response.code, text)
+    })
+  } catch {
+    error =>
+      raise @protocol.Internal(
+        "reload gilir service: \{error_text(error)}",
+      )
+  }
+  match answer {
+    None =>
+      raise @protocol.Internal(
+        "reload gilir service: context deadline exceeded",
+      )
+    Some((200, text)) =>
+      @json.parse(text) catch {
+        _ =>
+          raise @protocol.Internal(
+            "reload gilir service: invalid control response",
+          )
+      }
+    Some((code, text)) => {
+      let parsed : @json.Json? = try Some(@json.parse(text)) catch {
+        _ => None
+      }
+      let detail = match parsed {
+        Some(@json.Json::Object(fields)) =>
+          match fields.get("error") {
+            Some(@json.Json::String(message)) => message
+            _ => "control endpoint returned HTTP \{code}"
+          }
+        _ => "control endpoint returned HTTP \{code}"
+      }
+      if code == 400 {
+        raise @protocol.Invalid(detail)
+      }
+      raise @protocol.Internal(detail)
+    }
+  }
+}
+
+///|
 /// The host-local path for pause, resume and concurrency: the singleton
 /// record, never `GILIR_URL`, checked for a held database lock and the live
 /// instance before `service.update` is forwarded.

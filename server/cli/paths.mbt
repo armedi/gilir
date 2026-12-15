@@ -59,6 +59,7 @@ pub fn data_dir() -> String raise @protocol.AppError {
 /// foreground `gilir serve` never touches them.
 priv struct ServicePaths {
   dir : String
+  hooks_dir : String
   state : String
   log : String
   op_lock : String
@@ -69,6 +70,7 @@ fn service_paths() -> ServicePaths raise @protocol.AppError {
   let dir = data_dir()
   {
     dir,
+    hooks_dir: dir + "/hooks",
     state: dir + "/service.json",
     log: dir + "/service.log",
     op_lock: dir + "/service.lock",
