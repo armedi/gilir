@@ -29,16 +29,18 @@ Start immediately; state assumed defaults in one line.
 
 1. **Hook:** Write executable `overnight-${OPENCODE_SESSION_ID}.sh` and `overnight-${OPENCODE_SESSION_ID}.json` in `${XDG_DATA_HOME:-$HOME/.local/share}/gilir/hooks/`:
    - Subscribe to `["task.status_changed"]`; filter to in-scope tasks moving to `waiting`, `blocked`, `failed`, or `in-review`.
-   - Wake `$OPENCODE_SESSION_ID` synchronously via a non-blocking call (e.g., absolute path to `opencode api session.promptAsync`) before exiting 0.
+   - Resolve the deadline once (**+7 days**, or the user's cutoff) as epoch seconds and write it into the script; past it, exit 0 without waking.
+   - Wake `$OPENCODE_SESSION_ID` synchronously via the V2 `session.prompt` operation, which returns once the prompt is queued (e.g., absolute path to `opencode api session.prompt`); exit 0 only after OpenCode accepts it.
    - Run `gilir service reload` and verify the hook appears in its output.
-2. **Fallback automation:** Create a recurring automation via `tools.automation.create` named `gilir:overnight ($OPENCODE_SESSION_ID)` running every **60 minutes**, expiring at **+7 days** (or the user's cutoff), targeting `{ session: "$OPENCODE_SESSION_ID" }` to run one pass.
+2. **Fallback automation:** Create a recurring automation via `tools.automation.create` named `gilir:overnight ($OPENCODE_SESSION_ID)` running every **60 minutes**, expiring at the same deadline, targeting `{ session: "$OPENCODE_SESSION_ID" }` to run one pass.
 3. Run an immediate pass, log initial state, and yield.
 
 ## Wake-up pass
 
-1. Check in-scope tasks (`gilir list --json`).
-2. For each `waiting`, `blocked`, or `failed` task, inspect `gilir show <task_id> --json` and recent messages (`opencode session export <session_id>`).
-3. Log quiet ticks in one line.
+1. If the deadline has passed, run teardown and stop; take no other action.
+2. Check in-scope tasks (`gilir list --json`).
+3. For each `waiting`, `blocked`, or `failed` task, inspect `gilir show <task_id> --json` and recent messages (`opencode session export <session_id>`).
+4. Log quiet ticks in one line.
 
 ## Decisions
 
