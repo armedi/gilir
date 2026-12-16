@@ -343,6 +343,75 @@ fn ArgReader::status_filter(
 }
 
 ///|
+/// `task.list` statuses: an optional JSON array of status filter strings.
+/// Absent or `null` is no status scope; a non-array is a type error. Each
+/// element must be a non-blank, known filter.
+fn ArgReader::status_filters(
+  self : ArgReader,
+  key : String,
+) -> Array[@domain.StatusFilter] {
+  self.seen.insert(key)
+  match self.fields.get(key) {
+    None | Some(@json.Json::Null) => []
+    Some(@json.Json::Array(items)) => {
+      let filters : Array[@domain.StatusFilter] = []
+      for item in items {
+        match item {
+          @json.Json::String(text) =>
+            if @domain.is_blank(text) {
+              self.fail_value("unsupported task status \{quote(text)}")
+            } else {
+              match @domain.StatusFilter::parse(text) {
+                Some(status) => filters.push(status)
+                None =>
+                  self.fail_value("unsupported task status \{quote(text)}")
+              }
+            }
+          _ => self.fail_type("\{key} must be an array of strings")
+        }
+      }
+      filters
+    }
+    Some(_) => {
+      self.fail_type("\{key} must be an array")
+      []
+    }
+  }
+}
+
+///|
+/// An optional search string, trimmed; a blank query is absent.
+fn ArgReader::search(self : ArgReader, key : String) -> String? {
+  match self.opt_string(key) {
+    None => None
+    Some(value) => {
+      let trimmed = @domain.trim_unicode_space(value)
+      if trimmed.length() == 0 {
+        None
+      } else {
+        Some(trimmed)
+      }
+    }
+  }
+}
+
+///|
+/// A non-negative `task.list` limit. Absent or null is the default cap; a
+/// negative value is a semantic error, and `opt_int32` already type-checks
+/// integrality and range.
+fn ArgReader::task_list_limit(self : ArgReader, key : String) -> Int32 {
+  match self.opt_int32(key) {
+    None => @domain.DEFAULT_TASK_LIST_LIMIT
+    Some(value) => {
+      if value < 0 {
+        self.fail_value("\{key} must be a non-negative integer")
+      }
+      value
+    }
+  }
+}
+
+///|
 fn ArgReader::priority(
   self : ArgReader,
   key : String,

@@ -27,7 +27,7 @@ test -f "$db"
 "$bin" project create E2E >/dev/null
 "$bin" repo add "$PWD" --project 1 >/dev/null
 "$bin" create "E2E task" --repo 1 --body "integration" >/dev/null
-"$bin" list | grep -q GILIR-1
+"$bin" list --all | grep -q GILIR-1
 "$bin" update GILIR-1 --status in-review >/dev/null
 "$bin" show GILIR-1 --json | grep -q '"status": "in-review"'
 

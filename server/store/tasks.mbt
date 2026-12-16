@@ -1220,6 +1220,26 @@ pub fn Store::list_tasks(
 }
 
 ///|
+/// The compact `task.list` page: filter, search, order and cap the full task
+/// snapshot. The older `list_tasks` above stays intact for the watcher and
+/// callers that need complete `Task` records.
+pub fn Store::list_task_summaries(
+  self : Store,
+  query : TaskListQuery,
+) -> TaskListPage raise AppError {
+  let tasks = self.list_tasks({
+    project_id: None,
+    repo_id: None,
+    status: None,
+    priority: None,
+  })
+  let projects = self.list_projects()
+  let repos = self.list_repos(None)
+  let dependencies = self.load_all_dependencies()
+  @domain.build_task_list_page(tasks, projects, repos, dependencies, query)
+}
+
+///|
 pub fn Store::show(self : Store, id : TaskId) -> TaskDetail raise AppError {
   let task = self.task_by_id(id)
   let blockers : Array[TaskId] = []

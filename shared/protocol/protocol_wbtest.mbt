@@ -676,9 +676,228 @@ test "a type error beats a semantic error from another field" {
     "repo_id must be an integer",
   )
   assert_eq(
-    command_error("task.list", "{\"project_id\":0,\"status\":\"bogus\"}"),
+    command_error("task.list", "{\"project_id\":0,\"statuses\":[\"bogus\"]}"),
     "project_id must be a positive ID",
   )
+}
+
+///|
+test "task.list decodes scope, statuses, search and limit" {
+  let args = @json.parse(
+    "{\"project_id\":3,\"repo_id\":4,\"statuses\":[\"waiting\",\"todo.changes_requested\"],\"include_all\":true,\"priority\":\"high\",\"search\":\"  ledger  \",\"limit\":0}",
+  ) catch {
+    _ => fail("bad json")
+  }
+  match Command::from_wire("task.list", args) {
+    TaskList(project_id~, repo_id~, statuses~, include_all~, priority~, search~, limit~) => {
+      assert_eq(project_id, Some(3L))
+      assert_eq(repo_id, Some(4L))
+      assert_eq(statuses.length(), 2)
+      assert_true(statuses[0] is Group(_))
+      assert_true(statuses[1] is Leaf(_))
+      assert_true(include_all)
+      assert_eq(priority, Some(@domain.High))
+      assert_eq(search, Some("ledger"))
+      assert_eq(limit, 0)
+    }
+    _ => fail("wrong command")
+  }
+  let defaults = @json.parse("{}") catch { _ => fail("bad json") }
+  match Command::from_wire("task.list", defaults) {
+    TaskList(project_id~, repo_id~, statuses~, include_all~, priority~, search~, limit~) => {
+      assert_eq(project_id, None)
+      assert_eq(repo_id, None)
+      assert_eq(statuses.length(), 0)
+      assert_false(include_all)
+      assert_eq(priority, None)
+      assert_eq(search, None)
+      assert_eq(limit, 30)
+    }
+    _ => fail("wrong command")
+  }
+  let blank = @json.parse("{\"search\":\"  \\n \",\"statuses\":[],\"limit\":null}") catch {
+    _ => fail("bad json")
+  }
+  match Command::from_wire("task.list", blank) {
+    TaskList(statuses~, search~, limit~, ..) => {
+      assert_eq(statuses.length(), 0)
+      assert_eq(search, None)
+      assert_eq(limit, 30)
+    }
+    _ => fail("wrong command")
+  }
+  let null_statuses = @json.parse("{\"statuses\":null}") catch {
+    _ => fail("bad json")
+  }
+  match Command::from_wire("task.list", null_statuses) {
+    TaskList(statuses~, ..) => assert_eq(statuses.length(), 0)
+    _ => fail("wrong command")
+  }
+}
+
+///|
+test "task.list rejects invalid statuses, search types and limits" {
+  assert_eq(
+    command_error("task.list", "{\"status\":\"todo\"}"),
+    "unknown field \"status\"",
+  )
+  assert_eq(
+    command_error("task.list", "{\"statuses\":\"todo\"}"),
+    "statuses must be an array",
+  )
+  assert_eq(
+    command_error("task.list", "{\"statuses\":[1]}"),
+    "statuses must be an array of strings",
+  )
+  assert_eq(
+    command_error("task.list", "{\"statuses\":[\"\"]}"),
+    "unsupported task status \"\"",
+  )
+  assert_eq(
+    command_error("task.list", "{\"statuses\":[\"  \"]}"),
+    "unsupported task status \"  \"",
+  )
+  assert_eq(
+    command_error("task.list", "{\"statuses\":[\"bogus\"]}"),
+    "unsupported task status \"bogus\"",
+  )
+  assert_eq(
+    command_error("task.list", "{\"search\":7}"),
+    "search must be a string",
+  )
+  assert_eq(
+    command_error("task.list", "{\"limit\":-1}"),
+    "limit must be a non-negative integer",
+  )
+  assert_eq(
+    command_error("task.list", "{\"limit\":1.5}"),
+    "limit must be an integer",
+  )
+  assert_eq(
+    command_error("task.list", "{\"limit\":3000000000}"),
+    "limit must be a 32-bit integer",
+  )
+}
+
+///|
+fn list_summary_json_fixture() -> @json.Json {
+  let page : @domain.TaskListPage = {
+    tasks: [
+      {
+        id: @domain.TaskId::new(42L).unwrap(),
+        project_id: 1L,
+        project: "payments",
+        repo_id: 1L,
+        repo: "payments",
+        title: "Fix ledger rounding",
+        status: @domain.Waiting(@domain.Input),
+        status_detail: "Approve migration?",
+        priority: @domain.High,
+        blocked_by: [@domain.TaskId::new(12L).unwrap()],
+        status_since: 1765859800000L,
+        updated_at: 1765859800001L,
+      },
+      {
+        id: @domain.TaskId::new(43L).unwrap(),
+        project_id: 1L,
+        project: "payments",
+        repo_id: 1L,
+        repo: "payments",
+        title: "Minimal",
+        status: @domain.Todo(@domain.Queued),
+        status_detail: "",
+        priority: @domain.Medium,
+        blocked_by: [],
+        status_since: 1765859800000L,
+        updated_at: 1765859800000L,
+      },
+    ],
+    total: 2,
+    hidden: Map([]),
+    truncated: 0,
+    group_totals: Map([("waiting", 1), ("todo", 1)]),
+  }
+  @domain.task_list_page_json(page)
+}
+
+///|
+test "task list envelope JSON omits empty optional fields and untruncated totals" {
+  let json = list_summary_json_fixture()
+  match json {
+    @json.Json::Object(fields) => {
+      assert_eq(fields.get("total"), Some(@json.Json::number(2.0)))
+      assert_eq(fields.get("hidden"), Some(@json.Json::object(Map([]))))
+      assert_eq(fields.get("truncated"), Some(@json.Json::number(0.0)))
+      assert_eq(fields.get("group_totals"), None)
+      match fields.get("tasks") {
+        Some(@json.Json::Array(items)) => {
+          assert_eq(items.length(), 2)
+          match items[0] {
+            @json.Json::Object(task) => {
+              assert_eq(
+                task.get("id"),
+                Some(@json.Json::string("GILIR-42")),
+              )
+              assert_eq(
+                task.get("status_detail"),
+                Some(@json.Json::string("Approve migration?")),
+              )
+              assert_eq(
+                task.get("blocked_by"),
+                Some(@json.Json::array([@json.Json::string("GILIR-12")])),
+              )
+              assert_eq(task.get("body"), None)
+              assert_eq(task.get("worktree"), None)
+              assert_eq(task.get("created_at"), None)
+            }
+            _ => fail("task row must be an object")
+          }
+          match items[1] {
+            @json.Json::Object(task) => {
+              assert_eq(task.get("status_detail"), None)
+              assert_eq(task.get("blocked_by"), None)
+            }
+            _ => fail("task row must be an object")
+          }
+        }
+        _ => fail("tasks must be an array")
+      }
+    }
+    _ => fail("page must be an object")
+  }
+}
+
+///|
+test "task list envelope JSON includes hidden counts and group totals when cut" {
+  let page : @domain.TaskListPage = {
+    tasks: [],
+    total: 45,
+    hidden: Map([("backlog", 14), ("done", 182)]),
+    truncated: 15,
+    group_totals: Map([("waiting", 1), ("in-review", 2), ("todo", 42)]),
+  }
+  let json = @domain.task_list_page_json(page)
+  match json {
+    @json.Json::Object(fields) => {
+      match fields.get("hidden") {
+        Some(@json.Json::Object(hidden)) => {
+          assert_eq(hidden.get("backlog"), Some(@json.Json::number(14.0)))
+          assert_eq(hidden.get("done"), Some(@json.Json::number(182.0)))
+        }
+        _ => fail("hidden must be an object")
+      }
+      match fields.get("group_totals") {
+        Some(@json.Json::Object(totals)) => {
+          assert_eq(totals.get("waiting"), Some(@json.Json::number(1.0)))
+          assert_eq(totals.get("in-review"), Some(@json.Json::number(2.0)))
+          assert_eq(totals.get("todo"), Some(@json.Json::number(42.0)))
+          assert_eq(totals.get("done"), None)
+        }
+        _ => fail("truncated page must carry group_totals")
+      }
+    }
+    _ => fail("page must be an object")
+  }
 }
 
 ///|

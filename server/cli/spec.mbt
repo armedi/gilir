@@ -26,6 +26,15 @@ pub(all) enum CommandKind {
 }
 
 ///|
+/// Runtime context a human renderer may need. `flags` keeps whether scope flags
+/// such as `--repo` were passed, and `now` makes relative ages deterministic in
+/// tests.
+pub(all) struct HumanContext {
+  flags : Map[String, String]
+  now : () -> Int64
+}
+
+///|
 /// One command. `build` turns validated positionals and flags into the wire
 /// args; `human` renders a non-JSON result when the generic dump would bury
 /// the important sections.
@@ -49,7 +58,7 @@ pub(all) struct Spec {
   /// Suppress the result on stdout: the foreground server exits 0 silently.
   silent : Bool
   build : ((Array[String], Map[String, String]) -> @json.Json raise Usage)?
-  human : ((@json.Json) -> String)?
+  human : ((@json.Json, HumanContext) -> String)?
 }
 
 ///|
@@ -67,7 +76,7 @@ fn spec(
   no_json? : Bool = false,
   silent? : Bool = false,
   build? : ((Array[String], Map[String, String]) -> @json.Json raise Usage)? = None,
-  human? : ((@json.Json) -> String)? = None,
+  human? : ((@json.Json, HumanContext) -> String)? = None,
 ) -> Spec {
   {
     path,
@@ -204,16 +213,53 @@ pub fn command_specs() -> Array[Spec] {
     spec(
       "list",
       wire="task.list",
-      usage="gilir list [--project <id>] [--repo <id>] [--status <status>] [--priority <priority>]",
-      summary="List tasks.",
-      flags=["project", "repo", "status", "priority"],
+      usage="gilir list [--project <id>] [--repo <id>] [--status <s1,s2>] [--priority <priority>] [--search <query>] [--limit <n>] [--all]",
+      summary="List tasks, active queue first.",
+      flags=["project", "repo", "status", "priority", "search", "limit"],
+      bool_flags=["all"],
       build=Some(fn(_positionals, flags) raise Usage {
         let args : Map[String, @json.Json] = Map([])
         add_id_flag(args, flags, "project", "project_id", "project id")
         add_id_flag(args, flags, "repo", "repo_id", "repo id")
-        add_string_flag(args, flags, "status", "status")
+        match flags.get("status") {
+          Some(value) => {
+            let statuses : Array[@json.Json] = []
+            for part in value.split(",") {
+              let trimmed = go_trim_space(part.to_owned())
+              if trimmed.length() == 0 {
+                raise UsageError("invalid status value \"\"")
+              }
+              statuses.push(@json.Json::string(trimmed))
+            }
+            args["statuses"] = @json.Json::array(statuses)
+          }
+          None => ()
+        }
         add_string_flag(args, flags, "priority", "priority")
+        match flags.get("search") {
+          Some(value) => {
+            let trimmed = go_trim_space(value)
+            if trimmed.length() == 0 {
+              raise UsageError("flag --search requires a non-empty value")
+            }
+            args["search"] = @json.Json::string(trimmed)
+          }
+          None => ()
+        }
+        match flags.get("limit") {
+          Some(value) => {
+            let limit = parse_non_negative_int("limit", value)
+            args["limit"] = @json.Json::number(limit.to_double())
+          }
+          None => ()
+        }
+        if flags.get("all").unwrap_or("") == "true" {
+          args["include_all"] = @json.Json::boolean(true)
+        }
         @json.Json::object(args)
+      }),
+      human=Some(fn(value, context) {
+        render_task_list(value, context.flags, context.now)
       }),
     ),
     spec(
@@ -247,7 +293,7 @@ pub fn command_specs() -> Array[Spec] {
           "id": @json.Json::string(parse_task_id(positionals[0])),
         })
       }),
-      human=Some(fn(value) { render_task_detail(value) }),
+      human=Some(fn(value, _context) { render_task_detail(value) }),
     ),
     spec(
       "delete",
@@ -479,7 +525,7 @@ pub fn command_specs() -> Array[Spec] {
       build=Some(fn(positionals, flags) raise Usage {
         build_self_update(positionals, flags)
       }),
-      human=Some(fn(value) { render_self_update(value) }),
+      human=Some(fn(value, _context) { render_self_update(value) }),
     ),
     spec(
       "version",
@@ -951,6 +997,20 @@ fn parse_id(kind : String, value : String) -> Int64 raise Usage {
     raise UsageError(message)
   }
   id
+}
+
+///|
+/// Parse a non-negative integer argument such as a list limit.
+fn parse_non_negative_int(kind : String, value : String) -> Int raise Usage {
+  let message = "invalid \{kind} \{go_quote(value)}: must be a non-negative integer"
+  if !is_positive_integer(value) {
+    raise UsageError(message)
+  }
+  let number = @string.parse_int(value) catch { _ => raise UsageError(message) }
+  if number < 0 {
+    raise UsageError(message)
+  }
+  number
 }
 
 ///|
