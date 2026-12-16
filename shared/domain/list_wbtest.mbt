@@ -172,8 +172,9 @@ test "listing orders by urgency group then priority or completion time" {
     list_task(8, Todo(Queued), Urgent, 1L),
     list_task(9, Todo(Queued), Medium, 20L),
     list_task(10, Backlog, Low, 1L),
-    list_task(11, Done, Low, 100L),
-    list_task(12, Done, Urgent, 200L),
+    list_task(11, Done, Urgent, 100L),
+    list_task(12, Done, Low, 200L),
+    list_task(14, Done, Low, 200L),
   ]
   let page = list_page(tasks, [], [], [], list_query(include_all=true))
   assert_eq(list_ids(page), [
@@ -187,9 +188,26 @@ test "listing orders by urgency group then priority or completion time" {
     "GILIR-7",
     "GILIR-6",
     "GILIR-10",
+    "GILIR-14",
     "GILIR-12",
     "GILIR-11",
   ])
+}
+
+///|
+test "search case folds Unicode text" {
+  let tasks = [
+    list_task(1, Todo(Queued), Medium, 1L, title="Réparer le registre"),
+    list_task(2, Done, Medium, 1L, title="Straße"),
+  ]
+  assert_eq(
+    list_ids(list_page(tasks, [], [], [], list_query(search=Some("RÉPARER")))),
+    ["GILIR-1"],
+  )
+  assert_eq(
+    list_ids(list_page(tasks, [], [], [], list_query(search=Some("STRASSE")))),
+    ["GILIR-2"],
+  )
 }
 
 ///|

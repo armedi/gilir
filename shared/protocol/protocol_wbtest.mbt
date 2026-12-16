@@ -726,13 +726,10 @@ test "task.list decodes scope, statuses, search and limit" {
     }
     _ => fail("wrong command")
   }
-  let null_statuses = @json.parse("{\"statuses\":null}") catch {
-    _ => fail("bad json")
-  }
-  match Command::from_wire("task.list", null_statuses) {
-    TaskList(statuses~, ..) => assert_eq(statuses.length(), 0)
-    _ => fail("wrong command")
-  }
+  assert_eq(
+    command_error("task.list", "{\"statuses\":null}"),
+    "statuses must be an array",
+  )
 }
 
 ///|

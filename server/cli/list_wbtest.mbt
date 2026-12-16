@@ -237,6 +237,36 @@ async test "list empty states keep the hidden footer" {
 }
 
 ///|
+test "list display width counts wide characters and ignores combining marks" {
+  assert_eq(list_display_width("界"), 2)
+  assert_eq(list_display_width("[p/界]"), 6)
+  assert_eq(list_display_width("e\u{0301}"), 1)
+  assert_eq(list_pad_right("[界]", 5), "[界] ")
+}
+
+///|
+async test "list keeps multiline titles on one line" {
+  let payload = list_envelope(
+    tasks=[
+      list_row_json(
+        "GILIR-1",
+        "todo.queued",
+        "medium",
+        "First\nline\tsecond",
+        "p",
+        "r",
+        1000L,
+        1000L,
+      ),
+    ],
+    total=1,
+  )
+  let outcome = list_run(payload, ["list"], 2000L)
+  assert_true(outcome.stdout.contains("First line second"))
+  assert_false(outcome.stdout.contains("First\nline"))
+}
+
+///|
 async test "list truncates detail to 80 characters and ages compactly" {
   let now = 1_000_000_000L
   let detail = "word ".repeat(30).trim().to_owned()

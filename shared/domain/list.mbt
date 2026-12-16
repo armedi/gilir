@@ -166,7 +166,7 @@ fn search_tokens(search : String?) -> Array[String] {
       for ch in text {
         if ch.is_whitespace() {
           if current.length() > 0 {
-            tokens.push(current.to_lower())
+            tokens.push(@casefold.case_fold(current))
             current = ""
           }
         } else {
@@ -174,7 +174,7 @@ fn search_tokens(search : String?) -> Array[String] {
         }
       }
       if current.length() > 0 {
-        tokens.push(current.to_lower())
+        tokens.push(@casefold.case_fold(current))
       }
       tokens
     }
@@ -182,15 +182,15 @@ fn search_tokens(search : String?) -> Array[String] {
 }
 
 ///|
-/// Every token must appear (ASCII case-insensitively) in at least one of title,
-/// body or the raw status detail; different tokens may match different fields.
+/// Every token must appear (case-folded) in at least one of title, body or the
+/// raw status detail; different tokens may match different fields.
 fn matches_search(task : Task, tokens : Array[String]) -> Bool {
   if tokens.length() == 0 {
     return true
   }
-  let title = task.title.to_lower()
-  let body = task.body.to_lower()
-  let detail = task.status_detail.to_lower()
+  let title = @casefold.case_fold(task.title)
+  let body = @casefold.case_fold(task.body)
+  let detail = @casefold.case_fold(task.status_detail)
   for token in tokens {
     if !title.contains(token) && !body.contains(token) &&
       !detail.contains(token) {
@@ -245,6 +245,22 @@ pub fn build_task_list_page(
   let statuses_by_id : Map[Int64, TaskStatus] = Map([])
   for task in tasks {
     statuses_by_id[task.id.value] = task.status
+  }
+  // Group direct unresolved blockers by dependent id once, so summarizing the
+  // displayed rows never rescans every dependency.
+  let unresolved_by_task : Map[Int64, Array[TaskId]] = Map([])
+  for edge in dependencies {
+    match statuses_by_id.get(edge.depends_on.value) {
+      Some(status) if !status.clears_dependency() => {
+        let key = edge.task_id.value
+        let existing = unresolved_by_task.get(key).unwrap_or([])
+        if !existing.contains(edge.depends_on) {
+          existing.push(edge.depends_on)
+        }
+        unresolved_by_task[key] = existing
+      }
+      _ => ()
+    }
   }
   let tokens = search_tokens(query.search)
   let has_statuses = query.statuses.length() > 0
@@ -314,18 +330,9 @@ pub fn build_task_list_page(
       collapse_whitespace(task.status_detail),
       200,
     )
-    let blockers : Array[TaskId] = []
-    for edge in dependencies {
-      if edge.task_id == task.id {
-        match statuses_by_id.get(edge.depends_on.value) {
-          Some(status) =>
-            if !status.clears_dependency() &&
-              !blockers.contains(edge.depends_on) {
-              blockers.push(edge.depends_on)
-            }
-          None => ()
-        }
-      }
+    let blockers = match unresolved_by_task.get(task.id.value) {
+      Some(list) => list.copy()
+      None => []
     }
     blockers.sort_by(fn(left, right) { left.compare(right) })
     summaries.push({

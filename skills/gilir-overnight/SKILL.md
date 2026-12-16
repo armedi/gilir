@@ -38,7 +38,7 @@ Start immediately; state assumed defaults in one line.
 ## Wake-up pass
 
 1. If the deadline has passed, run teardown and stop; take no other action.
-2. Check in-scope tasks (`gilir list --json`).
+2. Check in-scope tasks (`gilir list --json --limit 0`).
 3. For each `waiting`, `blocked`, or `failed` task, inspect `gilir show <task_id> --json` and recent messages (`opencode session export <session_id>`).
 4. Log quiet ticks in one line.
 

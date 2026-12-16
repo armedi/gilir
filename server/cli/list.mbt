@@ -81,6 +81,62 @@ fn list_age(now : Int64, timestamp : Int64) -> String {
 }
 
 ///|
+fn list_char_width(ch : Char) -> Int {
+  let code = ch.to_int()
+  if code == 0 || code < 0x20 || (code >= 0x7F && code < 0xA0) {
+    return 0
+  }
+  if (code >= 0x0300 && code <= 0x036F) ||
+    (code >= 0x1AB0 && code <= 0x1AFF) ||
+    (code >= 0x1DC0 && code <= 0x1DFF) ||
+    (code >= 0x20D0 && code <= 0x20FF) ||
+    (code >= 0xFE00 && code <= 0xFE0F) ||
+    (code >= 0xFE20 && code <= 0xFE2F) ||
+    code == 0x200B ||
+    code == 0x200C ||
+    code == 0x200D {
+    return 0
+  }
+  if code >= 0x1100 &&
+    (code <= 0x115F ||
+    code == 0x2329 ||
+    code == 0x232A ||
+    (code >= 0x2E80 && code <= 0xA4CF && code != 0x303F) ||
+    (code >= 0xAC00 && code <= 0xD7A3) ||
+    (code >= 0xF900 && code <= 0xFAFF) ||
+    (code >= 0xFE10 && code <= 0xFE19) ||
+    (code >= 0xFE30 && code <= 0xFE6F) ||
+    (code >= 0xFF00 && code <= 0xFF60) ||
+    (code >= 0xFFE0 && code <= 0xFFE6) ||
+    (code >= 0x1F300 && code <= 0x1FAFF) ||
+    (code >= 0x20000 && code <= 0x3FFFD)) {
+    return 2
+  }
+  1
+}
+
+///|
+/// Terminal display width: wide/fullwidth characters take two columns and
+/// combining marks take none, so table columns align in real terminals.
+fn list_display_width(text : String) -> Int {
+  let mut width = 0
+  for ch in text {
+    width = width + list_char_width(ch)
+  }
+  width
+}
+
+///|
+fn list_pad_right(text : String, width : Int) -> String {
+  let current = list_display_width(text)
+  if current >= width {
+    text
+  } else {
+    text + " ".repeat(width - current)
+  }
+}
+
+///|
 /// Render a `task.list` result as grouped compact lines. A payload without a
 /// usable `tasks` array falls back to the generic dump.
 pub fn render_task_list(
@@ -117,7 +173,7 @@ pub fn render_task_list(
       "[" + project + "/" + repo + "]"
     }
     let status = list_string_field(item, "status")
-    let title = list_string_field(item, "title")
+    let title = @domain.collapse_whitespace(list_string_field(item, "title"))
     let raw_detail = list_string_field(item, "status_detail")
     let detail = if raw_detail.length() == 0 {
       ""
@@ -201,17 +257,17 @@ pub fn render_task_list(
     let mut repo_width = 0
     let mut status_width = 0
     for row in rows {
-      if row.id.length() > id_width {
-        id_width = row.id.length()
+      if list_display_width(row.id) > id_width {
+        id_width = list_display_width(row.id)
       }
-      if row.priority.length() > priority_width {
-        priority_width = row.priority.length()
+      if list_display_width(row.priority) > priority_width {
+        priority_width = list_display_width(row.priority)
       }
-      if !omit_repo && row.repo_tag.length() > repo_width {
-        repo_width = row.repo_tag.length()
+      if !omit_repo && list_display_width(row.repo_tag) > repo_width {
+        repo_width = list_display_width(row.repo_tag)
       }
-      if row.status.length() > status_width {
-        status_width = row.status.length()
+      if list_display_width(row.status) > status_width {
+        status_width = list_display_width(row.status)
       }
     }
     let groups = [
@@ -246,15 +302,15 @@ pub fn render_task_list(
       for row in members {
         let line = StringBuilder()
         line.write_string("  ")
-        line.write_string(pad_right(row.id, id_width))
+        line.write_string(list_pad_right(row.id, id_width))
         line.write_string("  ")
-        line.write_string(pad_right(row.priority, priority_width))
+        line.write_string(list_pad_right(row.priority, priority_width))
         if !omit_repo {
           line.write_string("  ")
-          line.write_string(pad_right(row.repo_tag, repo_width))
+          line.write_string(list_pad_right(row.repo_tag, repo_width))
         }
         line.write_string("  ")
-        line.write_string(pad_right(row.status, status_width))
+        line.write_string(list_pad_right(row.status, status_width))
         line.write_string("  ")
         line.write_string(row.title)
         if row.detail.length() > 0 {

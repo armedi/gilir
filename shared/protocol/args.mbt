@@ -352,7 +352,11 @@ fn ArgReader::status_filters(
 ) -> Array[@domain.StatusFilter] {
   self.seen.insert(key)
   match self.fields.get(key) {
-    None | Some(@json.Json::Null) => []
+    None => []
+    Some(@json.Json::Null) => {
+      self.fail_type("\{key} must be an array")
+      []
+    }
     Some(@json.Json::Array(items)) => {
       let filters : Array[@domain.StatusFilter] = []
       for item in items {
