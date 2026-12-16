@@ -40,6 +40,17 @@ pub fn skill_markdown() -> String {
     #|`in-progress` automatically, except when it is `blocked.manual`: a manual block
     #|is a human decision and OpenCode activity never lifts it.
     #|
+    #|## Listing tasks
+    #|
+    #|`gilir list` shows the active queue only (everything except `backlog` and
+    #|`done`), grouped by urgency and capped at 30 rows. `--all` widens the scope
+    #|to every status, `--status <s1,s2>` selects comma-separated parent or leaf
+    #|states, and `--search <query>` matches every whitespace-separated term
+    #|case-insensitively across title, body and status detail in all statuses
+    #|(including backlog and done). The cap is independent of `--all`: use
+    #|`--limit <n>` for another cap or `--limit 0` for unlimited. The list rows
+    #|are summaries; run `gilir show <task_id>` for the full body and activity.
+    #|
     #|## Working a task
     #|
     #|The brief in your opening message is the task as dispatched. Run

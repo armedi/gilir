@@ -62,11 +62,14 @@ pub fn QueueFilters::args(self : QueueFilters) -> Json {
     }
   }
   if self.status.length() > 0 {
-    args.set("status", Json::string(self.status))
+    args.set("statuses", Json::array([Json::string(self.status)]))
   }
   if self.priority.length() > 0 {
     args.set("priority", Json::string(self.priority))
   }
+  // The dashboard always wants the full list: every status group and no cap.
+  args.set("include_all", Json::boolean(true))
+  args.set("limit", Json::number(0.0))
   Json::object(args)
 }
 
@@ -157,22 +160,26 @@ pub fn queue_task_from_json(value : Json) -> QueueTask? {
 }
 
 ///|
-/// Decode a `task.list` payload and sort it for display, dropping tombstoned
-/// ids. A non-array payload yields an empty list, matching main's `asArray`.
+/// Decode a `task.list` envelope and sort its rows for display, dropping
+/// tombstoned ids. A payload without a `tasks` array yields an empty list.
 pub fn queue_tasks(value : Json, deleted : Array[String]) -> Array[QueueTask] {
   let items : Array[QueueTask] = []
-  match value {
-    Json::Array(entries) =>
-      for entry in entries {
-        match queue_task_from_json(entry) {
-          Some(task) =>
-            if !deleted.contains(task.id) {
-              items.push(task)
-            }
-          None => ()
-        }
+  let entries = match value {
+    Json::Object(fields) =>
+      match fields.get("tasks") {
+        Some(Json::Array(entries)) => entries
+        _ => []
       }
-    _ => ()
+    _ => []
+  }
+  for entry in entries {
+    match queue_task_from_json(entry) {
+      Some(task) =>
+        if !deleted.contains(task.id) {
+          items.push(task)
+        }
+      None => ()
+    }
   }
   sort_queue_tasks(items)
 }

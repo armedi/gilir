@@ -18,6 +18,8 @@ using @domain {
   type Dependency,
   type DomainEvent,
   type TaskFilter,
+  type TaskListPage,
+  type TaskListQuery,
   type TaskDetail,
   type StatusFilter,
 }

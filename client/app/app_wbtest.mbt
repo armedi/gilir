@@ -1251,6 +1251,33 @@ test "a task toggle is ignored while editing or saving" {
 }
 
 ///|
+test "task_array reads summary rows from the task.list envelope" {
+  let payload = @json.parse(
+    "{\"tasks\":[{\"id\":\"GILIR-5\",\"project_id\":1,\"project\":\"p\",\"repo_id\":2,\"repo\":\"r\",\"title\":\"Fix\",\"status\":\"waiting.input\",\"status_detail\":\"why\",\"priority\":\"high\",\"blocked_by\":[\"GILIR-1\"],\"status_since\":10,\"updated_at\":11}],\"total\":1,\"hidden\":{},\"truncated\":0}",
+  ) catch {
+    _ => fail("fixture must parse")
+  }
+  let tasks = task_array(payload)
+  assert_eq(tasks.length(), 1)
+  assert_eq(tasks[0].id.to_string(), "GILIR-5")
+  assert_eq(tasks[0].project_id, 1L)
+  assert_eq(tasks[0].repo_id, 2L)
+  assert_eq(tasks[0].priority, @domain.High)
+  assert_eq(tasks[0].status, @domain.Waiting(@domain.Input))
+  assert_eq(tasks[0].status_detail, "why")
+  assert_eq(tasks[0].body, "")
+  assert_eq(tasks[0].worktree, None)
+  assert_eq(tasks[0].status_since, 10L)
+  assert_eq(tasks[0].updated_at, 11L)
+  let legacy_array = @json.parse(
+    "[{\"id\":\"GILIR-5\",\"project_id\":1,\"repo_id\":2,\"title\":\"Fix\",\"status\":\"waiting.input\"}]",
+  ) catch {
+    _ => fail("fixture must parse")
+  }
+  assert_eq(task_array(legacy_array).length(), 0)
+}
+
+///|
 test "a task toggle on an unmappable source changes nothing" {
   let emit = no_emit()
   let model = loaded(opened(1), body_detail(body_task(1, "just text", 10L)))

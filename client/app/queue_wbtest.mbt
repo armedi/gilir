@@ -226,9 +226,14 @@ test "the decoder canonicalises ids and drops only non-objects" {
 }
 
 ///|
-test "task.list arguments omit unset filters and send set ones" {
+test "task.list arguments always include the full queue, and status uses statuses" {
   let empty = empty_filters()
-  assert_eq(empty.args().stringify(), "{}")
+  let empty_text = empty.args().stringify()
+  assert_true(empty_text.contains("\"include_all\":true"))
+  assert_true(empty_text.contains("\"limit\":0"))
+  assert_false(empty_text.contains("project_id"))
+  assert_false(empty_text.contains("repo_id"))
+  assert_false(empty_text.contains("statuses"))
   let filters : QueueFilters = {
     project: "3",
     repo: "4",
@@ -238,8 +243,30 @@ test "task.list arguments omit unset filters and send set ones" {
   let text = filters.args().stringify()
   assert_true(text.contains("\"project_id\":3"))
   assert_true(text.contains("\"repo_id\":4"))
-  assert_true(text.contains("\"status\":\"todo\""))
+  assert_true(text.contains("\"statuses\":[\"todo\"]"))
+  assert_false(text.contains("\"status\":"))
   assert_true(text.contains("\"priority\":\"high\""))
+  assert_true(text.contains("\"include_all\":true"))
+  assert_true(text.contains("\"limit\":0"))
+}
+
+///|
+test "queue_tasks reads the envelope tasks array and drops non-envelopes" {
+  let payload = @json.parse(
+    "{\"tasks\":[{\"id\":\"GILIR-2\",\"project_id\":1,\"repo_id\":1,\"title\":\"B\",\"status\":\"waiting.input\",\"status_detail\":\"why\",\"priority\":\"high\",\"status_since\":5,\"updated_at\":20},{\"id\":\"GILIR-1\",\"project_id\":1,\"repo_id\":1,\"title\":\"A\",\"status\":\"todo.queued\",\"priority\":\"low\",\"updated_at\":10}],\"total\":2,\"hidden\":{\"done\":3},\"truncated\":0}",
+  ) catch {
+    _ => fail("fixture must parse")
+  }
+  let rows = queue_tasks(payload, ["GILIR-1"])
+  assert_eq(queue_task_ids(rows), ["GILIR-2"])
+  assert_eq(rows[0].status, "waiting.input")
+  assert_eq(rows[0].status_detail, "why")
+  let legacy_array = @json.parse(
+    "[{\"id\":\"GILIR-1\",\"status\":\"todo.queued\"}]",
+  ) catch {
+    _ => fail("fixture must parse")
+  }
+  assert_eq(queue_tasks(legacy_array, []).length(), 0)
 }
 
 ///|
@@ -280,10 +307,12 @@ test "rpc arguments round-trip through the request envelope" {
     priority: "",
   }
   let body = rpc_request("task.list", filters.args()).stringify()
-  // The dashboard speaks as main's `user` actor and sends only the set filters.
+  // The dashboard speaks as main's `user` actor and sends the envelope scope.
   assert_true(body.contains("\"actor\":\"user\""))
   assert_true(body.contains("\"project_id\":2"))
-  assert_true(body.contains("\"status\":\"in-review\""))
+  assert_true(body.contains("\"statuses\":[\"in-review\"]"))
+  assert_true(body.contains("\"include_all\":true"))
+  assert_true(body.contains("\"limit\":0"))
   assert_false(body.contains("repo_id"))
   assert_false(body.contains("priority"))
 }

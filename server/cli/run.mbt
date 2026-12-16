@@ -26,6 +26,7 @@ pub async fn run(
   argv : Array[String],
   default_actor~ : String,
   execute~ : async (String, String, @json.Json) -> @json.Json raise,
+  now~ : () -> Int64 = @store.Store::now,
 ) -> Outcome {
   let (args, parse_error) = parse_arguments(
     argv, known_flags(), known_bool_flags(),
@@ -150,8 +151,9 @@ pub async fn run(
   if args.json {
     return { code: 0, stdout: json_text(value), stderr: "" }
   }
+  let context : HumanContext = { flags: args.flags, now, }
   let rendered = match spec.human {
-    Some(human) => human(value)
+    Some(human) => human(value, context)
     None => human_text(value)
   }
   { code: 0, stdout: rendered, stderr: "" }

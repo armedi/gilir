@@ -11,6 +11,7 @@ using @domain {
   type Priority,
   type QueueSettings,
   type TaskDetail,
+  type TaskListPage,
   type Comment,
   type Activity,
   type Session,
@@ -19,6 +20,7 @@ using @domain {
   project_json,
   repo_json,
   task_json,
+  task_list_page_json,
   comment_json,
   activity_json,
   session_json,
@@ -97,8 +99,11 @@ pub(all) enum Command {
   TaskList(
     project_id~ : Int64?,
     repo_id~ : Int64?,
-    status~ : StatusFilter?,
+    statuses~ : Array[StatusFilter],
+    include_all~ : Bool,
     priority~ : Priority?,
+    search~ : String?,
+    limit~ : Int32,
   )
   TaskCreate(
     project_id~ : Int64?,
@@ -183,7 +188,7 @@ pub(all) enum CommandResult {
   Project(Project)
   Repos(Array[Repo])
   Repo(Repo)
-  Tasks(Array[Task])
+  TaskSummaries(TaskListPage)
   Task(Task)
   Detail(TaskDetail)
   CommentResult(Comment)
@@ -371,8 +376,11 @@ pub fn Command::from_wire(
       TaskList(
         project_id=reader.opt_id("project_id"),
         repo_id=reader.opt_positive_int("repo_id"),
-        status=reader.status_filter("status"),
+        statuses=reader.status_filters("statuses"),
+        include_all=reader.opt_bool("include_all").unwrap_or(false),
         priority=reader.priority("priority"),
+        search=reader.search("search"),
+        limit=reader.task_list_limit("limit"),
       )
     "task.create" => {
       // Main's command layer validates the ids before the title, and the title
@@ -489,7 +497,7 @@ pub fn CommandResult::to_json(self : CommandResult) -> @json.Json {
     Project(project) => project_json(project)
     Repos(items) => @json.Json::array(items.map(fn(repo) { repo_json(repo) }))
     Repo(repo) => repo_json(repo)
-    Tasks(items) => @json.Json::array(items.map(fn(task) { task_json(task) }))
+    TaskSummaries(page) => task_list_page_json(page)
     Task(task) => task_json(task)
     Detail(detail) => task_detail_json(detail)
     CommentResult(comment) => comment_json(comment)

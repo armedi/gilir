@@ -1219,18 +1219,22 @@ fn cmd_tasks(filters : QueueFilters, emit : @cmd.Emit[Msg]) -> @cmd.Cmd {
 }
 
 ///|
-/// Decode a `task.list` payload as the typed `@domain.Task` rows the inspector's
+/// Decode a `task.list` envelope as the typed `@domain.Task` rows the inspector's
 /// blocker picker needs. A row that does not decode is skipped: the picker is a
 /// convenience and main's `blockerSource` degrades the same way.
 fn task_array(value : @json.Json) -> Array[Task] {
   let items : Array[Task] = []
-  match value {
-    @json.Json::Array(entries) =>
-      for entry in entries {
-        let task = @protocol.task_from_json(entry) catch { _ => continue }
-        items.push(task)
+  let entries = match value {
+    @json.Json::Object(fields) =>
+      match fields.get("tasks") {
+        Some(@json.Json::Array(entries)) => entries
+        _ => []
       }
-    _ => ()
+    _ => []
+  }
+  for entry in entries {
+    let task = @protocol.task_from_json(entry) catch { _ => continue }
+    items.push(task)
   }
   items
 }
@@ -1242,7 +1246,10 @@ fn task_array(value : @json.Json) -> Array[Task] {
 fn cmd_project_tasks(emit : @cmd.Emit[Msg]) -> @cmd.Cmd {
   rpc_cmd(
     "task.list",
-    @json.Json::object({}),
+    @json.Json::object({
+      "include_all": @json.Json::boolean(true),
+      "limit": @json.Json::number(0.0),
+    }),
     slot="task.list.projects",
     fn(result) {
       match result {
@@ -1536,6 +1543,8 @@ fn cmd_blocker_tasks(emit : @cmd.Emit[Msg], project_id : Int64) -> @cmd.Cmd {
     "task.list",
     @json.Json::object({
       "project_id": @json.Json::number(project_id.to_double()),
+      "include_all": @json.Json::boolean(true),
+      "limit": @json.Json::number(0.0),
     }),
     slot="task.list.blockers",
     fn(result) {

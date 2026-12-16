@@ -347,7 +347,12 @@ GILIR_URL=http://127.0.0.1:9000 gilir list
 Every task is in exactly one state of a hierarchical state machine. `status` is
 always the exact leaf, such as `todo.changes_requested` or `waiting.input`, and
 `status_detail` says what a waiting, blocked or failed task is waiting on.
-`gilir list --status <parent>` matches every leaf below a parent state.
+`gilir list --status <parent>` matches every leaf below a parent state;
+`--status <s1,s2>` accepts a comma-separated list. By default `gilir list`
+shows only the active queue (hiding `backlog` and `done`), ordered by urgency
+and capped at 30 rows. `--all` includes every state, `--search <query>`
+searches title, body and status detail across all statuses, and `--limit <n>`
+(or `--limit 0` for unlimited) adjusts the cap independently of `--all`.
 
 | Parent | Leaves | Holds a slot |
 | --- | --- | --- |

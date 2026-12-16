@@ -2,6 +2,7 @@ import {
   "moonbitlang/core/json",
   "moonbitlang/core/string",
   "moonbitlang/core/debug",
+  "moonbit-community/unicode-casefold" @casefold,
 }
 
 supported_targets = "wasm+js+native"

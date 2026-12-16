@@ -97,10 +97,26 @@ pub async fn App::execute(
       self.store.remove_repo(actor, id)
       @protocol.Ok
     }
-    @protocol.TaskList(project_id~, repo_id~, status~, priority~) =>
-      @protocol.Tasks(
-        self.store.list_tasks({ project_id, repo_id, status, priority, }),
-      )
+    @protocol.TaskList(
+      project_id~,
+      repo_id~,
+      statuses~,
+      include_all~,
+      priority~,
+      search~,
+      limit~,
+    ) => {
+      let query : @domain.TaskListQuery = {
+        project_id,
+        repo_id,
+        statuses,
+        include_all,
+        priority,
+        search,
+        limit,
+      }
+      @protocol.TaskSummaries(self.store.list_task_summaries(query))
+    }
     @protocol.TaskCreate(
       project_id~,
       repo_id~,
