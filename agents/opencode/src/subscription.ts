@@ -3,13 +3,13 @@ import { setTimeout as sleep } from "node:timers/promises"
 import type { Plugin } from "@opencode/plugin"
 import { followFeed, relevance, type Scope } from "./feed.ts"
 
-/** What an orchestrator asked for, stored under `watch/<session-id>`. */
-export interface Registration extends Scope {
+/** What an orchestrator asked for, stored under `subscription/<session-id>`. */
+export interface Subscription extends Scope {
   readonly url: string
   readonly prompt: string
 }
 
-/** What the watcher knows about an orchestrator, stored under `state/<session-id>`. */
+/** How far a subscriber has been served, stored under `state/<session-id>`. */
 interface State {
   /** The Gilir that `cursor` belongs to. */
   url: string
@@ -20,15 +20,16 @@ interface State {
   workers: Record<string, string>
 }
 
-interface Watcher {
-  readonly registration: string
+/** An orchestrator that is being served. */
+interface Subscriber {
+  readonly subscription: string
   readonly wake: (reason: string) => void
   readonly remember: (worker: string, task: string) => void
   readonly forget: (worker: string) => string | undefined
   readonly stop: () => Promise<void>
 }
 
-const WATCH = "watch/"
+const SUBSCRIPTION = "subscription/"
 const STATE = "state/"
 const LEASE = "lease"
 const BEAT_MS = 20_000
@@ -50,27 +51,28 @@ const EVENTS = [
 /**
  * OpenCode loads the plugin, module included, once per location, and every copy
  * receives every event. The copies take turns through the global object, so one
- * of them watches at a time.
+ * of them serves the subscriptions at a time.
  */
-const shared: { turn: Promise<unknown>; poke: () => void } = ((globalThis as any)[Symbol.for("opencode-gilir.watch")] ??= {
+const SHARED = Symbol.for("opencode-gilir.subscriptions")
+const shared: { turn: Promise<unknown>; poke: () => void } = ((globalThis as any)[SHARED] ??= {
   turn: Promise.resolve(),
   poke: () => {},
 })
 
-/** Register an orchestrator, replacing its earlier registration. */
-export async function register(ctx: Plugin.Context, sessionID: string, registration: Registration): Promise<void> {
-  await ctx.storage.set(WATCH + sessionID, JSON.parse(JSON.stringify(registration)))
+/** Subscribe an orchestrator, replacing its earlier subscription. */
+export async function subscribe(ctx: Plugin.Context, sessionID: string, subscription: Subscription): Promise<void> {
+  await ctx.storage.set(SUBSCRIPTION + sessionID, JSON.parse(JSON.stringify(subscription)))
   shared.poke()
 }
 
-/** Remove a registration, and with it the wakes that are still held. */
-export async function unregister(ctx: Plugin.Context, sessionID: string): Promise<void> {
-  await ctx.storage.remove(WATCH + sessionID)
+/** End a subscription, and with it the wakes that are still held. */
+export async function unsubscribe(ctx: Plugin.Context, sessionID: string): Promise<void> {
+  await ctx.storage.remove(SUBSCRIPTION + sessionID)
   shared.poke()
 }
 
-/** Watch for every registered orchestrator once it is this copy's turn. Returns the cleanup. */
-export function startWatching(ctx: Plugin.Context): () => Promise<void> {
+/** Serve every subscription once it is this copy's turn. Returns the cleanup. */
+export function serveSubscriptions(ctx: Plugin.Context): () => Promise<void> {
   const stop = new AbortController()
   const previous = shared.turn
   const mine = (async () => {
@@ -90,21 +92,21 @@ export function startWatching(ctx: Plugin.Context): () => Promise<void> {
 async function lead(ctx: Plugin.Context, outer: AbortSignal): Promise<void> {
   const failed = new AbortController()
   const signal = AbortSignal.any([outer, failed.signal])
-  const watchers = new Map<string, Watcher>()
+  const subscribers = new Map<string, Subscriber>()
   const owner = randomUUID()
 
   const drop = async (sessionID: string) => {
-    const watcher = watchers.get(sessionID)
-    watchers.delete(sessionID)
-    await watcher?.stop()
+    const subscriber = subscribers.get(sessionID)
+    subscribers.delete(sessionID)
+    await subscriber?.stop()
   }
 
   let poked = Promise.withResolvers<void>()
   shared.poke = () => poked.resolve()
 
   const events = (async () => {
-    for await (const event of subscribe(ctx, signal)) {
-      if (watchers.size) await onEvent(ctx, watchers, event).catch(() => {})
+    for await (const event of sessionEvents(ctx, signal)) {
+      if (subscribers.size) await onEvent(ctx, subscribers, event).catch(() => {})
     }
   })()
     .catch(() => {})
@@ -114,31 +116,31 @@ async function lead(ctx: Plugin.Context, outer: AbortSignal): Promise<void> {
   try {
     while (!signal.aborted) {
       poked = Promise.withResolvers<void>()
-      const registrations = await scan<Registration>(ctx, WATCH)
-      const lease = registrations.size ? await takeLease(ctx, owner) : "none"
-      for (const [sessionID, watcher] of watchers) {
-        const registration = registrations.get(sessionID)
-        if (lease === "none" || JSON.stringify(registration) !== watcher.registration) await drop(sessionID)
-        if (!registration) await ctx.storage.remove(STATE + sessionID)
+      const subscriptions = await scan<Subscription>(ctx, SUBSCRIPTION)
+      const lease = subscriptions.size ? await takeLease(ctx, owner) : "none"
+      for (const [sessionID, subscriber] of subscribers) {
+        const subscription = subscriptions.get(sessionID)
+        if (lease === "none" || JSON.stringify(subscription) !== subscriber.subscription) await drop(sessionID)
+        if (!subscription) await ctx.storage.remove(STATE + sessionID)
       }
       if (lease !== "none") {
-        for (const [sessionID, registration] of registrations) {
-          if (watchers.has(sessionID)) continue
-          const watcher = await watch(ctx, sessionID, registration)
-          watchers.set(sessionID, watcher)
-          if (lease === "recovered") watcher.wake("OpenCode did not shut down cleanly; events may have been missed")
+        for (const [sessionID, subscription] of subscriptions) {
+          if (subscribers.has(sessionID)) continue
+          const subscriber = await serve(ctx, sessionID, subscription)
+          subscribers.set(sessionID, subscriber)
+          if (lease === "recovered") subscriber.wake("OpenCode did not shut down cleanly; events may have been missed")
         }
       }
-      if (!registrations.size) await releaseLease(ctx, owner)
-      // Another OpenCode process on the same data can change registrations too, hence the beat.
+      if (!subscriptions.size) await releaseLease(ctx, owner)
+      // Another OpenCode process on the same data can change subscriptions too, hence the beat.
       await unlessAborted(
-        registrations.size ? Promise.race([poked.promise, pause(BEAT_MS, signal)]) : poked.promise,
+        subscriptions.size ? Promise.race([poked.promise, pause(BEAT_MS, signal)]) : poked.promise,
         signal,
       )
     }
   } finally {
     failed.abort()
-    await Promise.all([...watchers.keys()].map(drop))
+    await Promise.all([...subscribers.keys()].map(drop))
     await events
     await releaseLease(ctx, owner)
   }
@@ -160,53 +162,51 @@ async function releaseLease(ctx: Plugin.Context, owner: string): Promise<void> {
   if (lease?.owner === owner) await ctx.storage.remove(LEASE)
 }
 
-const subscribe = (ctx: Plugin.Context, signal: AbortSignal) => ctx.event.subscribe({ types: [...EVENTS], signal })
-type WatchedEvent = ReturnType<typeof subscribe> extends AsyncIterable<infer Event> ? Event : never
+const sessionEvents = (ctx: Plugin.Context, signal: AbortSignal) => ctx.event.subscribe({ types: [...EVENTS], signal })
+type SessionEvent = ReturnType<typeof sessionEvents> extends AsyncIterable<infer Event> ? Event : never
 
-async function onEvent(ctx: Plugin.Context, watchers: Map<string, Watcher>, event: WatchedEvent): Promise<void> {
+async function onEvent(ctx: Plugin.Context, subscribers: Map<string, Subscriber>, event: SessionEvent): Promise<void> {
   const sessionID = event.type === "form.created" ? event.data.form.sessionID : event.data.sessionID
   if (event.type === "session.deleted") {
-    if (watchers.has(sessionID)) {
-      return unregister(ctx, sessionID)
-    }
-    for (const watcher of watchers.values()) {
-      const task = watcher.forget(sessionID)
-      if (task) watcher.wake(`${task}: worker ${sessionID} was deleted`)
+    if (subscribers.has(sessionID)) return unsubscribe(ctx, sessionID)
+    for (const subscriber of subscribers.values()) {
+      const task = subscriber.forget(sessionID)
+      if (task) subscriber.wake(`${task}: worker ${sessionID} was deleted`)
     }
     return
   }
 
   const session = event.type === "session.created" ? event.data : await ctx.session.get({ sessionID })
   const tag = session.metadata?.gilirRun as { orchestrator?: unknown; task?: unknown } | undefined
-  const watcher = watchers.get(String(tag?.orchestrator))
-  if (!watcher) return
+  const subscriber = subscribers.get(String(tag?.orchestrator))
+  if (!subscriber) return
   // Subagents inherit the tag. Their questions count, but only the worker itself can finish.
   const task = String(tag?.task)
   const isWorker = !session.parentID
-  if (isWorker) watcher.remember(sessionID, task)
+  if (isWorker) subscriber.remember(sessionID, task)
 
   switch (event.type) {
     case "form.created":
-      return watcher.wake(`${task}: session ${sessionID} asks a question`)
+      return subscriber.wake(`${task}: session ${sessionID} asks a question`)
     case "permission.asked":
-      return watcher.wake(`${task}: session ${sessionID} asks for permission`)
+      return subscriber.wake(`${task}: session ${sessionID} asks for permission`)
     case "session.execution.succeeded":
-      if (isWorker) watcher.wake(`${task}: worker ${sessionID} is idle`)
+      if (isWorker) subscriber.wake(`${task}: worker ${sessionID} is idle`)
       return
     case "session.execution.failed":
-      if (isWorker) watcher.wake(`${task}: worker ${sessionID} failed`)
+      if (isWorker) subscriber.wake(`${task}: worker ${sessionID} failed`)
       return
     case "session.execution.interrupted":
       // A superseded execution goes straight on with new input.
-      if (isWorker && event.data.reason !== "superseded") watcher.wake(`${task}: worker ${sessionID} was interrupted`)
+      if (isWorker && event.data.reason !== "superseded") subscriber.wake(`${task}: worker ${sessionID} was interrupted`)
       return
   }
 }
 
-async function watch(ctx: Plugin.Context, sessionID: string, registration: Registration): Promise<Watcher> {
+async function serve(ctx: Plugin.Context, sessionID: string, subscription: Subscription): Promise<Subscriber> {
   const stop = new AbortController()
   const { signal } = stop
-  const { url } = registration
+  const { url } = subscription
   const stored = (await ctx.storage.get(STATE + sessionID)) as unknown as State | undefined
   const state: State = {
     url,
@@ -240,13 +240,11 @@ async function watch(ctx: Plugin.Context, sessionID: string, registration: Regis
         if (signal.aborted) return
         const reasons = [...state.pending]
         sending = reasons.length
-        await ctx.session.prompt({ sessionID, text: wakePrompt(registration.prompt, reasons), delivery: "queue" })
+        await ctx.session.prompt({ sessionID, text: wakePrompt(subscription.prompt, reasons), delivery: "queue" })
         state.pending = state.pending.slice(sending)
         save()
       } catch (error) {
-        if ((error as { _tag?: string })._tag === "SessionNotFoundError") {
-          return unregister(ctx, sessionID)
-        }
+        if ((error as { _tag?: string })._tag === "SessionNotFoundError") return unsubscribe(ctx, sessionID)
         await pause(RETRY_MS, signal)
       } finally {
         sending = 0
@@ -279,13 +277,13 @@ async function watch(ctx: Plugin.Context, sessionID: string, registration: Regis
     onEvent: async (event) => {
       // The orchestrator's own writes must not wake it.
       if (event.actor === `agent:${sessionID}`) return
-      const reason = await relevance(url, registration, event, signal)
+      const reason = await relevance(url, subscription, event, signal)
       if (reason && !signal.aborted) wake(reason)
     },
   })
 
   return {
-    registration: JSON.stringify(registration),
+    subscription: JSON.stringify(subscription),
     wake,
     remember: (worker, task) => {
       if (state.workers[worker] === task) return

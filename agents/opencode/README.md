@@ -22,7 +22,7 @@ any other, agents have to pass `--actor`.
 
 ## How `gilir:run` is woken
 
-The session that runs `gilir:run` registers itself with `tools.gilir.watch`. The
+The session that runs `gilir:run` subscribes with `tools.gilir.subscribe`. The
 plugin then prompts it to run a pass when:
 
 - a worker it started goes idle, fails, is interrupted or is deleted;
@@ -32,11 +32,10 @@ plugin then prompts it to run a pass when:
   hook files.
 
 Events that arrive together, or during a pass, become one follow-up pass.
-Registrations are kept in the plugin's storage and survive a restart: watching
-resumes, from where the feed was left, once OpenCode loads the plugin again, which it
-does when a session or project is opened. An hourly
-automation covers what the watcher misses, for example while Gilir is unreachable.
-`@gilir:run stop` removes both.
+Subscriptions are kept in the plugin's storage and survive a restart: delivery
+resumes, from where the feed was left, once OpenCode loads the plugin again, which
+it does when a session or project is opened. An hourly automation covers missed
+events, for example while Gilir is unreachable. `@gilir:run stop` removes both.
 
 Workers are top-level sessions started by `tools.gilir.start_worker`. They run on
 OpenCode's default model unless you name another one, not on the model of the

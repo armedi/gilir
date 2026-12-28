@@ -17,12 +17,12 @@ State the scope, concurrency and mode in one line and start.
 1. **Scope.** Match `git rev-parse --show-toplevel` against the paths in `gilir repo list --json`; in a linked worktree, match the first path of `git worktree list` instead. Named projects, repositories or "all" replace it. No match: ask which repository to use.
 2. **Checkout.** Per repository in scope, the **active checkout** is where work lands: the current directory's checkout, or the registered path for other repositories. Its current branch is the target.
 3. **Pass prompt.** It outlives your context, so write into it: "Load the `gilir:run` skill with the skill tool unless its instructions are in your context, then run one pass", the scope, the checkouts and their target branches, the concurrency, the mode and cutoff, and the user's standing instructions verbatim.
-4. **Watcher.** Events start the passes. Register for them, with `url` from `echo "${GILIR_URL:-http://127.0.0.1:44547}"`:
+4. **Subscription.** Events start the passes. Subscribe to them, with `url` from `echo "${GILIR_URL:-http://127.0.0.1:44547}"`:
 
    ```js
-   await tools.gilir.watch({ url, prompt: "<pass prompt>", repos: [<repo_id>] })   // or projects, tasks: whatever bounds the scope
+   await tools.gilir.subscribe({ url, prompt: "<pass prompt>", repos: [<repo_id>] })   // or projects, tasks: whatever bounds the scope
    ```
-5. **Fallback**, for events the watcher missed. Delete any automation named `gilir:run ($OPENCODE_SESSION_ID)`, then `tools.automation.create` with that name, trigger `{ type: "every", every: "1 hour" }` and action `{ type: "prompt", prompt: "<pass prompt>", to: { session: "$OPENCODE_SESSION_ID" } }`. With a cutoff, set `expires` to two hours after it, so that a pass still runs to tear down.
+5. **Fallback**, for missed events. Delete any automation named `gilir:run ($OPENCODE_SESSION_ID)`, then `tools.automation.create` with that name, trigger `{ type: "every", every: "1 hour" }` and action `{ type: "prompt", prompt: "<pass prompt>", to: { session: "$OPENCODE_SESSION_ID" } }`. With a cutoff, set `expires` to two hours after it, so that a pass still runs to tear down.
 6. Run the first pass now.
 
 ## Pass
@@ -89,7 +89,7 @@ Prefer a task whose files are disjoint from what is running, then Start a worker
    await tools.gilir.start_worker({ task: "GILIR-<n>", title, worktree, brief })
    ```
 
-   Add `model` only when the user named a worker model, as the exact reference from `tools.opencode.models`. Start workers only this way: `tools.opencode.session.create` would put them on your own model and out of the watcher's sight.
+   Add `model` only when the user named a worker model, as the exact reference from `tools.opencode.models`. Start workers only this way: `tools.opencode.session.create` would put them on your own model, and their events would not reach you.
 4. `gilir session add <id> <sid> --worktree <worktree>`, with `--url` when you know the session's web address.
 5. Tell the user, once per session started: `GILIR-<n>: session <sid>, worktree <worktree>`.
 
@@ -125,6 +125,6 @@ A task blocked in step 2 comes back as `todo` once the user unblocks it. After c
 
 ## Teardown
 
-1. `await tools.gilir.unwatch()`.
+1. `await tools.gilir.unsubscribe()`.
 2. Delete the automation named `gilir:run ($OPENCODE_SESSION_ID)`.
 3. Report: landed tasks with their commits, blocked tasks with what each needs from the user, decisions you made for them, workers still running, and tasks in scope you skipped because someone else holds them or a blocker is not done.

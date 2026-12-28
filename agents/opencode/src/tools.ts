@@ -1,6 +1,6 @@
 import { isAbsolute } from "node:path"
 import type { Plugin } from "@opencode/plugin"
-import { register, unregister, type Registration } from "./watch.ts"
+import { subscribe, unsubscribe, type Subscription } from "./subscription.ts"
 import { startWorker, type Worker } from "./worker.ts"
 
 const TASK_ID = { type: "string", pattern: "^GILIR-[0-9]+$" } as const
@@ -22,7 +22,7 @@ export async function addTools(ctx: Plugin.Context): Promise<void> {
       name: "start_worker",
       description:
         "For the gilir:run skill only. Start a worker as an independent session in an existing worktree and return its " +
-        "session ID. This session is woken when the worker stops or asks something, if it is registered with watch.",
+        "session ID. This session is woken when the worker stops or asks something, if it is subscribed.",
       input: {
         type: "object",
         properties: {
@@ -47,12 +47,12 @@ export async function addTools(ctx: Plugin.Context): Promise<void> {
       },
     })
     editor.add({
-      name: "watch",
+      name: "subscribe",
       description:
         "For the gilir:run skill only. Wake this session with `prompt` and the reasons when one of its workers goes idle, " +
         "fails, is interrupted, is deleted or asks something, or when someone else changes a task in scope in Gilir. What " +
         "happens while this session is busy becomes one wake afterwards. Survives restarts; calling it again replaces the " +
-        "earlier registration.",
+        "earlier subscription.",
       input: {
         type: "object",
         properties: {
@@ -67,7 +67,7 @@ export async function addTools(ctx: Plugin.Context): Promise<void> {
       },
       options: OPTIONS,
       execute: async (input, context) => {
-        const { url, prompt, repos = [], projects = [], tasks = [] } = input as Partial<Registration> & {
+        const { url, prompt, repos = [], projects = [], tasks = [] } = input as Partial<Subscription> & {
           url: string
           prompt: string
         }
@@ -77,26 +77,26 @@ export async function addTools(ctx: Plugin.Context): Promise<void> {
         check(isListOf(repos, Number.isInteger), "repos must be a list of integer IDs")
         check(isListOf(projects, Number.isInteger), "projects must be a list of integer IDs")
         check(isListOf(tasks, isTaskID), "tasks must be a list of GILIR-<n> IDs")
-        await register(ctx, context.sessionID, { url: origin, prompt, repos, projects, tasks })
+        await subscribe(ctx, context.sessionID, { url: origin, prompt, repos, projects, tasks })
         const reachable = await fetch(`${origin}/api/v1/health`, { signal: AbortSignal.timeout(3000) }).then(
           (response) => response.ok,
           () => false,
         )
         return {
           content: reachable
-            ? `Watching ${origin}.`
-            : `Watching workers. Gilir does not answer at ${origin}; the watcher keeps trying.`,
+            ? `Subscribed to workers and to Gilir at ${origin}.`
+            : `Subscribed to workers. Gilir does not answer at ${origin} yet; the plugin keeps trying.`,
         }
       },
     })
     editor.add({
-      name: "unwatch",
-      description: "For the gilir:run skill only. Undo watch, and drop wakes that are still held.",
+      name: "unsubscribe",
+      description: "For the gilir:run skill only. End the subscription, and drop wakes that are still held.",
       input: { type: "object", properties: {}, additionalProperties: false },
       options: OPTIONS,
       execute: async (_input, context) => {
-        await unregister(ctx, context.sessionID)
-        return { content: "Stopped watching." }
+        await unsubscribe(ctx, context.sessionID)
+        return { content: "Unsubscribed." }
       },
     })
   })

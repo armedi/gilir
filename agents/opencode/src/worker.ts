@@ -20,7 +20,7 @@ export async function startWorker(ctx: Plugin.Context, orchestrator: string, wor
   const { id: sessionID } = await ctx.session.create({
     title: `${task} ${title}`,
     location: { directory: worktree },
-    // The watcher finds workers by this tag.
+    // Events of tagged sessions wake the orchestrator.
     metadata: { gilirRun: { orchestrator, task } },
     // Without a model the session stores none, and OpenCode resolves its default when the prompt runs.
     ...(model === undefined ? {} : { model: await resolveModel(ctx, worktree, model) }),
