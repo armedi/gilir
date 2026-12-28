@@ -222,80 +222,208 @@ extern "js" fn js_now_ms() -> Int64 =
   #|() => BigInt(Date.now())
 
 ///|
-/// Watch one panel-resizer drag. JS clamps the width as the pointer moves and
-/// writes it straight to the panel's `style.width`, so the dashboard does not
+/// Watch one drag of the drawer's left edge. JS clamps the width as the pointer
+/// moves and writes it straight to the drawer, so the dashboard does not
 /// re-render on every pointer event. On release it reports the final width,
 /// which the model clamps, persists and re-renders once.
 ///
-/// The drag ends on `pointerup` or `pointercancel` (and on
-/// `lostpointercapture`), so a cancelled gesture never leaves the panel
-/// half-dragged with live listeners. A competing drag is torn down first, so
-/// two gestures can never stack listeners and fight over the width.
-extern "js" fn js_start_panel_drag(
-  selector : String,
-  direction : Double,
+/// A cancelled gesture or a window that loses focus ends the drag too, so it
+/// never leaves live listeners behind.
+extern "js" fn js_start_drawer_drag(
   start_x : Double,
-  start_width : Double,
   min : Double,
   max : Double,
+  clearance : Double,
   done : (Int32) -> Unit,
 ) -> Unit =
-  #|(selector, direction, startX, startWidth, min, max, done) => {
-  #|  // Tear down a competing drag without committing it: its pending
-  #|  // `ResizeEnded` must not clear this drag's `dragging` class or overwrite its
-  #|  // width. A superseded drag is simply abandoned at its start width.
-  #|  if (window.__gilirDrag) window.__gilirDrag.abort()
-  #|  const panel = document.querySelector(selector)
-  #|  let width = startWidth
-  #|  let finished = false
+  #|(startX, min, max, clearance, done) => {
+  #|  const drawer = document.querySelector('.drawer')
+  #|  if (!drawer) return
+  #|  const start = drawer.getBoundingClientRect().width
+  #|  const widest = Math.max(min, Math.min(max, drawer.parentElement.clientWidth - clearance))
+  #|  let width = start
+  #|  const ends = ['pointerup', 'pointercancel', 'blur']
   #|  const onMove = (event) => {
-  #|    width = Math.max(min, Math.min(max, startWidth + direction * (event.clientX - startX)))
-  #|    if (panel) panel.style.width = width + 'px'
+  #|    width = Math.max(min, Math.min(widest, start + startX - event.clientX))
+  #|    drawer.style.width = width + 'px'
   #|  }
-  #|  const cleanup = () => {
+  #|  const onEnd = () => {
   #|    window.removeEventListener('pointermove', onMove)
-  #|    window.removeEventListener('pointerup', onUp)
-  #|    window.removeEventListener('pointercancel', onUp)
-  #|    window.removeEventListener('lostpointercapture', onUp)
-  #|    window.removeEventListener('blur', onBlur)
-  #|  }
-  #|  const onUp = () => {
-  #|    if (finished) return
-  #|    finished = true
-  #|    cleanup()
-  #|    window.__gilirDrag = null
+  #|    for (const name of ends) window.removeEventListener(name, onEnd)
   #|    done(Math.round(width))
   #|  }
-  #|  // Losing focus mid-drag (Alt-Tab, a browser dialog) can swallow the
-  #|  // pointerup; end the drag at the current width so listeners never linger.
-  #|  const onBlur = () => onUp()
-  #|  const abort = () => {
-  #|    if (finished) return
-  #|    finished = true
-  #|    cleanup()
-  #|    if (window.__gilirDrag === handle) window.__gilirDrag = null
-  #|    if (panel) panel.style.width = startWidth + 'px'
-  #|  }
-  #|  const handle = { abort, finish: onUp }
-  #|  window.__gilirDrag = handle
   #|  window.addEventListener('pointermove', onMove)
-  #|  window.addEventListener('pointerup', onUp)
-  #|  window.addEventListener('pointercancel', onUp)
-  #|  window.addEventListener('lostpointercapture', onUp)
-  #|  window.addEventListener('blur', onBlur)
+  #|  for (const name of ends) window.addEventListener(name, onEnd)
   #|}
 
 ///|
-pub fn start_panel_drag(
-  selector : String,
-  direction : Double,
+pub fn start_drawer_drag(
   start_x : Double,
-  start_width : Double,
   min : Double,
   max : Double,
+  clearance : Double,
   done : (Int32) -> Unit,
 ) -> Unit {
-  js_start_panel_drag(selector, direction, start_x, start_width, min, max, done)
+  js_start_drawer_drag(start_x, min, max, clearance, done)
+}
+
+///|
+/// The canvas size in CSS pixels. Reports nothing when no canvas is mounted.
+extern "js" fn js_measure_graph(done : (Double, Double) -> Unit) -> Unit =
+  #|(done) => {
+  #|  const canvas = document.querySelector('.graph-canvas')
+  #|  if (canvas) done(canvas.clientWidth, canvas.clientHeight)
+  #|}
+
+///|
+pub fn measure_graph(done : (Double, Double) -> Unit) -> Unit {
+  js_measure_graph(done)
+}
+
+///|
+/// Pan, zoom, background clicks and Escape. A gesture starts from the camera on
+/// screen, paints every step directly and reports only where it ended, so the
+/// dashboard renders once per gesture. A press that moves less than a few pixels
+/// is a click; anything longer is a pan and never closes the drawer.
+extern "js" fn js_bind_graph_gestures(
+  zoom : (
+    Double,
+    Double,
+    Double,
+    Double,
+    Double,
+    Double,
+    (Double, Double, Double) -> Unit,
+  ) -> Unit,
+  grid : (Double) -> Double,
+  on_camera : (Double, Double, Double) -> Unit,
+  on_background : () -> Unit,
+  on_escape : () -> Unit,
+  on_card_focus : (String) -> Unit,
+) -> Unit =
+  #|(zoom, grid, onCamera, onBackground, onEscape, onCardFocus) => {
+  #|  const DRAG_THRESHOLD = 4
+  #|  let canvas = null
+  #|  let camera = null
+  #|  let wheelTimer = 0
+  #|  let moved = false
+  #|  let origin = null
+  #|  const pointers = new Map()
+  #|  const begin = (element) => {
+  #|    canvas = element
+  #|    // The computed transform is where a running glide is now, not its end.
+  #|    const now = new DOMMatrix(getComputedStyle(canvas.querySelector('.graph-world')).transform)
+  #|    canvas.classList.remove('is-gliding')
+  #|    camera = { x: now.e, y: now.f, scale: now.a }
+  #|  }
+  #|  const paint = (x, y, scale) => {
+  #|    camera = { x, y, scale }
+  #|    const world = canvas.querySelector('.graph-world')
+  #|    if (!world) return
+  #|    const step = grid(scale) + 'px'
+  #|    world.style.transform = `translate(${x}px, ${y}px) scale(${scale})`
+  #|    canvas.style.backgroundSize = `${step} ${step}`
+  #|    canvas.style.backgroundPosition = `${x}px ${y}px`
+  #|    const level = document.querySelector('.zoom-level')
+  #|    if (level && level.firstChild) level.firstChild.nodeValue = Math.round(scale * 100) + '%'
+  #|  }
+  #|  const zoomAt = (clientX, clientY, factor) => {
+  #|    const box = canvas.getBoundingClientRect()
+  #|    zoom(camera.x, camera.y, camera.scale, clientX - box.left, clientY - box.top, factor, paint)
+  #|  }
+  #|  const finish = () => {
+  #|    const { x, y, scale } = camera
+  #|    camera = null
+  #|    onCamera(x, y, scale)
+  #|  }
+  #|  // The middle of the pressed pointers and how far apart they are.
+  #|  const grip = () => {
+  #|    const [a, b = a] = [...pointers.values()]
+  #|    return { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2, spread: Math.hypot(a.x - b.x, a.y - b.y) }
+  #|  }
+  #|  document.addEventListener('pointerdown', (event) => {
+  #|    const on = event.target.closest && event.target.closest('.graph-canvas')
+  #|    if (!on || event.button !== 0 || pointers.size > 1) return
+  #|    if (pointers.size === 0) {
+  #|      if (event.target.closest('[data-task-card], [data-graph-fixed]')) return
+  #|      moved = false
+  #|      origin = { x: event.clientX, y: event.clientY }
+  #|      canvas = on
+  #|    }
+  #|    pointers.set(event.pointerId, { x: event.clientX, y: event.clientY })
+  #|  })
+  #|  document.addEventListener('pointermove', (event) => {
+  #|    if (!pointers.has(event.pointerId)) return
+  #|    if (!moved) {
+  #|      const distance = Math.hypot(event.clientX - origin.x, event.clientY - origin.y)
+  #|      if (pointers.size === 1 && distance < DRAG_THRESHOLD) return
+  #|      moved = true
+  #|      if (!camera) begin(canvas)
+  #|      canvas.setAttribute('data-panning', '')
+  #|      try { canvas.setPointerCapture(event.pointerId) } catch (_) {}
+  #|    }
+  #|    const before = grip()
+  #|    pointers.set(event.pointerId, { x: event.clientX, y: event.clientY })
+  #|    const after = grip()
+  #|    paint(camera.x + after.x - before.x, camera.y + after.y - before.y, camera.scale)
+  #|    if (before.spread > 0 && after.spread > 0) zoomAt(after.x, after.y, after.spread / before.spread)
+  #|  })
+  #|  const release = (event) => {
+  #|    if (!pointers.delete(event.pointerId) || pointers.size > 0) return
+  #|    canvas.removeAttribute('data-panning')
+  #|    if (moved) finish()
+  #|    else if (event.type === 'pointerup') onBackground()
+  #|  }
+  #|  document.addEventListener('pointerup', release)
+  #|  document.addEventListener('pointercancel', release)
+  #|  document.addEventListener('wheel', (event) => {
+  #|    const on = event.target.closest && event.target.closest('.graph-canvas')
+  #|    if (!on) return
+  #|    event.preventDefault()
+  #|    if (!on.querySelector('[data-task-card]')) return
+  #|    if (!camera) begin(on)
+  #|    const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? 400 : 1
+  #|    // A trackpad pinch arrives as small Ctrl-wheel steps.
+  #|    const rate = event.ctrlKey ? 0.01 : 0.0015
+  #|    const delta = Math.max(-240, Math.min(240, event.deltaY * unit))
+  #|    zoomAt(event.clientX, event.clientY, Math.exp(-delta * rate))
+  #|    clearTimeout(wheelTimer)
+  #|    wheelTimer = setTimeout(() => { if (camera && pointers.size === 0) finish() }, 140)
+  #|  }, { passive: false })
+  #|  document.addEventListener('keydown', (event) => {
+  #|    if (event.key !== 'Escape' || event.defaultPrevented) return
+  #|    if (event.isComposing || event.keyCode === 229) return
+  #|    // Escape first leaves a text field or select; the next one is ours.
+  #|    if (event.target.closest && event.target.closest('input, textarea, select, [contenteditable]')) {
+  #|      event.target.blur()
+  #|      return
+  #|    }
+  #|    onEscape()
+  #|  })
+  #|  document.addEventListener('focusin', (event) => {
+  #|    const card = event.target.closest && event.target.closest('[data-task-card]')
+  #|    if (card && card.matches(':focus-visible')) onCardFocus(card.getAttribute('data-task-card'))
+  #|  })
+  #|}
+
+///|
+pub fn bind_graph_gestures(
+  on_camera : (Camera) -> Unit,
+  on_background : () -> Unit,
+  on_escape : () -> Unit,
+  on_card_focus : (String) -> Unit,
+) -> Unit {
+  js_bind_graph_gestures(
+    fn(x, y, scale, px, py, factor, paint) {
+      let next = Camera::{ x, y, scale }.zoom_about(px, py, factor)
+      paint(next.x, next.y, next.scale)
+    },
+    grid_step,
+    fn(x, y, scale) { on_camera({ x, y, scale }) },
+    on_background,
+    on_escape,
+    on_card_focus,
+  )
 }
 
 ///|

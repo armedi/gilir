@@ -66,21 +66,16 @@ fn index_of(html : String, needle : String) -> Int raise {
 }
 
 ///|
-/// The first-run onboarding: the sidebar says nothing is connected and points
-/// at the add-repository form, and the center is main's
-/// "Connect your first repository" form rather than the queue overview.
-test "first run shows the onboarding in the sidebar and the center" {
+/// First run shows the "Connect your first repository" form instead of an empty
+/// graph.
+test "first run shows the onboarding form instead of the graph" {
   let (model, _) = update(manage_model(), ReposLoaded([]), no_emit())
-  // The queue panel shows its loading state until the list answers, so settle
-  // it with an empty list the way the server would (GILIR-31's panel).
   let (model, _) = update(
     model,
     TasksLoaded(model.filters, []),
     no_emit(),
   )
   let html = manage_render(model)
-  assert_true(html.contains("No repositories connected"))
-  assert_true(html.contains("Connect a local Git repository to start queuing work."))
   assert_true(html.contains("Connect your first repository"))
   assert_true(
     html.contains(
@@ -93,7 +88,7 @@ test "first run shows the onboarding in the sidebar and the center" {
   // The first-run form has nowhere to go back to, so main renders no Cancel.
   assert_false(html.contains(">Cancel<"))
   assert_false(html.contains("Queue is clear"))
-  assert_false(html.contains("Task queue"))
+  assert_false(html.contains("aria-label=\"Task graph\""))
 }
 
 ///|
@@ -117,14 +112,14 @@ test "a repo list failure is remembered and still shows a notice" {
 }
 
 ///|
-test "one repository restores the queue overview" {
+test "one repository restores the graph" {
   let model = manage_loaded(
     manage_model(),
     [manage_repo(1L, "/srv/alpha", [1L])],
     [manage_project(1L, "alpha")],
   )
   let html = manage_render(model)
-  assert_true(html.contains("Task queue"))
+  assert_true(html.contains("aria-label=\"Task graph\""))
   assert_false(html.contains("Connect your first repository"))
 }
 
@@ -264,7 +259,6 @@ test "the projects page header carries both counts and puts repositories first" 
   // The port used to print the raw id and a bare project list.
   assert_false(html.contains("ID 1"))
   assert_false(html.contains("Projects 1"))
-  assert_true(html.contains("← Back to queue"))
 }
 
 ///|
@@ -651,13 +645,13 @@ test "the metrics button scopes the queue and the project select clears it" {
 }
 
 ///|
-/// The management screen's URL is its own page: the footer link toggles back to
-/// the queue and the back bar does the same.
+/// The management screen's URL is its own page: the header marks it
+/// and links back to the graph.
 test "the management page links back to the queue" {
   let (model, _) = update(manage_model(), UrlChanged("/projects"), no_emit())
   let html = manage_render(model)
-  assert_true(html.contains("panel-foot-link active"))
-  assert_true(html.contains("← Back to queue"))
+  assert_true(tag_for(html, ">Projects &amp; Repos<").contains("nav-link active"))
+  assert_false(tag_for(html, ">Tasks<").contains("active"))
 }
 
 ///|

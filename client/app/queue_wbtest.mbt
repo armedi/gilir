@@ -83,19 +83,6 @@ test "ids sort numerically, so GILIR-10 comes before GILIR-9" {
 }
 
 ///|
-test "groups follow the queue order, drop empty ones and unknown statuses" {
-  let groups = group_queue_tasks([
-    queue_task(1, "done", "medium", 1L),
-    queue_task(2, "todo", "medium", 1L),
-    queue_task(3, "todo", "medium", 1L),
-    queue_task(4, "mystery", "medium", 1L),
-    queue_task(5, "in-review", "medium", 1L),
-  ])
-  assert_eq(groups.map(fn(group) { group.status }), ["in-review", "todo", "done"])
-  assert_eq(queue_task_ids(groups[1].tasks), ["GILIR-3", "GILIR-2"])
-}
-
-///|
 test "only a todo task reports readiness, naming what it waits on" {
   let todo = queue_task(1, "todo", "medium", 1L)
   assert_eq(todo.readiness(), Some(("ready", "Ready")))
@@ -109,18 +96,6 @@ test "only a todo task reports readiness, naming what it waits on" {
   )
   assert_eq(queue_task(1, "backlog", "medium", 1L).readiness(), None)
   assert_eq(queue_task(1, "in-progress", "medium", 1L).readiness(), None)
-}
-
-///|
-test "only Done starts collapsed, and filtering to Done expands it" {
-  let overrides : Map[String, Bool] = Map([])
-  assert_true(group_collapsed(overrides, "done", ""))
-  assert_false(group_collapsed(overrides, "done", "done"))
-  assert_false(group_collapsed(overrides, "todo", ""))
-  let open : Map[String, Bool] = Map([("done", false)])
-  assert_false(group_collapsed(open, "done", ""))
-  let closed : Map[String, Bool] = Map([("todo", true)])
-  assert_true(group_collapsed(closed, "todo", ""))
 }
 
 ///|
@@ -183,7 +158,6 @@ test "filter hygiene clears a repo not linked to the project" {
   let filters : QueueFilters = {
     project: "10",
     repo: "2",
-    status: "",
     priority: "",
   }
   let next = sanitize_filters(filters, projects, repos, true, true)
@@ -198,7 +172,6 @@ test "filter hygiene drops a project or repo that disappeared" {
   let filters : QueueFilters = {
     project: "99",
     repo: "1",
-    status: "",
     priority: "",
   }
   let next = sanitize_filters(filters, projects, repos, true, true)
@@ -239,7 +212,7 @@ test "the decoder canonicalises ids and drops only non-objects" {
 }
 
 ///|
-test "task.list arguments always include the full queue, and status uses statuses" {
+test "task.list arguments ask for every status and never cap the reply" {
   let empty = empty_filters()
   let empty_text = empty.args().stringify()
   assert_true(empty_text.contains("\"include_all\":true"))
@@ -250,14 +223,12 @@ test "task.list arguments always include the full queue, and status uses statuse
   let filters : QueueFilters = {
     project: "3",
     repo: "4",
-    status: "todo",
     priority: "high",
   }
   let text = filters.args().stringify()
   assert_true(text.contains("\"project_id\":3"))
   assert_true(text.contains("\"repo_id\":4"))
-  assert_true(text.contains("\"statuses\":[\"todo\"]"))
-  assert_false(text.contains("\"status\":"))
+  assert_false(text.contains("status"))
   assert_true(text.contains("\"priority\":\"high\""))
   assert_true(text.contains("\"include_all\":true"))
   assert_true(text.contains("\"limit\":0"))
@@ -317,14 +288,13 @@ test "rpc arguments round-trip through the request envelope" {
   let filters : QueueFilters = {
     project: "2",
     repo: "",
-    status: "in-review",
     priority: "",
   }
   let body = rpc_request("task.list", filters.args()).stringify()
   // The dashboard speaks as main's `user` actor and sends the envelope scope.
   assert_true(body.contains("\"actor\":\"user\""))
   assert_true(body.contains("\"project_id\":2"))
-  assert_true(body.contains("\"statuses\":[\"in-review\"]"))
+  assert_false(body.contains("statuses"))
   assert_true(body.contains("\"include_all\":true"))
   assert_true(body.contains("\"limit\":0"))
   assert_false(body.contains("repo_id"))

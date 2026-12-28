@@ -22,8 +22,7 @@ test "an unknown task shows the not-found page with the id" {
   let html = render(missing(initial(), "GILIR-9"))
   assert_true(html.contains("Task not found"))
   assert_true(html.contains("GILIR-9 does not exist or was deleted."))
-  assert_true(html.contains("Back to queue"))
-  assert_true(html.contains("mobile-back-bar"))
+  assert_true(html.contains("Back to tasks"))
   assert_true(html.contains("aria-label=\"Task not found\""))
 }
 
@@ -36,9 +35,10 @@ test "an unknown address shows the page not found view" {
 }
 
 ///|
-test "task rows and the queue CTA are real links" {
-  let query = (initial()).filters
-  let (model, _) = update(initial(), TasksLoaded(query, [queue_task(1, "todo", "medium", 0L)]), no_emit())
+test "cards and the header CTA are real links" {
+  let model = served_model([queue_task(1, "todo", "medium", 0L)], [alpha_repo()], [
+    alpha_project(),
+  ])
   let html = render(model)
   assert_true(html.contains("href=\"/projects\""))
   assert_true(html.contains("href=\"/tasks/GILIR-1\""))
@@ -46,10 +46,9 @@ test "task rows and the queue CTA are real links" {
 }
 
 ///|
-test "the projects footer link is active and links back to the queue" {
+test "the header marks Projects active and links back to the graph" {
   let html = render(at(initial(), "/projects"))
-  assert_true(html.contains("panel-foot-link active"))
-  // An active footer points back at the queue.
+  assert_true(html.contains("nav-link active"))
   assert_true(html.contains("href=\"/\""))
 }
 
@@ -62,8 +61,6 @@ test "opening a task while Projects is shown renders the task view" {
   let task_html = render(model)
   assert_false(task_html.contains("aria-label=\"Projects and repositories\""))
   assert_true(task_html.contains("Loading task…"))
-  // On mobile the center pane becomes the destination once a task is open.
-  assert_true(task_html.contains("mobile-center-open"))
 }
 
 ///|
@@ -207,7 +204,7 @@ test "the composer carries its sr-only label, aria and inline error" {
   assert_true(html.contains("id=\"task-comment-input\""))
   assert_true(html.contains("data-comment-input"))
   assert_true(html.contains("aria-label=\"Review and comment\""))
-  assert_true(html.contains("aria-label=\"Task stream\""))
+  assert_true(html.contains("aria-label=\"Task detail\""))
   assert_true(html.contains("aria-label=\"Task body\""))
   assert_true(html.contains("id=\"stream-activity-heading\""))
   let (model, _) = update(
@@ -595,7 +592,6 @@ test "the inspector renders properties, sessions and blockers" {
   assert_true(html.contains(">Repository</label>"))
   assert_true(html.contains(">Sessions</h3>"))
   assert_true(html.contains(">Blockers</h3>"))
-  assert_true(html.contains("← Back to task"))
   assert_true(html.contains("No blockers."))
   assert_true(html.contains("No sessions recorded yet."))
   // The status select lists the six statuses, with the current
@@ -740,25 +736,6 @@ test "the status select offers every move that needs no message" {
   // Blocking needs a reason and returning reviewed work needs feedback.
   assert_false(choice(@domain.Todo, "blocked", "Blocked"))
   assert_false(choice(@domain.InReview, "todo", "Todo"))
-}
-
-///|
-test "the phone layer switches between the task and its inspector" {
-  let model = inspector_detail_model(@domain.Todo)
-  let task = render(model)
-  assert_true(task.contains(">Inspector</button>"))
-  assert_true(task.contains("mobile-center-open"))
-  let (opened, _) = update(model, OpenMobileInspector, no_emit())
-  let inspector = render(opened)
-  assert_true(inspector.contains("mobile-inspector-open"))
-  assert_false(inspector.contains("mobile-center-open"))
-  // The inspector's back bar returns to the task without leaving the route.
-  let (closed, _) = update(opened, CloseMobileInspector, no_emit())
-  assert_true(render(closed).contains("mobile-center-open"))
-  match closed.route {
-    TaskPage(key) => assert_eq(key, "GILIR-1")
-    _ => fail("expected the task route to survive")
-  }
 }
 
 ///|
