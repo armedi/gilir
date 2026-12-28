@@ -841,6 +841,8 @@ async test "help dispatches per command and group" {
         "--actor \"agent:<session-id>\"",
       ],
     ),
+    (["-h"], ["Usage:", "Task states:"]),
+    (["-h", "claim"], ["gilir claim <task-id>"]),
     (
       ["service", "--help"],
       [

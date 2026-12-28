@@ -645,7 +645,7 @@ pub fn group_names() -> Array[String] {
 /// positional), so a value such as `gilir comment GILIR-1 -v` still reaches the
 /// command as written.
 fn command_aliases() -> Map[String, String] {
-  Map([("-v", "version"), ("-h", "help")])
+  Map([("-v", "version")])
 }
 
 ///|

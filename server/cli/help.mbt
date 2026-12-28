@@ -145,7 +145,7 @@ pub fn general_help() -> String {
     "  --actor <actor>  Audit identity (default: GILIR_ACTOR or \"user\")\n",
   )
   builder.write_string("  --json           Machine-readable JSON output\n")
-  builder.write_string("  --help           Show help\n")
+  builder.write_string("  --help, -h       Show help\n")
   builder.write_string("  --version, -v    Print the version\n")
   builder.write_string("\nUse -- to pass values that begin with --.\n\n")
   builder.write_string(workflow_guide())

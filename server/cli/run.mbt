@@ -48,7 +48,15 @@ pub async fn run(
     positionals = with_version
   }
 
-  if args.help {
+  // `-h` is `--help`, but only in the command position, so a value such as
+  // `gilir comment GILIR-1 -h` still reaches the command as written.
+  let mut help = args.help
+  if positionals.length() > 0 && positionals[0] == "-h" {
+    help = true
+    positionals = positionals[1:].to_owned()
+  }
+
+  if help {
     let text = help_for(positionals)
     if args.json {
       return {
