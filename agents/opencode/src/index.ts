@@ -2,6 +2,7 @@ import { readFile } from "node:fs/promises"
 import { fileURLToPath } from "node:url"
 import { Plugin, Skill } from "@opencode/plugin"
 import { withActor } from "./actor.ts"
+import { addWatchTools, startWatching } from "./watch.ts"
 
 // The IDs are set here because an ID taken from a SKILL.md path cannot hold a colon.
 const SKILLS = [
@@ -46,5 +47,8 @@ export default Plugin.define({
     await ctx.shell.hook("create.before", (event) => {
       event.command = withActor(event.command, event.shell)
     })
+
+    await addWatchTools(ctx)
+    return startWatching(ctx)
   },
 })
