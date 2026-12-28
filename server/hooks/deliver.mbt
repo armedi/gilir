@@ -23,9 +23,7 @@ const RESPONSE_LIMIT : Int32 = 4 * 1024
 fn hidden_environment(key : String) -> Bool {
   key == "GILIR_ACTOR" ||
   key == "GILIR_EVENT_ID" ||
-  key == "GILIR_URL" ||
-  key == "OPENCODE_PASSWORD" ||
-  key == "OPENCODE_SERVER_PASSWORD"
+  key == "GILIR_URL"
 }
 
 ///|

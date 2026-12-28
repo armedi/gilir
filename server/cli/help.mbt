@@ -17,6 +17,10 @@ fn flag_descriptions() -> Map[String, String] {
     ("search", "Search title, body and status detail"),
     ("limit", "Maximum tasks to show (0 = unlimited; default: 30)"),
     ("all", "Include backlog and done tasks"),
+    ("ready", "Only todo tasks whose blockers are all done, in pick-up order"),
+    ("session", "Agent session ID to record"),
+    ("worktree", "Absolute path of the checkout the work is in"),
+    ("url", "Link to the agent session"),
     ("body", "Markdown task body"),
     ("title", "Task title"),
     ("message", "Markdown message"),
@@ -39,6 +43,9 @@ fn flag_placeholders() -> Map[String, String] {
     ("body", "markdown"),
     ("title", "title"),
     ("message", "markdown"),
+    ("session", "id"),
+    ("worktree", "path"),
+    ("url", "url"),
     ("host", "host"),
     ("port", "port"),
     ("db", "path"),
@@ -50,7 +57,8 @@ fn group_summaries() -> Map[String, String] {
   Map([
     ("project", "Manage projects."),
     ("repo", "Manage repositories and their project links."),
-    ("service", "Manage the managed background service and its queue."),
+    ("session", "Record agent sessions on tasks."),
+    ("service", "Manage the background service."),
   ])
 }
 
@@ -99,7 +107,7 @@ pub fn general_help() -> String {
     "http://127.0.0.1:44547). `gilir serve` runs the service in the foreground;\n",
   )
   builder.write_string(
-    "`gilir service` manages a detached one and its queue.\n\n",
+    "`gilir service` manages a detached one.\n\n",
   )
   builder.write_string("Project commands:\n")
   write_command_usages(builder, fn(spec) {

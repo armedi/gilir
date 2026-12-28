@@ -87,10 +87,12 @@ pub(all) struct QueueTask {
   project_id : Int64?
   repo_id : Int64?
   title : String
-  /// The raw leaf status, kept as text so an unknown value is not dropped.
+  /// The raw status, kept as text so an unknown value is not dropped.
   status : String
   status_detail : String
   status_since : Int64?
+  /// Direct blockers that are not done, as the server resolved them.
+  blocked_by : Array[String]
   /// The raw priority, kept as text for the same reason.
   priority : String
   /// The update time, or `None` when the payload had none. Main shows `-` for
@@ -153,6 +155,16 @@ pub fn queue_task_from_json(value : Json) -> QueueTask? {
     status: json_text_field(fields, "status").unwrap_or(""),
     status_detail: json_text_field(fields, "status_detail").unwrap_or(""),
     status_since: json_time_field(fields, "status_since"),
+    blocked_by: match fields.get("blocked_by") {
+      Some(Json::Array(items)) =>
+        items.filter_map(fn(item) {
+          match item {
+            Json::String(id) => Some(id)
+            _ => None
+          }
+        })
+      _ => []
+    },
     priority: json_text_field(fields, "priority").unwrap_or(""),
     updated_at: json_time_field(fields, "updated_at"),
     worktree: json_text_field(fields, "worktree"),
@@ -185,26 +197,8 @@ pub fn queue_tasks(value : Json, deleted : Array[String]) -> Array[QueueTask] {
 }
 
 ///|
-/// The top-level state of a leaf status: `todo.changes_requested` is `todo`.
-pub fn parent_status_text(status : String) -> String {
-  match status.find(".") {
-    Some(index) => status[:index].to_owned()
-    None => status
-  }
-}
-
-///|
 fn known_statuses() -> Array[String] {
-  [
-    "backlog",
-    "todo",
-    "in-progress",
-    "waiting",
-    "blocked",
-    "failed",
-    "in-review",
-    "done",
-  ]
+  ["backlog", "todo", "in-progress", "blocked", "in-review", "done"]
 }
 
 ///|
@@ -213,11 +207,10 @@ fn known_priorities() -> Array[String] {
 }
 
 ///|
-/// The tone class for a status: its parent when known, else `neutral`.
+/// The tone class for a status: itself when known, else `neutral`.
 pub fn known_status(status : String) -> String {
-  let parent = parent_status_text(status)
-  if known_statuses().contains(parent) {
-    parent
+  if known_statuses().contains(status) {
+    status
   } else {
     "neutral"
   }
@@ -268,46 +261,16 @@ pub fn humanize(value : String) -> String {
 }
 
 ///|
-/// The label of the parent state, matching main's `statusLabel`.
+/// The label of a status, falling back to a humanised unknown value.
 pub fn status_label_text(status : String) -> String {
-  match parent_status_text(status) {
+  match status {
     "backlog" => "Backlog"
     "todo" => "Todo"
     "in-progress" => "In progress"
-    "waiting" => "Waiting"
     "blocked" => "Blocked"
-    "failed" => "Failed"
     "in-review" => "In review"
     "done" => "Done"
     _ => humanize(if status.length() > 0 { status } else { "unknown" })
-  }
-}
-
-///|
-/// The informative substate label, or `""` when the parent says everything.
-pub fn substate_label_text(status : String) -> String {
-  match status {
-    "todo.changes_requested" => "Changes requested"
-    "todo.unblocked" => "Unblocked"
-    "in-progress.starting" => "Starting"
-    "in-progress.running" => "Running"
-    "in-progress.settling" => "Settling"
-    "waiting.input" => "Needs input"
-    "waiting.idle" => "Idle"
-    "blocked.timeout_input" => "Timed out (input)"
-    "blocked.timeout_idle" => "Timed out (idle)"
-    _ => ""
-  }
-}
-
-///|
-/// The full label with its substate, such as `Blocked · Timed out (input)`.
-pub fn full_status_label_text(status : String) -> String {
-  let sub = substate_label_text(status)
-  if sub.length() > 0 {
-    status_label_text(status) + " · " + sub
-  } else {
-    status_label_text(status)
   }
 }
 
@@ -348,22 +311,18 @@ pub fn priority_bars_text(priority : String) -> Int32 {
 }
 
 ///|
-/// The tag tone for the informative substates. The in-progress substates are
-/// scheduler bookkeeping and stay untagged.
-pub fn substate_tone_text(status : String) -> String {
-  match status {
-    "todo.changes_requested" => "changes"
-    "todo.unblocked" => "custom"
-    "waiting.input" | "waiting.idle" => "waiting"
-    "blocked.timeout_input" | "blocked.timeout_idle" => "blocked"
-    _ => ""
+/// The readiness tag on a `todo` row, as its tone and text: `Ready` when nothing
+/// holds it back, otherwise the blockers it waits on. Other statuses have none.
+pub fn QueueTask::readiness(self : QueueTask) -> (String, String)? {
+  if self.status != "todo" {
+    return None
   }
-}
-
-///|
-/// Whether the task is in any blocked state, keeping it out of dispatch.
-pub fn is_blocked_text(status : String) -> Bool {
-  parent_status_text(status) == "blocked"
+  match self.blocked_by {
+    [] => Some(("ready", "Ready"))
+    [only] => Some(("waits", "Waits on " + only))
+    [first, .. rest] =>
+      Some(("waits", "Waits on " + first + " +" + rest.length().to_string()))
+  }
 }
 
 ///|
@@ -460,11 +419,9 @@ pub fn repos_in_id_order(repos : Array[Repo]) -> Array[Repo] {
 ///|
 pub fn queue_groups() -> Array[(String, String)] {
   [
-    ("waiting", "Waiting"),
     ("in-review", "In review"),
     ("in-progress", "In progress"),
     ("blocked", "Blocked"),
-    ("failed", "Failed"),
     ("todo", "Todo"),
     ("backlog", "Backlog"),
     ("done", "Done"),
@@ -472,7 +429,7 @@ pub fn queue_groups() -> Array[(String, String)] {
 }
 
 ///|
-/// One group section: its parent status, its label and its sorted rows.
+/// One group section: its status, its label and its sorted rows.
 pub(all) struct QueueGroup {
   status : String
   label : String
@@ -480,15 +437,15 @@ pub(all) struct QueueGroup {
 }
 
 ///|
-/// Bucket rows into urgency-ordered parent-status sections, dropping empty
-/// ones. A row whose parent status is unknown belongs to no group, matching
+/// Bucket rows into urgency-ordered status sections, dropping empty
+/// ones. A row whose status is unknown belongs to no group, matching
 /// main's `groupTasks`.
 pub fn group_queue_tasks(tasks : Array[QueueTask]) -> Array[QueueGroup] {
   let groups : Array[QueueGroup] = []
   for (status, label) in queue_groups() {
     let members : Array[QueueTask] = []
     for task in tasks {
-      if parent_status_text(task.status) == status {
+      if task.status == status {
         members.push(task)
       }
     }

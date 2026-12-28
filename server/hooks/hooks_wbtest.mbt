@@ -441,11 +441,10 @@ async test "command receives argv stdin and hook environment" {
   let (store, task) = seeded_store("gilir-hook-command-")
   let dir = @fs.tmpdir(prefix="gilir-hook-env-")
   let out = dir + "/out"
-  let script = "printf '%s|%s|%s|%s|%s|' \"$1\" \"$GILIR_ACTOR\" \"$GILIR_EVENT_ID\" \"${OPENCODE_PASSWORD-unset}\" \"${GILIR_URL-unset}\" > \"$2\"; cat >> \"$2\""
+  let script = "printf '%s|%s|%s|%s|' \"$1\" \"$GILIR_ACTOR\" \"$GILIR_EVENT_ID\" \"${GILIR_URL-unset}\" > \"$2\"; cat >> \"$2\""
   @env.set_env_var("GILIR_ACTOR", "user")
   @env.set_env_var("GILIR_EVENT_ID", "999")
   @env.set_env_var("GILIR_URL", "http://inherited.invalid")
-  @env.set_env_var("OPENCODE_PASSWORD", "secret")
   store.save_hook_cursor("local", 0L)
   let _ = store.comment("agent:x", task.id, "payload")
   let event = store.latest_activity_id()
@@ -472,13 +471,12 @@ async test "command receives argv stdin and hook environment" {
     _ => fail("cannot read the delivered activity")
   }
   let seen = @fs.read_file(out).text() catch { _ => "" }
-  let expected = "$HOME;x|hook:local|\{event}|unset|unset|" + payload
+  let expected = "$HOME;x|hook:local|\{event}|unset|" + payload
   assert_eq(seen, expected)
   assert_eq(reports.length(), 0)
   @env.unset_env_var("GILIR_ACTOR")
   @env.unset_env_var("GILIR_EVENT_ID")
   @env.unset_env_var("GILIR_URL")
-  @env.unset_env_var("OPENCODE_PASSWORD")
 }
 
 ///|

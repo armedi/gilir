@@ -4,11 +4,11 @@
 /// The renderer reads the `task.show` payload leniently: a payload without a
 /// usable task falls back to the generic dump, as main does for an unexpected
 /// shape. Everything else is laid out in main's sections: header, title, body,
-/// status detail, blockers, worktree, current attempt, sessions, and the
-/// filtered activity feed.
+/// status detail, blockers, repository, worktree, sessions, and the filtered
+/// activity feed.
 
 ///|
-/// Render a `task.show` result as main's task page.
+/// Render a `task.show` or `task.claim` result as main's task page.
 pub fn render_task_detail(value : @json.Json) -> String {
   let detail = match value {
     @json.Json::Object(fields) => fields
@@ -37,28 +37,21 @@ pub fn render_task_detail(value : @json.Json) -> String {
   }
   let status_detail = string_field(task, "status_detail")
   if status_detail.length() > 0 {
-    body.write_string("\n" + status_detail_heading(string_field(task, "status")) + "\n")
+    body.write_string("\nBlocked because\n")
     body.write_string(text_block(indent_text(status_detail)))
   }
   let blockers = string_array(detail.get("blockers"))
   if blockers.length() > 0 {
     body.write_string("\nBlockers\n  " + blockers.join(", ") + "\n")
   }
+  let repo_path = string_field(detail, "repo_path")
+  if repo_path.length() > 0 {
+    body.write_string("\nRepository\n  " + repo_path + "\n")
+  }
   let sessions = object_array(detail.get("sessions"))
   let worktree = string_field(task, "worktree")
   if worktree.length() > 0 && !sessions_have_worktree(sessions, worktree) {
     body.write_string("\nWorktree\n  " + worktree + "\n")
-  }
-  match detail.get("attempt") {
-    Some(@json.Json::Object(attempt)) => {
-      body.write_string(
-        "\nCurrent attempt\n  " +
-        issue_time(number_field(attempt, "created_at")) +
-        string_field(attempt, "id") +
-        "\n",
-      )
-    }
-    _ => ()
   }
   if sessions.length() > 0 {
     body.write_string("\nSessions\n")
@@ -66,8 +59,6 @@ pub fn render_task_detail(value : @json.Json) -> String {
       body.write_string(
         "  " +
         issue_time(number_field(session, "created_at")) +
-        session_state(string_field(session, "state")) +
-        " · " +
         string_field(session, "id") +
         "\n",
       )
@@ -101,74 +92,9 @@ fn sessions_have_worktree(
 }
 
 ///|
-/// The parent state names.
-fn parent_label(status : String) -> String? {
-  match status {
-    "backlog" => Some("Backlog")
-    "todo" | "todo.queued" | "todo.changes_requested" | "todo.unblocked" =>
-      Some("Todo")
-    "in-progress"
-    | "in-progress.starting"
-    | "in-progress.running"
-    | "in-progress.settling" => Some("In progress")
-    "waiting" | "waiting.input" | "waiting.idle" => Some("Waiting")
-    "blocked"
-    | "blocked.manual"
-    | "blocked.timeout"
-    | "blocked.timeout_input"
-    | "blocked.timeout_idle" => Some("Blocked")
-    "failed" => Some("Failed")
-    "in-review" => Some("In review")
-    "done" => Some("Done")
-    _ => None
-  }
-}
-
-///|
-/// The informative substate inside a parent, when it tells the reader
-/// something. The default leaves (`todo.queued`, `blocked.manual`) are implied
-/// by the parent.
-fn substate_label(status : String) -> String? {
-  match status {
-    "todo.changes_requested" => Some("changes requested")
-    "todo.unblocked" => Some("unblocked")
-    "in-progress.starting" => Some("starting")
-    "in-progress.running" => Some("running")
-    "in-progress.settling" => Some("settling")
-    "waiting.input" => Some("needs input")
-    "waiting.idle" => Some("idle")
-    "blocked.timeout_input" => Some("timed out · input")
-    "blocked.timeout_idle" => Some("timed out · idle")
-    _ => None
-  }
-}
-
-///|
-/// A leaf state as its parent plus an informative substate, such as
-/// "Blocked (timed out · input)" or "Todo (changes requested)".
+/// A status as a reader-facing label, such as "In progress".
 pub fn status_label(status : String) -> String {
-  let parent = match parent_label(status) {
-    Some(label) => label
-    None => return issue_label(status)
-  }
-  match substate_label(status) {
-    Some(sub) => parent + " (" + sub + ")"
-    None => parent
-  }
-}
-
-///|
-/// The heading above `status_detail`, chosen by the parent state.
-pub fn status_detail_heading(status : String) -> String {
-  if status.has_prefix("waiting") {
-    "Waiting for"
-  } else if status.has_prefix("blocked") {
-    "Blocked because"
-  } else if status == "failed" {
-    "Failure"
-  } else {
-    "Status detail"
-  }
+  issue_label(status)
 }
 
 ///|
@@ -283,17 +209,6 @@ fn pad_two(value : Int) -> String {
 }
 
 ///|
-/// A session state as a human label: `success` succeeds and `failure` fails;
-/// everything else is humanised.
-pub fn session_state(state : String) -> String {
-  match state {
-    "success" => "Succeeded"
-    "failure" => "Failed"
-    _ => issue_label(state)
-  }
-}
-
-///|
 /// The activity feed: a heading before the first event that is not skipped,
 /// then one line per event, with a message body framed by blank lines.
 fn write_issue_activity(
@@ -336,17 +251,15 @@ fn issue_activity(event : Map[String, @json.Json]) -> (String, String) {
     _ => Map([])
   }
   match kind {
-    "task.claimed" | "task.worktree_recorded" | "session.linked" =>
-      // The dispatch attempt and sessions have their own sections.
+    "task.worktree_recorded" | "session.linked" =>
+      // The worktree and sessions have their own sections.
       ("", "")
     "task.created" => ("Created task", "")
     "task.updated" => ("Updated task", "")
     "task.status_changed" =>
       status_change(
-        string_field(data, "old"),
         string_field(data, "new"),
         string_field(data, "reason"),
-        string_field(data, "detail"),
       )
     "task.commented" =>
       ("Comment #" + comment_id(event, data), comment_message(data))
@@ -355,8 +268,6 @@ fn issue_activity(event : Map[String, @json.Json]) -> (String, String) {
     "task.comment_removed" => ("Removed comment #" + comment_id(event, data), "")
     "dependency.added" => ("Added blocker " + dependency_id(data), "")
     "dependency.removed" => ("Removed blocker " + dependency_id(data), "")
-    "session.outcome" =>
-      ("Session: " + session_state(string_field(data, "outcome")), string_field(data, "detail"))
     _ => (issue_label(kind), "")
   }
 }
@@ -413,37 +324,19 @@ fn dependency_id(data : Map[String, @json.Json]) -> String {
 }
 
 ///|
-/// Render a task.status_changed event. The scheduler's own bookkeeping inside
-/// in-progress (prompt accepted, the settle debounce) is left out: the task is
-/// simply in progress throughout.
-fn status_change(
-  old : String,
-  next : String,
-  reason : String,
-  detail : String,
-) -> (String, String) {
-  if is_in_progress(old) && is_in_progress(next) {
-    return ("", "")
-  }
+/// Render a task.status_changed event. The comment recorded just before it
+/// already carries any reason, so the body stays empty.
+fn status_change(next : String, reason : String) -> (String, String) {
   let status = status_label(next)
-  match reason {
-    "blocked" => ("Blocked", "")
-    "unblocked" => ("Unblocked; moved to " + status, "")
-    "auto_unblocked" | "session_resumed" =>
-      ("OpenCode session resumed; moved to " + status, "")
-    "wait_timeout" => ("Timed out waiting; moved to " + status, detail)
-    "pending_input" | "settle_elapsed" => ("Moved to " + status, detail)
-    "session_failed" => ("Session failed; moved to " + status, detail)
-    "changes_requested" => ("Changes requested; moved to " + status, "")
-    "review_approved" => ("Approved; moved to " + status, "")
-    "reserve" => ("Dispatched; moved to " + status, "")
-    _ => ("Moved to " + status, "")
+  let label = match reason {
+    "blocked" => "Blocked"
+    "unblocked" => "Unblocked; moved to " + status
+    "claimed" => "Claimed; moved to " + status
+    "changes_requested" => "Changes requested; moved to " + status
+    "review_approved" => "Approved; moved to " + status
+    _ => "Moved to " + status
   }
-}
-
-///|
-fn is_in_progress(status : String) -> Bool {
-  status == "in-progress" || status.has_prefix("in-progress.")
+  (label, "")
 }
 
 ///|

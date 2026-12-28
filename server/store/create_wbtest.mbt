@@ -59,7 +59,7 @@ async test "create validates project, repo linkage and status like main" {
     "repository \{repo.id} does not belong to project \{other.id}",
   )
   // An un-creatable status echoes what the caller asked for.
-  for requested in [@domain.InProgress(@domain.Running), @domain.Waiting(@domain.Idle), @domain.Blocked(@domain.Manual), @domain.Todo(@domain.ChangesRequested)] {
+  for requested in [@domain.InProgress, @domain.Blocked] {
     let caught = mutation_error(fn() raise @protocol.AppError {
       create({
         project_id: Some(project.id),

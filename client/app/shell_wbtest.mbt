@@ -1,51 +1,9 @@
 ///|
-/// The header and shell behave like main's: service state, occupancy, busy
-/// guards, notices, banners, panels and the mobile layer. Each test drives the
+/// The header and shell behave like main's: notices, banners, panels and the
+/// mobile layer. Each test drives the
 /// pure `update` and reads the rendered HTML, so it asserts observable output.
 fn shell_render(model : Model) -> String {
   main_view(model, no_emit()).render_to_string()
-}
-
-///|
-fn service(
-  paused : Bool,
-  max : Int32?,
-  occupied : Int32?,
-  error : String,
-) -> ServiceView {
-  {
-    paused,
-    max_concurrency: max,
-    occupied,
-    watcher_error: error,
-    started_at: None,
-  }
-}
-
-///|
-/// Count non-overlapping occurrences of `needle` in `text`.
-fn occurrences(text : String, needle : String) -> Int32 {
-  let mut count = 0
-  let mut rest = text
-  while true {
-    match rest.find(needle) {
-      Some(at) => {
-        count = count + 1
-        let next = at + needle.length()
-        if next >= rest.length() {
-          break
-        }
-        rest = rest[next:].to_owned()
-      }
-      None => break
-    }
-  }
-  count
-}
-
-///|
-fn shell_loaded(model : Model, view : ServiceView) -> Model {
-  update(model, ServiceLoaded(Some(view)), no_emit()).0
 }
 
 ///|
@@ -79,223 +37,18 @@ fn shell_tag(html : String, needle : String) -> String {
   html[start:start + end + 1].to_owned()
 }
 
-// ---------------------------------------------------------------------------
-// Service state
-// ---------------------------------------------------------------------------
-
-///|
-/// With no status yet the strip is `unknown` and every count is `-`, which is
-/// how main renders before `service.status` answers and while the watcher is
-/// unreachable.
-test "an unknown service shows the unknown state and dashes" {
-  let html = shell_render(initial())
-  let strip = shell_tag(html, "service-strip")
-  assert_true(strip.contains("class=\"service-strip unknown\""))
-  assert_true(html.contains(">Unknown<"))
-  assert_true(html.contains(">-/-<"))
-  assert_true(html.contains("- of - dispatch slots in use"))
-  assert_false(html.contains("service-slots"))
-  // Both steppers and pause are disabled with no status.
-  assert_true(shell_tag(html, "Decrease max concurrency").contains(" disabled"))
-  assert_true(shell_tag(html, "Increase max concurrency").contains(" disabled"))
-  assert_true(shell_tag(html, "service-toggle-btn").contains(" disabled"))
-}
-
-///|
-/// A running service with an unknown occupancy shows `-/N`, keeps the slot dots
-/// and reports `- of N` to assistive tech.
-test "unknown occupancy shows a dash and the sr-only slot text" {
-  let html = shell_render(
-    shell_loaded(initial(), service(false, Some(3), None, "")),
-  )
-  assert_true(
-    shell_tag(html, "service-strip").contains("class=\"service-strip running\""),
-  )
-  assert_true(html.contains(">Running<"))
-  assert_true(html.contains(">-/3<"))
-  assert_true(html.contains("- of 3 dispatch slots in use"))
-  assert_eq(occurrences(html, "class=\"service-slot\""), 3)
-  assert_eq(occurrences(html, "service-slot\""), 3)
-  assert_false(html.contains("service-slot busy"))
-}
-
-///|
-/// The filled dots clamp to the max, and a paused service turns amber.
-test "occupied slots fill up to the max and pause changes the state" {
-  let html = shell_render(
-    shell_loaded(initial(), service(false, Some(3), Some(5), "")),
-  )
-  assert_true(html.contains(">5/3<"))
-  assert_eq(occurrences(html, "service-slot busy"), 3)
-  let paused = shell_render(
-    shell_loaded(initial(), service(true, Some(2), Some(1), "")),
-  )
-  assert_true(
-    shell_tag(paused, "service-strip").contains(
-      "class=\"service-strip paused\"",
-    ),
-  )
-  assert_true(paused.contains(">Paused<"))
-  assert_true(paused.contains(">Resume<"))
-}
-
-///|
-/// A watcher error flips the strip to `warning` and raises the amber banner with
-/// main's title and Retry button.
-test "a watcher error shows the warning state and the amber banner" {
-  let html = shell_render(
-    shell_loaded(
-      initial(),
-      service(false, Some(2), Some(1), "cannot read OpenCode sessions"),
-    ),
-  )
-  assert_true(
-    shell_tag(html, "service-strip").contains("class=\"service-strip warning\""),
-  )
-  assert_true(html.contains(">Warning<"))
-  assert_true(
-    shell_tag(html, "watcher-banner").contains("class=\"watcher-banner\""),
-  )
-  assert_true(shell_tag(html, "watcher-banner").contains("role=\"alert\""))
-  assert_true(
-    html.contains(
-      "<strong>OpenCode warning.</strong> cannot read OpenCode sessions",
-    ),
-  )
-  assert_true(html.contains(">Retry<"))
-}
-
-///|
-/// Slot dots only render for 1..8 slots, so a wild concurrency cannot draw an
-/// absurd number of markers.
-test "slot dots only render for one to eight slots" {
-  for limit in [0, 9, 12] {
-    let html = shell_render(
-      shell_loaded(initial(), service(false, Some(limit), Some(2), "")),
-    )
-    assert_false(html.contains("service-slots"))
-  }
-  let eight = shell_render(
-    shell_loaded(initial(), service(false, Some(8), Some(8), "")),
-  )
-  assert_eq(occurrences(eight, "service-slot busy"), 8)
-}
-
-///|
-/// The steppers carry main's labels and tooltips and disable at the edges.
-test "the steppers disable decrease at one and both while busy" {
-  let one = shell_render(
-    shell_loaded(initial(), service(false, Some(1), Some(0), "")),
-  )
-  let decrease = shell_tag(one, "Decrease max concurrency")
-  assert_true(decrease.contains("aria-label=\"Decrease max concurrency\""))
-  assert_true(decrease.contains("title=\"Decrease max concurrency\""))
-  assert_true(decrease.contains(" disabled"))
-  assert_false(shell_tag(one, "Increase max concurrency").contains(" disabled"))
-
-  let two = shell_render(
-    shell_loaded(initial(), service(false, Some(2), Some(0), "")),
-  )
-  assert_false(shell_tag(two, "Decrease max concurrency").contains(" disabled"))
-
-  let busy = apply(
-    shell_loaded(initial(), service(false, Some(2), Some(0), "")),
-    ConcurrencyStepped(1),
-  )
-  assert_true(busy.concurrency_busy)
-  let busy_html = shell_render(busy)
-  assert_true(
-    shell_tag(busy_html, "Decrease max concurrency").contains(" disabled"),
-  )
-  assert_true(
-    shell_tag(busy_html, "Increase max concurrency").contains(" disabled"),
-  )
-}
-
-///|
-/// Pause disables while the write is in flight, renders `…`, and a second click
-/// is ignored until it resolves. A failure becomes a notice, as main does.
-test "pause is busy-guarded and reports a notice" {
-  let started = apply(
-    shell_loaded(initial(), service(false, Some(1), Some(0), "")),
-    PauseToggled,
-  )
-  assert_true(started.pause_busy)
-  let busy_html = shell_render(started)
-  assert_true(shell_tag(busy_html, "service-toggle-btn").contains(" disabled"))
-  assert_true(busy_html.contains(">…<"))
-  // A second click does nothing while busy.
-  let again = apply(started, PauseToggled)
-  assert_true(again.pause_busy)
-  // Success acknowledges the new state, clears busy and shows "Queue paused".
-  let done = apply(started, ServiceUpdated(PauseTo(true), Some(true), None))
-  assert_false(done.pause_busy)
-  assert_eq(done.notice, "Queue paused")
-  assert_true(shell_render(done).contains(">Queue paused<"))
-  // The acknowledged state turns the strip to Paused/Resume before a refresh.
-  assert_true(shell_tag(shell_render(done), "service-strip").contains("paused"))
-  // A failure becomes the notice text and leaves the state alone.
-  let failed = apply(started, ServiceUpdateFailed(PauseTo(true), ""))
-  assert_false(failed.pause_busy)
-  assert_eq(failed.notice, "Something went wrong.")
-}
-
-///|
-/// Stepping below one is a no-op; stepping from one to two is allowed; a pause
-/// request with no status does nothing.
-test "concurrency stepping guards both edges" {
-  let one = shell_loaded(initial(), service(false, Some(1), Some(0), ""))
-  let down = apply(one, ConcurrencyStepped(-1))
-  assert_false(down.concurrency_busy)
-  let up = apply(one, ConcurrencyStepped(1))
-  assert_true(up.concurrency_busy)
-  let no_status = apply(initial(), PauseToggled)
-  assert_false(no_status.pause_busy)
-}
-
-///|
-/// A service decode keeps the null/absent distinction: a non-object, a null
-/// occupancy or a missing max become `None`, while a string watcher error is kept.
-test "service decoding keeps unknown distinct from zero" {
-  assert_true(decode_service(@json.Json::null()) is None)
-  assert_true(decode_service(@json.Json::string("x")) is None)
-  let nulls = decode_service(
-    @json.Json::object({
-      "paused": @json.Json::boolean(false),
-      "max_concurrency": @json.Json::number(2.0),
-      "occupied": @json.Json::null(),
-      "watcher_error": @json.Json::string(""),
-    }),
-  ).unwrap()
-  assert_eq(nulls.max_concurrency, Some(2))
-  assert_true(nulls.occupied is None)
-  let missing = decode_service(
-    @json.Json::object({
-      "paused": @json.Json::boolean(true),
-      "occupied": @json.Json::number(1.0),
-    }),
-  ).unwrap()
-  assert_true(missing.max_concurrency is None)
-  assert_eq(missing.occupied, Some(1))
-  assert_eq(missing.watcher_error, "")
-}
-
-// ---------------------------------------------------------------------------
-// Notices
-// ---------------------------------------------------------------------------
-
 ///|
 /// A notice renders in the header with main's live region and dot, and only the
 /// current sequence expires it.
 test "notices render and expire only when current" {
-  let shown = apply(initial(), Notify("Queue paused"))
-  assert_eq(shown.notice, "Queue paused")
+  let shown = apply(initial(), Notify("Task updated"))
+  assert_eq(shown.notice, "Task updated")
   let html = shell_render(shown)
   let notice = shell_tag(html, "header-notice")
   assert_true(notice.contains("role=\"status\""))
   assert_true(notice.contains("aria-live=\"polite\""))
   assert_true(html.contains("header-notice-dot"))
-  assert_true(html.contains(">Queue paused<"))
+  assert_true(html.contains(">Task updated<"))
 
   // A stale expiry leaves the latest notice alone.
   let second = apply(shown, Notify("Task created"))
@@ -346,7 +99,7 @@ test "actions report their notice" {
       repo_id: 1L,
       title: "t",
       body: "old",
-      status: @domain.Todo(@domain.Queued),
+      status: @domain.Todo,
       status_detail: "",
       status_since: 0L,
       priority: @domain.Medium,
@@ -356,7 +109,7 @@ test "actions report their notice" {
     },
     blockers: [],
     sessions: [],
-    attempt: None,
+    repo_path: "/srv/gilir",
     activity: [],
     comments: [],
   }
@@ -370,7 +123,7 @@ test "actions report their notice" {
       repo_id: 1L,
       title: "t",
       body: "x",
-      status: @domain.Todo(@domain.Queued),
+      status: @domain.Todo,
       status_detail: "",
       status_since: 0L,
       priority: @domain.Medium,
@@ -385,33 +138,6 @@ test "actions report their notice" {
 // ---------------------------------------------------------------------------
 // Banners
 // ---------------------------------------------------------------------------
-
-///|
-/// The warning banner takes the highest-precedence failure: live updates, then a
-/// watcher error, then a failed queue-status read.
-test "the warning banner orders live, watcher and status failures" {
-  let all = {
-    ..shell_loaded(
-      initial(),
-      service(false, Some(1), Some(0), "cannot read OpenCode sessions"),
-    ),
-    live_error: Some("Cannot reach the Gilir API."),
-    service_error: Some("status down"),
-  }
-  let live_html = shell_render(all)
-  assert_true(live_html.contains("<strong>Live updates unavailable.</strong>"))
-  assert_false(live_html.contains("OpenCode warning."))
-
-  let watcher = { ..all, live_error: None, }
-  let watcher_html = shell_render(watcher)
-  assert_true(watcher_html.contains("<strong>OpenCode warning.</strong>"))
-  assert_false(watcher_html.contains("Queue status unavailable."))
-
-  let status = { ..watcher, service: None, }
-  assert_true(
-    shell_render(status).contains("<strong>Queue status unavailable.</strong>"),
-  )
-}
 
 ///|
 /// The project and repo lists own their refresh banners; a successful load
@@ -441,19 +167,6 @@ test "list refresh failures show their own banners" {
   assert_eq(tasks.tasks_error, Some("slow"))
   assert_eq(tasks.error, "")
 }
-
-///|
-/// A live-update failure surfaces the network error and a recovery clears it.
-test "live status drives the live-update error" {
-  let down = apply(initial(), LiveFailed("Cannot reach the Gilir API."))
-  assert_eq(down.live_error, Some("Cannot reach the Gilir API."))
-  let up = apply(down, LiveOpened)
-  assert_eq(up.live_error, None)
-}
-
-// ---------------------------------------------------------------------------
-// Panels
-// ---------------------------------------------------------------------------
 
 ///|
 /// The left toggle reflects and flips the queue panel; the inspector toggle
@@ -607,85 +320,6 @@ test "every phone view has its back bar" {
 
   let projects = shell_render(shell_at(initial(), "/projects"))
   assert_true(projects.contains(">← Back to queue<"))
-}
-
-///|
-/// The pause notice names the state the service moved to: pausing says "Queue
-/// paused", resuming says "Queue resumed" — not the opposite, as an inverted
-/// branch on the old value would.
-test "pause and resume notices name the new state" {
-  // The control carries the target, so the notice cannot be inverted.
-  assert_eq(PauseTo(true).notice(), "Queue paused")
-  assert_eq(PauseTo(false).notice(), "Queue resumed")
-  assert_eq(ConcurrencyTo(3).notice(), "Max concurrency set to 3")
-
-  // A running queue pauses, so the target the toggle picks is `true`.
-  let running = shell_loaded(initial(), service(false, Some(1), Some(0), ""))
-  let started = apply(running, PauseToggled)
-  assert_true(started.pause_busy)
-  let done = apply(started, ServiceUpdated(PauseTo(true), Some(true), None))
-  assert_eq(done.notice, "Queue paused")
-
-  // A paused queue resumes, so the target is `false`.
-  let paused = shell_loaded(initial(), service(true, Some(1), Some(0), ""))
-  let resumed = apply(paused, PauseToggled)
-  assert_true(resumed.pause_busy)
-  let back = apply(resumed, ServiceUpdated(PauseTo(false), Some(false), None))
-  assert_eq(back.notice, "Queue resumed")
-}
-
-///|
-/// `decode_acknowledged` keeps a missing field unknown so `ServiceUpdated` can
-/// merge it without fabricating a value.
-test "acknowledged settings decode per field" {
-  let (paused, max) = decode_acknowledged(
-    @json.Json::object({
-      "paused": @json.Json::boolean(true),
-      "max_concurrency": @json.Json::number(4.0),
-      "updated_at": @json.Json::number(1.0),
-    }),
-  )
-  assert_eq(paused, Some(true))
-  assert_eq(max, Some(4))
-  let (only_paused, no_max) = decode_acknowledged(
-    @json.Json::object({ "paused": @json.Json::boolean(false) }),
-  )
-  assert_eq(only_paused, Some(false))
-  assert_true(no_max is None)
-  let (none_paused, none_max) = decode_acknowledged(@json.Json::string("x"))
-  assert_true(none_paused is None)
-  assert_true(none_max is None)
-}
-
-///|
-/// A concurrency success adopts the acknowledged max and preserves the paused
-/// state, so the meter is right before the status refresh lands.
-test "a concurrency success adopts the acknowledged max" {
-  let running = shell_loaded(initial(), service(false, Some(2), Some(1), ""))
-  let started = apply(running, ConcurrencyStepped(1))
-  assert_true(started.concurrency_busy)
-  let done = apply(started, ServiceUpdated(ConcurrencyTo(3), None, Some(3)))
-  assert_false(done.concurrency_busy)
-  assert_eq(done.notice, "Max concurrency set to 3")
-  let html = shell_render(done)
-  assert_true(html.contains(">1/3<"))
-  assert_true(shell_tag(html, "service-strip").contains("running"))
-}
-
-///|
-/// A failed status refresh with an earlier healthy snapshot still shows the
-/// queue-status banner: main falls through to the status error, it does not
-/// keep the stale strip with no warning.
-test "a failed status refresh warns even with an earlier snapshot" {
-  let healthy = shell_loaded(initial(), service(false, Some(2), Some(1), ""))
-  let failed = apply(healthy, ServiceFailed("status down"))
-  assert_eq(failed.service_error, Some("status down"))
-  assert_true(failed.service is Some(_))
-  let html = shell_render(failed)
-  assert_true(
-    html.contains("<strong>Queue status unavailable.</strong> status down"),
-  )
-  assert_true(html.contains(">Retry<"))
 }
 
 ///|

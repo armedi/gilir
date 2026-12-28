@@ -11,7 +11,7 @@ async test "task list summaries filter, search, cap and resolve blockers" {
     repo_id: repo.id,
     title: "Fix ledger rounding",
     body: "migration plan",
-    status: Some(Todo(Queued)),
+    status: Some(Todo),
     priority: Some(High),
   })
   let blocker_todo = store.create_task("alice", {
@@ -19,7 +19,7 @@ async test "task list summaries filter, search, cap and resolve blockers" {
     repo_id: repo.id,
     title: "Unresolved blocker",
     body: "",
-    status: Some(Todo(Queued)),
+    status: Some(Todo),
     priority: Some(Medium),
   })
   let blocker_review = store.create_task("alice", {
@@ -65,6 +65,7 @@ async test "task list summaries filter, search, cap and resolve blockers" {
     repo_id: None,
     statuses: [],
     include_all: false,
+    ready: false,
     priority: None,
     search: None,
     limit: 30,
@@ -84,10 +85,14 @@ async test "task list summaries filter, search, cap and resolve blockers" {
   })[0]
   assert_eq(target_summary.project, "payments")
   assert_eq(target_summary.repo, "payments")
-  assert_eq(target_summary.status, Todo(Queued))
+  assert_eq(target_summary.status, Todo)
   assert_eq(target_summary.blocked_by.map(fn(id) { id.to_string() }), [
     blocker_todo.id.to_string(),
+    blocker_review.id.to_string(),
   ])
+  // Only the blocker itself can be claimed; the others wait on it.
+  let ready = store.list_task_summaries({ ..default_query, ready: true, })
+  assert_eq(ready.tasks.map(fn(task) { task.id }), [blocker_todo.id])
 
   // Search keeps all statuses, matches title/body and still resolves blockers
   // from the complete task set even when the blocker is not matched.
@@ -120,7 +125,7 @@ async test "task list summaries filter, search, cap and resolve blockers" {
       repo_id: repo.id,
       title: "extra " + i.to_string(),
       body: "",
-      status: Some(Todo(Queued)),
+      status: Some(Todo),
       priority: Some(Low),
     })
   }
@@ -130,7 +135,7 @@ async test "task list summaries filter, search, cap and resolve blockers" {
   assert_eq(capped.truncated, 8)
   assert_eq(capped.group_totals.get("todo"), Some(37))
   assert_eq(capped.group_totals.get("in-review"), Some(1))
-  // The least urgent todo tail is what gets cut: waiting/in-review survive and
+  // The least urgent todo tail is what gets cut: in-review survives and
   // the total invariant holds.
   assert_eq(
     capped.tasks.length().to_int64() + capped.truncated.to_int64(),

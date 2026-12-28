@@ -15,6 +15,7 @@ fn queue_task(
     status,
     status_detail: "",
     status_since: Some(0L),
+    blocked_by: [],
     priority,
     updated_at: if updated_at > 0L { Some(updated_at) } else { None },
     worktree: None,
@@ -35,11 +36,11 @@ fn queue_task_ids(tasks : Array[QueueTask]) -> Array[String] {
 ///|
 test "sort order is priority, then updated_at descending, then id" {
   let tasks = [
-    queue_task(1, "todo.queued", "low", 100L),
-    queue_task(2, "todo.queued", "urgent", 5L),
-    queue_task(3, "todo.queued", "medium", 200L),
-    queue_task(4, "todo.queued", "medium", 300L),
-    queue_task(5, "todo.queued", "medium", 200L),
+    queue_task(1, "todo", "low", 100L),
+    queue_task(2, "todo", "urgent", 5L),
+    queue_task(3, "todo", "medium", 200L),
+    queue_task(4, "todo", "medium", 300L),
+    queue_task(5, "todo", "medium", 200L),
   ]
   assert_eq(queue_task_ids(sort_queue_tasks(tasks)), [
     "GILIR-2",
@@ -53,9 +54,9 @@ test "sort order is priority, then updated_at descending, then id" {
 ///|
 test "an unknown priority sorts last" {
   let tasks = [
-    queue_task(1, "todo.queued", "critical", 999L),
-    queue_task(2, "todo.queued", "low", 0L),
-    queue_task(3, "todo.queued", "medium", 0L),
+    queue_task(1, "todo", "critical", 999L),
+    queue_task(2, "todo", "low", 0L),
+    queue_task(3, "todo", "medium", 0L),
   ]
   // Both known priorities come before the unknown one, whatever their times.
   assert_eq(queue_task_ids(sort_queue_tasks(tasks)), ["GILIR-3", "GILIR-2", "GILIR-1"])
@@ -64,9 +65,9 @@ test "an unknown priority sorts last" {
 ///|
 test "time alone decides order at equal priority, unknown last" {
   let tasks = [
-    queue_task(1, "todo.queued", "medium", 100L),
-    queue_task(2, "todo.queued", "medium", 300L),
-    queue_task(3, "todo.queued", "medium", 0L),
+    queue_task(1, "todo", "medium", 100L),
+    queue_task(2, "todo", "medium", 300L),
+    queue_task(3, "todo", "medium", 0L),
   ]
   // 300 > 100 > unknown(0): time is the only difference.
   assert_eq(queue_task_ids(sort_queue_tasks(tasks)), ["GILIR-2", "GILIR-1", "GILIR-3"])
@@ -75,27 +76,39 @@ test "time alone decides order at equal priority, unknown last" {
 ///|
 test "ids sort numerically, so GILIR-10 comes before GILIR-9" {
   let tasks = [
-    queue_task(9, "todo.queued", "medium", 10L),
-    queue_task(10, "todo.queued", "medium", 10L),
+    queue_task(9, "todo", "medium", 10L),
+    queue_task(10, "todo", "medium", 10L),
   ]
   assert_eq(queue_task_ids(sort_queue_tasks(tasks)), ["GILIR-10", "GILIR-9"])
 }
 
 ///|
-test "groups follow the queue order, drop empty ones and keep unknown leaves" {
-  let tasks = [
+test "groups follow the queue order, drop empty ones and unknown statuses" {
+  let groups = group_queue_tasks([
     queue_task(1, "done", "medium", 1L),
-    queue_task(2, "todo.queued", "medium", 1L),
-    queue_task(3, "todo.weird", "medium", 1L),
+    queue_task(2, "todo", "medium", 1L),
+    queue_task(3, "todo", "medium", 1L),
     queue_task(4, "mystery", "medium", 1L),
-    queue_task(5, "waiting.input", "medium", 1L),
-  ]
-  let groups = group_queue_tasks(tasks)
-  let statuses = groups.map(fn(group) { group.status })
-  // A row whose parent status is unknown belongs to no group, matching main.
-  assert_eq(statuses, ["waiting", "todo", "done"])
-  assert_eq(groups[1].tasks.length(), 2)
+    queue_task(5, "in-review", "medium", 1L),
+  ])
+  assert_eq(groups.map(fn(group) { group.status }), ["in-review", "todo", "done"])
   assert_eq(queue_task_ids(groups[1].tasks), ["GILIR-3", "GILIR-2"])
+}
+
+///|
+test "only a todo task reports readiness, naming what it waits on" {
+  let todo = queue_task(1, "todo", "medium", 1L)
+  assert_eq(todo.readiness(), Some(("ready", "Ready")))
+  assert_eq(
+    { ..todo, blocked_by: ["GILIR-2"] }.readiness(),
+    Some(("waits", "Waits on GILIR-2")),
+  )
+  assert_eq(
+    { ..todo, blocked_by: ["GILIR-2", "GILIR-3", "GILIR-4"] }.readiness(),
+    Some(("waits", "Waits on GILIR-2 +2")),
+  )
+  assert_eq(queue_task(1, "backlog", "medium", 1L).readiness(), None)
+  assert_eq(queue_task(1, "in-progress", "medium", 1L).readiness(), None)
 }
 
 ///|
@@ -119,7 +132,7 @@ test "humanize splits separators and capitalises" {
 
 ///|
 test "unknown status and priority give neutral tones" {
-  assert_eq(known_status("todo.weird"), "todo")
+  assert_eq(known_status("todo"), "todo")
   assert_eq(known_status("mystery"), "neutral")
   assert_eq(known_priority("critical"), "neutral")
   assert_eq(known_priority("urgent"), "urgent")
@@ -200,12 +213,12 @@ test "filter hygiene drops a project or repo that disappeared" {
 ///|
 test "the decoder keeps unknown status and priority and invalid timestamps" {
   let encoded = @json.parse(
-    "{\"id\":\"GILIR-7\",\"project_id\":1,\"repo_id\":2,\"title\":\"Odd\",\"status\":\"todo.weird\",\"priority\":\"critical\",\"updated_at\":0}",
+    "{\"id\":\"GILIR-7\",\"project_id\":1,\"repo_id\":2,\"title\":\"Odd\",\"status\":\"mystery\",\"priority\":\"critical\",\"updated_at\":0}",
   ) catch {
     _ => fail("fixture must parse")
   }
   let task = queue_task_from_json(encoded).unwrap()
-  assert_eq(task.status, "todo.weird")
+  assert_eq(task.status, "mystery")
   assert_eq(task.priority, "critical")
   assert_eq(task.updated_at, None)
   assert_eq(task.project_id, Some(1L))
@@ -253,16 +266,17 @@ test "task.list arguments always include the full queue, and status uses statuse
 ///|
 test "queue_tasks reads the envelope tasks array and drops non-envelopes" {
   let payload = @json.parse(
-    "{\"tasks\":[{\"id\":\"GILIR-2\",\"project_id\":1,\"repo_id\":1,\"title\":\"B\",\"status\":\"waiting.input\",\"status_detail\":\"why\",\"priority\":\"high\",\"status_since\":5,\"updated_at\":20},{\"id\":\"GILIR-1\",\"project_id\":1,\"repo_id\":1,\"title\":\"A\",\"status\":\"todo.queued\",\"priority\":\"low\",\"updated_at\":10}],\"total\":2,\"hidden\":{\"done\":3},\"truncated\":0}",
+    "{\"tasks\":[{\"id\":\"GILIR-2\",\"project_id\":1,\"repo_id\":1,\"title\":\"B\",\"status\":\"todo\",\"status_detail\":\"why\",\"blocked_by\":[\"GILIR-9\"],\"priority\":\"high\",\"status_since\":5,\"updated_at\":20},{\"id\":\"GILIR-1\",\"project_id\":1,\"repo_id\":1,\"title\":\"A\",\"status\":\"todo\",\"priority\":\"low\",\"updated_at\":10}],\"total\":2,\"hidden\":{\"done\":3},\"truncated\":0}",
   ) catch {
     _ => fail("fixture must parse")
   }
   let rows = queue_tasks(payload, ["GILIR-1"])
   assert_eq(queue_task_ids(rows), ["GILIR-2"])
-  assert_eq(rows[0].status, "waiting.input")
+  assert_eq(rows[0].status, "todo")
   assert_eq(rows[0].status_detail, "why")
+  assert_eq(rows[0].blocked_by, ["GILIR-9"])
   let legacy_array = @json.parse(
-    "[{\"id\":\"GILIR-1\",\"status\":\"todo.queued\"}]",
+    "[{\"id\":\"GILIR-1\",\"status\":\"todo\"}]",
   ) catch {
     _ => fail("fixture must parse")
   }

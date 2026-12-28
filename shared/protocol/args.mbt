@@ -124,6 +124,16 @@ fn ArgReader::nonblank(
 }
 
 ///|
+/// Optional metadata text: trimmed, with blank treated as absent.
+fn ArgReader::opt_text(self : ArgReader, key : String) -> String? {
+  match self.opt_string(key) {
+    Some(value) if !@domain.is_blank(value) =>
+      Some(@domain.trim_unicode_space(value))
+    _ => None
+  }
+}
+
+///|
 /// Decode a JSON number that must be an integer, and return its value only when
 /// it is exact and in range. `repr` holds the source text for values the parser
 /// could not keep losslessly, which is the only way to tell `1` from `1.0` or
@@ -269,8 +279,8 @@ fn ArgReader::required_bool(self : ArgReader, key : String) -> Bool {
 }
 
 ///|
-/// A 32-bit integer field such as `max_concurrency`. The port stores settings
-/// as `Int32`, so a value that fits a Go `int` but not an `Int32` is rejected
+/// A 32-bit integer field such as `limit`. Counts are
+/// `Int32`, so a value that fits a Go `int` but not an `Int32` is rejected
 /// instead of being truncated.
 fn ArgReader::opt_int32(self : ArgReader, key : String) -> Int32? {
   match self.opt_int64(key) {
@@ -312,9 +322,9 @@ fn ArgReader::creation_status(
   match self.opt_string(key) {
     None | Some("") => None
     Some(text) =>
-      match @domain.TaskStatus::parse(text).bind(@domain.creatable_status) {
-        Some(status) => Some(status)
-        None => {
+      match @domain.TaskStatus::parse(text) {
+        Some(status) if status.is_creatable() => Some(status)
+        _ => {
           self.fail_semantic(uncreatable_status(text))
           None
         }
@@ -323,33 +333,29 @@ fn ArgReader::creation_status(
 }
 
 ///|
-fn ArgReader::status_filter(
-  self : ArgReader,
-  key : String,
-  empty_absent~ : Bool = true,
-) -> @domain.StatusFilter? {
+/// A `task.update` status: a patch field, so an empty string is a value to
+/// reject rather than an absent field.
+fn ArgReader::status(self : ArgReader, key : String) -> @domain.TaskStatus? {
   match self.opt_string(key) {
     None => None
-    Some("") if empty_absent => None
-    Some(text) =>
-      match @domain.StatusFilter::parse(text) {
-        Some(status) => Some(status)
-        None => {
-          self.fail_value("unsupported task status \{quote(text)}")
-          None
-        }
+    Some(text) => {
+      let status = @domain.TaskStatus::parse(text)
+      if status is None {
+        self.fail_value("unsupported task status \{quote(text)}")
       }
+      status
+    }
   }
 }
 
 ///|
-/// `task.list` statuses: an optional JSON array of status filter strings.
+/// `task.list` statuses: an optional JSON array of status names.
 /// Absent or `null` is no status scope; a non-array is a type error. Each
-/// element must be a non-blank, known filter.
-fn ArgReader::status_filters(
+/// element must be a known status.
+fn ArgReader::statuses(
   self : ArgReader,
   key : String,
-) -> Array[@domain.StatusFilter] {
+) -> Array[@domain.TaskStatus] {
   self.seen.insert(key)
   match self.fields.get(key) {
     None => []
@@ -358,43 +364,22 @@ fn ArgReader::status_filters(
       []
     }
     Some(@json.Json::Array(items)) => {
-      let filters : Array[@domain.StatusFilter] = []
+      let statuses : Array[@domain.TaskStatus] = []
       for item in items {
         match item {
           @json.Json::String(text) =>
-            if @domain.is_blank(text) {
-              self.fail_value("unsupported task status \{quote(text)}")
-            } else {
-              match @domain.StatusFilter::parse(text) {
-                Some(status) => filters.push(status)
-                None =>
-                  self.fail_value("unsupported task status \{quote(text)}")
-              }
+            match @domain.TaskStatus::parse(text) {
+              Some(status) => statuses.push(status)
+              None => self.fail_value("unsupported task status \{quote(text)}")
             }
           _ => self.fail_type("\{key} must be an array of strings")
         }
       }
-      filters
+      statuses
     }
     Some(_) => {
       self.fail_type("\{key} must be an array")
       []
-    }
-  }
-}
-
-///|
-/// An optional search string, trimmed; a blank query is absent.
-fn ArgReader::search(self : ArgReader, key : String) -> String? {
-  match self.opt_string(key) {
-    None => None
-    Some(value) => {
-      let trimmed = @domain.trim_unicode_space(value)
-      if trimmed.length() == 0 {
-        None
-      } else {
-        Some(trimmed)
-      }
     }
   }
 }

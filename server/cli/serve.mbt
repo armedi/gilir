@@ -1,6 +1,5 @@
 ///|
-/// The service process: SQLite store, HTTP RPC/SSE, passive watcher and
-/// hooks. `gilir serve` runs it in the foreground; the managed worker runs the
+/// The service process: SQLite store, HTTP RPC/SSE and hooks. `gilir serve` runs it in the foreground; the managed worker runs the
 /// same code detached, publishes `service.json` and serves a private stop
 /// endpoint.
 
@@ -30,7 +29,7 @@ priv struct ServeResources {
 /// SIGINT and SIGTERM are a requested stop: the runtime turns them into a
 /// cancellation of the whole program, which the serve path treats as a clean
 /// exit. They are installed before any slow startup work, so a signal during
-/// OpenCode discovery or store open still exits 0.
+/// store open still exits 0.
 fn install_stop_signals() -> Unit {
   let signals : ReadOnlyArray[@signal.Signal] = [
     @signal.SIGINT,
@@ -124,8 +123,8 @@ async fn serve_until_stopped(
         serve_body(resources, listen, requested_db, managed)
       } catch {
         // A requested stop can surface as a component's own error (a
-        // cancelled discovery or file open reports a failure of its own);
-        // it is still a requested stop.
+        // cancelled file open reports a failure of its own); it is still
+        // a requested stop.
         error => if !@async.is_being_cancelled() { raise error }
       }
     })
@@ -186,8 +185,8 @@ async fn load_service_hooks(
 }
 
 ///|
-/// Startup in main's order: hooks validation, OpenCode connection, database
-/// preparation and lock, store, hook cursors, web UI resolution, HTTP bind,
+/// Startup order: hooks validation, database preparation and lock, store, hook
+/// cursors, web UI resolution, HTTP bind,
 /// then (managed only) the private control listener and the published record,
 /// and finally the announcement.
 async fn serve_body(
@@ -199,17 +198,6 @@ async fn serve_body(
   // Hooks are configuration, not service state: a bad hooks file must fail
   // startup before the service creates a database or takes its lock.
   let hook_configs = load_service_hooks(managed)
-  // Resolve the OpenCode connection before the store and lock, as main does: a
-  // bad explicit URL fails startup without creating a database file, and a
-  // stopped service is reported immediately while the watcher keeps retrying in
-  // the background.
-  let overrides = opencode_overrides(@env.get_env_var)
-  let startup = connect_opencode(overrides, @opencode.Discovery::cli())
-  let connector = startup.connector
-  match startup.warning {
-    Some(line) => eprintln(line)
-    None => ()
-  }
   let db_path = prepare_database(requested_db)
   match lock_file(db_path + ".lock") {
     Acquired(file) => resources.lock = Some(file)
@@ -249,8 +237,8 @@ async fn serve_body(
   let bound = @httpd.bind(app, store, listen.host, listen.port, web~)
   resources.bound = Some(bound)
   let bound_addr = bound.addr()
-  // Hooks and the watcher are local clients and need a dialable URL even on
-  // a wildcard bind or an ephemeral port.
+  // Hooks are local clients and need a dialable URL even on a wildcard bind or
+  // an ephemeral port.
   let url = dialable_url(
     listen.host,
     bound_ip(bound_addr.to_string()),
@@ -279,18 +267,10 @@ async fn serve_body(
       })
     }
     group.spawn_bg(async fn() {
-      // The watcher owns the published `occupied` count: it is the number
-      // the scheduler compares with `max_concurrency`, and only its own
-      // tick can tell whether the count is known.
-      @watcher.run(store, connector, @watcher.TICK_INTERVAL_MS, fn(status) {
-        app.set_runtime(status.occupied, status.error, status.revision)
-      })
-    })
-    group.spawn_bg(async fn() {
       @hooks.run_reloadable_to_stderr(store, hook_configs, url, reloader)
     })
     eprintln(
-      "gilir: service listening on \{bound_addr}, local URL \{url} (database \{db_path}, OpenCode \{opencode_endpoint(overrides)}, \{web_note}, \{hook_configs.length()} hooks)",
+      "gilir: service listening on \{bound_addr}, local URL \{url} (database \{db_path}, \{web_note}, \{hook_configs.length()} hooks)",
     )
     resources.serving = true
   }) catch {

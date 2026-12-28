@@ -4,8 +4,8 @@
 ///
 /// Ordinary commands are one POST to `GILIR_URL`, so a failure to reach the
 /// service is reported before any local state is touched. The managed service
-/// lifecycle and queue controls run against the recorded instance, never a
-/// `GILIR_URL` that might point somewhere else.
+/// lifecycle runs against the recorded instance, never a `GILIR_URL`
+/// that might point somewhere else.
 
 ///|
 pub async fn execute(
@@ -45,25 +45,6 @@ pub async fn execute(
     "service.stop" => stop_service()
     "service.reload" => reload_service()
     "service.status" => query_service_status()
-    "service.pause" =>
-      update_service_queue(
-        actor,
-        @json.Json::object({ "paused": @json.Json::boolean(true) }),
-      )
-    "service.resume" =>
-      update_service_queue(
-        actor,
-        @json.Json::object({ "paused": @json.Json::boolean(false) }),
-      )
-    "service.concurrency" => {
-      let limit = int_argument(fields, "max_concurrency").unwrap_or(1)
-      update_service_queue(
-        actor,
-        @json.Json::object({
-          "max_concurrency": @json.Json::number(limit.to_double()),
-        }),
-      )
-    }
     "self.update" => {
       let check = match fields.get("check") {
         Some(@json.Json::True) => true

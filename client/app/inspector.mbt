@@ -1,7 +1,7 @@
 ///|
 /// The inspector rail: the shell around main's `TaskInspectorPanel`. This file
 /// owns the panel's width, its mobile back bar and its scroll container; the
-/// properties, OpenCode sessions and blockers sections are GILIR-27's, which
+/// properties, sessions and blockers sections are GILIR-27's, which
 /// replaces `inspector_body` only.
 fn inspector_panel(model : Model, emit : @cmd.Emit[Msg]) -> Html {
   aside(

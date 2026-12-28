@@ -7,7 +7,7 @@
 
 ///|
 /// The statuses a person may create a task in. Every runtime state is reached
-/// through dispatch, blocking or review, so the form only offers these four.
+/// through a claim, a block or a review, so the form only offers these four.
 #derive(Eq, @debug.Debug)
 pub(all) enum CreatableStatus {
   CreateTodo
@@ -215,7 +215,7 @@ pub fn new_task_defaults(
     body: "",
     status: match scope.status {
       Some(status) =>
-        match CreatableStatus::parse(parent_status(status)) {
+        match CreatableStatus::parse(status.to_string()) {
           Some(creatable) => creatable
           None => CreateTodo
         }

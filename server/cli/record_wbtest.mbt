@@ -126,53 +126,35 @@ test "an identical start matches the running record; anything else does not" {
 }
 
 ///|
-test "status results follow main's serviceStatus shape" {
-  let live : LiveStatus = {
-    paused: true,
-    max_concurrency: 3,
-    occupied: Some(2),
-    watcher_error: "",
-    instance: "ignored",
-  }
+test "status results describe the managed process" {
   inspect(
-    running_status(sample_record(), live).stringify(),
+    running_status(sample_record()).stringify(),
     content=(
-      #|{"running":true,"pid":4242,"host":"127.0.0.1","port":41234,"url":"http://127.0.0.1:41234","db_path":"/data/gilir.sqlite","started_at":"2026-12-06T13:47:04Z","log_path":"/data/gilir/service.log","paused":true,"max_concurrency":3,"occupied":2}
-    ),
-  )
-  // The watcher error appears only when there is one; unknown occupancy is null.
-  let failing = { ..live, occupied: None, watcher_error: "cannot read" }
-  inspect(
-    running_status(sample_record(), failing).stringify(),
-    content=(
-      #|{"running":true,"pid":4242,"host":"127.0.0.1","port":41234,"url":"http://127.0.0.1:41234","db_path":"/data/gilir.sqlite","started_at":"2026-12-06T13:47:04Z","log_path":"/data/gilir/service.log","paused":true,"max_concurrency":3,"occupied":null,"watcher_error":"cannot read"}
+      #|{"running":true,"pid":4242,"host":"127.0.0.1","port":41234,"url":"http://127.0.0.1:41234","db_path":"/data/gilir.sqlite","started_at":"2026-12-06T13:47:04Z","log_path":"/data/gilir/service.log"}
     ),
   )
   inspect(
     stopped_status("/data/gilir/service.log").stringify(),
     content=(
-      #|{"running":false,"log_path":"/data/gilir/service.log","paused":false,"max_concurrency":0,"occupied":null}
+      #|{"running":false,"log_path":"/data/gilir/service.log"}
     ),
   )
   inspect(stopped_result(true).stringify(), content="{\"stopped\":true}")
 }
 
 ///|
-test "the live status decodes the fields lifecycle commands use" {
-  let value = @json.parse(
-    "{\"running\":true,\"paused\":false,\"max_concurrency\":1,\"occupied\":null,\"watcher_error\":\"x\",\"instance\":\"abc\"}",
-  )
-  let live = decode_live_status(value)
-  assert_true(live.instance == "abc")
-  assert_true(live.occupied is None)
-  assert_true(live.watcher_error == "x")
-  let bad = try {
-    let _ = decode_live_status(@json.parse("{\"paused\":\"yes\"}"))
-    false
-  } catch {
-    _ => true
+test "the live status names the instance lifecycle commands compare" {
+  let value = @json.parse("{\"running\":true,\"instance\":\"abc\"}")
+  assert_eq(decode_live_instance(value), "abc")
+  for text in ["{\"instance\":7}", "[]"] {
+    let bad = try {
+      let _ = decode_live_instance(@json.parse(text))
+      false
+    } catch {
+      _ => true
+    }
+    assert_true(bad)
   }
-  assert_true(bad)
 }
 
 ///|
@@ -266,23 +248,6 @@ async test "a readable /proc yields a stable start time" {
   let first = @sys.start_time(@sys.getpid())
   assert_true(first is Some(_))
   assert_eq(@sys.start_time(@sys.getpid()), first)
-}
-
-///|
-test "queue results print updated_at as RFC 3339, other shapes pass through" {
-  let value = @json.parse(
-    "{\"paused\":true,\"max_concurrency\":3,\"updated_at\":1796564824060}",
-  )
-  inspect(
-    format_queue_result(value).stringify(),
-    content=(
-      #|{"paused":true,"max_concurrency":3,"updated_at":"2026-12-06T13:47:04.060Z"}
-    ),
-  )
-  // A result without that field is unchanged.
-  let other = @json.parse("{\"ok\":true}")
-  inspect(format_queue_result(other).stringify(), content="{\"ok\":true}")
-  inspect(format_queue_result(@json.null).stringify(), content="null")
 }
 
 ///|

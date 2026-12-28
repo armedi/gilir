@@ -116,11 +116,11 @@ pub(all) struct Task {
 }
 
 ///|
+/// A run some harness reported for a task. Gilir records what the caller wrote
+/// and never contacts it.
 pub(all) struct Session {
   id : String
-  url : String
-  state : String
-  attempt_id : String
+  url : String?
   worktree : String?
   created_at : Int64
 }
@@ -144,270 +144,17 @@ pub(all) struct Comment {
   message : String
   created_at : Int64
   edited_at : Int64?
-  /// Why the comment was written: `comment`, `review_comment`, `unblock` or
-  /// `wait_timeout`. The dispatch prompt reads it to recognise the review or
-  /// unblock note attached to its run; the wire JSON does not carry it.
-  purpose : String
-}
-
-///|
-#derive(Eq, @debug.Debug)
-pub(all) enum AttemptState {
-  Reserved
-  Success
-  Failure
-  Abandoned
-}
-
-///|
-pub fn AttemptState::to_string(self : AttemptState) -> String {
-  match self {
-    Reserved => "reserved"
-    Success => "success"
-    Failure => "failure"
-    Abandoned => "abandoned"
-  }
-}
-
-///|
-#derive(Eq, @debug.Debug)
-pub(all) enum AttemptOutcome {
-  Success
-  Failure
-  Abandoned
-}
-
-///|
-pub fn AttemptOutcome::to_string(self : AttemptOutcome) -> String {
-  match self {
-    Success => "success"
-    Failure => "failure"
-    Abandoned => "abandoned"
-  }
-}
-
-///|
-pub(all) struct DispatchAttempt {
-  id : String
-  task_id : TaskId
-  repo_path : String
-  worktree : String?
-  server_url : String
-  server_pid : Int64
-  state : AttemptState
-  outcome : String?
-  detail : String
-  session_id : String?
-  created_at : Int64
-  finished_at : Int64?
-  prompt_claimed : Bool
-  task_status : TaskStatus
-  task_status_detail : String
-  task_status_since : Int64
-}
-
-///|
-/// The OpenCode session id an attempt always uses. It is derived from the
-/// attempt id so a retry reuses the session it already created instead of
-/// duplicating it, and so a session that started before its link was persisted
-/// can still be found on the server.
-pub fn attempt_session_id(attempt_id : String) -> String {
-  "ses_gilir_" + attempt_id
-}
-
-///|
-/// The deterministic id of an attempt's first prompt. Resending it is safe: the
-/// server answers with the message it already accepted.
-pub fn attempt_message_id(attempt_id : String) -> String {
-  "msg_gilir_" + attempt_id
-}
-
-///|
-pub(all) struct QueueSettings {
-  paused : Bool
-  max_concurrency : Int32
-  updated_at : Int64
 }
 
 ///|
 pub(all) struct TaskDetail {
   task : Task
+  /// The checkout the task's repository was registered with.
+  repo_path : String
   blockers : Array[TaskId]
   sessions : Array[Session]
-  attempt : DispatchAttempt?
   activity : Array[Activity]
   comments : Array[Comment]
-}
-
-///|
-pub(all) struct TaskFilter {
-  project_id : Int64?
-  repo_id : Int64?
-  status : StatusFilter?
-  priority : Priority?
-}
-
-///|
-/// OpenCode connection state observed by the watcher.
-#derive(Eq, @debug.Debug)
-pub(all) enum ObservationHealth {
-  Available
-  Unavailable(message~ : String)
-}
-
-///|
-pub(all) struct OpenCodeObservation {
-  health : ObservationHealth
-  /// Per open attempt: the attempt ID and the tree activity observed.
-  attempts : Array[AttemptObservation]
-  /// The OpenCode server process observed this tick, when known. A reservation
-  /// bound to a different pid must not be resumed against this server.
-  server_pid : Int64?
-}
-
-///|
-/// What the watcher learned about an attempt's link and its bootstrap prompt.
-/// This is the port's encoding of main's `delivered`/`deliveredAt`/`resumed`/
-/// missing-session signals; keeping it as one value makes the states mutually
-/// exclusive instead of a set of loosely-related booleans.
-#derive(Eq, @debug.Debug)
-pub(all) enum SessionLink {
-  /// No session is linked yet: bootstrap runs create, link, prompt, so the
-  /// attempt is unprompted.
-  Unlinked
-  /// The linked session (or its inbox/message lookup) is OpenCode's tagged
-  /// 404: the session no longer exists.
-  Vanished
-  /// The session exists but has neither queued nor delivered our bootstrap
-  /// prompt: it never received the task.
-  Undelivered
-  /// `msg_gilir_<attempt>` is still in the session's inbox, so OpenCode has
-  /// not delivered it yet. That is work the server will do.
-  Queued
-  /// The bootstrap prompt was delivered at `at` (OpenCode's creation time).
-  Delivered(at~ : Int64)
-  /// The attempt runs a session a person continued by hand rather than the
-  /// deterministic bootstrap one; it has no bootstrap prompt to look for.
-  Resumed
-}
-
-///|
-/// The observation recorded for one open attempt this tick.
-pub(all) struct AttemptObservation {
-  attempt_id : String
-  /// The attempt's link and bootstrap-prompt state.
-  link : SessionLink
-  /// A session of the attempt's tree runs (main's `len(work.active) > 0`).
-  active : Bool
-  /// Work that is not waiting on a person: a running shell in the worktree, an
-  /// undelivered inbox item on the same server, or an active session that is
-  /// not (and does not wait on a descendant that is) asking for input.
-  busy : Bool
-  /// The attempt's own session tree — the linked session, or the deterministic
-  /// `ses_gilir_*` session when the link was not persisted before the session
-  /// started — has running sessions. Only slot accounting reads this: an
-  /// `in-progress.starting` attempt whose prompt is not confirmed still holds
-  /// its slot while its tree runs.
-  own_tree_active : Bool
-  /// Main's detail text when a form or permission in the tree waits on a
-  /// person, e.g. `Waiting on question: Which database?`.
-  waiting_for : String?
-  /// The task has waited for a person longer than WaitTimeout.
-  wait_elapsed : Bool
-  /// The task has settled for longer than SettleTimeout.
-  settle_elapsed : Bool
-  /// When OpenCode last saw the session go idle, if reported.
-  idle_at : Int64?
-  /// The session's terminal outcome (`succeeded`, `failed`, `interrupted`).
-  outcome : String?
-  /// The attempt's first prompt was sent but not confirmed, so it keeps its
-  /// slot and is resent with the same message id on a later tick.
-  prompt_uncertain : Bool
-}
-
-///|
-/// The quiet observation of an attempt that has no session yet.
-pub fn AttemptObservation::new(attempt_id : String) -> AttemptObservation {
-  {
-    attempt_id,
-    link: Unlinked,
-    active: false,
-    busy: false,
-    own_tree_active: false,
-    waiting_for: None,
-    wait_elapsed: false,
-    settle_elapsed: false,
-    idle_at: None,
-    outcome: None,
-    prompt_uncertain: false,
-  }
-}
-
-///|
-/// The attempt's session tree is doing work: a running session or a shell in
-/// its worktree.
-pub fn AttemptObservation::tree_active(self : AttemptObservation) -> Bool {
-  self.active || self.busy
-}
-
-///|
-/// A prompt was accepted for this attempt (queued, delivered, or resumed).
-pub fn AttemptObservation::prompt_seen(self : AttemptObservation) -> Bool {
-  match self.link {
-    Queued | Delivered(_) | Resumed => true
-    Unlinked | Vanished | Undelivered => false
-  }
-}
-
-///|
-/// The attempt still awaits its bootstrap prompt (never delivered or never
-/// linked). Only such an attempt may be re-bootstrapped.
-pub fn AttemptObservation::awaits_prompt(self : AttemptObservation) -> Bool {
-  match self.link {
-    Unlinked | Undelivered => true
-    Vanished | Queued | Delivered(_) | Resumed => false
-  }
-}
-
-///|
-/// Whether OpenCode delivered the bootstrap prompt, and when. A resumed session
-/// was prompted by the attempt that created it, so it counts as delivered at
-/// `0`: any outcome it shows is newer than that.
-pub fn AttemptObservation::delivered_at(self : AttemptObservation) -> Int64? {
-  match self.link {
-    Delivered(at~) => Some(at)
-    Resumed => Some(0L)
-    Unlinked | Vanished | Undelivered | Queued => None
-  }
-}
-
-///|
-/// Whether the observed run happened after our prompt was delivered. A run
-/// whose `idle_at` predates delivery is a stale outcome from an earlier turn in
-/// the same session and must not close a fresh attempt. A resumed session was
-/// already prompted by the attempt that created it, so it always counts.
-pub fn AttemptObservation::ran_after_prompt(
-  self : AttemptObservation,
-) -> Bool {
-  match self.link {
-    Resumed => true
-    Delivered(at~) =>
-      match self.idle_at {
-        Some(idle) => idle >= at
-        None => false
-      }
-    Unlinked | Vanished | Undelivered | Queued => true
-  }
-}
-
-
-///|
-pub(all) struct StoreSnapshot {
-  tasks : Array[Task]
-  attempts : Array[DispatchAttempt]
-  dependencies : Array[Dependency]
-  queue : QueueSettings
-  in_review_blockers : Array[(TaskId, TaskId)]
 }
 
 ///|
@@ -415,42 +162,6 @@ pub(all) struct StoreSnapshot {
 pub(all) struct Dependency {
   task_id : TaskId
   depends_on : TaskId
-}
-
-///|
-pub(all) enum DispatchDecision {
-  Dispatch(attempt_id~ : String)
-  WaitFor(attempt_id~ : String, trigger~ : Trigger)
-  FailAttempt(attempt_id~ : String, detail~ : String)
-  /// Close an attempt whose task left scheduler ownership and whose session
-  /// tree has stopped. It fires no trigger: the task already moved. `expected`
-  /// is the single status observed this tick, so a task that moved again
-  /// between the observation and the write keeps its attempt open.
-  CloseDeparted(
-    attempt_id~ : String,
-    outcome~ : AttemptOutcome,
-    detail~ : String,
-    expected~ : TaskStatus,
-  )
-  /// Settle an attempt whose prompt was never sent against a previous server
-  /// process: abandon it if its task moved away, otherwise fail it so the user
-  /// can retry from todo.
-  SettleUnprompted(attempt_id~ : String, detail~ : String)
-  Idle
-}
-
-///|
-pub(all) enum WatcherFailure {
-  QueueDrained
-  ObservationUnavailable(reason~ : String)
-}
-
-///|
-pub(all) struct WatcherPlan {
-  fail : WatcherFailure?
-  decisions : Array[DispatchDecision]
-  reserve_task : TaskId?
-  occupied : Int32
 }
 
 ///|

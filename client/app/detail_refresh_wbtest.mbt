@@ -35,7 +35,7 @@ fn late_poll_detail(
     task,
     blockers: [@domain.TaskId::new(2).unwrap()],
     sessions: [],
-    attempt: None,
+    repo_path: "/srv/gilir",
     activity: [activity],
     comments: [],
   }

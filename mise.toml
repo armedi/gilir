@@ -2,7 +2,7 @@
 #
 # MoonBit (`moon`) and `z3` are not in the mise registry yet; install them
 # separately (MoonBit toolchain + z3/cvc5/alt-ergo for `moon prove`).
-# Put personal overrides (e.g. GILIR_DEV_PORT, GILIR_OPENCODE_URL) in
+# Put personal overrides (e.g. GILIR_DEV_PORT) in
 # `mise.local.toml` (gitignored).
 
 [vars]
@@ -198,22 +198,6 @@ run = "./scripts/e2e-selfupdate.sh"
 description = "E2E: install.sh verification"
 run = "./scripts/e2e-install.sh"
 
-[tasks."e2e:opencode"]
-description = "E2E: OpenCode V2 bootstrap, review feedback, non-ASCII titles"
-run = "./scripts/e2e-opencode.sh"
-
-[tasks."e2e:observe"]
-description = "E2E: passive watcher observation rules against mock OpenCode"
-run = "./scripts/e2e-observe.sh"
-
-[tasks."e2e:recovery"]
-description = "E2E: resume a bootstrap interrupted by a service restart"
-run = "./scripts/e2e-recovery.sh"
-
-[tasks."e2e:resume"]
-description = "E2E: re-attach a session a person continued by hand"
-run = "./scripts/e2e-resume.sh"
-
 [tasks.e2e]
 description = "Run all end-to-end test suites sequentially"
 run = [
@@ -221,10 +205,6 @@ run = [
   { task = "e2e:service" },
   { task = "e2e:selfupdate" },
   { task = "e2e:install" },
-  { task = "e2e:opencode" },
-  { task = "e2e:observe" },
-  { task = "e2e:recovery" },
-  { task = "e2e:resume" },
 ]
 
 [tasks.ci]

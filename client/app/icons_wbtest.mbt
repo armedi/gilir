@@ -35,25 +35,6 @@ test "the brand mark is main's SVG" {
 }
 
 ///|
-/// The concurrency stepper draws main's minus and plus glyphs, not text.
-test "the concurrency stepper draws main's minus and plus glyphs" {
-  let html = render(initial())
-  assert_true(
-    html.contains("<svg width=\"11\" height=\"11\" viewBox=\"0 0 12 12\""),
-  )
-  assert_true(html.contains("d=\"M2.5 6H9.5\""))
-  assert_true(html.contains("d=\"M6 2.5V9.5M2.5 6H9.5\""))
-  // Both stepper buttons carry the tooltip and the accessible label main has.
-  let minus = tag_of(html, "aria-label=\"Decrease max concurrency\"")
-  assert_true(minus.contains("title=\"Decrease max concurrency\""))
-  let plus = tag_of(html, "aria-label=\"Increase max concurrency\"")
-  assert_true(plus.contains("title=\"Increase max concurrency\""))
-  // The old text glyphs are gone.
-  assert_false(html.contains(">−<"))
-  assert_false(html.contains(">+<"))
-}
-
-///|
 /// The queue footer shows the folder icon, the label and the repo/project count.
 test "the queue footer shows the folder icon" {
   let html = render(initial())

@@ -112,16 +112,16 @@ test "the project and status selects list main's options in main's order" {
   let project = select_tag(html, "queue-filter-project")
   assert_true(project.contains("value=\"1\""))
   assert_true(project.contains("value=\"2\""))
-  // Status follows TASK_GROUPS: Waiting first, Done last.
-  let waiting = match html.find(">Waiting</option>") {
+  // Status follows TASK_GROUPS: In review first, Done last.
+  let review = match html.find(">In review</option>") {
     Some(index) => index
-    None => fail("expected a Waiting option")
+    None => fail("expected an In review option")
   }
   let done = match html.find(">Done</option>") {
     Some(index) => index
     None => fail("expected a Done option")
   }
-  assert_true(waiting < done)
+  assert_true(review < done)
 }
 
 ///|
@@ -206,7 +206,7 @@ test "a project with no linked repos disables the repository select" {
 
 ///|
 test "a filter change reloads and clears rows, then a reply fills them" {
-  let model = served_model([queue_task(1, "todo.queued", "medium", 1L)], [alpha_repo()], [
+  let model = served_model([queue_task(1, "todo", "medium", 1L)], [alpha_repo()], [
     alpha_project(),
   ])
   let (model, cmd) = update(model, SetFilter(Status, "todo"), no_emit())
@@ -215,7 +215,7 @@ test "a filter change reloads and clears rows, then a reply fills them" {
   assert_true(model.tasks_query == model.filters)
   assert_false(@debug.to_string(cmd) == "[]")
   let (model, _) = update(model, TasksLoaded(model.filters, [
-    queue_task(2, "todo.queued", "medium", 2L),
+    queue_task(2, "todo", "medium", 2L),
   ]), no_emit())
   assert_eq(model.tasks.length(), 1)
   assert_false(model.tasks_loading)
@@ -223,14 +223,14 @@ test "a filter change reloads and clears rows, then a reply fills them" {
 
 ///|
 test "a reply for a stale query is dropped" {
-  let model = served_model([queue_task(1, "todo.queued", "medium", 1L)], [alpha_repo()], [
+  let model = served_model([queue_task(1, "todo", "medium", 1L)], [alpha_repo()], [
     alpha_project(),
   ])
   let stale = model.filters
   let (model, _) = update(model, SetFilter(Status, "done"), no_emit())
   // The old query's reply lands after the filter changed.
   let (model, _) = update(model, TasksLoaded(stale, [
-    queue_task(9, "todo.queued", "medium", 9L),
+    queue_task(9, "todo", "medium", 9L),
   ]), no_emit())
   assert_eq(model.tasks.length(), 0)
   assert_eq(model.tasks_query, model.filters)
@@ -238,7 +238,7 @@ test "a reply for a stale query is dropped" {
 
 ///|
 test "a task-list failure shows the queue banner and leaves the header error alone" {
-  let model = served_model([queue_task(1, "todo.queued", "medium", 1L)], [alpha_repo()], [
+  let model = served_model([queue_task(1, "todo", "medium", 1L)], [alpha_repo()], [
     alpha_project(),
   ])
   let (model, _) = update(model, TasksFailed(model.filters, "Cannot reach the Gilir API."), no_emit())
@@ -277,7 +277,7 @@ test "the empty states distinguish no repos, no filters and no matches" {
   assert_true(html.contains(">Clear filters</button>"))
   // The center pane switches to its filtered-empty copy too.
   assert_true(html.contains("Adjust or reset your filters in the queue panel to inspect other tasks."))
-  assert_false(html.contains("Dispatch queue"))
+  assert_false(html.contains("Task queue"))
 }
 
 ///|
@@ -288,7 +288,7 @@ test "loading shows a status only before the first rows arrive" {
   assert_true(html.contains("Loading tasks…"))
   assert_true(html.contains("aria-busy=\"true\""))
   // Once rows arrive the loader is gone.
-  let model = with_tasks(model, [queue_task(1, "todo.queued", "medium", 1L)])
+  let model = with_tasks(model, [queue_task(1, "todo", "medium", 1L)])
   let html = queue_html(model)
   assert_false(html.contains("Loading tasks…"))
   assert_true(html.contains("aria-busy=\"false\""))
@@ -304,7 +304,7 @@ test "the tasks panel is addressable as #tasks" {
 ///|
 test "Done is collapsed by default and expands under the Done filter" {
   let rows = [
-    queue_task(1, "todo.queued", "medium", 1L),
+    queue_task(1, "todo", "medium", 1L),
     queue_task(2, "done", "medium", 1L),
   ]
   let model = served_model(rows, [alpha_repo()], [alpha_project()])
@@ -329,7 +329,7 @@ test "Done is collapsed by default and expands under the Done filter" {
 
 ///|
 test "a group toggles open and closed and the chevron follows" {
-  let model = served_model([queue_task(1, "todo.queued", "medium", 1L)], [alpha_repo()], [
+  let model = served_model([queue_task(1, "todo", "medium", 1L)], [alpha_repo()], [
     alpha_project(),
   ])
   let (model, _) = update(model, ToggleGroup("todo"), no_emit())
@@ -347,21 +347,21 @@ test "a group toggles open and closed and the chevron follows" {
 ///|
 test "rows are grouped in urgency order with their sorted members" {
   let rows = [
-    queue_task(1, "todo.queued", "low", 10L),
-    queue_task(2, "todo.queued", "urgent", 10L),
-    queue_task(3, "waiting.input", "medium", 10L),
+    queue_task(1, "todo", "low", 10L),
+    queue_task(2, "todo", "urgent", 10L),
+    queue_task(3, "in-review", "medium", 10L),
   ]
   let model = served_model(rows, [alpha_repo()], [alpha_project()])
   let html = queue_html(model)
-  let waiting = match html.find("task-group-waiting-heading") {
+  let review = match html.find("task-group-in-review-heading") {
     Some(index) => index
-    None => fail("expected a Waiting group")
+    None => fail("expected an In review group")
   }
   let todo = match html.find("task-group-todo-heading") {
     Some(index) => index
     None => fail("expected a Todo group")
   }
-  assert_true(waiting < todo)
+  assert_true(review < todo)
   // Inside Todo, urgent (GILIR-2) precedes low (GILIR-1).
   let urgent = match html.find("GILIR-2</span>") {
     Some(index) => index
@@ -377,7 +377,7 @@ test "rows are grouped in urgency order with their sorted members" {
 ///|
 test "a row shows the repo only when it differs from the project name" {
   // The alpha repo and alpha project share a name, so only the project shows.
-  let model = served_model([queue_task(1, "todo.queued", "medium", 1L)], [alpha_repo()], [
+  let model = served_model([queue_task(1, "todo", "medium", 1L)], [alpha_repo()], [
     alpha_project(),
   ])
   let html = queue_html(model)
@@ -399,7 +399,7 @@ test "a row shows the repo only when it differs from the project name" {
 ///|
 test "a row shows the repo when its name differs from the project name" {
   let repos : Array[Repo] = [{ id: 1L, path: "/srv/other", project_ids: [1L] }]
-  let model = served_model([queue_task(1, "todo.queued", "medium", 1L)], repos, [
+  let model = served_model([queue_task(1, "todo", "medium", 1L)], repos, [
     alpha_project(),
   ])
   let html = queue_html(model)
@@ -415,7 +415,7 @@ test "a row shows the repo when its name differs from the project name" {
 
 ///|
 test "an unknown priority renders a neutral mark instead of dropping the row" {
-  let model = served_model([queue_task(1, "todo.queued", "critical", 1L)], [alpha_repo()], [
+  let model = served_model([queue_task(1, "todo", "critical", 1L)], [alpha_repo()], [
     alpha_project(),
   ])
   let html = queue_html(model)
@@ -426,7 +426,7 @@ test "an unknown priority renders a neutral mark instead of dropping the row" {
 
 ///|
 test "a missing timestamp renders a dash without a datetime attribute" {
-  let model = served_model([queue_task(1, "todo.queued", "medium", 0L)], [alpha_repo()], [
+  let model = served_model([queue_task(1, "todo", "medium", 0L)], [alpha_repo()], [
     alpha_project(),
   ])
   let html = queue_html(model)
@@ -445,7 +445,7 @@ test "a missing timestamp renders a dash without a datetime attribute" {
 
 ///|
 test "rows with duplicate or empty ids still render separately" {
-  let first = queue_task(1, "todo.queued", "medium", 1L)
+  let first = queue_task(1, "todo", "medium", 1L)
   let duplicate = { ..first, title: "Second" }
   let model = served_model([first, duplicate], [alpha_repo()], [alpha_project()])
   let html = queue_html(model)
@@ -458,8 +458,8 @@ test "rows with duplicate or empty ids still render separately" {
 test "loaded rows are sorted for display" {
   // Deliberately unsorted: low before urgent.
   let rows = [
-    queue_task(1, "todo.queued", "low", 10L),
-    queue_task(2, "todo.queued", "urgent", 10L),
+    queue_task(1, "todo", "low", 10L),
+    queue_task(2, "todo", "urgent", 10L),
   ]
   let (model, _) = update(initial(), TasksLoaded(empty_filters(), rows), no_emit())
   assert_eq(queue_task_ids(model.tasks), ["GILIR-2", "GILIR-1"])
@@ -478,7 +478,7 @@ test "a project change clears the repository filter" {
 
 ///|
 test "a refresh with the same query keeps the rows on screen" {
-  let model = served_model([queue_task(1, "todo.queued", "medium", 1L)], [alpha_repo()], [
+  let model = served_model([queue_task(1, "todo", "medium", 1L)], [alpha_repo()], [
     alpha_project(),
   ])
   let (model, _) = update(model, Refresh, no_emit())
@@ -490,7 +490,7 @@ test "a refresh with the same query keeps the rows on screen" {
 test "a query change drops every collapse override" {
   let model = served_model([
     queue_task(1, "done", "medium", 1L),
-    queue_task(2, "todo.queued", "medium", 1L),
+    queue_task(2, "todo", "medium", 1L),
   ], [alpha_repo()], [alpha_project()])
   // Expand Done and collapse Todo manually.
   let (model, _) = update(model, ToggleGroup("done"), no_emit())
@@ -506,7 +506,7 @@ test "a query change drops every collapse override" {
 
 ///|
 test "the selected row is marked as the current page" {
-  let model = served_model([queue_task(1, "todo.queued", "medium", 1L)], [alpha_repo()], [
+  let model = served_model([queue_task(1, "todo", "medium", 1L)], [alpha_repo()], [
     alpha_project(),
   ])
   let (model, _) = update(model, UrlChanged("/tasks/GILIR-1"), no_emit())
@@ -533,7 +533,7 @@ test "a same-query refresh keeps a manual Done collapse" {
 
 ///|
 test "retrying a failed list keeps the rows and the loader state" {
-  let model = served_model([queue_task(1, "todo.queued", "medium", 1L)], [alpha_repo()], [
+  let model = served_model([queue_task(1, "todo", "medium", 1L)], [alpha_repo()], [
     alpha_project(),
   ])
   let (model, _) = update(model, TasksFailed(model.filters, "offline"), no_emit())
@@ -546,28 +546,41 @@ test "retrying a failed list keeps the rows and the loader state" {
 
 ///|
 test "sections keep their identity when a new earlier group appears" {
-  // A refresh that adds the first Waiting row must not reorder into the
-  // existing Todo section: the sections are keyed by parent status.
-  let todo_only = served_model([queue_task(1, "todo.queued", "medium", 1L)], [alpha_repo()], [
+  // A refresh that adds the first In review row must not reorder into the
+  // existing Todo section: the sections are keyed by status.
+  let todo_only = served_model([queue_task(1, "todo", "medium", 1L)], [alpha_repo()], [
     alpha_project(),
   ])
   let todo_html = queue_html(todo_only)
-  assert_false(todo_html.contains("task-group-waiting"))
+  assert_false(todo_html.contains("task-group-in-review"))
   let both = with_tasks(todo_only, [
-    queue_task(2, "waiting.input", "medium", 2L),
-    queue_task(1, "todo.queued", "medium", 1L),
+    queue_task(2, "in-review", "medium", 2L),
+    queue_task(1, "todo", "medium", 1L),
   ])
   let both_html = queue_html(both)
   // Both sections are present, each with its own rows under its own heading.
-  assert_true(both_html.contains("task-group-waiting-heading"))
+  assert_true(both_html.contains("task-group-in-review-heading"))
   assert_true(both_html.contains("task-group-todo-heading"))
-  let waiting_row = match both_html.find("GILIR-2") {
+  let review_row = match both_html.find("GILIR-2") {
     Some(index) => index
-    None => abort("expected the waiting row")
+    None => abort("expected the review row")
   }
   let todo_heading = match both_html.find("task-group-todo-heading") {
     Some(index) => index
     None => abort("expected the todo heading")
   }
-  assert_true(waiting_row < todo_heading)
+  assert_true(review_row < todo_heading)
+}
+
+///|
+test "todo rows say whether they can be picked up" {
+  let ready = queue_task(1, "todo", "medium", 1L)
+  let waits = {
+    ..queue_task(2, "todo", "medium", 1L),
+    blocked_by: ["GILIR-1", "GILIR-3"],
+  }
+  let html = queue_html(served_model([ready, waits], [alpha_repo()], [alpha_project()]))
+  assert_true(html.contains("class=\"substate-inline tone-ready\">Ready<"))
+  assert_true(html.contains(">Waits on GILIR-1 +1<"))
+  assert_true(html.contains("title=\"GILIR-1, GILIR-3\""))
 }

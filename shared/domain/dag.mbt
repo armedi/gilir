@@ -4,7 +4,6 @@
 pub(all) enum DependencyError {
   SelfDependency
   Cycle
-  MissingTask
 }
 
 ///|
@@ -108,46 +107,49 @@ pub fn blockers_of(edges : Array[Dependency], task : TaskId) -> Array[TaskId] {
 }
 
 ///|
-/// Every direct blocker is in-review or done.
-pub fn dependencies_clear(
+/// Each task's direct blockers that do not yet clear it, keyed by task number
+/// and in ascending id order. A blocker missing from `tasks` counts as
+/// unresolved, so incomplete input can never make a task look ready.
+pub fn unresolved_blockers(
+  tasks : Array[Task],
   edges : Array[Dependency],
-  statuses : Array[(TaskId, TaskStatus)],
-  task : TaskId,
-) -> Bool {
-  for edge in edges {
-    if edge.task_id == task {
-      let mut blocker_status = None
-      for pair in statuses {
-        if pair.0 == edge.depends_on {
-          blocker_status = Some(pair.1)
-          break
-        }
-      }
-      match blocker_status {
-        Some(status) => if !status.clears_dependency() { return false }
-        None => return false
-      }
-    }
+) -> Map[Int64, Array[TaskId]] {
+  let statuses : Map[Int64, TaskStatus] = Map([])
+  for task in tasks {
+    statuses[task.id.value] = task.status
   }
-  true
+  let unresolved : Map[Int64, Array[TaskId]] = Map([])
+  for edge in edges {
+    if statuses.get(edge.depends_on.value) is Some(status) &&
+      status.clears_dependency() {
+      continue
+    }
+    let blockers = unresolved.get(edge.task_id.value).unwrap_or([])
+    if !blockers.contains(edge.depends_on) {
+      blockers.push(edge.depends_on)
+    }
+    unresolved[edge.task_id.value] = blockers
+  }
+  for _, blockers in unresolved {
+    blockers.sort_by(fn(left, right) { left.compare(right) })
+  }
+  unresolved
 }
 
 ///|
-/// A task may be reserved when it is in a todo leaf, has no open attempt and
-/// every direct blocker is in-review or done.
-pub fn dispatch_eligible(
-  edges : Array[Dependency],
-  statuses : Array[(TaskId, TaskStatus)],
-  task : Task,
-  open_task_ids : Array[TaskId],
-) -> Bool {
-  if !task.status.is_dispatchable() {
-    return false
+/// Whether a task can be claimed now: it is `todo` and nothing unresolved
+/// blocks it.
+pub fn is_ready(status : TaskStatus, unresolved : Array[TaskId]) -> Bool {
+  status == Todo && unresolved.is_empty()
+}
+
+///|
+/// The order ready tasks are picked up in: priority, then oldest first.
+pub fn compare_ready(left : Task, right : Task) -> Int32 {
+  let priority = left.priority.rank() - right.priority.rank()
+  if priority != 0 {
+    priority
+  } else {
+    left.id.compare(right.id)
   }
-  for attempt_task in open_task_ids {
-    if attempt_task == task.id {
-      return false
-    }
-  }
-  dependencies_clear(edges, statuses, task.id)
 }

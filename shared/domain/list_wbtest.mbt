@@ -31,8 +31,9 @@ fn list_task(
 fn list_query(
   project_id~ : Int64? = None,
   repo_id~ : Int64? = None,
-  statuses~ : Array[StatusFilter] = [],
+  statuses~ : Array[TaskStatus] = [],
   include_all~ : Bool = false,
+  ready~ : Bool = false,
   priority~ : Priority? = None,
   search~ : String? = None,
   limit~ : Int32 = 0,
@@ -42,6 +43,7 @@ fn list_query(
     repo_id,
     statuses,
     include_all,
+    ready,
     priority,
     search,
     limit,
@@ -85,9 +87,9 @@ test "default active listing hides backlog and done after scope filters" {
   let tasks = [
     list_task(1, Backlog, High, 10L),
     list_task(2, Done, High, 10L),
-    list_task(3, Todo(Queued), High, 100L),
-    list_task(4, Todo(Queued), Low, 100L),
-    list_task(5, Waiting(Input), Medium, 100L),
+    list_task(3, Todo, High, 100L),
+    list_task(4, Todo, Low, 100L),
+    list_task(5, InReview, Medium, 100L),
     list_task(6, Backlog, High, 10L, project_id=2L),
   ]
   let page = list_page(tasks, [], [], [], list_query(project_id=Some(1L), repo_id=Some(1L)))
@@ -96,7 +98,7 @@ test "default active listing hides backlog and done after scope filters" {
   assert_eq(list_ids(page), ["GILIR-5", "GILIR-3", "GILIR-4"])
   assert_eq(page.hidden.get("backlog"), Some(1))
   assert_eq(page.hidden.get("done"), Some(1))
-  assert_eq(page.group_totals.get("waiting"), Some(1))
+  assert_eq(page.group_totals.get("in-review"), Some(1))
   assert_eq(page.group_totals.get("todo"), Some(2))
   // Priority narrows before the hidden counts, so only the matching backlog and
   // done rows are hidden.
@@ -113,13 +115,12 @@ test "explicit statuses and include_all widen scope without hidden counts" {
   let tasks = [
     list_task(1, Backlog, Medium, 1L),
     list_task(2, Done, Medium, 1L),
-    list_task(3, Todo(Queued), Medium, 1L),
-    list_task(4, Todo(ChangesRequested), Medium, 1L),
-    list_task(5, Waiting(Input), Medium, 1L),
+    list_task(3, Todo, Medium, 1L),
+    list_task(4, Todo, Medium, 1L),
+    list_task(5, InReview, Medium, 1L),
   ]
   let statuses = [
-    StatusFilter::parse("todo").unwrap(),
-    StatusFilter::parse("waiting.input").unwrap(),
+    TaskStatus::Todo, InReview,
   ]
   let scoped = list_page(tasks, [], [], [], list_query(statuses=statuses))
   assert_eq(scoped.total, 3)
@@ -144,7 +145,7 @@ test "search is tokenised AND across fields and spans all statuses" {
       detail="waiting on Approval",
     ),
     list_task(2, Done, Medium, 1L, title="Other", body="Ledger", detail=""),
-    list_task(3, Todo(Queued), Medium, 1L, title="Fix", detail=long_detail),
+    list_task(3, Todo, Medium, 1L, title="Fix", detail=long_detail),
   ]
   // Tokens match different fields and include the done task.
   let cross = list_page(tasks, [], [], [], list_query(search=Some("FIX approval")))
@@ -162,42 +163,62 @@ test "search is tokenised AND across fields and spans all statuses" {
 ///|
 test "listing orders by urgency group then priority or completion time" {
   let tasks = [
-    list_task(1, Waiting(Input), Low, 10L),
-    list_task(2, InReview, High, 5L),
-    list_task(3, InProgress(Running), Urgent, 1L),
-    list_task(4, Blocked(Manual), Low, 1L),
-    list_task(5, Failed, High, 1L),
-    list_task(6, Todo(Queued), Medium, 10L),
-    list_task(7, Todo(Queued), Medium, 20L),
-    list_task(8, Todo(Queued), Urgent, 1L),
-    list_task(9, Todo(Queued), Medium, 20L),
+    list_task(2, InReview, Low, 5L),
+    list_task(3, InProgress, Urgent, 1L),
+    list_task(4, Blocked, Low, 1L),
+    list_task(6, Todo, Medium, 10L),
+    list_task(7, Todo, Medium, 20L),
+    list_task(8, Todo, Urgent, 1L),
+    list_task(9, Todo, Medium, 20L),
     list_task(10, Backlog, Low, 1L),
     list_task(11, Done, Urgent, 100L),
     list_task(12, Done, Low, 200L),
     list_task(14, Done, Low, 200L),
   ]
   let page = list_page(tasks, [], [], [], list_query(include_all=true))
-  assert_eq(list_ids(page), [
-    "GILIR-1",
-    "GILIR-2",
-    "GILIR-3",
-    "GILIR-4",
-    "GILIR-5",
-    "GILIR-8",
-    "GILIR-9",
-    "GILIR-7",
-    "GILIR-6",
-    "GILIR-10",
-    "GILIR-14",
-    "GILIR-12",
-    "GILIR-11",
+  assert_eq(page.tasks.map(fn(task) { task.id.value }), [
+    2L, 3L, 4L, 8L, 9L, 7L, 6L, 10L, 14L, 12L, 11L,
   ])
+}
+
+///|
+test "ready lists claimable tasks by priority then age" {
+  let id = fn(value : Int64) { TaskId::new(value).unwrap() }
+  let tasks = [
+    list_task(1, Todo, Low, 90L),
+    list_task(2, Todo, Medium, 10L),
+    list_task(3, Todo, Medium, 99L),
+    list_task(4, Todo, Urgent, 1L),
+    list_task(5, Todo, Urgent, 1L),
+    list_task(6, Todo, High, 1L, repo_id=2L),
+    list_task(7, InReview, Urgent, 1L),
+    list_task(8, Done, Urgent, 1L),
+    list_task(9, Backlog, Urgent, 1L),
+  ]
+  let dependencies = [
+    // Work in review still blocks; finished work does not.
+    { task_id: id(4L), depends_on: id(7L), },
+    { task_id: id(5L), depends_on: id(8L), },
+  ]
+  let ready = list_page(tasks, [], [], dependencies, list_query(ready=true))
+  assert_eq(ready.tasks.map(fn(task) { task.id.value }), [5L, 6L, 2L, 3L, 1L])
+  assert_eq(ready.hidden.length(), 0)
+  // It composes with the scope filters and the cap.
+  let scoped = list_page(
+    tasks,
+    [],
+    [],
+    dependencies,
+    list_query(ready=true, repo_id=Some(1L), limit=2),
+  )
+  assert_eq(scoped.tasks.map(fn(task) { task.id.value }), [5L, 2L])
+  assert_eq(scoped.total, 4)
 }
 
 ///|
 test "search case folds Unicode text" {
   let tasks = [
-    list_task(1, Todo(Queued), Medium, 1L, title="Réparer le registre"),
+    list_task(1, Todo, Medium, 1L, title="Réparer le registre"),
     list_task(2, Done, Medium, 1L, title="Straße"),
   ]
   assert_eq(
@@ -213,10 +234,10 @@ test "search case folds Unicode text" {
 ///|
 test "limit slices the least urgent tail and records totals" {
   let tasks = [
-    list_task(1, Waiting(Input), Low, 1L),
-    list_task(2, Todo(Queued), High, 1L),
-    list_task(3, Todo(Queued), Medium, 1L),
-    list_task(4, Todo(Queued), Low, 1L),
+    list_task(1, InReview, Low, 1L),
+    list_task(2, Todo, High, 1L),
+    list_task(3, Todo, Medium, 1L),
+    list_task(4, Todo, Low, 1L),
   ]
   let capped = list_page(tasks, [], [], [], list_query(limit=2))
   assert_eq(capped.total, 4)
@@ -224,7 +245,7 @@ test "limit slices the least urgent tail and records totals" {
   assert_eq(capped.tasks.length(), 2)
   assert_eq(capped.tasks.length().to_int64() + capped.truncated.to_int64(), capped.total.to_int64())
   assert_eq(list_ids(capped), ["GILIR-1", "GILIR-2"])
-  assert_eq(capped.group_totals.get("waiting"), Some(1))
+  assert_eq(capped.group_totals.get("in-review"), Some(1))
   assert_eq(capped.group_totals.get("todo"), Some(3))
   // include_all does not lift an explicit cap.
   let all_capped = list_page(tasks, [], [], [], list_query(include_all=true, limit=1))
@@ -240,10 +261,10 @@ test "limit slices the least urgent tail and records totals" {
 test "summaries resolve names, details and unresolved direct blockers" {
   let detail = "line one\n\n line two\t" + " y".repeat(220)
   let tasks = [
-    list_task(10, Todo(Queued), High, 50L, detail=detail, project_id=1L, repo_id=2L, status_since=40L),
+    list_task(10, Todo, High, 50L, detail=detail, project_id=1L, repo_id=2L, status_since=40L),
     list_task(11, Backlog, Low, 1L),
-    list_task(9, Todo(Queued), Low, 1L),
-    list_task(12, Failed, Low, 1L),
+    list_task(9, Todo, Low, 1L),
+    list_task(12, Blocked, Low, 1L),
     list_task(13, InReview, Low, 1L),
     list_task(14, Done, Low, 1L),
   ]
@@ -263,10 +284,10 @@ test "summaries resolve names, details and unresolved direct blockers" {
   assert_eq(target.repo, "payments")
   assert_eq(target.status_since, 40L)
   assert_eq(target.updated_at, 50L)
-  // Only unresolved blockers (todo, backlog, failed) survive, in numeric id
-  // order rather than lexical string order.
+  // Every blocker short of done is unresolved, in numeric id order rather than
+  // lexical string order.
   assert_eq(target.blocked_by.map(fn(id) { id.to_string() }), [
-    "GILIR-9", "GILIR-11", "GILIR-12",
+    "GILIR-9", "GILIR-11", "GILIR-12", "GILIR-13",
   ])
   // Detail is trimmed/collapsed and capped at 200 characters including `…`.
   assert_false(target.status_detail.contains("\n"))

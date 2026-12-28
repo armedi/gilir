@@ -4,12 +4,6 @@
 /// duplicates this branch used to carry, so there is exactly one definition of
 /// each label/rank rule in the package.
 ///|
-/// The typed status's top-level state, for the queue's grouping key.
-fn parent_status(status : TaskStatus) -> String {
-  parent_status_text(status.to_string())
-}
-
-///|
 /// Status label helpers mirroring the original dashboard's `utils.js`/`tone.js`.
 /// The string tables in `queue.mbt` are the single source of truth (they also
 /// cover unknown values); these typed wrappers serve the detail pane. The HTML
@@ -21,26 +15,8 @@ fn status_label(status : TaskStatus) -> String {
 }
 
 ///|
-fn substate_label(status : TaskStatus) -> String {
-  substate_label_text(status.to_string())
-}
-
-///|
-fn full_status_label(status : TaskStatus) -> String {
-  let sub = substate_label(status)
-  if sub.length() > 0 {
-    status_label(status) + " · " + sub
-  } else {
-    status_label(status)
-  }
-}
-
-///|
 fn is_blocked(status : TaskStatus) -> Bool {
-  match status {
-    @domain.Blocked(_) => true
-    _ => false
-  }
+  status == @domain.Blocked
 }
 
 ///|
@@ -49,22 +25,11 @@ fn priority_label(priority : Priority) -> String {
 }
 
 ///|
-/// The status badge: a parent-status dot plus its leaf label, matching
-/// `Badges.jsx`.
+/// The status badge: a dot plus its label, matching `Badges.jsx`.
 fn status_badge(status : TaskStatus) -> Html {
-  let tone = match status {
-    @domain.Backlog => "backlog"
-    @domain.Todo(_) => "todo"
-    @domain.InProgress(_) => "in-progress"
-    @domain.Waiting(_) => "waiting"
-    @domain.Blocked(_) => "blocked"
-    @domain.Failed => "failed"
-    @domain.InReview => "in-review"
-    @domain.Done => "done"
-  }
-  span(class="semantic-tag semantic-status-" + tone, [
+  span(class="semantic-tag semantic-status-" + status.to_string(), [
     span(class="semantic-dot", ""),
-    text(full_status_label(status)),
+    text(status_label(status)),
   ])
 }
 
@@ -303,7 +268,7 @@ fn queue_task_row(
   if active {
     classes = classes + " selected"
   }
-  if is_blocked_text(task.status) {
+  if task.status == "blocked" {
     classes = classes + " is-blocked"
   }
   let repo = repo_for_id(repos, task.repo_id)
@@ -317,7 +282,6 @@ fn queue_task_row(
   } else {
     "Untitled task"
   }
-  let tone = substate_tone_text(task.status)
   let repo_title = match repo {
     Some(found) => Some(found.path)
     None => None
@@ -347,20 +311,20 @@ fn queue_task_row(
   } else if project_name is None {
     sub_children.push(repo_span)
   }
-  if tone.length() > 0 {
-    let sub_attrs = @html.Attrs::build()
-    if task.status_detail.length() > 0 {
-      // main passes `status_detail || undefined`, so an empty detail has no
-      // tooltip rather than an empty `title`.
-      sub_attrs.attribute("title", task.status_detail) |> ignore
-    }
-    sub_children.push(
-      span(
-        class="substate-inline tone-" + tone,
-        attrs=sub_attrs,
-        substate_label_text(task.status),
-      ),
-    )
+  match task.readiness() {
+    Some((tone, label)) =>
+      sub_children.push(
+        span(
+          class="substate-inline tone-" + tone,
+          attrs=if task.blocked_by.length() > 1 {
+            @html.Attrs::build().attribute("title", task.blocked_by.join(", "))
+          } else {
+            @html.Attrs::build()
+          },
+          label,
+        ),
+      )
+    None => ()
   }
   let time_html = match task.updated_at {
     Some(timestamp) =>
@@ -486,8 +450,8 @@ fn group_section(
 ///|
 fn task_list(model : Model, emit : @cmd.Emit[Msg]) -> Html {
   // Sections are keyed by their parent status: a refresh can add an earlier
-  // group (a new Waiting row above Todo), and positional reconciliation would
-  // reuse the Todo section for Waiting and tear its rows down.
+  // group (a new In review row above Todo), and positional reconciliation would
+  // reuse the Todo section for In review and tear its rows down.
   let sections : Map[String, Html] = Map([])
   for group in group_queue_tasks(model.tasks) {
     sections.set(group.status, group_section(group, model, emit))
@@ -805,17 +769,15 @@ fn event_title_of(kind : String) -> String {
   match kind {
     "task.created" => "Created task"
     "task.updated" => "Updated task"
-    "task.claimed" => "Dispatched to agent"
     "task.status_changed" => "Status"
     "task.priority_changed" => "Priority"
-    "task.worktree_recorded" => "Worktree prepared"
+    "task.worktree_recorded" => "Recorded worktree"
     "task.commented" => "Comment"
     "task.dependency_added" => "Added blocker"
     "task.dependency_removed" => "Removed blocker"
     "task.review_approved" => "Approved"
     "task.review_changes_requested" => "Requested changes"
-    "session.linked" => "OpenCode session"
-    "session.outcome" => "Session finished"
+    "session.linked" => "Linked session"
     _ => ""
   }
 }
@@ -835,9 +797,7 @@ fn event_title(kind : String) -> String {
 ///|
 fn status_reason_label(reason : String) -> String {
   match reason {
-    "auto_unblocked" | "session_resumed" => "OpenCode session resumed"
-    "wait_timeout" => "Timed out waiting"
-    "session_failed" => "Session failed"
+    "claimed" => "Claimed"
     "blocked" => "Blocked"
     "unblocked" => "Unblocked"
     "changes_requested" => "Changes requested"
@@ -848,22 +808,7 @@ fn status_reason_label(reason : String) -> String {
 
 ///|
 fn status_from_text(text : String) -> String {
-  match @domain.TaskStatus::parse(text) {
-    Some(status) => full_status_label(status)
-    // main's `fullStatusLabel` falls back to the parent's label (or `humanize`)
-    // for a value the parser does not know.
-    None => status_label_text(text)
-  }
-}
-
-///|
-/// main's `parentStatus`: the top-level state of a leaf status, so
-/// `todo.changes_requested` is `todo` and `blocked.timeout_input` is `blocked`.
-fn parent_status_of(text : String) -> String {
-  match text.find(".") {
-    Some(index) => text[:index].to_owned()
-    None => text
-  }
+  status_label_text(text)
 }
 
 ///|
@@ -875,20 +820,12 @@ fn activity_tone(activity : Activity) -> String {
   match kind {
     "task.review_approved" => "accent"
     "task.review_changes_requested" => "review"
-    "session.outcome" => {
-      let outcome = ascii_lower(json_text(activity.data, "outcome"))
-      match outcome {
-        "success" | "succeeded" => "accent"
-        "error" | "failed" => "danger"
-        _ => "neutral"
-      }
-    }
     "task.status_changed" => {
-      let next = parent_status_of(json_text(activity.data, "new"))
+      let next = json_text(activity.data, "new")
       match next {
         "in-review" => "review"
         "done" => "accent"
-        "failed" | "blocked" => "danger"
+        "blocked" => "danger"
         _ => "neutral"
       }
     }
@@ -1056,11 +993,15 @@ fn activity_summary(activity : Activity) -> Html? {
       }
     }
     "session.linked" => {
-      let id = json_text(activity.data, "session_id")
+      let session = match activity.data {
+        @json.Json::Object(fields) => fields.get("session").unwrap_or(@json.null)
+        _ => @json.null
+      }
+      let id = json_text(session, "id")
       let label = if id.length() > 0 { short_id(id) } else { "Open session" }
       // main routes this through `safeHttpUrl`, which accepts relative and
       // upper-case forms and rejects any other protocol.
-      let url = safe_http_url(json_text(activity.data, "url"))
+      let url = safe_http_url(json_text(session, "url"))
       if url.length() > 0 {
         Some(
           a(
@@ -1074,24 +1015,6 @@ fn activity_summary(activity : Activity) -> Html? {
         )
       } else if id.length() > 0 {
         Some(span(class="activity-inline-mono", label))
-      } else {
-        None
-      }
-    }
-    "session.outcome" => {
-      let detail = json_text(activity.data, "detail").trim().to_owned()
-      let outcome = json_text(activity.data, "outcome").trim().to_owned()
-      let value = if detail.length() > 0 { detail } else { outcome }
-      if value.length() > 0 {
-        Some(span(value))
-      } else {
-        None
-      }
-    }
-    "task.claimed" => {
-      let attempt = json_text(activity.data, "attempt_id")
-      if attempt.length() > 0 {
-        Some(span(class="activity-inline-mono", "attempt " + short_id(attempt)))
       } else {
         None
       }
@@ -1110,120 +1033,43 @@ fn activity_summary(activity : Activity) -> Html? {
 
 ///|
 /// A banner explains a state that needs a person. `blocked` selects main's red
-/// title tone; `link` offers the last OpenCode session when there is one.
+/// title tone.
 pub struct Banner {
   title : String
   sub : String
   blocked : Bool
-  link : Bool
 }
 
 ///|
-/// The banner main's `banner()` derives from the status: manual blocks and
-/// reviews carry their own wording, and `blocked.timeout_*`/`waiting.*`/
-/// `failed` come from main's BANNERS table.
-fn banner(detail : TaskDetail) -> Banner? {
-  let task = detail.task
-  match task.status {
-    @domain.Blocked(@domain.Manual) =>
+/// The composer banner for the two statuses that wait on a person.
+fn banner(status : TaskStatus) -> Banner? {
+  match status {
+    @domain.Blocked =>
       Some({
         title: "Blocked",
-        sub: if detail.attempt is Some(_) {
-          "Unblock it to let the running session continue, or add a comment."
-        } else {
-          "This task is not dispatched until it is unblocked. Add a comment or unblock it."
-        },
+        sub: "Unblock it once the reason is resolved, or add a comment.",
         blocked: true,
-        link: false,
       })
     @domain.InReview =>
       Some({
         title: "Ready for review",
-        sub: "Approve as-is, or describe what needs to change to re-queue for dispatch.",
+        sub: "Approve as-is, or describe what needs to change to return it to todo.",
         blocked: false,
-        link: false,
-      })
-    @domain.Waiting(@domain.Input) =>
-      Some({
-        title: "Waiting for input",
-        sub: "The OpenCode session is waiting for an answer. After 15 minutes Gilir frees its slot; answering resumes it.",
-        blocked: false,
-        link: true,
-      })
-    @domain.Waiting(@domain.Idle) =>
-      Some({
-        title: "Idle",
-        sub: "The session stopped without moving the task to review. After 15 minutes Gilir frees its slot.",
-        blocked: false,
-        link: true,
-      })
-    @domain.Blocked(@domain.Timeout(@domain.Input)) =>
-      Some({
-        title: "Timed out waiting for input",
-        sub: "Answer it in OpenCode and the task resumes by itself. It cannot be unblocked or reviewed meanwhile.",
-        blocked: true,
-        link: true,
-      })
-    @domain.Blocked(@domain.Timeout(@domain.Idle)) =>
-      Some({
-        title: "Timed out idle",
-        sub: "Move it to review if the work is done, or unblock it for a fresh attempt.",
-        blocked: true,
-        link: true,
-      })
-    @domain.Failed =>
-      Some({
-        title: "Failed",
-        sub: "Retry to queue a fresh attempt in the same worktree.",
-        blocked: true,
-        link: false,
       })
     _ => None
   }
 }
 
 ///|
-/// The URL of the last OpenCode session, when it is safe to link (main's
-/// `safeHttpUrl`).
-fn session_url(detail : TaskDetail) -> String? {
-  if detail.sessions.length() == 0 {
-    return None
-  }
-  // main parses the value against the page and checks the protocol, so a
-  // relative or upper-case form is accepted and a `javascript:` one is not.
-  let url = safe_http_url(detail.sessions[detail.sessions.length() - 1].url)
-  if url.length() > 0 {
-    Some(url)
-  } else {
-    None
-  }
-}
-
-///|
+/// Whether the composer offers Block; the domain decides which statuses can be.
 fn can_block(status : TaskStatus) -> Bool {
-  match status {
-    @domain.Todo(_) | @domain.InProgress(_) | @domain.Waiting(_) => true
-    _ => false
-  }
-}
-
-///|
-fn is_timeout_input(status : TaskStatus) -> Bool {
-  status == @domain.Blocked(@domain.Timeout(@domain.Input))
-}
-
-///|
-fn is_timeout_idle(status : TaskStatus) -> Bool {
-  status == @domain.Blocked(@domain.Timeout(@domain.Idle))
+  status != @domain.InReview && @domain.step(status, @domain.Block("reason")) is Some(_)
 }
 
 ///|
 /// main's `commentOnly`: nothing else claims the composer, so Comment is primary.
 fn comment_only(status : TaskStatus) -> Bool {
-  !can_block(status) &&
-  status != @domain.InReview &&
-  !is_blocked(status) &&
-  status != @domain.Failed
+  !can_block(status) && status != @domain.InReview && !is_blocked(status)
 }
 
 ///|
@@ -1285,22 +1131,6 @@ fn live_comment(detail : TaskDetail, id : Int64) -> Comment? {
     }
   }
   None
-}
-
-///|
-/// Whether an event is a move inside in-progress (prompt accepted, the settle
-/// debounce). main's `isSchedulerBookkeeping` hides those: the task is simply in
-/// progress throughout, so the feed would otherwise narrate noise.
-fn is_scheduler_bookkeeping(activity : Activity) -> Bool {
-  if normalize_type(activity.kind) != "task.status_changed" {
-    return false
-  }
-  match activity.data {
-    @json.Json::Object(_) =>
-      parent_status_of(json_text(activity.data, "old")) == "in-progress" &&
-      parent_status_of(json_text(activity.data, "new")) == "in-progress"
-    _ => false
-  }
 }
 
 ///|
@@ -1869,36 +1699,6 @@ fn detail_header(
 }
 
 ///|
-fn banner_sub(detail : TaskDetail, current : Banner) -> Array[Html] {
-  let children : Array[Html] = []
-  if detail.task.status_detail.length() > 0 {
-    children.push(
-      span(class="composer-status-detail", detail.task.status_detail),
-    )
-    children.push(text(" "))
-  }
-  children.push(text(current.sub))
-  if current.link {
-    match session_url(detail) {
-      Some(url) => {
-        children.push(text(" "))
-        children.push(
-          a(
-            href=url,
-            target=Blank,
-            rel="noopener noreferrer",
-            escape=true,
-            "Open in OpenCode ↗",
-          ),
-        )
-      }
-      None => ()
-    }
-  }
-  children
-}
-
-///|
 fn composer_section(
   model : Model,
   detail : TaskDetail,
@@ -1907,17 +1707,12 @@ fn composer_section(
   let status = detail.task.status
   let in_review = status == @domain.InReview
   let blocked = is_blocked(status)
-  let failed = status == @domain.Failed
   let blockable = can_block(status)
-  let timed_out_input = is_timeout_input(status)
-  let timed_out_idle = is_timeout_idle(status)
-  let resumes = status == @domain.Blocked(@domain.Manual) &&
-    detail.attempt is Some(_)
   let has_comment = model.comment.trim().length() > 0
   let busy = model.action_busy
   let any_busy = busy is Some(_)
   section(
-    class=if blocked || failed {
+    class=if blocked {
       "composer-section is-blocked"
     } else if in_review {
       "composer-section is-review"
@@ -1935,7 +1730,7 @@ fn composer_section(
       },
     ),
     [
-      match banner(detail) {
+      match banner(status) {
         Some(current) =>
           div(class="composer-review-head", [
             span(
@@ -1946,7 +1741,20 @@ fn composer_section(
               },
               current.title,
             ),
-            span(class="composer-review-sub", banner_sub(detail, current)),
+            span(
+              class="composer-review-sub",
+              if detail.task.status_detail.length() > 0 {
+                [
+                  span(
+                    class="composer-status-detail",
+                    detail.task.status_detail,
+                  ),
+                  text(" " + current.sub),
+                ]
+              } else {
+                [text(current.sub)]
+              },
+            ),
           ])
         None => text("")
       },
@@ -1982,7 +1790,7 @@ fn composer_section(
               } else if in_review {
                 "Write review notes or explain what needs to change…"
               } else {
-                "Add a comment or instructions for the next agent run…"
+                "Add a comment or instructions for whoever works on this…"
               },
               attrs=@html.Attrs::build()
                 .attribute("data-comment-input", "")
@@ -2061,7 +1869,7 @@ fn composer_section(
                     type_="button",
                     disabled=any_busy || !has_comment,
                     title=if has_comment {
-                      "Send comment and re-queue task"
+                      "Send the comment and return the task to todo"
                     } else {
                       "Write what needs to change first"
                     },
@@ -2087,50 +1895,14 @@ fn composer_section(
                 } else {
                   text("")
                 },
-                if timed_out_idle {
-                  button(
-                    class="btn btn-secondary btn-sm",
-                    type_="button",
-                    disabled=any_busy,
-                    title="The work is done: close the idle session and review it",
-                    on_click=emit(MoveRequested("in-review")),
-                    busy_label(busy, MoveTask, "Moving…", "Move to in-review"),
-                  )
-                } else {
-                  text("")
-                },
-                if failed {
-                  button(
-                    class="btn btn-primary btn-sm",
-                    type_="button",
-                    disabled=any_busy,
-                    title="Queue this task for a fresh attempt",
-                    on_click=emit(MoveRequested("todo")),
-                    busy_label(busy, MoveTask, "Re-queueing…", "Retry"),
-                  )
-                } else {
-                  text("")
-                },
                 if blocked {
                   button(
                     class="btn btn-primary btn-sm",
                     type_="button",
-                    disabled=any_busy || timed_out_input,
-                    title=if timed_out_input {
-                      "Answer the pending question or permission in OpenCode instead"
-                    } else if resumes {
-                      "Clear the block and let the running session continue"
-                    } else {
-                      "Clear the block and re-queue this task"
-                    },
+                    disabled=any_busy,
+                    title="Clear the block and return this task to todo",
                     on_click=emit(UnblockRequested),
-                    if is_action(busy, UnblockTask) {
-                      "Unblocking…"
-                    } else if resumes {
-                      "Unblock"
-                    } else {
-                      "Unblock & re-queue"
-                    },
+                    busy_label(busy, UnblockTask, "Unblocking…", "Unblock"),
                   )
                 } else {
                   text("")
@@ -2177,12 +1949,7 @@ fn activity_section(
   detail : TaskDetail,
   emit : @cmd.Emit[Msg],
 ) -> Html {
-  // main counts `detail().activity` after comment folding but before hiding the
-  // in-progress bookkeeping, so the count can exceed the rows shown.
-  let folded = project_activity(detail)
-  let events = folded.filter(fn(activity) {
-    !is_scheduler_bookkeeping(activity)
-  })
+  let events = project_activity(detail)
   section(
     class="stream-section",
     attrs=@html.Attrs::build().attribute(
@@ -2197,8 +1964,8 @@ fn activity_section(
         ),
         span(
           class="muted-small",
-          folded.length().to_string() +
-          (if folded.length() == 1 { " event" } else { " events" }),
+          events.length().to_string() +
+          (if events.length() == 1 { " event" } else { " events" }),
         ),
       ]),
       // main renders an ordered list, and an empty feed says so instead of
@@ -2356,7 +2123,7 @@ fn new_task_pane(model : Model, emit : @cmd.Emit[Msg]) -> Html {
         div(class="center-header-inner", [
           div(class="center-head-main", [
             h2(class="center-title", "New task"),
-            div(class="center-meta", [span("Queue work for OpenCode dispatch")]),
+            div(class="center-meta", [span("Queue work for you or an agent")]),
           ]),
           button(
             class="btn btn-secondary btn-sm",
@@ -2677,95 +2444,9 @@ fn form_part(model : Model, emit : @cmd.Emit[Msg]) -> Html {
 }
 
 ///|
-/// The header service state main shows: `unknown` with no status, `warning` when
-/// the watcher reports an OpenCode error, else paused or running.
-fn service_state(service : ServiceView?) -> String {
-  match service {
-    Some(view) => view.state()
-    None => "unknown"
-  }
-}
-
-///|
-fn service_state_label(state : String) -> String {
-  match state {
-    "warning" => "Warning"
-    "paused" => "Paused"
-    "running" => "Running"
-    _ => "Unknown"
-  }
-}
-
-///|
-/// `"-"` when a count is unknown, matching main's `activeCount`/`maxCount`.
-fn count_text(value : Int32?) -> String {
-  match value {
-    Some(number) => number.to_string()
-    None => "-"
-  }
-}
-
-///|
-/// The app header: brand, service strip and the call to action. Split out so a
+/// The app header: brand, action notice and the call to action. Split out so a
 /// test can check the CTA without the queue's own "New task" link matching.
 fn view_header(model : Model, emit : @cmd.Emit[Msg]) -> Html {
-  let service = model.service
-  let state = service_state(service)
-  let state_label = service_state_label(state)
-  let max = match service {
-    Some(view) => view.max_concurrency
-    None => None
-  }
-  let occupied = match service {
-    Some(view) => view.occupied
-    None => None
-  }
-  let paused = match service {
-    Some(view) => view.paused
-    None => false
-  }
-  // Main draws slot dots only for a sane, bounded concurrency; the filled count
-  // never exceeds the number of dots.
-  let slots : Array[Html] = match max {
-    Some(limit) if limit >= 1 && limit <= 8 => {
-      let filled = match occupied {
-        Some(used) => if used > limit { limit } else { used }
-        None => 0
-      }
-      let cells : Array[Html] = []
-      for index in 0..<limit {
-        // The group carries `aria-hidden`; the dots themselves need none.
-        cells.push(
-          span(
-            class=if index < filled {
-              "service-slot busy"
-            } else {
-              "service-slot"
-            },
-            "",
-          ),
-        )
-      }
-      cells
-    }
-    _ => []
-  }
-  let slot_row = if slots.length() > 0 {
-    span(
-      class="service-slots",
-      attrs=@html.Attrs::build().attribute("aria-hidden", "true"),
-      slots,
-    )
-  } else {
-    text("")
-  }
-  let can_decrease = match max {
-    Some(limit) => limit > 1 && !model.concurrency_busy
-    None => false
-  }
-  let can_increase = match max {
-    _ => max is Some(_) && !model.concurrency_busy
-  }
   header(class="app-header", [
     div(class="header-inner", [
       div(class="header-left", [
@@ -2844,86 +2525,6 @@ fn view_header(model : Model, emit : @cmd.Emit[Msg]) -> Html {
         } else {
           text("")
         },
-        div(
-          class="service-strip " + state,
-          attrs=@html.Attrs::build()
-            .attribute("role", "group")
-            .attribute("aria-label", "Dispatch service controls"),
-          [
-            span(class="service-segment service-state", [
-              span(
-                class="service-dot",
-                attrs=@html.Attrs::build().attribute("aria-hidden", "true"),
-                "",
-              ),
-              span(state_label),
-            ]),
-            span(
-              class="service-segment service-meter",
-              attrs=@html.Attrs::build().attribute(
-                "title", "Dispatch slots in use / max concurrency",
-              ),
-              [
-                slot_row,
-                span(count_text(occupied) + "/" + count_text(max)),
-                span(
-                  class="sr-only",
-                  count_text(occupied) +
-                  " of " +
-                  count_text(max) +
-                  " dispatch slots in use",
-                ),
-              ],
-            ),
-            div(
-              class="stepper-group",
-              attrs=@html.Attrs::build()
-                .attribute("role", "group")
-                .attribute("aria-label", "Max concurrency"),
-              [
-                button(
-                  class="stepper-btn",
-                  attrs=icon_into(
-                    @html.Attrs::build()
-                    .attribute("type", "button")
-                    .attribute("aria-label", "Decrease max concurrency")
-                    .attribute("title", "Decrease max concurrency"),
-                    stepper_minus_svg,
-                  ),
-                  on_click=emit(ConcurrencyStepped(-1)),
-                  disabled=!can_decrease,
-                  "",
-                ),
-                button(
-                  class="stepper-btn",
-                  attrs=icon_into(
-                    @html.Attrs::build()
-                    .attribute("type", "button")
-                    .attribute("aria-label", "Increase max concurrency")
-                    .attribute("title", "Increase max concurrency"),
-                    stepper_plus_svg,
-                  ),
-                  on_click=emit(ConcurrencyStepped(1)),
-                  disabled=!can_increase,
-                  "",
-                ),
-              ],
-            ),
-            button(
-              class="service-toggle-btn",
-              attrs=@html.Attrs::build().attribute("type", "button"),
-              on_click=emit(PauseToggled),
-              disabled=service is None || model.pause_busy,
-              if model.pause_busy {
-                "…"
-              } else if paused {
-                "Resume"
-              } else {
-                "Pause"
-              },
-            ),
-          ],
-        ),
         route_link("btn btn-primary header-cta", primary_href(model), emit, [
           text(primary_label(model)),
         ]),
@@ -2983,15 +2584,6 @@ fn view_header(model : Model, emit : @cmd.Emit[Msg]) -> Html {
       ]),
     ]),
   ])
-}
-
-///|
-/// The warning main shows above the workbench, highest precedence first: a
-/// dropped live-update stream, then an OpenCode watcher error, then a failed
-/// queue-status read. The title and body are separate so the title renders bold.
-fn watcher_warning(model : Model) -> (String, String)? {
-  // One implementation, shared with the live-update tests and the header.
-  model.warning()
 }
 
 ///|
@@ -3343,7 +2935,7 @@ fn task_list_panel(model : Model, emit : @cmd.Emit[Msg]) -> Html {
         "empty",
         div(class="queue-empty", [
           h3("Queue is clear"),
-          p("Create a task to place work in the local dispatch queue."),
+          p("Create a task to place work in the local queue."),
           route_link("btn btn-primary btn-sm", "/tasks/new", emit, [text("New task")]),
         ]),
       )
@@ -3360,13 +2952,12 @@ fn task_list_panel(model : Model, emit : @cmd.Emit[Msg]) -> Html {
 }
 
 ///|
-/// The dashboard shell, ported from main's `App.jsx`: the header, the watcher
+/// The dashboard shell, ported from main's `App.jsx`: the header, the live
 /// and per-list banners, the two draggable panels and the mobile layer. The
 /// queue sidebar's own contents are GILIR-31's (`queue_filters` +
 /// `task_list_panel`); the inspector rail is `inspector.mbt` around GILIR-27's
 /// sections.
 fn main_view(model : Model, emit : @cmd.Emit[Msg]) -> Html {
-  let warning = watcher_warning(model)
   let inspector = show_inspector(model)
   let layer = mobile_layer(model)
   let workbench_class = match layer {
@@ -3379,28 +2970,25 @@ fn main_view(model : Model, emit : @cmd.Emit[Msg]) -> Html {
     // otherwise swallow it.
     a(class="skip-link", href="#main", escape=true, "Skip to content"),
     view_header(model, emit),
-    match warning {
-      Some((title, body)) =>
+    match model.live_error {
+      Some(error) =>
         div(
-          class="watcher-banner",
+          class="live-banner",
           attrs=@html.Attrs::build().attribute("role", "alert"),
           [
             span(
-              class="watcher-banner-dot",
+              class="live-banner-dot",
               attrs=@html.Attrs::build().attribute("aria-hidden", "true"),
               "",
             ),
-            span(class="watcher-banner-text", [strong(title), text(" " + body)]),
+            span(class="live-banner-text", [
+              strong("Live updates unavailable."),
+              text(" " + error),
+            ]),
             button(
               class="btn btn-ghost btn-sm",
               attrs=@html.Attrs::build().attribute("type", "button"),
-              on_click=emit(
-                if model.live_error is Some(_) {
-                  RetryLiveRequested
-                } else {
-                  RetryService
-                },
-              ),
+              on_click=emit(RetryLiveRequested),
               "Retry",
             ),
           ],
@@ -3548,7 +3136,7 @@ fn queue_overview(model : Model, emit : @cmd.Emit[Msg]) -> Html {
               h2(class="center-title", "Connect your first repository"),
               div(class="center-meta", [
                 span(
-                  "Add a local Git repository so Gilir can dispatch ready tasks to OpenCode.",
+                  "Add a local Git repository to queue tasks for it.",
                 ),
               ]),
             ]),
@@ -3585,12 +3173,12 @@ fn queue_overview(model : Model, emit : @cmd.Emit[Msg]) -> Html {
       div(class="center-scroll", [
         div(class="overview-shell", [
           div(class="overview-head", [
-            h2(if filtered_empty { "No matching tasks" } else { "Dispatch queue" }),
+            h2(if filtered_empty { "No matching tasks" } else { "Task queue" }),
             p(
               if filtered_empty {
                 "Adjust or reset your filters in the queue panel to inspect other tasks."
               } else {
-                "Select a task from the queue panel to inspect its body, OpenCode sessions, and activity, or queue new work."
+                "Select a task from the queue panel to inspect its body, sessions, and activity, or queue new work."
               },
             ),
             div(class="overview-actions", actions),
@@ -3642,100 +3230,32 @@ fn queue_overview(model : Model, emit : @cmd.Emit[Msg]) -> Html {
 }
 
 // ---------------------------------------------------------------------------
-// Task inspector (main's `TaskInspectorPanel`): properties, OpenCode sessions
+// Task inspector (main's `TaskInspectorPanel`): properties, sessions
 // and blockers. The panel is the right-hand rail; it renders only for a task
 // page whose task exists.
 
 ///|
-/// main's `sessionTone`: the semantic-tag class for a session state.
-fn session_tone(state : String) -> String {
-  match ascii_lower(state) {
-    "success" | "succeeded" | "completed" | "done" => "done"
-    "running" | "active" | "in-progress" => "in-progress"
-    _ => "neutral"
+/// Which statuses a person can pick from the inspector: exactly the updates the
+/// state machine accepts without a message. Blocking and requesting changes need
+/// one, so they go through the composer.
+fn status_choice_allowed(current : TaskStatus, target : TaskStatus) -> Bool {
+  match @domain.update_trigger(current, target, "") {
+    Some(trigger) => @domain.step(current, trigger) is Some(_)
+    None => true
   }
 }
 
 ///|
-/// The leaf statuses main's `REVIEWABLE`, `QUEUEABLE` and `UNQUEUEABLE` sets
-/// name. They are matched by leaf spelling because the choice depends on the
-/// substate (`in-progress.starting` queues, `in-progress.running` reviews).
-fn reviewable(status : TaskStatus) -> Bool {
-  match status {
-    @domain.Backlog => true
-    @domain.Todo(_) => true
-    @domain.InProgress(@domain.Running)
-    | @domain.InProgress(@domain.Settling) => true
-    @domain.Waiting(@domain.Idle) => true
-    @domain.Blocked(@domain.Timeout(@domain.Idle)) => true
-    _ => false
-  }
-}
-
-///|
-fn queueable(status : TaskStatus) -> Bool {
-  match status {
-    @domain.Backlog | @domain.Failed | @domain.Done => true
-    @domain.InProgress(@domain.Starting) => true
-    _ => false
-  }
-}
-
-///|
-fn unqueueable(status : TaskStatus) -> Bool {
-  match status {
-    @domain.Todo(_) => true
-    @domain.InProgress(@domain.Starting) => true
-    @domain.Failed | @domain.InReview | @domain.Done => true
-    _ => false
-  }
-}
-
-///|
-/// main's `statusChoiceAllowed`: which status moves a person can pick from each
-/// state. The store's state machine is authoritative; this only disables the
-/// impossible choices. `in-review -> todo` needs a message, so it goes through
-/// Request changes.
-fn status_choice_allowed(current : TaskStatus, target : String) -> Bool {
-  if parent_status(current) == target {
-    return true
-  }
-  match target {
-    "todo" => queueable(current)
-    "backlog" => unqueueable(current)
-    "in-review" => reviewable(current)
-    "done" => reviewable(current) || current == @domain.InReview
-    _ => false
-  }
-}
-
-///|
-/// Whether the inspector renders a status row at all. main hides the parents a
-/// person cannot create in (`in-progress`, `waiting`, `blocked`, `failed`)
-/// unless the current state allows moving into them.
-fn status_choice_visible(current : TaskStatus, target : String) -> Bool {
-  status_choice_allowed(current, target) ||
-  target == "todo" ||
-  target == "backlog" ||
-  target == "in-review" ||
-  target == "done"
-}
-
-///|
-/// The statuses the inspector lists, in main's order.
-fn inspector_statuses() -> Array[String] {
+/// The statuses the inspector lists, in workflow order.
+fn inspector_statuses() -> Array[TaskStatus] {
   [
-    "backlog", "todo", "in-progress", "waiting", "blocked", "failed", "in-review",
-    "done",
+    @domain.Backlog,
+    @domain.Todo,
+    @domain.InProgress,
+    @domain.Blocked,
+    @domain.InReview,
+    @domain.Done,
   ]
-}
-
-///|
-fn status_label_for(status : String) -> String {
-  match @domain.TaskStatus::parse(status) {
-    Some(parsed) => status_label(parsed)
-    None => status
-  }
 }
 
 ///|
@@ -3757,7 +3277,6 @@ fn inspector_properties(
   // The inspector offers the repositories linked to the task's project, the
   // same scope the composer uses (`new_task.mbt`'s `scoped_repos`).
   let repos = scoped_repos(model.repos, Some(task.project_id))
-  let current_parent = parent_status(task.status)
   section(
     class="rail-section",
     attrs=@html.Attrs::build().attribute(
@@ -3785,19 +3304,13 @@ fn inspector_properties(
             on_change=@cmd.Emit(fn(value) {
               emit(PropertyChanged("status", value))
             }),
-            inspector_statuses()
-            .map(fn(status) {
-              (status, status_choice_visible(task.status, status))
-            })
-            .filter(fn(row) { row.1 })
-            .map(fn(row) {
-              let status = row.0
+            inspector_statuses().map(fn(status) {
               option(
-                value=status,
-                selected=status == current_parent,
-                disabled=status == current_parent ||
+                value=status.to_string(),
+                selected=status == task.status,
+                disabled=status == task.status ||
                   !status_choice_allowed(task.status, status),
-                status_label_for(status),
+                status_label(status),
               )
             }),
           ),
@@ -3858,8 +3371,8 @@ fn inspector_properties(
 }
 
 ///|
-/// The inspector's OpenCode sessions list: each session's id, worktree, state
-/// and creation time, plus an "Open session" link when its URL is http(s).
+/// The sessions recorded on the task. Gilir only stores them: the id links to the
+/// session when an http(s) URL was recorded and is plain monospace text otherwise.
 fn inspector_sessions(detail : TaskDetail) -> Html {
   section(
     class="rail-section",
@@ -3870,7 +3383,7 @@ fn inspector_sessions(detail : TaskDetail) -> Html {
       div(class="rail-head", [
         h3(
           attrs=@html.Attrs::build().attribute("id", "rail-sessions-heading"),
-          "OpenCode sessions",
+          "Sessions",
         ),
         span(class="muted-small", detail.sessions.length().to_string()),
       ]),
@@ -3878,10 +3391,21 @@ fn inspector_sessions(detail : TaskDetail) -> Html {
         ul(
           class="flat-list",
           detail.sessions.map(fn(session) {
-            let href = safe_http_url(session.url)
+            let href = safe_http_url(session.url.unwrap_or(""))
             li(class="flat-item", [
               div(class="session-main", [
-                span(class="session-id", session.id),
+                if href.length() > 0 {
+                  a(
+                    class="session-id session-link",
+                    href~,
+                    target=Blank,
+                    rel="noopener noreferrer",
+                    escape=true,
+                    session.id + " ↗",
+                  )
+                } else {
+                  span(class="session-id", session.id)
+                },
                 match session.worktree {
                   Some(worktree) =>
                     span(
@@ -3892,28 +3416,6 @@ fn inspector_sessions(detail : TaskDetail) -> Html {
                   None => text("")
                 },
                 div(class="session-meta", [
-                  span(
-                    class="semantic-tag semantic-status-" +
-                      session_tone(session.state),
-                    [
-                      span(
-                        class="semantic-dot",
-                        attrs=@html.Attrs::build().attribute(
-                          "aria-hidden", "true",
-                        ),
-                        "",
-                      ),
-                      text(
-                        humanize(
-                          if session.state.length() > 0 {
-                            session.state
-                          } else {
-                            "unknown"
-                          },
-                        ),
-                      ),
-                    ],
-                  ),
                   time(
                     attrs=@html.Attrs::build()
                       .attribute("datetime", format_time(session.created_at))
@@ -3924,18 +3426,6 @@ fn inspector_sessions(detail : TaskDetail) -> Html {
                     format_datetime(session.created_at),
                   ),
                 ]),
-                if href.length() > 0 {
-                  a(
-                    class="session-link",
-                    href~,
-                    target=Blank,
-                    rel="noopener noreferrer",
-                    escape=true,
-                    "Open session ↗",
-                  )
-                } else {
-                  text("")
-                },
               ]),
             ])
           }),
@@ -4109,7 +3599,7 @@ fn inspector_detail(model : Model) -> TaskDetail? {
 }
 
 ///|
-/// The inspector's content: GILIR-27's Properties / OpenCode sessions /
+/// The inspector's content: GILIR-27's Properties / sessions /
 /// Blockers sections. `inspector.mbt` owns the panel shell (width, mobile back
 /// bar, scroll container) and calls this.
 fn inspector_body(model : Model, emit : @cmd.Emit[Msg]) -> Array[Html] {

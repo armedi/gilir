@@ -58,7 +58,7 @@ test "creating with an empty repository list is refused locally" {
 test "loaded tasks replace the queue" {
   let emit = no_emit()
   let query = (initial()).filters
-  let (model, _) = update(initial(), TasksLoaded(query, [queue_task(1, "todo.queued", "medium", 0L)]), emit)
+  let (model, _) = update(initial(), TasksLoaded(query, [queue_task(1, "todo", "medium", 0L)]), emit)
   assert_eq(model.tasks.length(), 1)
   assert_eq(model.tasks[0].title, "First")
   assert_false(model.tasks_loading)
@@ -73,7 +73,7 @@ test "opening a task clears the previous detail and requests a fresh one" {
     repo_id: 1L,
     title: "first",
     body: "",
-    status: @domain.Todo(@domain.Queued),
+    status: @domain.Todo,
     status_detail: "",
     status_since: 0L,
     priority: @domain.Medium,
@@ -85,7 +85,7 @@ test "opening a task clears the previous detail and requests a fresh one" {
     task: first,
     blockers: [],
     sessions: [],
-    attempt: None,
+    repo_path: "/srv/gilir",
     activity: [],
     comments: [],
   }
@@ -119,7 +119,7 @@ test "a late detail response cannot overwrite a newer view" {
     task,
     blockers: [],
     sessions: [],
-    attempt: None,
+    repo_path: "/srv/gilir",
     activity: [],
     comments: [],
   }
@@ -155,7 +155,7 @@ fn body_task(id : Int64, body : String, updated_at : Int64) -> @domain.Task {
     repo_id: 1L,
     title: "body",
     body,
-    status: @domain.InProgress(@domain.Running),
+    status: @domain.InProgress,
     status_detail: "",
     status_since: 0L,
     priority: @domain.Medium,
@@ -171,7 +171,7 @@ fn body_detail(task : @domain.Task) -> @domain.TaskDetail {
     task,
     blockers: [],
     sessions: [],
-    attempt: None,
+    repo_path: "/srv/gilir",
     activity: [],
     comments: [],
   }
@@ -399,9 +399,10 @@ test "the queue groups tasks in main's display order" {
       project_id: Some(1L),
       repo_id: Some(1L),
       title: "t",
-      status: "todo.queued",
+      status: "todo",
       status_detail: "",
       status_since: Some(0L),
+      blocked_by: [],
       priority,
       updated_at: Some(updated),
       worktree: None,
@@ -449,7 +450,6 @@ fn action_detail(
   task : @domain.Task,
   comments~ : Array[@domain.Comment] = [],
   activity~ : Array[@domain.Activity] = [],
-  attempt~ : @domain.DispatchAttempt? = None,
   sessions~ : Array[@domain.Session] = [],
   status_detail~ : String = "",
 ) -> @domain.TaskDetail {
@@ -457,7 +457,7 @@ fn action_detail(
     task: { ..task, status_detail, },
     blockers: [],
     sessions,
-    attempt,
+    repo_path: "/srv/gilir",
     activity,
     comments,
   }
@@ -476,7 +476,6 @@ fn action_comment(
     message,
     created_at: 1L,
     edited_at: None,
-    purpose: "comment",
   }
 }
 
@@ -520,7 +519,7 @@ fn command_of(result : Result[(String, @json.Json), String]) -> String {
 test "block, comment and request changes read the composer text" {
   let model = loaded(
     opened(1),
-    action_detail(action_task(1, @domain.Todo(@domain.Queued))),
+    action_detail(action_task(1, @domain.Todo)),
   )
   let (model, _) = update(model, CommentChanged("  why blocked  "), no_emit())
   // The message is trimmed and travels in the right command's payload.
@@ -542,7 +541,7 @@ test "block, comment and request changes read the composer text" {
 test "block and request changes refuse an empty composer with main's texts" {
   let model = loaded(
     opened(1),
-    action_detail(action_task(1, @domain.Todo(@domain.Queued))),
+    action_detail(action_task(1, @domain.Todo)),
   )
   let (model, _) = update(model, BlockRequested, no_emit())
   assert_eq(model.composer_error, "Explain why this task is blocked.")
@@ -572,7 +571,7 @@ test "approve and unblock omit the message when the composer is empty" {
 test "a comment is cleared only after the write succeeds" {
   let model = loaded(
     opened(1),
-    action_detail(action_task(1, @domain.Todo(@domain.Queued))),
+    action_detail(action_task(1, @domain.Todo)),
   )
   let (model, _) = update(model, CommentChanged("keep me"), no_emit())
   let (model, _) = update(model, CommentRequested, no_emit())
@@ -626,7 +625,7 @@ test "approve and unblock succeed through the reducer with the composer text" {
 test "a second composer write is ignored while one is in flight" {
   let model = loaded(
     opened(1),
-    action_detail(action_task(1, @domain.Todo(@domain.Queued))),
+    action_detail(action_task(1, @domain.Todo)),
   )
   let (model, _) = update(model, CommentChanged("first"), no_emit())
   let (model, _) = update(model, CommentRequested, no_emit())
@@ -638,7 +637,7 @@ test "a second composer write is ignored while one is in flight" {
 test "a reply from an earlier visit of the same task cannot touch the composer" {
   let model = loaded(
     opened(1),
-    action_detail(action_task(1, @domain.Todo(@domain.Queued))),
+    action_detail(action_task(1, @domain.Todo)),
   )
   let (model, _) = update(model, CommentChanged("first visit"), no_emit())
   let (model, _) = update(model, CommentRequested, no_emit())
@@ -648,7 +647,7 @@ test "a reply from an earlier visit of the same task cannot touch the composer" 
   let (model, _) = update(model, UrlChanged("/tasks/GILIR-1"), no_emit())
   let model = loaded(
     model,
-    action_detail(action_task(1, @domain.Todo(@domain.Queued))),
+    action_detail(action_task(1, @domain.Todo)),
   )
   let (model, _) = update(model, CommentChanged("second visit"), no_emit())
   let (model, _) = update(model, CommentRequested, no_emit())
@@ -673,7 +672,7 @@ test "a reply from an earlier visit of the same task cannot touch the composer" 
 test "a route change drops the composer and the per-task editors" {
   let model = loaded(
     opened(1),
-    action_detail(action_task(1, @domain.Todo(@domain.Queued)), comments=[
+    action_detail(action_task(1, @domain.Todo), comments=[
       action_comment(1, "hi"),
     ]),
   )
@@ -687,22 +686,8 @@ test "a route change drops the composer and the per-task editors" {
 }
 
 ///|
-test "the failed and idle moves ask for a plain status change" {
-  let model = loaded(opened(1), action_detail(action_task(1, @domain.Failed)))
-  let (model, _) = update(model, MoveRequested("todo"), no_emit())
-  assert_eq(model.action_busy, Some(MoveTask))
-  // The composer text is never consumed by a move.
-  let (model, _) = update(
-    model,
-    ActionDone("GILIR-1", model.visit, MoveTask, sent=false),
-    no_emit(),
-  )
-  assert_eq(model.action_busy, None)
-}
-
-///|
 test "delete confirms, cancels and tombstones the task" {
-  let task = action_task(1, @domain.Todo(@domain.Queued))
+  let task = action_task(1, @domain.Todo)
   // The queue rows are the lenient `QueueTask` shape; the delete path filters
   // them by canonical id like every other row list.
   let rows : Array[QueueTask] = [
@@ -711,9 +696,10 @@ test "delete confirms, cancels and tombstones the task" {
       project_id: Some(task.project_id),
       repo_id: Some(task.repo_id),
       title: task.title,
-      status: "todo.queued",
+      status: "todo",
       status_detail: "",
       status_since: Some(0L),
+      blocked_by: [],
       priority: "medium",
       updated_at: Some(10L),
       worktree: None,
@@ -762,7 +748,7 @@ test "deleting a task while another is open leaves it fetchable" {
     model,
     DetailLoaded(
       seq,
-      action_detail(action_task(2, @domain.Todo(@domain.Queued))),
+      action_detail(action_task(2, @domain.Todo)),
     ),
     no_emit(),
   )
@@ -771,7 +757,7 @@ test "deleting a task while another is open leaves it fetchable" {
   // And task 2's own confirmation must survive another task's delete.
   let loaded_b = loaded(
     opened(2),
-    action_detail(action_task(2, @domain.Todo(@domain.Queued))),
+    action_detail(action_task(2, @domain.Todo)),
   )
   let (confirming, _) = update(loaded_b, DeleteStarted, no_emit())
   assert_true(confirming.confirming_delete)
@@ -792,7 +778,7 @@ test "deleting a task while another is open leaves it fetchable" {
 test "a failed delete keeps the confirmation and its error" {
   let model = loaded(
     opened(1),
-    action_detail(action_task(1, @domain.Todo(@domain.Queued))),
+    action_detail(action_task(1, @domain.Todo)),
   )
   let (model, _) = update(model, DeleteStarted, no_emit())
   let (model, _) = update(model, DeleteConfirmed, no_emit())
@@ -814,7 +800,7 @@ test "a failed delete keeps the confirmation and its error" {
 test "a live event during the open task's delete does not re-read it" {
   let model = loaded(
     opened(1),
-    action_detail(action_task(1, @domain.Todo(@domain.Queued))),
+    action_detail(action_task(1, @domain.Todo)),
   )
   let (model, _) = update(model, DeleteStarted, no_emit())
   let (model, _) = update(model, DeleteConfirmed, no_emit())
@@ -848,7 +834,7 @@ test "the title editor trims, collapses and follows main's save rules" {
   assert_eq(title_plan("Old", "New"), SendTitle("New"))
   let model = loaded(
     opened(1),
-    action_detail(action_task(1, @domain.Todo(@domain.Queued))),
+    action_detail(action_task(1, @domain.Todo)),
   )
   let (model, _) = update(model, TitleEditStarted, no_emit())
   assert_true(model.editing_title)
@@ -865,7 +851,7 @@ test "the title editor trims, collapses and follows main's save rules" {
     TitleSaved(
       "GILIR-1",
       model.visit,
-      action_task(1, @domain.Todo(@domain.Queued), title="Renamed"),
+      action_task(1, @domain.Todo, title="Renamed"),
     ),
     no_emit(),
   )
@@ -880,7 +866,7 @@ test "the title editor trims, collapses and follows main's save rules" {
 test "a failed title save keeps the editor and shows the error" {
   let model = loaded(
     opened(1),
-    action_detail(action_task(1, @domain.Todo(@domain.Queued))),
+    action_detail(action_task(1, @domain.Todo)),
   )
   let (model, _) = update(model, TitleEditStarted, no_emit())
   let (model, _) = update(model, TitleSaveRequested("Renamed"), no_emit())
@@ -898,7 +884,7 @@ test "a failed title save keeps the editor and shows the error" {
 test "a save arriving after cancel is ignored" {
   let model = loaded(
     opened(1),
-    action_detail(action_task(1, @domain.Todo(@domain.Queued))),
+    action_detail(action_task(1, @domain.Todo)),
   )
   let (model, _) = update(model, TitleEditStarted, no_emit())
   let (model, _) = update(model, TitleCancelled, no_emit())
@@ -911,7 +897,7 @@ test "a save arriving after cancel is ignored" {
 test "comment rows edit with a draft and close on the accepted text" {
   let model = loaded(
     opened(1),
-    action_detail(action_task(1, @domain.Todo(@domain.Queued)), comments=[
+    action_detail(action_task(1, @domain.Todo), comments=[
       action_comment(1, "original"),
     ]),
   )
@@ -939,7 +925,6 @@ test "comment rows edit with a draft and close on the accepted text" {
     message: "modified",
     created_at: 1L,
     edited_at: Some(2L),
-    purpose: "comment",
   }
   let (model, _) = update(
     model,
@@ -957,7 +942,7 @@ test "comment rows edit with a draft and close on the accepted text" {
 test "a failed comment edit keeps the draft and the row's error" {
   let model = loaded(
     opened(1),
-    action_detail(action_task(1, @domain.Todo(@domain.Queued)), comments=[
+    action_detail(action_task(1, @domain.Todo), comments=[
       action_comment(1, "original"),
     ]),
   )
@@ -979,7 +964,7 @@ test "a failed comment edit keeps the draft and the row's error" {
 test "a poll that drops a comment closes its editor" {
   let model = loaded(
     opened(1),
-    action_detail(action_task(1, @domain.Todo(@domain.Queued)), comments=[
+    action_detail(action_task(1, @domain.Todo), comments=[
       action_comment(1, "gone soon"),
     ]),
   )
@@ -989,7 +974,7 @@ test "a poll that drops a comment closes its editor" {
     model,
     DetailLoaded(
       model.detail_seq,
-      action_detail(action_task(1, @domain.Todo(@domain.Queued))),
+      action_detail(action_task(1, @domain.Todo)),
     ),
     no_emit(),
   )
@@ -1000,7 +985,7 @@ test "a poll that drops a comment closes its editor" {
 test "removing a comment confirms first, then drops the live row" {
   let model = loaded(
     opened(1),
-    action_detail(action_task(1, @domain.Todo(@domain.Queued)), comments=[
+    action_detail(action_task(1, @domain.Todo), comments=[
       action_comment(1, "bye"),
     ]),
   )
@@ -1027,7 +1012,7 @@ test "the activity feed folds comment edits and hides removed comments" {
     edited_at: Some(9L),
   }
   let detail = action_detail(
-    action_task(1, @domain.Todo(@domain.Queued)),
+    action_task(1, @domain.Todo),
     comments=[edited],
     activity=[
       action_activity(
@@ -1061,85 +1046,19 @@ test "the activity feed folds comment edits and hides removed comments" {
 }
 
 ///|
-test "the banner explains each state like main" {
-  let blocked = action_detail(action_task(1, @domain.Blocked(@domain.Manual)))
-  let manual = banner(blocked).unwrap()
-  assert_eq(manual.title, "Blocked")
-  assert_true(manual.blocked)
-  assert_false(manual.link)
-  assert_true(manual.sub.contains("not dispatched"))
-  // A manual block with an open attempt resumes its running session.
-  let attempt : @domain.DispatchAttempt = {
-    id: "attempt-1",
-    task_id: @domain.TaskId::new(1L).unwrap(),
-    repo_path: "/repo",
-    worktree: None,
-    server_url: "http://127.0.0.1:4096",
-    server_pid: 1L,
-    state: @domain.Reserved,
-    outcome: None,
-    detail: "",
-    session_id: None,
-    created_at: 0L,
-    finished_at: None,
-    prompt_claimed: true,
-    task_status: @domain.Blocked(@domain.Manual),
-    task_status_detail: "",
-    task_status_since: 0L,
+test "only blocked and in-review explain themselves" {
+  let blocked = banner(@domain.Blocked).unwrap()
+  assert_eq(blocked.title, "Blocked")
+  assert_true(blocked.blocked)
+  assert_eq(banner(@domain.InReview).unwrap().title, "Ready for review")
+  for status in [@domain.Backlog, @domain.Todo, @domain.InProgress, @domain.Done] {
+    assert_true(banner(status) is None)
   }
-  let resumed = action_detail(
-    action_task(1, @domain.Blocked(@domain.Manual)),
-    attempt=Some(attempt),
-  )
-  assert_true(banner(resumed).unwrap().sub.contains("running session continue"))
-  assert_eq(
-    banner(action_detail(action_task(1, @domain.InReview))).unwrap().title,
-    "Ready for review",
-  )
-  assert_true(
-    banner(action_detail(action_task(1, @domain.Failed))).unwrap().blocked,
-  )
-  let idle = banner(
-    action_detail(
-      action_task(1, @domain.Blocked(@domain.Timeout(@domain.Idle))),
-    ),
-  ).unwrap()
-  assert_eq(idle.title, "Timed out idle")
-  assert_true(idle.link)
-  assert_true(
-    banner(action_detail(action_task(1, @domain.Todo(@domain.Queued)))) is None,
-  )
-}
-
-///|
-test "only http sessions are linkable" {
-  let session : @domain.Session = {
-    id: "s1",
-    url: "http://127.0.0.1:4096/session/s1",
-    state: "running",
-    attempt_id: "a1",
-    worktree: None,
-    created_at: 0L,
-  }
-  assert_eq(
-    session_url(
-      action_detail(action_task(1, @domain.InReview), sessions=[session]),
-    ),
-    Some(session.url),
-  )
-  let hostile : @domain.Session = { ..session, url: "javascript:alert(1)", }
-  assert_eq(
-    session_url(
-      action_detail(action_task(1, @domain.InReview), sessions=[hostile]),
-    ),
-    None,
-  )
-  assert_eq(session_url(action_detail(action_task(1, @domain.InReview))), None)
 }
 
 ///|
 test "a pre-save poll cannot flash the old title back after a rename" {
-  let task = action_task(1, @domain.Todo(@domain.Queued), title="Before")
+  let task = action_task(1, @domain.Todo, title="Before")
   let model = loaded(opened(1), action_detail(task))
   let (model, _) = update(model, TitleEditStarted, no_emit())
   let (model, _) = update(model, TitleSaveRequested("After"), no_emit())
@@ -1253,7 +1172,7 @@ test "a task toggle is ignored while editing or saving" {
 ///|
 test "task_array reads summary rows from the task.list envelope" {
   let payload = @json.parse(
-    "{\"tasks\":[{\"id\":\"GILIR-5\",\"project_id\":1,\"project\":\"p\",\"repo_id\":2,\"repo\":\"r\",\"title\":\"Fix\",\"status\":\"waiting.input\",\"status_detail\":\"why\",\"priority\":\"high\",\"blocked_by\":[\"GILIR-1\"],\"status_since\":10,\"updated_at\":11}],\"total\":1,\"hidden\":{},\"truncated\":0}",
+    "{\"tasks\":[{\"id\":\"GILIR-5\",\"project_id\":1,\"project\":\"p\",\"repo_id\":2,\"repo\":\"r\",\"title\":\"Fix\",\"status\":\"in-review\",\"status_detail\":\"why\",\"priority\":\"high\",\"blocked_by\":[\"GILIR-1\"],\"status_since\":10,\"updated_at\":11}],\"total\":1,\"hidden\":{},\"truncated\":0}",
   ) catch {
     _ => fail("fixture must parse")
   }
@@ -1263,14 +1182,14 @@ test "task_array reads summary rows from the task.list envelope" {
   assert_eq(tasks[0].project_id, 1L)
   assert_eq(tasks[0].repo_id, 2L)
   assert_eq(tasks[0].priority, @domain.High)
-  assert_eq(tasks[0].status, @domain.Waiting(@domain.Input))
+  assert_eq(tasks[0].status, @domain.InReview)
   assert_eq(tasks[0].status_detail, "why")
   assert_eq(tasks[0].body, "")
   assert_eq(tasks[0].worktree, None)
   assert_eq(tasks[0].status_since, 10L)
   assert_eq(tasks[0].updated_at, 11L)
   let legacy_array = @json.parse(
-    "[{\"id\":\"GILIR-5\",\"project_id\":1,\"repo_id\":2,\"title\":\"Fix\",\"status\":\"waiting.input\"}]",
+    "[{\"id\":\"GILIR-5\",\"project_id\":1,\"repo_id\":2,\"title\":\"Fix\",\"status\":\"in-review\"}]",
   ) catch {
     _ => fail("fixture must parse")
   }

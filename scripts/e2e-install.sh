@@ -158,7 +158,7 @@ printf '%s' "$out" | grep -q 'Installed gilir 0.6.0 to .*/.local/bin/gilir' ||
 test "$("$root/.local/bin/gilir" --version)" = 'gilir 0.6.0' || fail 'wrong binary installed'
 printf '%s' "$out" | grep -q 'is not on PATH' || fail 'no PATH hint'
 printf '%s' "$out" | grep -q 'zshrc' || fail 'PATH hint is not shell-specific'
-printf '%s' "$out" | grep -q 'OpenCode agents run gilir too' || fail 'no OpenCode PATH note'
+printf '%s' "$out" | grep -q 'Coding agents run gilir too' || fail 'no agent PATH note'
 printf '%s' "$out" | grep -q 'run "gilir service restart"' || fail 'no service restart footer'
 
 # --- XDG_BIN_HOME overrides the default directory ----------------------------

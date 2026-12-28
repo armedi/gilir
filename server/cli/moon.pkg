@@ -3,8 +3,6 @@ import {
   "gilir/shared/protocol",
   "gilir/server/store",
   "gilir/server/httpd",
-  "gilir/server/opencode",
-  "gilir/server/watcher",
   "gilir/server/hooks",
   "gilir/server/updater",
   "gilir/server/version",

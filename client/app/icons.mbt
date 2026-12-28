@@ -24,14 +24,6 @@ pub let left_panel_icon_svg : String = "<svg width=\"16\" height=\"16\" viewBox=
 pub let right_panel_icon_svg : String = "<svg width=\"16\" height=\"16\" viewBox=\"0 0 16 16\" fill=\"none\" aria-hidden=\"true\"><rect x=\"1.75\" y=\"2.25\" width=\"12.5\" height=\"11.5\" rx=\"2\" stroke=\"currentColor\" stroke-width=\"1.35\"/><path d=\"M10.25 2.5V13.5\" stroke=\"currentColor\" stroke-width=\"1.35\"/></svg>"
 
 ///|
-/// The stepper "−" glyph, from main's `Header.jsx`.
-pub let stepper_minus_svg : String = "<svg width=\"11\" height=\"11\" viewBox=\"0 0 12 12\" fill=\"none\" aria-hidden=\"true\"><path d=\"M2.5 6H9.5\" stroke=\"currentColor\" stroke-width=\"1.5\" stroke-linecap=\"round\"/></svg>"
-
-///|
-/// The stepper "+" glyph, from main's `Header.jsx`.
-pub let stepper_plus_svg : String = "<svg width=\"11\" height=\"11\" viewBox=\"0 0 12 12\" fill=\"none\" aria-hidden=\"true\"><path d=\"M6 2.5V9.5M2.5 6H9.5\" stroke=\"currentColor\" stroke-width=\"1.5\" stroke-linecap=\"round\"/></svg>"
-
-///|
 /// The Projects & Repos folder glyph, from main's `App.jsx` queue footer.
 pub let folder_icon_svg : String = "<svg width=\"14\" height=\"14\" viewBox=\"0 0 16 16\" fill=\"none\" aria-hidden=\"true\"><path d=\"M2.25 4.25C2.25 3.42 2.92 2.75 3.75 2.75H6.4L7.9 4.5H12.25C13.08 4.5 13.75 5.17 13.75 6V11.75C13.75 12.58 13.08 13.25 12.25 13.25H3.75C2.92 13.25 2.25 12.58 2.25 11.75V4.25Z\" stroke=\"currentColor\" stroke-width=\"1.35\" stroke-linejoin=\"round\"/></svg>"
 

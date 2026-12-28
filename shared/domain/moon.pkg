@@ -6,3 +6,7 @@ import {
 }
 
 supported_targets = "wasm+js+native"
+
+import {
+  "gilir/shared/domain/proof",
+} for "wbtest"

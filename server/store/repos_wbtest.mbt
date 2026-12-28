@@ -742,12 +742,7 @@ async test "task listing follows creation order" {
     })
     created.push(task.id)
   }
-  let listed = store.list_tasks({
-    project_id: None,
-    repo_id: None,
-    status: None,
-    priority: None,
-  })
+  let listed = store.list_tasks()
   assert_eq(listed.map(fn(task) { task.id }), created)
 }
 

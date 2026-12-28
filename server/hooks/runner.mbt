@@ -10,8 +10,7 @@ const RETRY_MAX_MS : Int32 = 30_000
 fn default_events() -> Array[String] {
   [
     "task.created", "task.updated", "task.deleted", "task.status_changed", "task.commented",
-    "task.claimed", "task.worktree_recorded", "dependency.added", "dependency.removed",
-    "session.linked", "session.outcome",
+    "task.worktree_recorded", "dependency.added", "dependency.removed", "session.linked",
   ]
 }
 
