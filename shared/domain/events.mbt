@@ -67,7 +67,6 @@ pub(all) enum DomainEvent {
   RepoLinked(repo_id~ : Int64, project_id~ : Int64)
   RepoUnlinked(repo_id~ : Int64, project_id~ : Int64)
   RepoRemoved(repo_id~ : Int64)
-  QueueUpdated(paused~ : Bool, max_concurrency~ : Int32)
   TaskCreated(task~ : Task)
   TaskUpdated(task~ : Task, old~ : Task, patch~ : TaskPatch)
   TaskDeleted(task_id~ : TaskId)
@@ -78,26 +77,13 @@ pub(all) enum DomainEvent {
     reason~ : String,
     detail~ : String,
   )
-  TaskCommented(comment~ : Comment, purpose~ : String?)
+  TaskCommented(comment~ : Comment)
   TaskCommentEdited(comment~ : Comment)
   TaskCommentRemoved(task_id~ : TaskId, comment_id~ : Int64)
-  TaskClaimed(task_id~ : TaskId, attempt_id~ : String, repo_path~ : String)
   TaskWorktreeRecorded(task_id~ : TaskId, worktree~ : String)
   DependencyAdded(task_id~ : TaskId, depends_on~ : TaskId)
   DependencyRemoved(task_id~ : TaskId, depends_on~ : TaskId)
-  SessionLinked(
-    task_id~ : TaskId,
-    session_id~ : String,
-    url~ : String,
-    attempt_id~ : String,
-  )
-  SessionOutcome(
-    task_id~ : TaskId,
-    attempt_id~ : String,
-    session_ids~ : Array[String],
-    outcome~ : String,
-    detail~ : String,
-  )
+  SessionLinked(task_id~ : TaskId, session~ : Session)
 }
 
 ///|
@@ -118,7 +104,6 @@ pub fn DomainEvent::kind(self : DomainEvent) -> String {
     RepoLinked(..) => "repo.linked"
     RepoUnlinked(..) => "repo.unlinked"
     RepoRemoved(..) => "repo.removed"
-    QueueUpdated(..) => "queue.updated"
     TaskCreated(..) => "task.created"
     TaskUpdated(..) => "task.updated"
     TaskDeleted(..) => "task.deleted"
@@ -126,12 +111,10 @@ pub fn DomainEvent::kind(self : DomainEvent) -> String {
     TaskCommented(..) => "task.commented"
     TaskCommentEdited(..) => "task.comment_edited"
     TaskCommentRemoved(..) => "task.comment_removed"
-    TaskClaimed(..) => "task.claimed"
     TaskWorktreeRecorded(..) => "task.worktree_recorded"
     DependencyAdded(..) => "dependency.added"
     DependencyRemoved(..) => "dependency.removed"
     SessionLinked(..) => "session.linked"
-    SessionOutcome(..) => "session.outcome"
   }
 }
 
@@ -169,11 +152,6 @@ pub fn EventEnvelope::to_json(self : EventEnvelope) -> @json.Json {
       })
     RepoRemoved(repo_id~) =>
       @json.Json::object({ "repo_id": int64_json(repo_id) })
-    QueueUpdated(paused~, max_concurrency~) =>
-      @json.Json::object({
-        "paused": @json.Json::boolean(paused),
-        "max_concurrency": int_json(max_concurrency),
-      })
     // The whole task stays (the port's own shape); main's summary fields are
     // duplicated alongside it so the dashboard can say "Todo, High priority"
     // and list the changed fields from the payload alone.
@@ -199,30 +177,14 @@ pub fn EventEnvelope::to_json(self : EventEnvelope) -> @json.Json {
         "reason": @json.Json::string(reason),
         "detail": @json.Json::string(detail),
       })
-    TaskCommented(comment~, purpose~) => {
-      let fields = {
-        "comment": comment_json(comment),
-      }
-      // Main tags an unblock note in the event payload, not only in storage, so
-      // a reader of the feed can tell it from an ordinary comment.
-      match purpose {
-        Some(value) => fields["purpose"] = @json.Json::string(value)
-        None => ()
-      }
-      @json.Json::object(fields)
-    }
+    TaskCommented(comment~) =>
+      @json.Json::object({ "comment": comment_json(comment) })
     TaskCommentEdited(comment~) =>
       @json.Json::object({ "comment": comment_json(comment) })
     TaskCommentRemoved(task_id~, comment_id~) =>
       @json.Json::object({
         "task_id": @json.Json::string(task_id.to_string()),
         "comment_id": int64_json(comment_id),
-      })
-    TaskClaimed(task_id~, attempt_id~, repo_path~) =>
-      @json.Json::object({
-        "task_id": @json.Json::string(task_id.to_string()),
-        "attempt_id": @json.Json::string(attempt_id),
-        "repo_path": @json.Json::string(repo_path),
       })
     TaskWorktreeRecorded(task_id~, worktree~) =>
       @json.Json::object({
@@ -239,20 +201,10 @@ pub fn EventEnvelope::to_json(self : EventEnvelope) -> @json.Json {
         "task_id": @json.Json::string(task_id.to_string()),
         "depends_on": @json.Json::string(depends_on.to_string()),
       })
-    SessionLinked(task_id~, session_id~, url~, attempt_id~) =>
+    SessionLinked(task_id~, session~) =>
       @json.Json::object({
         "task_id": @json.Json::string(task_id.to_string()),
-        "session_id": @json.Json::string(session_id),
-        "url": @json.Json::string(url),
-        "attempt_id": @json.Json::string(attempt_id),
-      })
-    SessionOutcome(task_id~, attempt_id~, session_ids~, outcome~, detail~) =>
-      @json.Json::object({
-        "task_id": @json.Json::string(task_id.to_string()),
-        "attempt_id": @json.Json::string(attempt_id),
-        "session_ids": @json.Json::array(session_ids.map(@json.Json::string)),
-        "outcome": @json.Json::string(outcome),
-        "detail": @json.Json::string(detail),
+        "session": session_json(session),
       })
   }
   @json.Json::object({
@@ -366,10 +318,11 @@ pub fn task_json(task : Task) -> @json.Json {
 pub fn session_json(session : Session) -> @json.Json {
   let fields = {
     "id": @json.Json::string(session.id),
-    "url": @json.Json::string(session.url),
-    "state": @json.Json::string(session.state),
-    "attempt_id": @json.Json::string(session.attempt_id),
     "created_at": int64_json(session.created_at),
+  }
+  match session.url {
+    Some(url) => fields["url"] = @json.Json::string(url)
+    None => ()
   }
   match session.worktree {
     Some(path) => fields["worktree"] = @json.Json::string(path)

@@ -59,7 +59,7 @@ fn nested_text(data : @json.Json, name : String) -> String {
 }
 
 ///|
-/// A project, a repo linked only to it, and one queued task.
+/// A project, a repo linked only to it, and one todo task.
 fn activity_seed(
   store : Store,
   project_name : String,
@@ -72,7 +72,7 @@ fn activity_seed(
     repo_id: repo.id,
     title: "task",
     body: "",
-    status: Some(Todo(Queued)),
+    status: Some(Todo),
     priority: None,
   })
   (project, repo, task)
@@ -89,38 +89,34 @@ async test "block, unblock and approval messages are recorded as comments" {
   let (_project, repo, task) = activity_seed(
     store,
     "Messages",
-    "/tmp/opencode/messages",
+    "/srv/messages",
   )
   let cursor = store.latest_activity_id()
 
   // A block records the message as a comment, then the status change.
   let blocked = store.block("user", task.id, "needs a decision")
-  assert_eq(blocked.status, Blocked(Manual))
+  assert_eq(blocked.status, Blocked)
   assert_eq(blocked.status_detail, "needs a decision")
   assert_eq(kinds_after(store, cursor), [
     "task.commented", "task.status_changed",
   ])
   let events = store.activity_after(cursor, 100)
   assert_eq(comment_message(events[0].data), "needs a decision")
-  // A block message is an ordinary comment: no purpose tag.
-  assert_eq(nested_text(events[0].data, "purpose"), "")
   assert_eq(store.comments_for_task(task.id).map(fn(c) { c.message }), [
     "needs a decision",
   ])
 
-  // Unblocking with a note records it with `purpose: "unblock"` before the
-  // status change, so the dispatch prompt can find it.
+  // Unblocking with a note records it before the status change and clears the
+  // block reason.
   let cursor = store.latest_activity_id()
   let unblocked = store.unblock("user", task.id, Some("decision made"))
-  assert_eq(unblocked.status, Todo(Unblocked))
+  assert_eq(unblocked.status, Todo)
+  assert_eq(unblocked.status_detail, "")
   assert_eq(kinds_after(store, cursor), [
     "task.commented", "task.status_changed",
   ])
   let events = store.activity_after(cursor, 100)
   assert_eq(comment_message(events[0].data), "decision made")
-  // The unblock purpose rides in the payload too, as it does on main, so the
-  // dispatch prompt can find the note without reading the comments table.
-  assert_eq(nested_text(events[0].data, "purpose"), "unblock")
   assert_eq(store.comments_for_task(task.id).map(fn(c) { c.message }), [
     "needs a decision", "decision made",
   ])
@@ -137,7 +133,7 @@ async test "block, unblock and approval messages are recorded as comments" {
     body: None,
     priority: None,
     repo_id: None,
-    status: Some(Leaf(InReview)),
+    status: Some(InReview),
     message: None,
   })
   assert_eq(review.status, InReview)
@@ -149,8 +145,6 @@ async test "block, unblock and approval messages are recorded as comments" {
   ])
   let approval = store.activity_after(cursor, 100)
   assert_eq(comment_message(approval[0].data), "looks right")
-  // An approval note is an ordinary comment, not an unblock note.
-  assert_eq(nested_text(approval[0].data, "purpose"), "")
 
   let second = store.create_task("user", {
     project_id: None,
@@ -228,13 +222,13 @@ async test "duplicate and absent dependency writes are no-ops" {
   defer @fs.rmdir(dir, recursive=true)
   let store = Store::open(dir + "/store.sqlite")
   defer store.close()
-  let (_project, repo, blocker) = activity_seed(store, "Deps", "/tmp/opencode/deps")
+  let (_project, repo, blocker) = activity_seed(store, "Deps", "/srv/deps")
   let dependent = store.create_task("user", {
     project_id: None,
     repo_id: repo.id,
     title: "dependent",
     body: "",
-    status: Some(Todo(Queued)),
+    status: Some(Todo),
     priority: None,
   })
   // Pin a known-old timestamp so a real bump is unambiguous even when the
@@ -293,14 +287,14 @@ async test "duplicate and absent dependency writes are no-ops" {
 }
 
 ///|
-/// Duplicate links, an absent unlink, a same-name rename and an empty queue
-/// patch write nothing; the real forms record one event each (N45 / S8).
-async test "no-op repo, project and queue writes record nothing" {
+/// Duplicate links, an absent unlink, and a same-name rename
+/// write nothing; the real forms record one event each (N45 / S8).
+async test "no-op repo and project writes record nothing" {
   let dir = @fs.tmpdir(prefix="gilir-activity-noop-")
   defer @fs.rmdir(dir, recursive=true)
   let store = Store::open(dir + "/store.sqlite")
   defer store.close()
-  let (project, repo, _task) = activity_seed(store, "Noop", "/tmp/opencode/noop")
+  let (project, repo, _task) = activity_seed(store, "Noop", "/srv/noop")
 
   // A duplicate link is a silent no-op.
   let cursor = store.latest_activity_id()
@@ -352,19 +346,6 @@ async test "no-op repo, project and queue writes record nothing" {
     "old": @json.Json::object({ "name": @json.Json::string("Noop") }),
     "new": @json.Json::object({ "name": @json.Json::string("Renamed") }),
   }))
-
-  // An empty queue-settings patch writes nothing and keeps updated_at.
-  let settings = store.update_queue_settings("user", None, None)
-  let cursor = store.latest_activity_id()
-  let again = store.update_queue_settings("user", Some(settings.paused), Some(settings.max_concurrency))
-  assert_eq(again.updated_at, settings.updated_at)
-  assert_eq(store.latest_activity_id(), cursor)
-
-  // A real change records one event and moves updated_at.
-  let changed = store.update_queue_settings("user", Some(true), Some(2))
-  assert_true(changed.paused)
-  assert_eq(changed.max_concurrency, 2)
-  assert_eq(kinds_after(store, cursor), ["queue.updated"])
 }
 
 ///|
@@ -375,7 +356,7 @@ async test "activity rows keep their project association" {
   defer @fs.rmdir(dir, recursive=true)
   let store = Store::open(dir + "/store.sqlite")
   defer store.close()
-  let (project, _repo, task) = activity_seed(store, "Assoc", "/tmp/opencode/assoc")
+  let (project, _repo, task) = activity_seed(store, "Assoc", "/srv/assoc")
   let cursor = store.latest_activity_id()
   let _ = store.comment("user", task.id, "context")
   let events = store.activity_after(cursor, 100)
@@ -395,21 +376,21 @@ async test "created and updated tasks carry the fields the feed summarises" {
   defer @fs.rmdir(dir, recursive=true)
   let store = Store::open(dir + "/store.sqlite")
   defer store.close()
-  let (project, repo, _task) = activity_seed(store, "Summary", "/tmp/opencode/summary")
+  let (project, repo, _task) = activity_seed(store, "Summary", "/srv/summary")
   let cursor = store.latest_activity_id()
   let created = store.create_task("user", {
     project_id: Some(project.id),
     repo_id: repo.id,
     title: "summarised",
     body: "",
-    status: Some(Todo(Queued)),
+    status: Some(Todo),
     priority: Some(High),
   })
   let events = store.activity_after(cursor, 100)
   assert_eq(events.length(), 1)
   assert_eq(events[0].kind, "task.created")
   // main's summary reads `status` and `priority`; the port also keeps `task`.
-  assert_eq(nested_text(events[0].data, "status"), "todo.queued")
+  assert_eq(nested_text(events[0].data, "status"), "todo")
   assert_eq(nested_text(events[0].data, "priority"), "high")
   match events[0].data {
     @json.Json::Object(fields) => assert_true(fields.get("task") is Some(_))

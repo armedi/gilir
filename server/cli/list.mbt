@@ -46,14 +46,6 @@ fn list_string_array(value : @json.Json?) -> Array[String] {
 }
 
 ///|
-fn list_parent_status(status : String) -> String {
-  match status.find(".") {
-    Some(index) => status[:index].to_owned()
-    None => status
-  }
-}
-
-///|
 /// Compact relative age: 0m for <=0 or under a minute, then minutes, hours,
 /// days, and weeks from seven days onward.
 fn list_age(now : Int64, timestamp : Int64) -> String {
@@ -227,10 +219,7 @@ pub fn render_task_list(
   let group_totals : Map[String, Int64] = Map([])
   match fields.get("group_totals") {
     Some(@json.Json::Object(totals)) =>
-      for key in [
-        "waiting", "in-review", "in-progress", "blocked", "failed", "todo",
-        "backlog", "done",
-      ] {
+      for key in @domain.task_list_group_order() {
         let count = list_number_field(totals, key)
         if count > 0L {
           group_totals[key] = count
@@ -255,7 +244,6 @@ pub fn render_task_list(
     let mut id_width = 0
     let mut priority_width = 0
     let mut repo_width = 0
-    let mut status_width = 0
     for row in rows {
       if list_display_width(row.id) > id_width {
         id_width = list_display_width(row.id)
@@ -266,24 +254,11 @@ pub fn render_task_list(
       if !omit_repo && list_display_width(row.repo_tag) > repo_width {
         repo_width = list_display_width(row.repo_tag)
       }
-      if list_display_width(row.status) > status_width {
-        status_width = list_display_width(row.status)
-      }
     }
-    let groups = [
-      ("waiting", "Waiting"),
-      ("in-review", "In review"),
-      ("in-progress", "In progress"),
-      ("blocked", "Blocked"),
-      ("failed", "Failed"),
-      ("todo", "Todo"),
-      ("backlog", "Backlog"),
-      ("done", "Done"),
-    ]
-    for entry in groups {
-      let (key, label) = entry
+    for key in @domain.task_list_group_order() {
+      let label = status_label(key)
       let members = rows.filter(fn(row) {
-        list_parent_status(row.status) == key
+        row.status == key
       })
       if members.length() == 0 {
         continue
@@ -309,8 +284,6 @@ pub fn render_task_list(
           line.write_string("  ")
           line.write_string(list_pad_right(row.repo_tag, repo_width))
         }
-        line.write_string("  ")
-        line.write_string(list_pad_right(row.status, status_width))
         line.write_string("  ")
         line.write_string(row.title)
         if row.detail.length() > 0 {

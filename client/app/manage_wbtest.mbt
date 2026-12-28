@@ -24,9 +24,10 @@ fn manage_task(id : Int32, project_id : Int64) -> QueueTask {
     project_id: Some(project_id),
     repo_id: Some(1L),
     title: "Task " + id.to_string(),
-    status: "todo.queued",
+    status: "todo",
     status_detail: "",
     status_since: Some(0L),
+    blocked_by: [],
     priority: "medium",
     updated_at: Some(0L),
     worktree: None,
@@ -67,7 +68,7 @@ fn index_of(html : String, needle : String) -> Int raise {
 ///|
 /// The first-run onboarding: the sidebar says nothing is connected and points
 /// at the add-repository form, and the center is main's
-/// "Connect your first repository" form rather than the dispatch overview.
+/// "Connect your first repository" form rather than the queue overview.
 test "first run shows the onboarding in the sidebar and the center" {
   let (model, _) = update(manage_model(), ReposLoaded([]), no_emit())
   // The queue panel shows its loading state until the list answers, so settle
@@ -83,7 +84,7 @@ test "first run shows the onboarding in the sidebar and the center" {
   assert_true(html.contains("Connect your first repository"))
   assert_true(
     html.contains(
-      "Add a local Git repository so Gilir can dispatch ready tasks to OpenCode.",
+      "Add a local Git repository to queue tasks for it.",
     ),
   )
   assert_true(html.contains("href=\"/projects/repos/new\""))
@@ -92,7 +93,7 @@ test "first run shows the onboarding in the sidebar and the center" {
   // The first-run form has nowhere to go back to, so main renders no Cancel.
   assert_false(html.contains(">Cancel<"))
   assert_false(html.contains("Queue is clear"))
-  assert_false(html.contains("Dispatch queue"))
+  assert_false(html.contains("Task queue"))
 }
 
 ///|
@@ -116,14 +117,14 @@ test "a repo list failure is remembered and still shows a notice" {
 }
 
 ///|
-test "one repository restores the dispatch overview" {
+test "one repository restores the queue overview" {
   let model = manage_loaded(
     manage_model(),
     [manage_repo(1L, "/srv/alpha", [1L])],
     [manage_project(1L, "alpha")],
   )
   let html = manage_render(model)
-  assert_true(html.contains("Dispatch queue"))
+  assert_true(html.contains("Task queue"))
   assert_false(html.contains("Connect your first repository"))
 }
 

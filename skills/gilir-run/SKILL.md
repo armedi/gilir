@@ -1,0 +1,122 @@
+---
+name: gilir-run
+description: Works through ready Gilir tasks with OpenCode sessions, from claim to merge; pass optional instructions or 'stop'.
+disable-model-invocation: true
+---
+
+# Gilir Run
+
+You are the **orchestrator**: you claim tasks, start a worker for each, review what comes back and land it. Workers write the code. They are Gilir-unaware, so every `gilir` command is yours.
+
+Run `gilir skill` before any other `gilir` command. `tools.*` names below are Code Mode calls; `opencode api <operation>` runs in the shell. Pass `--actor "agent:$OPENCODE_SESSION_ID"` on every `gilir` write, also where the commands below leave it out: each shell call is a new process, so an earlier `export` is gone, and a write without the flag is recorded as `user`.
+
+## Arguments
+
+- **`stop`:** run Teardown, then report. Running workers are left to finish.
+- **Anything else:** standing instructions (scope, concurrency, a cutoff to keep watching until, custom rules). They override the defaults below.
+- **Empty:** the current repository, 2 workers, **drain and stop**.
+
+State the scope, concurrency and mode in one line and start.
+
+## Setup
+
+1. **Scope.** Match `git rev-parse --show-toplevel` against the paths in `gilir repo list --json`; in a linked worktree, match the first path of `git worktree list` instead. Named projects, repositories or "all" replace it. No match: ask which repository to use.
+2. **Checkout.** Per repository in scope, the **active checkout** is where work lands: the current directory's checkout, or the registered path for other repositories. Its current branch is the target.
+3. **Automation.** `tools.automation.create` with name `gilir-run ($OPENCODE_SESSION_ID)`, trigger `{ type: "every", every: "4 minutes" }` and action `{ type: "prompt", prompt, to: { session: "$OPENCODE_SESSION_ID" } }`. Reuse one that already has the name. The prompt outlives your context, so write into it: "Run one gilir-run pass", the scope, the checkouts and their target branches, the concurrency, the mode and cutoff, and the user's standing instructions verbatim. With a cutoff, also set `expires` a little after it.
+4. Run the first pass now.
+
+## Pass
+
+A pass is stateless: rebuild everything from Gilir and OpenCode, never from memory. Each step below is safe to repeat after an interruption.
+
+```sh
+gilir list --status in-progress,in-review --limit 0 --json   # narrow with --repo / --project
+gilir show <id> --json
+```
+
+Yours are the tasks whose latest `task.status_changed` with reason `claimed` carries your actor. Leave the others alone; they belong to someone else and take no slot.
+
+### 1. Move your tasks forward
+
+Look at the latest session in `sessions`:
+
+```sh
+opencode api session.active                                                # busy sessions, by ID
+opencode api session.get --param sessionID=<sid>                           # location.directory, or not found
+opencode api form.list --param 'location[directory]=<worktree>'            # pending questions
+opencode api permission.request.list --param 'location[directory]=<worktree>'
+opencode api session.message.list --param sessionID=<sid> --param limit=5 --param order=desc
+```
+
+Take the first case that matches:
+
+- **Question or permission pending** in the worktree, from the session or one of its subagents: answer it from the brief, the repository's docs and the standing instructions (`session.form.reply`, `session.permission.reply`), then record question and answer with `gilir comment`. When these sources are silent, pick the narrower, reversible option. When the answer is critical, ambiguous or irreversible, `gilir block <id> --message` with the exact decision you need.
+- **Running:** the session, or another session located in the worktree, is active. Leave it alone.
+- **Crashed or vanished:** the session is not found, its last assistant message carries an error, or it stopped mid-work. Start a fresh session in the same worktree with the brief plus what is already there, then `gilir session add` and comment `gilir-run: retry <n>/2`. Those comments since the last claim are the count: after 2, `gilir block` with the error.
+- **No session recorded:** an earlier pass was interrupted while starting it. Continue from Start a worker, step 2.
+- **Idle and finished:** Review.
+
+### 2. Fill free slots
+
+Slots are the concurrency minus your `in-progress` tasks. For each free one, take from the top of:
+
+```sh
+gilir list --ready --repo <repo_id> --json   # add --project <project_id> when the scope names a project
+```
+
+Prefer a task whose files are disjoint from what is running, then Start a worker. When `claim` conflicts, take the next task.
+
+### 3. Drain
+
+When none of your tasks is `in-progress` or `in-review` and nothing is ready in scope: in drain mode, run Teardown. When watching, wait for the next pass until the cutoff, then run Teardown.
+
+Otherwise end the turn with one line; the automation starts the next pass.
+
+## Start a worker
+
+1. `gilir claim <id> --actor "agent:$OPENCODE_SESSION_ID" --json`. Later passes find the task by that actor. The reply is the brief: title, body, comments, `repo_path`, and `worktree` and `sessions` from earlier tries.
+2. **Worktree.** Reuse the recorded `worktree` when there is one; if its directory is gone, `gilir block`. Otherwise create it from the active checkout's HEAD. `from` matters, because the default may start from another branch:
+
+   ```sh
+   opencode api location.get --param 'location[directory]=<active checkout>'   # project.id
+   opencode api worktree.create -d '{"projectID":"<project.id>","from":"<active checkout>","name":"gilir-<n>-<slug>"}'
+   ```
+
+   Its HEAD must equal the active checkout's. Its branch is `git -C <worktree> branch --show-current`.
+3. **Session.** `tools.opencode.session.create({ directory: <worktree>, title: "GILIR-<n> <title>", prompt: <brief> })`.
+4. `gilir session add <id> <sid> --worktree <worktree>`, with `--url` when you know the session's web address.
+
+The brief is all the worker gets, so make it self-contained: the task's title and body, the comments that still matter (review feedback first), standing instructions that apply, and the state of a reused worktree. End it with the contract: implement this in the current worktree, run the relevant tests until they pass, commit everything on the current branch, then stop and summarize what changed and how it was verified. Merging, pushing and task tracking are handled elsewhere.
+
+## Review
+
+1. `gilir update <id> --status in-review`.
+2. Read the whole diff, `git diff <target>...<branch>`, against the brief: every requirement met, nothing unrelated, tests that would fail without the change. Run the relevant tests in the worktree yourself; the worker's report is not evidence.
+3. **Problems:** `gilir update <id> --status in-progress`, comment what is wrong, and send it to the same worker with `tools.opencode.session.prompt`. After three rounds without convergence, `gilir block` with what remains.
+4. **Good:** Land.
+
+## Land
+
+Work lands as a local merge into the active checkout's current branch. `git push` only when the standing instructions say so.
+
+1. If `git log --merges` on the target already has this task's merge, continue at step 5.
+2. The active checkout must still be on the target branch (`git branch --show-current`), and its `git status --porcelain` must be empty. Otherwise `gilir block <id> --message` naming the branch it is on or the uncommitted files. Both are the user's: never switch the branch or clean up yourself.
+3. The worktree must be clean too, and the dry run must exit 0:
+
+   ```sh
+   git merge-tree --write-tree <head-sha> <branch>   # head-sha: HEAD of the active checkout
+   ```
+
+   On uncommitted work or a conflict, set the task back to `in-progress` and prompt the worker to commit and rebase onto `<head-sha>`, resolve, and re-run the tests. When it is done, Review again from the start.
+
+   A clean dry run does not prove that the combination works. When `git merge-base --is-ancestor <head-sha> <branch>` fails, the target has commits the branch was never tested with: run `git merge <head-sha>` in the worktree, then the relevant tests. If they fail, set the task back to `in-progress` and prompt the worker with the failure.
+4. In the active checkout: `git merge --no-ff <branch> -m "GILIR-<n>: <title>"`.
+5. `gilir approve <id>`, then `gilir comment <id>` with the merge commit SHA, how it was verified and the key decisions.
+6. `tools.opencode.worktree_remove({ directory: <worktree> })`, without `force`, then `git branch -d <branch>`. If either refuses, leave it and mention it in the report.
+
+A task blocked in step 2 comes back as `todo` once the user unblocks it. After claiming it again, when its branch is already finished, go straight to Review.
+
+## Teardown
+
+1. Delete the automation named `gilir-run ($OPENCODE_SESSION_ID)` (`tools.automation.list`, `tools.automation.delete`).
+2. Report: landed tasks with their commits, blocked tasks with what each needs from the user, decisions you made for them, workers still running, and tasks in scope you skipped because someone else holds them or a blocker is not done.

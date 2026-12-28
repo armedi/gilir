@@ -1,7 +1,6 @@
 ///|
-/// Task mutation rules from main's store tests: update, block, unblock and
-/// review accept, refuse and transition exactly as main, with its messages.
-/// These are white-box: they call `Store` directly against a fresh database.
+/// Task mutation rules: what update, block, unblock, review, claim and session
+/// add accept, refuse and record. These are white-box: they call `Store` directly against a fresh database.
 
 ///|
 /// Capture the error a failing call raises, so its class and message can be
@@ -71,7 +70,7 @@ fn first_comment_message(
 
 ///|
 fn patch_status_only(
-  status : @domain.StatusFilter,
+  status : @domain.TaskStatus,
   message : String?,
 ) -> TaskPatch {
   {
@@ -85,7 +84,7 @@ fn patch_status_only(
 }
 
 ///|
-async test "in-review to backlog unqueues without a message" {
+async test "in-review moves to backlog without a message" {
   let dir = @fs.tmpdir(prefix="gilir-unqueue-test-")
   defer @fs.rmdir(dir, recursive=true)
   let store = Store::open(dir + "/store.sqlite")
@@ -100,18 +99,18 @@ async test "in-review to backlog unqueues without a message" {
     status: Some(InReview),
     priority: None,
   })
-  // Main treats `in-review -> backlog` as UNQUEUE: no message, no comment.
+  // Only `in-review -> todo` asks for feedback.
   let moved = store.update_task(
     "user",
     task.id,
-    patch_status_only(Leaf(Backlog), None),
+    patch_status_only(Backlog, None),
   )
   assert_eq(moved.status, Backlog)
   let activity = store.show(task.id).activity
   let change_index = activity_index(activity, "task.status_changed").unwrap()
   match activity[change_index].data {
     @json.Json::Object(fields) =>
-      assert_eq(fields.get("reason"), Some(@json.Json::string("unqueued")))
+      assert_eq(fields.get("reason"), Some(@json.Json::string("moved")))
     _ => fail("status changed data must be an object")
   }
   assert_false(
@@ -124,19 +123,19 @@ async test "in-review to backlog unqueues without a message" {
     let _ = store.update_task(
       "user",
       task.id,
-      patch_status_only(Leaf(Backlog), Some("note")),
+      patch_status_only(Backlog, Some("note")),
     )
   })
   assert_eq(rejected.code(), "invalid")
   assert_eq(
     rejected.message(),
-    "a message is only valid when requesting changes",
+    "a message is only valid when blocking, unblocking or reviewing a task",
   )
   assert_eq(store.task_by_id(task.id).status, Backlog)
 }
 
 ///|
-async test "a message is only valid when requesting changes" {
+async test "a message is refused where nothing records it" {
   let dir = @fs.tmpdir(prefix="gilir-stray-message-test-")
   defer @fs.rmdir(dir, recursive=true)
   let store = Store::open(dir + "/store.sqlite")
@@ -148,14 +147,13 @@ async test "a message is only valid when requesting changes" {
     repo_id: repo.id,
     title: "queued",
     body: "",
-    status: Some(Todo(Queued)),
+    status: Some(Todo),
     priority: None,
   })
   let before = task_activity_kinds(store, task.id)
-  // Main rejects any non-blank message on an update that is not a
-  // request-changes, even on a field-only edit.
+  // A message nothing would record is refused, even on a field-only edit.
   for patch in [
-    patch_status_only(Leaf(Done), Some("note")),
+    patch_status_only(Done, Some("note")),
     {
       title: Some("renamed"),
       body: None,
@@ -169,7 +167,7 @@ async test "a message is only valid when requesting changes" {
       let _ = store.update_task("user", task.id, patch)
     })
     assert_eq(caught.code(), "invalid")
-    assert_eq(caught.message(), "a message is only valid when requesting changes")
+    assert_eq(caught.message(), "a message is only valid when blocking, unblocking or reviewing a task")
   }
   assert_eq(task_activity_kinds(store, task.id), before)
   assert_eq(store.task_by_id(task.id).title, "queued")
@@ -192,18 +190,18 @@ async test "request changes requires a message and records it first" {
     priority: None,
   })
   let missing = mutation_error(fn() raise @protocol.AppError {
-    let _ = store.update_task("user", task.id, patch_status_only(Group(Todo(Queued)), None))
+    let _ = store.update_task("user", task.id, patch_status_only(Todo, None))
   })
   assert_eq(missing.code(), "invalid")
-  assert_eq(missing.message(), "a message is required when requesting changes")
+  assert_eq(missing.message(), "message is required when requesting changes")
   assert_eq(store.task_by_id(task.id).status, InReview)
 
   let moved = store.update_task(
     "user",
     task.id,
-    patch_status_only(Group(Todo(Queued)), Some("  Handle the empty case.  ")),
+    patch_status_only(Todo, Some("  Handle the empty case.  ")),
   )
-  assert_eq(moved.status, Todo(ChangesRequested))
+  assert_eq(moved.status, Todo)
   let activity = store.show(task.id).activity
   assert_eq(
     first_comment_message(activity),
@@ -213,220 +211,6 @@ async test "request changes requires a message and records it first" {
   let comment_index = activity_index(activity, "task.commented").unwrap()
   let change_index = activity_index(activity, "task.status_changed").unwrap()
   assert_true(comment_index < change_index)
-  assert_eq(store.review_feedback(task.id), Some("Handle the empty case."))
-}
-
-///|
-async test "a superstate the task already holds is a silent no-op" {
-  let dir = @fs.tmpdir(prefix="gilir-noop-status-test-")
-  defer @fs.rmdir(dir, recursive=true)
-  let store = Store::open(dir + "/store.sqlite")
-  defer store.close()
-  let project = store.create_project("user", "N")
-  let repo = store.add_repo("user", Some(project.id), git_repo(dir, name="n1"))
-  let task = store.create_task("user", {
-    project_id: None,
-    repo_id: repo.id,
-    title: "changes",
-    body: "",
-    status: Some(InReview),
-    priority: None,
-  })
-  let _ = store.review("user", task.id, false, Some("rework"))
-  // Pin an unmistakably old timestamp so a same-millisecond write cannot hide:
-  // a real write would move it forward.
-  store.exec(
-    "UPDATE tasks SET updated_at = 1000 WHERE seq = \{task.id.value}",
-  )
-  let before = task_activity_kinds(store, task.id)
-  let updated_at = store.task_by_id(task.id).updated_at
-  assert_eq(updated_at, 1000L)
-  // The task is todo.changes_requested; `todo` names its whole group, so the
-  // request is a no-op with no event and no clock bump.
-  let same = store.update_task(
-    "user",
-    task.id,
-    patch_status_only(Group(Todo(Queued)), None),
-  )
-  assert_eq(same.status, Todo(ChangesRequested))
-  assert_eq(task_activity_kinds(store, task.id), before)
-  assert_eq(store.task_by_id(task.id).updated_at, updated_at)
-  // The exact leaf `todo.queued` is a real move, refused from a different leaf.
-  let refused = mutation_error(fn() raise @protocol.AppError {
-    let _ = store.update_task(
-      "user",
-      task.id,
-      patch_status_only(Leaf(Todo(Queued)), None),
-    )
-  })
-  assert_eq(refused.code(), "conflict")
-  assert_eq(
-    refused.message(),
-    "task \{task.id.to_string()} cannot move from todo.changes_requested to todo.queued",
-  )
-}
-
-///|
-async test "blocked and scheduler statuses are refused on update" {
-  let dir = @fs.tmpdir(prefix="gilir-refused-status-test-")
-  defer @fs.rmdir(dir, recursive=true)
-  let store = Store::open(dir + "/store.sqlite")
-  defer store.close()
-  let project = store.create_project("user", "R")
-  let repo = store.add_repo("user", Some(project.id), git_repo(dir, name="r1"))
-  let task = store.create_task("user", {
-    project_id: None,
-    repo_id: repo.id,
-    title: "queued",
-    body: "",
-    status: Some(Todo(Queued)),
-    priority: None,
-  })
-  // `blocked` and every blocked leaf point at `gilir block`.
-  for status in [@domain.Leaf(Blocked(Manual)), @domain.Group(Blocked(Manual)), @domain.Leaf(Blocked(Timeout(Idle)))] {
-    let caught = mutation_error(fn() raise @protocol.AppError {
-      let _ = store.update_task("user", task.id, patch_status_only(status, None))
-    })
-    assert_eq(caught.code(), "invalid")
-    assert_eq(caught.message(), "use `gilir block` to block a task")
-  }
-  // Every other runtime state is scheduler-owned.
-  for status in [@domain.Leaf(InProgress(Running)), @domain.Group(InProgress(Starting)), @domain.Leaf(Waiting(Input)), @domain.Leaf(Failed)] {
-    let caught = mutation_error(fn() raise @protocol.AppError {
-      let _ = store.update_task("user", task.id, patch_status_only(status, None))
-    })
-    assert_eq(caught.code(), "invalid")
-    assert_eq(
-      caught.message(),
-      "status \{status.to_string()} is managed by the scheduler and cannot be set directly",
-    )
-  }
-}
-
-///|
-async test "a blocked task cannot move before it is unblocked" {
-  let dir = @fs.tmpdir(prefix="gilir-blocked-move-test-")
-  defer @fs.rmdir(dir, recursive=true)
-  let store = Store::open(dir + "/store.sqlite")
-  defer store.close()
-  let project = store.create_project("user", "B")
-  let repo = store.add_repo("user", Some(project.id), git_repo(dir, name="b1"))
-  let task = store.create_task("user", {
-    project_id: None,
-    repo_id: repo.id,
-    title: "guard",
-    body: "",
-    status: Some(Todo(Queued)),
-    priority: None,
-  })
-  let _ = store.block("user", task.id, "hold")
-  for status in [@domain.Leaf(InReview), @domain.Leaf(Done), @domain.Leaf(Backlog), @domain.Group(Todo(Queued))] {
-    let caught = mutation_error(fn() raise @protocol.AppError {
-      let _ = store.update_task("user", task.id, patch_status_only(status, None))
-    })
-    assert_eq(caught.code(), "conflict")
-    assert_eq(
-      caught.message(),
-      "task \{task.id.to_string()} is blocked; unblock it before moving it to \{status.to_string()}",
-    )
-  }
-  assert_eq(store.task_by_id(task.id).status, Blocked(Manual))
-}
-
-///|
-async test "a timed-out input refuses moves and names its session" {
-  let dir = @fs.tmpdir(prefix="gilir-timeout-hint-test-")
-  defer @fs.rmdir(dir, recursive=true)
-  let store = Store::open(dir + "/store.sqlite")
-  defer store.close()
-  let project = store.create_project("user", "T")
-  let repo = store.add_repo("user", Some(project.id), git_repo(dir, name="t1"))
-  let task = store.create_task("user", {
-    project_id: None,
-    repo_id: repo.id,
-    title: "waiting",
-    body: "",
-    status: Some(Todo(Queued)),
-    priority: None,
-  })
-  let attempt = store.reserve("http://127.0.0.1:1", 1L).unwrap()
-  let worktree = store.set_task_worktree(attempt.id, dir + "/wt-wait")
-  store.link_session(
-    attempt.id,
-    "ses_wait_" + attempt.id,
-    "http://oc/session/ses_wait_" + attempt.id,
-    worktree,
-  )
-  assert_true(store.claim_prompt(attempt.id))
-  let _ = store.transition_attempt(attempt.id, PromptAccepted, None)
-  let _ = store.transition_attempt(attempt.id, PendingInput(Some("Waiting on permission: bash")), None)
-  let _ = store.transition_attempt(attempt.id, WaitTimeout, None)
-  assert_eq(store.task_by_id(task.id).status, Blocked(Timeout(Input)))
-
-  let expected = "task \{task.id.to_string()} cannot move to in-review: session ses_wait_\{attempt.id} is still waiting for input; answer it in OpenCode (http://oc/session/ses_wait_\{attempt.id}) or stop that session first"
-  let caught = mutation_error(fn() raise @protocol.AppError {
-    let _ = store.update_task("user", task.id, patch_status_only(Leaf(InReview), None))
-  })
-  assert_eq(caught.code(), "conflict")
-  assert_eq(caught.message(), expected)
-  // A timed-out input cannot be unblocked either, with the same hint.
-  let unblocked = mutation_error(fn() raise @protocol.AppError {
-    let _ = store.unblock("user", task.id, None)
-  })
-  assert_eq(unblocked.code(), "conflict")
-  assert_eq(
-    unblocked.message(),
-    "task \{task.id.to_string()} cannot be unblocked: session ses_wait_\{attempt.id} is still waiting for input; answer it in OpenCode (http://oc/session/ses_wait_\{attempt.id}) or stop that session first",
-  )
-  assert_eq(store.task_by_id(task.id).status, Blocked(Timeout(Input)))
-}
-
-///|
-async test "a scheduler-owned task refuses a human move with main's hint" {
-  let dir = @fs.tmpdir(prefix="gilir-owned-hint-test-")
-  defer @fs.rmdir(dir, recursive=true)
-  let store = Store::open(dir + "/store.sqlite")
-  defer store.close()
-  let project = store.create_project("user", "S")
-  let repo = store.add_repo("user", Some(project.id), git_repo(dir, name="s1"))
-  let task = store.create_task("user", {
-    project_id: None,
-    repo_id: repo.id,
-    title: "running",
-    body: "",
-    status: Some(Todo(Queued)),
-    priority: None,
-  })
-  let attempt = store.reserve("http://127.0.0.1:1", 1L).unwrap()
-  assert_true(store.claim_prompt(attempt.id))
-  let _ = store.transition_attempt(attempt.id, PromptAccepted, None)
-  let caught = mutation_error(fn() raise @protocol.AppError {
-    let _ = store.update_task(
-      "user",
-      task.id,
-      patch_status_only(Group(Todo(Queued)), None),
-    )
-  })
-  assert_eq(caught.code(), "conflict")
-  assert_eq(
-    caught.message(),
-    "task \{task.id.to_string()} is in-progress.running; the scheduler owns it until its OpenCode session settles (block it to take it back)",
-  )
-  // A status with no scheduled path is the generic move error.
-  // A failed latest attempt fails its scheduler-owned task.
-  let _ = store.finish_attempt(attempt.id, Failure, "boom")
-  let generic = mutation_error(fn() raise @protocol.AppError {
-    let _ = store.update_task(
-      "user",
-      task.id,
-      patch_status_only(Leaf(InReview), None),
-    )
-  })
-  assert_eq(generic.code(), "conflict")
-  assert_eq(
-    generic.message(),
-    "task \{task.id.to_string()} cannot move from failed to in-review",
-  )
 }
 
 ///|
@@ -442,7 +226,7 @@ async test "block refuses disallowed states and records its message first" {
     repo_id: repo.id,
     title: "todo",
     body: "",
-    status: Some(Todo(Queued)),
+    status: Some(Todo),
     priority: None,
   })
   let backlog = store.create_task("user", {
@@ -451,14 +235,6 @@ async test "block refuses disallowed states and records its message first" {
     title: "backlog",
     body: "",
     status: None,
-    priority: None,
-  })
-  let review = store.create_task("user", {
-    project_id: None,
-    repo_id: repo.id,
-    title: "review",
-    body: "",
-    status: Some(InReview),
     priority: None,
   })
   let done = store.create_task("user", {
@@ -475,9 +251,8 @@ async test "block refuses disallowed states and records its message first" {
   })
   assert_eq(blank.code(), "invalid")
   assert_eq(blank.message(), "message is required when blocking a task")
-  // backlog is not queued, so there is nothing to block; neither review nor
-  // done is a blockable state.
-  for task in [backlog, review, done] {
+  // Neither parked nor finished work has anything to block.
+  for task in [backlog, done] {
     let before = task_activity_kinds(store, task.id)
     let caught = mutation_error(fn() raise @protocol.AppError {
       let _ = store.block("user", task.id, "wait")
@@ -485,14 +260,14 @@ async test "block refuses disallowed states and records its message first" {
     assert_eq(caught.code(), "conflict")
     assert_eq(
       caught.message(),
-      "task \{task.id.to_string()} is \{task.status.to_string()}; only todo, in-progress and waiting tasks can be blocked",
+      "task \{task.id.to_string()} is \{task.status.to_string()}; only todo, in-progress and in-review tasks can be blocked",
     )
     assert_eq(task_activity_kinds(store, task.id), before)
     assert_eq(store.comments_for_task(task.id).length(), 0)
   }
   // A todo task blocks with the message as its detail and a comment first.
   let blocked = store.block("user", todo.id, "Waiting on the **ledger** migration.")
-  assert_eq(blocked.status, Blocked(Manual))
+  assert_eq(blocked.status, Blocked)
   assert_eq(blocked.status_detail, "Waiting on the **ledger** migration.")
   let activity = store.show(todo.id).activity
   let comment_index = activity_index(activity, "task.commented").unwrap()
@@ -507,41 +282,6 @@ async test "block refuses disallowed states and records its message first" {
     again.message(),
     "task \{todo.id.to_string()} is already blocked; add an ordinary comment instead",
   )
-}
-
-///|
-async test "block is refused from both timed-out leaves" {
-  let dir = @fs.tmpdir(prefix="gilir-block-timeout-test-")
-  defer @fs.rmdir(dir, recursive=true)
-  let store = Store::open(dir + "/store.sqlite")
-  defer store.close()
-  let project = store.create_project("user", "X")
-  let repo = store.add_repo("user", Some(project.id), git_repo(dir, name="x1"))
-  for leaf in ["blocked.timeout_input", "blocked.timeout_idle"] {
-    let task = store.create_task("user", {
-      project_id: None,
-      repo_id: repo.id,
-      title: leaf,
-      body: "",
-      status: Some(Todo(Queued)),
-      priority: None,
-    })
-    store.exec(
-      "UPDATE tasks SET status = '\{leaf}', status_detail = 'waiting' WHERE seq = \{task.id.value}",
-    )
-    let before = task_activity_kinds(store, task.id)
-    let caught = mutation_error(fn() raise @protocol.AppError {
-      let _ = store.block("user", task.id, "hold")
-    })
-    assert_eq(caught.code(), "conflict")
-    assert_eq(
-      caught.message(),
-      "task \{task.id.to_string()} is already blocked; add an ordinary comment instead",
-    )
-    assert_eq(store.task_by_id(task.id).status.to_string(), leaf)
-    assert_eq(task_activity_kinds(store, task.id), before)
-    assert_eq(store.comments_for_task(task.id).length(), 0)
-  }
 }
 
 ///|
@@ -700,4 +440,228 @@ async test "comment mutations report the comment before the task" {
     assert_eq(caught.code(), "conflict")
     assert_eq(caught.message(), "comment \{comment.id} has been removed")
   }
+}
+
+///|
+/// A store with one repo at `/srv/repo`, for tests that need no Git checkout.
+fn claim_store() -> (Store, Repo) raise {
+  let store = Store::open(":memory:")
+  let project = store.create_project("user", "Core")
+  (store, store.register_repo_root("user", Some(project.id), "/srv/repo"))
+}
+
+///|
+test "update sets any status, applying the workflow step it spells" {
+  let (store, repo) = claim_store()
+  defer store.close()
+  let task = new_task(store, repo, "moves")
+  let to = fn(
+    status : TaskStatus,
+    message : String?,
+  ) raise @protocol.AppError {
+    let next = store.update_task(
+      "user",
+      task.id,
+      patch_status_only(status, message),
+    )
+    (next.status, next.status_detail)
+  }
+  assert_eq(to(InProgress, None), (@domain.InProgress, ""))
+  assert_eq(to(Blocked, Some("needs a key")), (@domain.Blocked, "needs a key"))
+  // Leaving `blocked` clears the reason, whichever way it leaves.
+  assert_eq(to(InReview, None), (@domain.InReview, ""))
+  assert_eq(to(InProgress, None), (@domain.InProgress, ""))
+  assert_eq(to(Done, None), (@domain.Done, ""))
+  assert_eq(to(Todo, None), (@domain.Todo, ""))
+  assert_eq(store.comments_for_task(task.id).map(fn(c) { c.message }), [
+    "needs a key",
+  ])
+  let missing = mutation_error(fn() raise @protocol.AppError {
+    let _ = to(Blocked, None)
+  })
+  assert_eq(missing.message(), "message is required when blocking a task")
+  // Asking for the status it already has writes nothing.
+  let cursor = store.latest_activity_id()
+  assert_eq(to(Todo, None), (@domain.Todo, ""))
+  assert_eq(store.latest_activity_id(), cursor)
+}
+
+///|
+test "a claim starts a ready task and returns its whole context" {
+  let (store, repo) = claim_store()
+  defer store.close()
+  let task = new_task(store, repo, "claim me")
+  let _ = store.comment("user", task.id, "mind the edge case")
+  let cursor = store.latest_activity_id()
+  let detail = store.claim_task(
+    "agent",
+    task.id,
+    session_id=Some("ses_1"),
+    worktree=Some("/srv/wt/../wt/one/"),
+    url=Some("http://localhost/ses_1"),
+  )
+  assert_eq(detail.task.status, InProgress)
+  assert_eq(detail.task.worktree, Some("/srv/wt/one"))
+  assert_eq(detail.repo_path, "/srv/repo")
+  assert_eq(detail.comments.map(fn(c) { c.message }), ["mind the edge case"])
+  assert_eq(detail.sessions.map(fn(s) { (s.id, s.url, s.worktree) }), [
+    ("ses_1", Some("http://localhost/ses_1"), Some("/srv/wt/one")),
+  ])
+  assert_eq(
+    store.activity_after(cursor, 10).map(fn(entry) { entry.kind }),
+    ["task.status_changed", "task.worktree_recorded", "session.linked"],
+  )
+  // The loser of a race gets a conflict and records nothing.
+  let cursor = store.latest_activity_id()
+  let lost = mutation_error(fn() raise @protocol.AppError {
+    let _ = store.claim_task(
+      "other",
+      task.id,
+      session_id=Some("ses_2"),
+      worktree=None,
+      url=None,
+    )
+  })
+  assert_eq(lost.code(), "conflict")
+  assert_eq(
+    lost.message(),
+    "task \{task.id.to_string()} is in-progress; only todo tasks can be claimed",
+  )
+  assert_eq(store.latest_activity_id(), cursor)
+}
+
+///|
+test "a claim waits until every blocker is done" {
+  let (store, repo) = claim_store()
+  defer store.close()
+  let task = new_task(store, repo, "dependent")
+  let blocker = new_task(store, repo, "blocker")
+  store.set_dependency("user", task.id, blocker.id, true)
+  let claim = fn() raise @protocol.AppError {
+    let _ = store.claim_task(
+      "agent",
+      task.id,
+      session_id=None,
+      worktree=None,
+      url=None,
+    )
+  }
+  for status in [@domain.InProgress, @domain.InReview] {
+    let _ = store.update_task("user", blocker.id, patch_status_only(status, None))
+    let refused = mutation_error(claim)
+    assert_eq(refused.code(), "conflict")
+    assert_eq(
+      refused.message(),
+      "task \{task.id.to_string()} is blocked by unfinished \{blocker.id.to_string()}",
+    )
+  }
+  let _ = store.review("user", blocker.id, true, None)
+  claim()
+  assert_eq(store.task_by_id(task.id).status, InProgress)
+}
+
+///|
+test "a refused claim leaves no partial record" {
+  let (store, repo) = claim_store()
+  defer store.close()
+  let task = new_task(store, repo, "atomic")
+  let cursor = store.latest_activity_id()
+  for
+    (session_id, worktree, url, message) in [
+      (Some("s"), Some("relative/dir"), None, "worktree must be an absolute path, not \"relative/dir\""),
+      (None, None, Some("http://x"), "a session id is required to record a session URL"),
+    ] {
+    let refused = mutation_error(fn() raise @protocol.AppError {
+      let _ = store.claim_task("agent", task.id, session_id~, worktree~, url~)
+    })
+    assert_eq(refused.code(), "invalid")
+    assert_eq(refused.message(), message)
+  }
+  assert_eq(store.task_by_id(task.id).status, Todo)
+  assert_eq(store.latest_activity_id(), cursor)
+}
+
+///|
+test "sessions are appended once per task and die with it" {
+  let (store, repo) = claim_store()
+  defer store.close()
+  let task = new_task(store, repo, "runs")
+  let other = new_task(store, repo, "other")
+  let add = fn(
+    id : TaskId,
+    session_id : String,
+    worktree : String?,
+  ) raise @protocol.AppError {
+    store.add_session("agent", id, session_id~, worktree~, url=None)
+  }
+  let _ = add(task.id, "first", Some("/srv/wt/a"))
+  let second = add(task.id, " second ", None)
+  assert_eq(second.id, "second")
+  assert_eq(second.url, None)
+  // A session is a record: it moves the worktree, never the status.
+  let _ = add(task.id, "third", Some("/srv/wt/b"))
+  let detail = store.show(task.id)
+  assert_eq(detail.task.status, Todo)
+  assert_eq(detail.task.worktree, Some("/srv/wt/b"))
+  assert_eq(detail.sessions.map(fn(s) { s.id }), ["first", "second", "third"])
+  let duplicate = mutation_error(fn() raise @protocol.AppError {
+    let _ = add(task.id, "first", None)
+  })
+  assert_eq(duplicate.code(), "conflict")
+  assert_eq(
+    duplicate.message(),
+    "session first is already linked to task \{task.id.to_string()}",
+  )
+  // One session may work on several tasks.
+  let _ = add(other.id, "first", None)
+  let blank = mutation_error(fn() raise @protocol.AppError {
+    let _ = add(task.id, "\u{00A0}", None)
+  })
+  assert_eq(blank.code(), "invalid")
+  let audited = store.show(task.id).activity.length()
+  store.delete_task("user", task.id)
+  assert_eq(
+    store.query_int(
+      "SELECT count(*) FROM sessions WHERE task_id = \{task.id.value}",
+      "count",
+    ),
+    0L,
+  )
+  // The audit feed keeps the deleted task's history.
+  assert_eq(store.activity_for_task(task.id).length(), audited + 1)
+  assert_eq(store.show(other.id).sessions.length(), 1)
+}
+
+///|
+test "a recorded worktree pins the task's repository" {
+  let (store, repo) = claim_store()
+  defer store.close()
+  let second = store.register_repo_root(
+    "user",
+    Some(repo.project_ids[0]),
+    "/srv/second",
+  )
+  let task = new_task(store, repo, "pinned")
+  let _ = store.add_session(
+    "agent",
+    task.id,
+    session_id="s",
+    worktree=Some("/srv/wt"),
+    url=None,
+  )
+  let refused = mutation_error(fn() raise @protocol.AppError {
+    let _ = store.update_task("user", task.id, {
+      title: None,
+      body: None,
+      priority: None,
+      repo_id: Some(second.id),
+      status: None,
+      message: None,
+    })
+  })
+  assert_eq(refused.code(), "conflict")
+  assert_eq(
+    refused.message(),
+    "task \{task.id.to_string()} already has worktree /srv/wt; its repository cannot change",
+  )
 }

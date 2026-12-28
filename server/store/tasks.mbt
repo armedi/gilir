@@ -16,9 +16,8 @@ pub(all) struct TaskPatch {
   body : String?
   priority : Priority?
   repo_id : Int64?
-  /// A group name stays a `StatusFilter` so an already-held superstate is a
-  /// silent no-op, as in main's `updateTrigger`.
-  status : StatusFilter?
+  status : TaskStatus?
+  /// The reason or feedback a requested status change carries, if it takes one.
   message : String?
 }
 
@@ -54,7 +53,7 @@ pub fn Store::task_by_id(self : Store, id : TaskId) -> Task raise AppError {
       raise @protocol.Internal(read_failure(error, "sqlite: task read failed"))
     }
   }
-  // Convert the row after finalizing so a corrupt column (such as a non-leaf
+  // Convert the row after finalizing so a corrupt column (such as an unknown
   // status) raises its own specific error instead of a generic read failure.
   let result : Task? = if present {
     Some(task_from_row(stmt))
@@ -110,11 +109,10 @@ pub fn Store::create_task(
   }
   let status = match params.status {
     Some(value) =>
-      match @domain.creatable_status(value) {
-        Some(leaf) => leaf
-        // A store caller that skips the protocol still gets main's message.
-        None =>
-          raise @protocol.uncreatable_status(value.to_string())
+      if value.is_creatable() {
+        value
+      } else {
+        raise @protocol.uncreatable_status(value.to_string())
       }
     None => Backlog
   }
@@ -216,24 +214,9 @@ pub fn Store::delete_task(
         "task \{id.to_string()} blocks other tasks; remove those dependencies first",
       )
     }
-    if self.has_open_attempt(id) {
-      raise @protocol.Conflict(
-        "task \{id.to_string()} has an open dispatch attempt; finish it first",
-      )
-    }
-    // Settle history must not block deletion; only a live attempt does. The
-    // append-only activity log keeps its rows (task_id is a plain column).
-    for
-      (table, column) in [
-        (
-          "sessions", "attempt_id IN (SELECT id FROM dispatch_attempts WHERE task_id = ?)",
-        ),
-        ("dispatch_attempts", "task_id = ?"),
-      ] {
-      let statement = self.prepare("DELETE FROM \{table} WHERE \{column}")
-      bind_int(statement, 1, id.value)
-      step_write(statement, "task history delete")
-    }
+    let sessions = self.prepare("DELETE FROM sessions WHERE task_id = ?")
+    bind_int(sessions, 1, id.value)
+    step_write(sessions, "session delete")
     // Materialized comments belong to the task; the append-only audit log
     // keeps the history, so the rows can go with it.
     let comments = self.prepare("DELETE FROM comments WHERE task_id = ?")
@@ -242,9 +225,6 @@ pub fn Store::delete_task(
     let edges = self.prepare("DELETE FROM task_dependencies WHERE task_id = ?")
     bind_int(edges, 1, id.value)
     step_write(edges, "dependency delete")
-    // A deleted task releases its reserved worktree name; nothing will record a
-    // directory for it.
-    self.clear_worktree_name(id)
     let stmt = self.prepare("DELETE FROM tasks WHERE seq = ?")
     bind_int(stmt, 1, id.value)
     step_restricted_delete(
@@ -263,109 +243,130 @@ pub fn Store::delete_task(
 }
 
 ///|
-fn Store::has_open_attempt(
-  self : Store,
-  task_id : TaskId,
-) -> Bool raise AppError {
-  let stmt = self.prepare(
-    "SELECT count(*) FROM dispatch_attempts WHERE task_id = ? AND state = 'reserved'",
-  )
-  bind_int(stmt, 1, task_id.value)
-  let count = try {
-    let _ = stmt.step()
-    column_int64(stmt, 0)
-  } catch {
-    _ => {
-      Store::finalize(stmt)
-      raise @protocol.Internal("sqlite: attempt lookup failed")
-    }
-  }
-  Store::finalize(stmt)
-  count > 0L
-}
-
-///|
-/// Apply one state-machine trigger inside the current transaction.
+/// Take one step of the state machine inside the current transaction: refuse it
+/// with an actionable conflict, or record `note` as a comment and then the
+/// status change, so the feed reads as the reason followed by its effect.
 fn Store::apply_trigger(
   self : Store,
   actor : String,
   task : Task,
   trigger : Trigger,
+  note : String,
   now : Int64,
 ) -> Task raise AppError {
-  let context : StepContext = {
-    has_open_attempt: self.has_open_attempt(task.id),
+  let transition = match @domain.step(task.status, trigger) {
+    Some(transition) => transition
+    None => raise refused_trigger(task, trigger)
   }
-  let outcome = @domain.step(context, task.status, task.status_detail, trigger)
-  match outcome {
-    @domain.Changed(transition) =>
-      if transition.status == task.status &&
-        transition.detail == task.status_detail {
-        task
-      } else {
-        let stmt = self.prepare(
-          "UPDATE tasks SET status = ?, status_detail = ?, status_since = ?, updated_at = ? WHERE seq = ?",
-        )
-        bind_text(stmt, 1, transition.status.to_string())
-        bind_text(stmt, 2, transition.detail)
-        let since = match transition.clock {
-          @domain.Keep => task.status_since
-          @domain.Restart => now
-        }
-        bind_int(stmt, 3, since)
-        bind_int(stmt, 4, now)
-        bind_int(stmt, 5, task.id.value)
-        step_write(stmt, "status update")
-        let next : Task = {
-          ..task,
-          status: transition.status,
-          status_detail: transition.detail,
-          status_since: since,
-          updated_at: now,
-        }
-        let _ = self.append_event(
-          actor,
-          TaskStatusChanged(
-            task_id=task.id,
-            old_status=task.status,
-            new_status=next.status,
-            reason=transition.reason,
-            detail=next.status_detail,
-          ),
-          Some(task.id),
-          Some(task.project_id),
-          now,
-        )
-        next
-      }
-    @domain.Ignored => task
-    @domain.NotPermitted =>
-      raise @protocol.Conflict(
-        "\{trigger.reason()} is not permitted while the task is \{task.status.to_string()}",
-      )
+  if note.length() > 0 {
+    let _ = self.insert_comment(actor, task, note, now)
+  }
+  let stmt = self.prepare(
+    "UPDATE tasks SET status = ?, status_detail = ?, status_since = ?, updated_at = ? WHERE seq = ?",
+  )
+  bind_text(stmt, 1, transition.status.to_string())
+  bind_text(stmt, 2, transition.detail)
+  bind_int(stmt, 3, now)
+  bind_int(stmt, 4, now)
+  bind_int(stmt, 5, task.id.value)
+  step_write(stmt, "status update")
+  let _ = self.append_event(
+    actor,
+    TaskStatusChanged(
+      task_id=task.id,
+      old_status=task.status,
+      new_status=transition.status,
+      reason=transition.reason,
+      detail=transition.detail,
+    ),
+    Some(task.id),
+    Some(task.project_id),
+    now,
+  )
+  {
+    ..task,
+    status: transition.status,
+    status_detail: transition.detail,
+    status_since: now,
+    updated_at: now,
   }
 }
 
 ///|
-/// Apply the attempt side effects of a human status change inside the caller's
-/// transaction. The decision itself is pure (`@domain.settle_after_move`); this
-/// only closes the open attempt when that move ends it.
-fn Store::settle_attempt_after_move(
-  self : Store,
-  before : TaskStatus,
-  after : TaskStatus,
-  open : DispatchAttempt?,
-  now : Int64,
-) -> Unit raise AppError {
-  match open {
-    None => ()
-    Some(attempt) =>
-      match @domain.settle_after_move(before, after, attempt.prompt_claimed) {
-        Some((outcome, detail)) =>
-          self.finish_attempt_tx(attempt, outcome, detail, now)
-        None => ()
+/// Why the state machine refused `trigger`, phrased so the caller knows what to
+/// do instead.
+fn refused_trigger(task : Task, trigger : Trigger) -> AppError {
+  let id = task.id.to_string()
+  let status = task.status.to_string()
+  @protocol.Conflict(
+    match trigger {
+      Block(_) if task.status == Blocked =>
+        "task \{id} is already blocked; add an ordinary comment instead"
+      Block(_) =>
+        "task \{id} is \{status}; only todo, in-progress and in-review tasks can be blocked"
+      Unblock => "task \{id} is not blocked"
+      Approve | RequestChanges(_) => "task \{id} is not in review"
+      Claim(_) if task.status != Todo =>
+        "task \{id} is \{status}; only todo tasks can be claimed"
+      Claim(_) => "task \{id} has unfinished blockers"
+      Move(next) => "task \{id} cannot move from \{status} to \{next.to_string()}"
+    },
+  )
+}
+
+///|
+/// The message a trigger records as a comment, checked against what that
+/// trigger takes: blocking and requesting changes require one, unblocking and
+/// approving accept one, and nothing else does.
+fn check_message(trigger : Trigger?, message : String) -> Unit raise AppError {
+  let blank = message.length() == 0
+  match trigger {
+    Some(Block(_)) =>
+      if blank {
+        raise @protocol.Invalid("message is required when blocking a task")
+      }
+    Some(RequestChanges(_)) =>
+      if blank {
+        raise @protocol.Invalid("message is required when requesting changes")
+      }
+    Some(Unblock | Approve) => ()
+    _ =>
+      if !blank {
+        raise @protocol.Invalid(
+          "a message is only valid when blocking, unblocking or reviewing a task",
+        )
       }
   }
+}
+
+///|
+/// Run one workflow step in its own transaction.
+fn Store::step_task(
+  self : Store,
+  actor : String,
+  id : TaskId,
+  trigger : Trigger,
+  message : String,
+) -> Task raise AppError {
+  let actor = match @domain.normalize_actor(actor) {
+    Some(value) => value
+    None => raise @protocol.Invalid("actor must be non-empty")
+  }
+  let note = @domain.trim_unicode_space(message)
+  check_message(Some(trigger), note)
+  let mut result : Task? = None
+  self.with_tx(fn() raise AppError {
+    result = Some(
+      self.apply_trigger(
+        actor,
+        self.task_by_id(id),
+        trigger,
+        note,
+        Store::now(),
+      ),
+    )
+  })
+  result.unwrap()
 }
 
 ///|
@@ -408,51 +409,12 @@ pub fn Store::update_task(
   let mut result : Task? = None
   self.with_tx(fn() raise AppError {
     let task = self.task_by_id(id)
-    // Resolve the requested status to one trigger, exactly as main's
-    // updateTrigger: already-held states are a silent no-op, blocked statuses
-    // point at `gilir block`, and runtime states are scheduler-owned.
-    let trigger : Trigger? = match patch.status {
-      None => None
+    let trigger = match patch.status {
       Some(requested) =>
-        match @domain.resolve_status_request(task.status, requested, message) {
-          @domain.AlreadyThere => None
-          @domain.Move(trigger) => Some(trigger)
-          @domain.NeedsBlock =>
-            raise @protocol.Invalid("use `gilir block` to block a task")
-          @domain.SchedulerManaged =>
-            raise @protocol.Invalid(
-              "status \{requested.to_string()} is managed by the scheduler and cannot be set directly",
-            )
-        }
+        @domain.update_trigger(task.status, requested, message)
+      None => None
     }
-    // Main validates the message against the resolved trigger, not the raw
-    // request: only a real request-changes may carry one.
-    match trigger {
-      Some(@domain.RequestChanges(_)) =>
-        if message.length() == 0 {
-          raise @protocol.Invalid("a message is required when requesting changes")
-        }
-      _ =>
-        if message.length() > 0 {
-          raise @protocol.Invalid(
-            "a message is only valid when requesting changes",
-          )
-        }
-    }
-    let context : @domain.StepContext = {
-      has_open_attempt: self.has_open_attempt(id),
-    }
-    match trigger {
-      Some(trigger) =>
-        match patch.status {
-          Some(requested) =>
-            if !@domain.can_fire(context, task.status, trigger) {
-              raise self.refused_update(task, requested)
-            }
-          None => ()
-        }
-      None => ()
-    }
+    check_message(trigger, message)
     let next_title = title.unwrap_or(task.title)
     let next_body = match patch.body {
       Some(value) => value
@@ -468,19 +430,13 @@ pub fn Store::update_task(
     }
     let repo_changed = next_repo != task.repo_id
     if repo_changed {
-      // Main pins the repository in this order: a recorded worktree first, then
-      // a live dispatch attempt, then project linkage.
+      // The worktree is a checkout of the old repository.
       match task.worktree {
         Some(worktree) =>
           raise @protocol.Conflict(
             "task \{id.to_string()} already has worktree \{worktree}; its repository cannot change",
           )
         None => ()
-      }
-      if context.has_open_attempt {
-        raise @protocol.Conflict(
-          "task \{id.to_string()} has an outstanding dispatch attempt",
-        )
       }
       if !self.repo_linked(task.project_id, next_repo) {
         raise @protocol.Invalid(
@@ -501,23 +457,15 @@ pub fn Store::update_task(
     let mut next = task
     if fields_changed {
       let stmt = self.prepare(
-        "UPDATE tasks SET title = ?, body = ?, priority = ?, repo_id = ?, worktree = ?, updated_at = ? WHERE seq = ?",
+        "UPDATE tasks SET title = ?, body = ?, priority = ?, repo_id = ?, updated_at = ? WHERE seq = ?",
       )
       bind_text(stmt, 1, next_title)
       bind_text(stmt, 2, next_body)
       bind_text(stmt, 3, next_priority.to_string())
       bind_int(stmt, 4, next_repo)
-      // A repository change requires no recorded worktree, so the column is
-      // written back unchanged.
-      bind_opt_text(stmt, 5, task.worktree)
-      bind_int(stmt, 6, now)
-      bind_int(stmt, 7, id.value)
+      bind_int(stmt, 5, now)
+      bind_int(stmt, 6, id.value)
       step_write(stmt, "task update")
-      if repo_changed {
-        // A reserved worktree name belongs to the old repository's checkout;
-        // the next dispatch reserves a fresh one.
-        self.clear_worktree_name(id)
-      }
       next = {
         ..next,
         title: next_title,
@@ -549,90 +497,14 @@ pub fn Store::update_task(
         now,
       )
     }
-    // Read the open attempt before the move so the same transaction can settle
-    // it (main's `settleAttemptAfterMove`).
-    let open = self.open_attempt_for_task(id)
     match trigger {
-      Some(@domain.RequestChanges(text)) => {
-        // Main records the request-changes comment before the status change.
-        let _ = self.insert_comment(actor, next, text, "review_comment", now)
-        next = self.apply_trigger(
-          actor,
-          next,
-          @domain.RequestChanges(text),
-          now,
-        )
-      }
-      Some(trigger) => next = self.apply_trigger(actor, next, trigger, now)
+      Some(trigger) =>
+        next = self.apply_trigger(actor, next, trigger, message, now)
       None => ()
     }
-    self.settle_attempt_after_move(task.status, next.status, open, now)
     result = Some(next)
   })
   result.unwrap()
-}
-
-///|
-/// A refused status change, phrased as the hint main's `explainRefusedUpdate`
-/// gives so the caller knows what to do instead.
-fn Store::refused_update(
-  self : Store,
-  task : Task,
-  requested : StatusFilter,
-) -> AppError raise AppError {
-  let id = task.id.to_string()
-  let target = requested.to_string()
-  match task.status {
-    Blocked(Timeout(Input)) =>
-      @protocol.Conflict(
-        "task \{id} cannot move to \{target}: \{self.waiting_for_input_hint(task.id)}",
-      )
-    Blocked(Manual) =>
-      @protocol.Conflict(
-        "task \{id} is blocked; unblock it before moving it to \{target}",
-      )
-    InProgress(_) | Waiting(_) | Blocked(Timeout(_)) =>
-      @protocol.Conflict(
-        "task \{id} is \{task.status.to_string()}; the scheduler owns it until its OpenCode session settles (block it to take it back)",
-      )
-    _ =>
-      @protocol.Conflict(
-        "task \{id} cannot move from \{task.status.to_string()} to \{target}",
-      )
-  }
-}
-
-///|
-/// Main's `waitingForInputHint`: name the OpenCode session a timed-out task
-/// still waits on and where to answer it.
-fn Store::waiting_for_input_hint(
-  self : Store,
-  id : TaskId,
-) -> String raise AppError {
-  let mut session_id = ""
-  let mut session_url = ""
-  match self.open_attempt_for_task(id) {
-    Some(open) =>
-      // The first linked session of the open attempt is main's `min(seq)`.
-      for item in self.sessions_for_task(id) {
-        if item.attempt_id == open.id {
-          session_id = item.id
-          session_url = item.url
-          break
-        }
-      }
-    None => ()
-  }
-  if session_id.length() == 0 {
-    "its OpenCode session is still waiting for input; answer it in OpenCode or stop that session first"
-  } else {
-    let link = if session_url.length() > 0 {
-      " (\{session_url})"
-    } else {
-      ""
-    }
-    "session \{session_id} is still waiting for input; answer it in OpenCode\{link} or stop that session first"
-  }
 }
 
 ///|
@@ -642,44 +514,7 @@ pub fn Store::block(
   id : TaskId,
   message : String,
 ) -> Task raise AppError {
-  let actor = match @domain.normalize_actor(actor) {
-    Some(value) => value
-    None => raise @protocol.Invalid("actor must be non-empty")
-  }
-  let message = @domain.trim_unicode_space(message)
-  if message.length() == 0 {
-    raise @protocol.Invalid("message is required when blocking a task")
-  }
-  let mut result = self.task_by_id(id)
-  self.with_tx(fn() raise AppError {
-    let task = self.task_by_id(id)
-    let context : @domain.StepContext = {
-      has_open_attempt: self.has_open_attempt(id),
-    }
-    // Main refuses a block the machine cannot accept, with an actionable
-    // message, before it records anything. Both blocked timeouts land here
-    // because a blockable state is exactly todo*, in-progress.* and waiting.*.
-    if !@domain.can_fire(context, task.status, Block(message)) {
-      if task.status.is_within(Blocked(Manual)) {
-        raise @protocol.Conflict(
-          "task \{id.to_string()} is already blocked; add an ordinary comment instead",
-        )
-      }
-      raise @protocol.Conflict(
-        "task \{id.to_string()} is \{task.status.to_string()}; only todo, in-progress and waiting tasks can be blocked",
-      )
-    }
-    let now = Store::now()
-    // Main records the block message as a comment before the status change, so
-    // the reason is visible in the activity feed and can be edited or removed
-    // like any other comment.
-    let open = self.open_attempt_for_task(id)
-    let _ = self.insert_comment(actor, task, message, "comment", now)
-    let next = self.apply_trigger(actor, task, Block(message), now)
-    self.settle_attempt_after_move(task.status, next.status, open, now)
-    result = next
-  })
-  result
+  self.step_task(actor, id, Block(message), message)
 }
 
 ///|
@@ -689,52 +524,234 @@ pub fn Store::unblock(
   id : TaskId,
   message : String?,
 ) -> Task raise AppError {
+  self.step_task(actor, id, Unblock, message.unwrap_or(""))
+}
+
+///|
+/// Finish a review: approve it, or return it to `todo` with the feedback.
+pub fn Store::review(
+  self : Store,
+  actor : String,
+  id : TaskId,
+  approve : Bool,
+  message : String?,
+) -> Task raise AppError {
+  let message = message.unwrap_or("")
+  let trigger = if approve {
+    @domain.Approve
+  } else {
+    @domain.RequestChanges(message)
+  }
+  self.step_task(actor, id, trigger, message)
+}
+
+///|
+/// Atomically start a ready task and return everything needed to work on it.
+/// Of two concurrent claims exactly one succeeds; the other is a conflict, as
+/// is a task that is not `todo` or has a blocker that is not `done`.
+pub fn Store::claim_task(
+  self : Store,
+  actor : String,
+  id : TaskId,
+  session_id~ : String?,
+  worktree~ : String?,
+  url~ : String?,
+) -> TaskDetail raise AppError {
   let actor = match @domain.normalize_actor(actor) {
     Some(value) => value
     None => raise @protocol.Invalid("actor must be non-empty")
   }
-  let mut result = self.task_by_id(id)
+  if session_id is None && url is Some(_) {
+    raise @protocol.Invalid("a session id is required to record a session URL")
+  }
+  let mut detail : TaskDetail? = None
   self.with_tx(fn() raise AppError {
     let task = self.task_by_id(id)
-    let context : @domain.StepContext = {
-      has_open_attempt: self.has_open_attempt(id),
-    }
-    // Main refuses an unblock the machine cannot accept: a timed-out input
-    // still waits on its session, and anything else is simply not blocked.
-    if !@domain.can_fire(context, task.status, Unblock(message)) {
-      match task.status {
-        Blocked(Timeout(Input)) =>
-          raise @protocol.Conflict(
-            "task \{id.to_string()} cannot be unblocked: \{self.waiting_for_input_hint(id)}",
-          )
-        _ =>
-          raise @protocol.Conflict("task \{id.to_string()} is not blocked")
-      }
+    let unresolved = self.unresolved_blockers_of(task)
+    if task.status == Todo && !unresolved.is_empty() {
+      let names = unresolved.map(fn(blocker) { blocker.to_string() }).join(", ")
+      raise @protocol.Conflict(
+        "task \{id.to_string()} is blocked by unfinished \{names}",
+      )
     }
     let now = Store::now()
-    // Main writes the unblock note before the transition, tagged
-    // `purpose: "unblock"` so the dispatch prompt can find it.
-    let text = match message {
-      Some(value) =>
-        if !@domain.is_blank(value) {
-          Some(@domain.trim_unicode_space(value))
-        } else {
-          None
-        }
-      None => None
-    }
-    match text {
-      Some(value) => {
-        let _ = self.insert_comment(actor, task, value, "unblock", now)
+    let task = self.apply_trigger(
+      actor,
+      task,
+      Claim(blockers_done=unresolved.is_empty()),
+      "",
+      now,
+    )
+    match session_id {
+      Some(session_id) => {
+        let _ = self.link_session(actor, task, session_id, worktree, url, now)
       }
-      None => ()
+      None => self.record_worktree(actor, task, worktree, now)
     }
-    let open = self.open_attempt_for_task(id)
-    let next = self.apply_trigger(actor, task, Unblock(message), now)
-    self.settle_attempt_after_move(task.status, next.status, open, now)
-    result = next
+    detail = Some(self.show(id))
   })
-  result
+  detail.unwrap()
+}
+
+///|
+/// Append a session some harness ran for a task. It is a record only: the
+/// task's status does not change.
+pub fn Store::add_session(
+  self : Store,
+  actor : String,
+  id : TaskId,
+  session_id~ : String,
+  worktree~ : String?,
+  url~ : String?,
+) -> Session raise AppError {
+  let actor = match @domain.normalize_actor(actor) {
+    Some(value) => value
+    None => raise @protocol.Invalid("actor must be non-empty")
+  }
+  let mut session : Session? = None
+  self.with_tx(fn() raise AppError {
+    let task = self.task_by_id(id)
+    let now = Store::now()
+    session = Some(
+      self.link_session(actor, task, session_id, worktree, url, now),
+    )
+    self.touch_task(id, now)
+  })
+  session.unwrap()
+}
+
+///|
+/// Insert one session row, and the worktree it runs in, inside the caller's
+/// transaction. A session is linked to a task once.
+fn Store::link_session(
+  self : Store,
+  actor : String,
+  task : Task,
+  session_id : String,
+  worktree : String?,
+  url : String?,
+  now : Int64,
+) -> Session raise AppError {
+  let session_id = @domain.trim_unicode_space(session_id)
+  if session_id.length() == 0 {
+    raise @protocol.Invalid("session_id is required")
+  }
+  self.record_worktree(actor, task, worktree, now)
+  let session : Session = {
+    id: session_id,
+    url: optional_text(url),
+    worktree: normalize_worktree(worktree),
+    created_at: now,
+  }
+  let stmt = self.prepare(
+    "INSERT INTO sessions (task_id, id, url, worktree, created_at) VALUES (?, ?, ?, ?, ?)",
+  )
+  bind_int(stmt, 1, task.id.value)
+  bind_text(stmt, 2, session.id)
+  bind_text(stmt, 3, session.url.unwrap_or(""))
+  bind_opt_text(stmt, 4, session.worktree)
+  bind_int(stmt, 5, now)
+  step_write(
+    stmt,
+    "session insert",
+    duplicate="session \{session_id} is already linked to task \{task.id.to_string()}",
+  )
+  let _ = self.append_event(
+    actor,
+    SessionLinked(task_id=task.id, session~),
+    Some(task.id),
+    Some(task.project_id),
+    now,
+  )
+  session
+}
+
+///|
+/// Point the task at the checkout its work is in. `None` and the directory it
+/// already has change nothing.
+fn Store::record_worktree(
+  self : Store,
+  actor : String,
+  task : Task,
+  worktree : String?,
+  now : Int64,
+) -> Unit raise AppError {
+  let worktree = match normalize_worktree(worktree) {
+    Some(path) if task.worktree != Some(path) => path
+    _ => return
+  }
+  let stmt = self.prepare(
+    "UPDATE tasks SET worktree = ?, updated_at = ? WHERE seq = ?",
+  )
+  bind_text(stmt, 1, worktree)
+  bind_int(stmt, 2, now)
+  bind_int(stmt, 3, task.id.value)
+  step_write(stmt, "worktree update")
+  let _ = self.append_event(
+    actor,
+    TaskWorktreeRecorded(task_id=task.id, worktree~),
+    Some(task.id),
+    Some(task.project_id),
+    now,
+  )
+}
+
+///|
+/// Trimmed optional text, with blank as absent.
+fn optional_text(value : String?) -> String? {
+  match value {
+    Some(text) if !@domain.is_blank(text) =>
+      Some(@domain.trim_unicode_space(text))
+    _ => None
+  }
+}
+
+///|
+/// A worktree path in canonical spelling. The service cannot know the caller's
+/// directory, so a relative path is refused.
+fn normalize_worktree(worktree : String?) -> String? raise AppError {
+  match optional_text(worktree) {
+    None => None
+    Some(path) =>
+      if path.has_prefix("/") {
+        Some(clean_path(path))
+      } else {
+        raise @protocol.Invalid(
+          "worktree must be an absolute path, not \{@protocol.quote(path)}",
+        )
+      }
+  }
+}
+
+///|
+/// The sessions recorded for a task, oldest first.
+fn Store::sessions_for_task(
+  self : Store,
+  id : TaskId,
+) -> Array[Session] raise AppError {
+  let stmt = self.prepare(
+    "SELECT id, url, worktree, created_at FROM sessions WHERE task_id = ? ORDER BY seq",
+  )
+  bind_int(stmt, 1, id.value)
+  let items : Array[Session] = []
+  let failure = try {
+    while stmt.step() {
+      items.push({
+        id: column_text(stmt, 0),
+        url: optional_text(Some(column_text(stmt, 1))),
+        worktree: column_opt_worktree(stmt, 2),
+        created_at: column_timestamp(stmt, 3),
+      })
+    }
+    None
+  } catch {
+    error => Some(read_failure(error, "sqlite: session read failed"))
+  }
+  Store::finalize(stmt)
+  match failure {
+    Some(message) => raise @protocol.Internal(message)
+    None => items
+  }
 }
 
 ///|
@@ -743,17 +760,15 @@ fn Store::insert_comment(
   actor : String,
   task : Task,
   message : String,
-  purpose : String,
   now : Int64,
 ) -> Comment raise AppError {
   let stmt = self.prepare(
-    "INSERT INTO comments (task_id, actor, message, purpose, created_at) VALUES (?, ?, ?, ?, ?)",
+    "INSERT INTO comments (task_id, actor, message, created_at) VALUES (?, ?, ?, ?)",
   )
   bind_int(stmt, 1, task.id.value)
   bind_text(stmt, 2, actor)
   bind_text(stmt, 3, message)
-  bind_text(stmt, 4, purpose)
-  bind_int(stmt, 5, now)
+  bind_int(stmt, 4, now)
   step_write(stmt, "comment insert")
   let comment_id = self.last_insert_id()
   let comment : Comment = {
@@ -763,14 +778,10 @@ fn Store::insert_comment(
     message,
     created_at: now,
     edited_at: None,
-    purpose,
   }
   let _ = self.append_event(
     actor,
-    TaskCommented(
-      comment~,
-      purpose=if purpose == "unblock" { Some(purpose) } else { None },
-    ),
+    TaskCommented(comment~),
     Some(task.id),
     Some(task.project_id),
     now,
@@ -791,7 +802,7 @@ fn Store::require_comment(
   actor : String,
 ) -> Comment raise AppError {
   let stmt = self.prepare(
-    "SELECT id, actor, message, created_at, edited_at, removed_at, purpose FROM comments WHERE id = ? AND task_id = ? AND actor = ?",
+    "SELECT id, actor, message, created_at, edited_at, removed_at FROM comments WHERE id = ? AND task_id = ? AND actor = ?",
   )
   bind_int(stmt, 1, comment_id)
   bind_int(stmt, 2, task_id)
@@ -807,7 +818,6 @@ fn Store::require_comment(
             message: column_text(stmt, 2),
             created_at: column_timestamp(stmt, 3),
             edited_at: column_opt_timestamp(stmt, 4),
-            purpose: column_text(stmt, 6),
           },
           column_opt_timestamp(stmt, 5) != None,
         ),
@@ -854,11 +864,10 @@ pub fn Store::comment(
     message,
     created_at: 0L,
     edited_at: None,
-    purpose: "comment",
   }
   self.with_tx(fn() raise AppError {
     let task = self.task_by_id(id)
-    comment = self.insert_comment(actor, task, message, "comment", Store::now())
+    comment = self.insert_comment(actor, task, message, Store::now())
   })
   comment
 }
@@ -886,7 +895,6 @@ pub fn Store::edit_comment(
     message,
     created_at: 0L,
     edited_at: None,
-    purpose: "comment",
   }
   self.with_tx(fn() raise AppError {
     // Ownership is part of the lookup and comes before the task read: an
@@ -953,7 +961,7 @@ pub fn Store::comments_for_task(
   id : TaskId,
 ) -> Array[Comment] raise AppError {
   let stmt = self.prepare(
-    "SELECT id, actor, message, created_at, edited_at, purpose FROM comments WHERE task_id = ? AND removed_at IS NULL ORDER BY id",
+    "SELECT id, actor, message, created_at, edited_at FROM comments WHERE task_id = ? AND removed_at IS NULL ORDER BY id",
   )
   bind_int(stmt, 1, id.value)
   let items : Array[Comment] = []
@@ -966,7 +974,6 @@ pub fn Store::comments_for_task(
         message: column_text(stmt, 2),
         created_at: column_timestamp(stmt, 3),
         edited_at: column_opt_timestamp(stmt, 4),
-        purpose: column_text(stmt, 5),
       })
     }
     None
@@ -978,76 +985,6 @@ pub fn Store::comments_for_task(
     Some(message) => raise @protocol.Internal(message)
     None => items
   }
-}
-
-///|
-pub fn Store::review(
-  self : Store,
-  actor : String,
-  id : TaskId,
-  approve : Bool,
-  message : String?,
-) -> Task raise AppError {
-  let actor = match @domain.normalize_actor(actor) {
-    Some(value) => value
-    None => raise @protocol.Invalid("actor must be non-empty")
-  }
-  let text = match message {
-    Some(value) =>
-      if !@domain.is_blank(value) {
-        Some(@domain.trim_unicode_space(value))
-      } else {
-        None
-      }
-    None => None
-  }
-  // Main resolves the decision and validates a request-changes message before
-  // it reads the task, so a blank message is invalid even for a missing id.
-  let trigger = if approve {
-    @domain.Approve
-  } else {
-    match text {
-      Some(value) => @domain.RequestChanges(value)
-      None =>
-        raise @protocol.Invalid("message is required when requesting changes")
-    }
-  }
-  let mut result = self.task_by_id(id)
-  self.with_tx(fn() raise AppError {
-    let task = self.task_by_id(id)
-    // Only a task in review can be reviewed; main reports that as a conflict
-    // before it records the decision comment.
-    let context : @domain.StepContext = {
-      has_open_attempt: self.has_open_attempt(id),
-    }
-    if !@domain.can_fire(context, task.status, trigger) {
-      raise @protocol.Conflict(
-        "task \{id.to_string()} is not in review",
-      )
-    }
-    let now = Store::now()
-    if approve {
-      // An approval note is optional but, when given, is recorded as a comment
-      // exactly like a request-changes message.
-      match text {
-        Some(value) => {
-          let _ = self.insert_comment(actor, task, value, "comment", now)
-        }
-        None => ()
-      }
-    } else {
-      match trigger {
-        @domain.RequestChanges(value) => {
-          let _ = self.insert_comment(
-            actor, task, value, "review_comment", now,
-          )
-        }
-        _ => ()
-      }
-    }
-    result = self.apply_trigger(actor, task, trigger, now)
-  })
-  result
 }
 
 ///|
@@ -1089,7 +1026,6 @@ pub fn Store::set_dependency(
               raise @protocol.Invalid("a task cannot depend on itself")
             @domain.Cycle =>
               raise @protocol.Conflict("dependency would create a cycle")
-            @domain.MissingTask => raise @protocol.NotFound("task")
           }
         Ok(_) => ()
       }
@@ -1155,6 +1091,14 @@ fn Store::load_dependencies_for_project(
     "SELECT task_id, depends_on_id FROM task_dependencies WHERE project_id = ?",
   )
   bind_int(stmt, 1, project_id)
+  read_dependencies(stmt)
+}
+
+///|
+/// Read `(task_id, depends_on_id)` rows and finalize the statement.
+fn read_dependencies(
+  stmt : @sqlite3.Statement,
+) -> Array[Dependency] raise AppError {
   let edges : Array[Dependency] = []
   let failure = try {
     while stmt.step() {
@@ -1175,36 +1119,40 @@ fn Store::load_dependencies_for_project(
 }
 
 ///|
-pub fn Store::list_tasks(
+/// Every dependency edge, across projects.
+fn Store::all_dependencies(
   self : Store,
-  filter : TaskFilter,
-) -> Array[Task] raise AppError {
+) -> Array[Dependency] raise AppError {
+  read_dependencies(
+    self.prepare("SELECT task_id, depends_on_id FROM task_dependencies"),
+  )
+}
+
+///|
+/// The direct blockers of a task that are not done.
+fn Store::unresolved_blockers_of(
+  self : Store,
+  task : Task,
+) -> Array[TaskId] raise AppError {
+  let edges = self
+    .load_dependencies_for_project(task.project_id)
+    .filter(fn(edge) { edge.task_id == task.id })
+  let blockers = edges.map(fn(edge) raise AppError {
+    self.task_by_id(edge.depends_on)
+  })
+  @domain.unresolved_blockers(blockers, edges).get(task.id.value).unwrap_or([])
+}
+
+///|
+/// Every task, in creation order.
+pub fn Store::list_tasks(self : Store) -> Array[Task] raise AppError {
   let stmt = self.prepare(
     "SELECT seq, project_id, repo_id, title, body, status, status_detail, status_since, priority, worktree, created_at, updated_at FROM tasks ORDER BY seq",
   )
   let items : Array[Task] = []
   let failure = try {
     while stmt.step() {
-      let task = task_from_row(stmt)
-      let project_ok = match filter.project_id {
-        Some(id) => task.project_id == id
-        None => true
-      }
-      let repo_ok = match filter.repo_id {
-        Some(id) => task.repo_id == id
-        None => true
-      }
-      let status_ok = match filter.status {
-        Some(status) => status.matches(task.status)
-        None => true
-      }
-      let priority_ok = match filter.priority {
-        Some(priority) => task.priority == priority
-        None => true
-      }
-      if project_ok && repo_ok && status_ok && priority_ok {
-        items.push(task)
-      }
+      items.push(task_from_row(stmt))
     }
     None
   } catch {
@@ -1213,30 +1161,24 @@ pub fn Store::list_tasks(
   Store::finalize(stmt)
   match failure {
     Some(message) => raise @protocol.Internal(message)
-    // Creation order, as main's `ORDER BY seq`. The dashboard applies its own
-    // display sort (priority, then most recently updated) on top.
     None => items
   }
 }
 
 ///|
 /// The compact `task.list` page: filter, search, order and cap the full task
-/// snapshot. The older `list_tasks` above stays intact for the watcher and
-/// callers that need complete `Task` records.
+/// snapshot.
 pub fn Store::list_task_summaries(
   self : Store,
   query : TaskListQuery,
 ) -> TaskListPage raise AppError {
-  let tasks = self.list_tasks({
-    project_id: None,
-    repo_id: None,
-    status: None,
-    priority: None,
-  })
-  let projects = self.list_projects()
-  let repos = self.list_repos(None)
-  let dependencies = self.load_all_dependencies()
-  @domain.build_task_list_page(tasks, projects, repos, dependencies, query)
+  @domain.build_task_list_page(
+    self.list_tasks(),
+    self.list_projects(),
+    self.list_repos(None),
+    self.all_dependencies(),
+    query,
+  )
 }
 
 ///|
@@ -1248,11 +1190,11 @@ pub fn Store::show(self : Store, id : TaskId) -> TaskDetail raise AppError {
       blockers.push(edge.depends_on)
     }
   }
+  let repo_path = self.repo_by_id(task.repo_id).path
   let sessions = self.sessions_for_task(id)
-  let attempt = self.open_attempt_for_task(id)
   let activity = self.activity_for_task(id)
   let comments = self.comments_for_task(id)
-  { task, blockers, sessions, attempt, activity, comments, }
+  { task, repo_path, blockers, sessions, activity, comments, }
 }
 
 ///|
@@ -1265,38 +1207,4 @@ fn Store::activity_for_task(
     id.value,
     None,
   )
-}
-
-///|
-pub fn Store::all_dependencies(
-  self : Store,
-) -> Array[Dependency] raise AppError {
-  self.load_all_dependencies()
-}
-
-///|
-/// The latest review comment recorded for a task, if any. A re-dispatched
-/// changes-requested task carries it into the next brief.
-pub fn Store::review_feedback(
-  self : Store,
-  id : TaskId,
-) -> String? raise AppError {
-  let stmt = self.prepare(
-    "SELECT message FROM comments WHERE task_id = ? AND purpose = 'review_comment' AND removed_at IS NULL ORDER BY id DESC LIMIT 1",
-  )
-  bind_int(stmt, 1, id.value)
-  let result : String? = try {
-    if stmt.step() {
-      Some(column_text(stmt, 0))
-    } else {
-      None
-    }
-  } catch {
-    _ => {
-      Store::finalize(stmt)
-      raise @protocol.Internal("sqlite: review feedback read failed")
-    }
-  }
-  Store::finalize(stmt)
-  result
 }

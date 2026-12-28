@@ -6,7 +6,7 @@
 /// main has no streaming endpoint (its dashboard long-polls `web.changes`), so
 /// there is no Go test to copy; the scenarios come from main's `changes.go` and
 /// `App.jsx` change loop: a cursor resumes exactly after the last seen event, a
-/// service change reaches an open stream without a poll, and a shutdown
+/// mutation reaches an open stream without a poll, and a shutdown
 /// releases open streams so `serve` exits fast.
 
 ///|
@@ -109,50 +109,6 @@ async fn rpc_call(
 }
 
 ///|
-/// The named `service` frame's data, decoded, or a failure.
-fn service_frame_data(frame : String) -> @json.Json {
-  let data = match frame.find("\ndata: ") {
-    Some(at) => frame[at + 7:].to_owned()
-    None => ""
-  }
-  @json.parse(data) catch { _ => @json.null }
-}
-
-///|
-/// The live stream opens with the current service state, so a fresh dashboard
-/// has the header without a poll and a reconnect sees the restart stamp.
-async test "the stream opens with the service state" {
-  with_event_server(async fn(port, _store, _app) {
-    let (response, stream) = @http.get_stream(
-      "http://127.0.0.1:\{port}/api/v1/events",
-    ) catch {
-      _ => fail("get stream")
-    }
-    assert_eq(response.code, 200)
-    // The first frame is the retry hint; the second is the service state.
-    let retry = read_frame(stream).unwrap()
-    assert_true(retry.contains("retry:"))
-    let service = read_until(stream, fn(frame) { frame.contains("event: service") }, 5).unwrap()
-    let data = service_frame_data(service)
-    match data {
-      @json.Json::Object(fields) => {
-        assert_eq(fields.get("paused"), Some(false))
-        assert_eq(fields.get("max_concurrency"), Some(@json.Json::number(1.0)))
-        // Before any watcher tick, health is unknown: main's "not yet polled".
-        assert_eq(
-          fields.get("watcher_error"),
-          Some(@json.Json::string("not yet polled")),
-        )
-        assert_eq(fields.get("occupied"), Some(@json.Json::null()))
-        // The start time lets a reconnect tell a restart from a reconnect.
-        assert_true(fields.get("started_at") is Some(@json.Json::Number(_, ..)))
-      }
-      _ => fail("service data is an object")
-    }
-  })
-}
-
-///|
 /// A CLI mutation reaches an open stream promptly, not at the next poll.
 async test "a mutation reaches an open stream immediately" {
   with_event_server(async fn(port, _store, _app) {
@@ -161,8 +117,8 @@ async test "a mutation reaches an open stream immediately" {
     ) catch {
       _ => fail("get stream")
     }
-    // Drain the opening frames.
-    let _ = read_until(stream, fn(frame) { frame.contains("event: service") }, 5)
+    // An idle keepalive proves the stream reached the live edge.
+    let _ = read_until(stream, fn(frame) { frame.contains("keepalive") }, 5)
     rpc_call(port, "project.create", @json.Json::object({
       "name": @json.Json::string("alpha"),
     }))
@@ -170,34 +126,6 @@ async test "a mutation reaches an open stream immediately" {
     assert_true(event.contains("\"type\":\"project.created\""))
     // A domain event frame carries an id so Last-Event-ID can resume it.
     assert_true(event.contains("id: 1"))
-  })
-}
-
-///|
-/// A pause or concurrency edit is a service change, so the header updates
-/// without waiting for a watcher tick.
-async test "a queue change reaches an open stream immediately" {
-  with_event_server(async fn(port, _store, _app) {
-    let (_, stream) = @http.get_stream(
-      "http://127.0.0.1:\{port}/api/v1/events",
-    ) catch {
-      _ => fail("get stream")
-    }
-    let _ = read_until(stream, fn(frame) { frame.contains("event: service") }, 5)
-    rpc_call(port, "service.update", @json.Json::object({
-      "paused": @json.Json::boolean(true),
-    }))
-    let paused = read_until(
-      stream,
-      fn(frame) {
-        frame.contains("event: service") && frame.contains("\"paused\":true")
-      },
-      10,
-    )
-    assert_true(paused is Some(_))
-    // The cursor does not move for a service frame: it carries no id.
-    let frame = paused.unwrap()
-    assert_false(frame.contains("id: "))
   })
 }
 
@@ -245,7 +173,7 @@ async test "a fresh stream starts at the live edge" {
     ) catch {
       _ => fail("get stream")
     }
-    let _ = read_until(stream, fn(frame) { frame.contains("event: service") }, 5)
+    let _ = read_until(stream, fn(frame) { frame.contains("keepalive") }, 5)
     rpc_call(port, "project.create", @json.Json::object({
       "name": @json.Json::string("after"),
     }))
@@ -308,7 +236,7 @@ async test "cancelling the server releases an open stream" {
       }
       // The stream is open and idle, waiting for a change. Cancelling the
       // server must end it; the group cannot return until it does.
-      let _ = read_until(stream, fn(frame) { frame.contains("event: service") }, 5)
+      let _ = read_until(stream, fn(frame) { frame.contains("keepalive") }, 5)
       serving.cancel()
     })
     true
@@ -331,7 +259,7 @@ async test "the query cursor resumes like the header" {
     ) catch {
       _ => fail("get stream")
     }
-    let _ = read_until(stream, fn(frame) { frame.contains("event: service") }, 5)
+    let _ = read_until(stream, fn(frame) { frame.contains("keepalive") }, 5)
     rpc_call(port, "project.create", @json.Json::object({
       "name": @json.Json::string("second"),
     }))
@@ -340,49 +268,6 @@ async test "the query cursor resumes like the header" {
     assert_true(event.contains("second"))
     assert_eq(event.contains("first"), false)
   })
-}
-
-///|
-/// The service view before the first tick reports unknown health, like main's
-/// `Snapshot{Error: "not yet polled"}`.
-async test "the service view starts unknown" {
-  let dir = @fs.tmpdir(prefix="gilir-sse-view-")
-  defer @fs.rmdir(dir, recursive=true)
-  let store = @store.Store::open(dir + "/store.sqlite")
-  defer store.close()
-  let app = App::new(store)
-  let view = app.service_view() catch { _ => fail("view") }
-  assert_eq(view.occupied, None)
-  assert_eq(view.watcher_error, "not yet polled")
-  assert_eq(view.revision, 0L)
-  assert_eq(view.paused, false)
-  assert_eq(view.max_concurrency, 1)
-}
-
-///|
-/// A repeated tick is not a change; a real one advances the revision. The view
-/// and the tracker therefore agree on when a stream has something to send.
-async test "set_runtime only publishes a real change" {
-  let dir = @fs.tmpdir(prefix="gilir-sse-runtime-")
-  defer @fs.rmdir(dir, recursive=true)
-  let store = @store.Store::open(dir + "/store.sqlite")
-  defer store.close()
-  let app = App::new(store)
-  // The first tick from "not yet polled" to a known zero is a change.
-  app.set_runtime(Some(0), "", 1L)
-  assert_eq(app.service_view().revision, 1L)
-  assert_eq(app.service_view().occupied, Some(0))
-  // The same observation is not: the revision stays put.
-  app.set_runtime(Some(0), "", 2L)
-  assert_eq(app.service_view().revision, 1L)
-  // An outage is a change, and the count becomes unknown.
-  app.set_runtime(None, "cannot read OpenCode sessions", 2L)
-  assert_eq(app.service_view().revision, 2L)
-  assert_eq(app.service_view().occupied, None)
-  assert_eq(
-    app.service_view().watcher_error,
-    "cannot read OpenCode sessions",
-  )
 }
 
 ///|
@@ -401,8 +286,8 @@ async test "two streams both receive the same event" {
     ) catch {
       _ => fail("second stream")
     }
-    let _ = read_until(first, fn(frame) { frame.contains("event: service") }, 5)
-    let _ = read_until(second, fn(frame) { frame.contains("event: service") }, 5)
+    let _ = read_until(first, fn(frame) { frame.contains("keepalive") }, 5)
+    let _ = read_until(second, fn(frame) { frame.contains("keepalive") }, 5)
     rpc_call(port, "project.create", @json.Json::object({
       "name": @json.Json::string("shared"),
     }))
@@ -416,7 +301,7 @@ async test "two streams both receive the same event" {
 ///|
 /// A resume cursor above this database's newest event (a restart on a different
 /// database) would silence the stream forever. It starts at the live edge
-/// instead, and the client reloads from the changed `started_at`.
+/// instead, and the client reloads its snapshot.
 async test "a cursor above the newest event resumes at the live edge" {
   with_event_server(async fn(port, store, _app) {
     rpc_call(port, "project.create", @json.Json::object({
@@ -432,7 +317,7 @@ async test "a cursor above the newest event resumes at the live edge" {
       _ => fail("get stream")
     }
     assert_eq(response.code, 200)
-    let _ = read_until(stream, fn(frame) { frame.contains("event: service") }, 5)
+    let _ = read_until(stream, fn(frame) { frame.contains("keepalive") }, 5)
     rpc_call(port, "project.create", @json.Json::object({
       "name": @json.Json::string("two"),
     }))

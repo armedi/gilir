@@ -11,7 +11,7 @@ test "the composer renders main's fields, hints and actions" {
   assert_true(html.contains("mobile-back-bar"))
   assert_true(html.contains("← Queue"))
   assert_true(html.contains("New task"))
-  assert_true(html.contains("Queue work for OpenCode dispatch"))
+  assert_true(html.contains("Queue work for you or an agent"))
   // The body mode is a segmented tablist, not a lone bordered button.
   assert_true(html.contains("role=\"tablist\""))
   assert_true(html.contains("segmented-item active"))

@@ -345,26 +345,14 @@ async test "project and repo commands reject blank names and paths" {
 }
 
 ///|
-/// Before the watcher's first tick the service status must not claim a known,
-/// healthy count: it reports "not yet polled", exactly as main does, so the
-/// dashboard shows the unknown state rather than a false zero.
-async test "service status reports not yet polled before the first tick" {
+async test "service status reports liveness and identity" {
   let store = @store.Store::open(":memory:")
   defer store.close()
-  let app = App::new(store)
+  let app = App::new(store, instance="inst-1")
   match app.execute("user", @protocol.ServiceStatus) {
     @protocol.Status(status) => {
-      assert_eq(status.occupied, None)
-      assert_eq(status.watcher_error, "not yet polled")
-    }
-    _ => fail("ServiceStatus returned the wrong result")
-  }
-  // A tick that knows the count publishes it with no error.
-  app.set_runtime(Some(1), "", 1L)
-  match app.execute("user", @protocol.ServiceStatus) {
-    @protocol.Status(status) => {
-      assert_eq(status.occupied, Some(1))
-      assert_eq(status.watcher_error, "")
+      assert_true(status.running)
+      assert_eq(status.instance, "inst-1")
     }
     _ => fail("ServiceStatus returned the wrong result")
   }

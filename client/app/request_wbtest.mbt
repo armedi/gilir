@@ -121,13 +121,8 @@ test "an empty message falls back to Something went wrong." {
 ///|
 test "the dashboard speaks as the user actor" {
   let request = rpc_request("task.list", @json.Json::object({}))
-  assert_eq(
-    field(request, "actor"),
-    Some(@json.Json::string("user")),
-  )
-  assert_eq(
-    field(request, "command"),
-    Some(@json.Json::string("task.list")),
-  )
+  guard request is @json.Json::Object(fields) else { fail("not an object") }
+  assert_eq(fields.get("actor"), Some(@json.Json::string("user")))
+  assert_eq(fields.get("command"), Some(@json.Json::string("task.list")))
   assert_eq(DASHBOARD_ACTOR, "user")
 }

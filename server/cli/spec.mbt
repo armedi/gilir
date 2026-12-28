@@ -213,10 +213,10 @@ pub fn command_specs() -> Array[Spec] {
     spec(
       "list",
       wire="task.list",
-      usage="gilir list [--project <id>] [--repo <id>] [--status <s1,s2>] [--priority <priority>] [--search <query>] [--limit <n>] [--all]",
-      summary="List tasks, active queue first.",
+      usage="gilir list [--project <id>] [--repo <id>] [--status <s1,s2>] [--priority <priority>] [--search <query>] [--limit <n>] [--all | --ready]",
+      summary="List tasks, most urgent first. --ready lists the ones that can be claimed now.",
       flags=["project", "repo", "status", "priority", "search", "limit"],
-      bool_flags=["all"],
+      bool_flags=["all", "ready"],
       build=Some(fn(_positionals, flags) raise Usage {
         let args : Map[String, @json.Json] = Map([])
         add_id_flag(args, flags, "project", "project_id", "project id")
@@ -255,6 +255,12 @@ pub fn command_specs() -> Array[Spec] {
         }
         if flags.get("all").unwrap_or("") == "true" {
           args["include_all"] = @json.Json::boolean(true)
+        }
+        if flags.get("ready").unwrap_or("") == "true" {
+          if args.contains("include_all") || args.contains("statuses") {
+            raise UsageError("--ready cannot be combined with --all or --status")
+          }
+          args["ready"] = @json.Json::boolean(true)
         }
         @json.Json::object(args)
       }),
@@ -299,7 +305,7 @@ pub fn command_specs() -> Array[Spec] {
       "delete",
       wire="task.delete",
       usage="gilir delete <task-id>",
-      summary="Delete a task and its terminal dispatch history.",
+      summary="Delete a task, its comments and its session records.",
       positionals=["<task-id>"],
       build=Some(fn(positionals, _flags) raise Usage {
         @json.Json::object({
@@ -311,7 +317,7 @@ pub fn command_specs() -> Array[Spec] {
       "update",
       wire="task.update",
       usage="gilir update <task-id> [--title <title>] [--body <markdown>] [--repo <id>] [--status <status>] [--priority <priority>] [--message <markdown>]",
-      summary="Update task fields. Moving in-review back to todo requires --message.",
+      summary="Update task fields. Moving to blocked, or from in-review to todo, requires --message.",
       positionals=["<task-id>"],
       flags=["title", "body", "repo", "status", "priority", "message"],
       build=Some(fn(positionals, flags) raise Usage {
@@ -328,10 +334,45 @@ pub fn command_specs() -> Array[Spec] {
       }),
     ),
     spec(
+      "claim",
+      wire="task.claim",
+      usage="gilir claim <task-id> [--session <id>] [--worktree <path>] [--url <url>]",
+      summary="Atomically move a ready todo task to in-progress and print its full brief. Fails if it is already claimed or a blocker is not done.",
+      positionals=["<task-id>"],
+      flags=["session", "worktree", "url"],
+      build=Some(fn(positionals, flags) raise Usage {
+        let args : Map[String, @json.Json] = Map([
+          ("id", @json.Json::string(parse_task_id(positionals[0]))),
+        ])
+        add_string_flag(args, flags, "session", "session_id")
+        add_string_flag(args, flags, "worktree", "worktree")
+        add_string_flag(args, flags, "url", "url")
+        @json.Json::object(args)
+      }),
+      human=Some(fn(value, _context) { render_task_detail(value) }),
+    ),
+    spec(
+      "session add",
+      wire="task.session.add",
+      usage="gilir session add <task-id> <session-id> [--worktree <path>] [--url <url>]",
+      summary="Record an agent session on a task without changing its status.",
+      positionals=["<task-id>", "<session-id>"],
+      flags=["worktree", "url"],
+      build=Some(fn(positionals, flags) raise Usage {
+        let args : Map[String, @json.Json] = Map([
+          ("id", @json.Json::string(parse_task_id(positionals[0]))),
+          ("session_id", @json.Json::string(positionals[1])),
+        ])
+        add_string_flag(args, flags, "worktree", "worktree")
+        add_string_flag(args, flags, "url", "url")
+        @json.Json::object(args)
+      }),
+    ),
+    spec(
       "block",
       wire="task.block",
       usage="gilir block <task-id> --message <markdown>",
-      summary="Block a todo, in-progress or waiting task with a required message so it is not dispatched.",
+      summary="Block a todo, in-progress or in-review task with a required message saying why.",
       positionals=["<task-id>"],
       flags=["message"],
       required=["message"],
@@ -343,7 +384,7 @@ pub fn command_specs() -> Array[Spec] {
       "unblock",
       wire="task.unblock",
       usage="gilir unblock <task-id> [--message <markdown>]",
-      summary="Clear a manual or idle timeout block, optionally with a message: resume the open session or re-queue the task.",
+      summary="Return a blocked task to todo, optionally with a message.",
       positionals=["<task-id>"],
       flags=["message"],
       build=Some(fn(positionals, flags) raise Usage {
@@ -481,34 +522,6 @@ pub fn command_specs() -> Array[Spec] {
       build=Some(fn(_positionals, _flags) { @json.Json::object(Map([])) }),
     ),
     spec(
-      "service pause",
-      wire="service.pause",
-      usage="gilir service pause",
-      summary="Pause task dispatch.",
-      build=Some(fn(_positionals, _flags) { @json.Json::object(Map([])) }),
-    ),
-    spec(
-      "service resume",
-      wire="service.resume",
-      usage="gilir service resume",
-      summary="Resume task dispatch.",
-      build=Some(fn(_positionals, _flags) { @json.Json::object(Map([])) }),
-    ),
-    spec(
-      "service concurrency",
-      wire="service.concurrency",
-      usage="gilir service concurrency <positive-integer>",
-      summary="Set the maximum number of concurrent tasks.",
-      positionals=["<positive-integer>"],
-      build=Some(fn(positionals, _flags) raise Usage {
-        @json.Json::object({
-          "max_concurrency": @json.Json::number(
-            parse_positive_int("concurrency", positionals[0]).to_double(),
-          ),
-        })
-      }),
-    ),
-    spec(
       "skill",
       kind=Skill,
       usage="gilir skill",
@@ -549,7 +562,7 @@ fn command_by_path() -> Map[String, Spec] {
 ///|
 /// Command groups: a group name plus a sub-command name is one command path.
 pub fn group_names() -> Array[String] {
-  ["project", "repo", "service"]
+  ["project", "repo", "session", "service"]
 }
 
 ///|
@@ -1008,20 +1021,6 @@ fn parse_non_negative_int(kind : String, value : String) -> Int raise Usage {
   }
   let number = @string.parse_int(value) catch { _ => raise UsageError(message) }
   if number < 0 {
-    raise UsageError(message)
-  }
-  number
-}
-
-///|
-/// Parse a positive integer argument such as the concurrency limit.
-fn parse_positive_int(kind : String, value : String) -> Int raise Usage {
-  let message = "invalid \{kind} \{go_quote(value)}: must be a positive integer"
-  if !is_positive_integer(value) {
-    raise UsageError(message)
-  }
-  let number = @string.parse_int(value) catch { _ => raise UsageError(message) }
-  if number <= 0 {
     raise UsageError(message)
   }
   number

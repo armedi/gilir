@@ -13,9 +13,6 @@ work="$(mktemp -d)"
 export XDG_DATA_HOME="$work/data"
 export GILIR_SERVICE_PORT="${GILIR_E2E_SERVICE_PORT:-$(scripts/free_port.sh)}"
 export GILIR_SERVICE_DB="$work/gilir.sqlite"
-# A reserved port: OpenCode is never reachable, and discovery never runs the
-# real `opencode` CLI.
-export GILIR_OPENCODE_URL="http://127.0.0.1:9"
 unset GILIR_URL GILIR_DB GILIR_HOOKS
 state="$XDG_DATA_HOME/gilir"
 background=()
@@ -93,7 +90,6 @@ status_at "http://127.0.0.1:$fg_port" | grep -q '"running":true'
 grep -q 'listening on 127.0.0.1:'"$fg_port"', local URL http://127.0.0.1:'"$fg_port"' ' "$work/fg.err" ||
   fail "startup line: $(cat "$work/fg.err")"
 grep -q 'embedded web UI, 0 hooks)' "$work/fg.err" || fail "web note: $(cat "$work/fg.err")"
-grep -q "OpenCode http://127.0.0.1:9," "$work/fg.err" || fail "OpenCode endpoint: $(cat "$work/fg.err")"
 lock_free "$fg_db" && fail "serve does not hold the database lock"
 test "$(mode "$(dirname "$fg_db")")" = 700 || fail "database directory mode $(mode "$(dirname "$fg_db")")"
 test "$(mode "$fg_db")" = 600 || fail "database mode $(mode "$fg_db")"
@@ -183,47 +179,22 @@ for host in localhost ::1 '[::0]' 0.0.0.0; do
 done
 grep -q 'listening on \[::\]:' "$work/___0_.err" || fail "IPv6 wildcard bound address: $(cat "$work/___0_.err")"
 
-# Interrupting `service start` while its worker is still discovering OpenCode
-# reports the cancelled launch like main and must not leave a worker behind.
-mkdir -p "$work/startbin"
-printf '#!/bin/sh\nif [ "$1" = service ] && [ "$2" = status ]; then sleep 4; fi\n' \
-  >"$work/startbin/opencode"
-chmod +x "$work/startbin/opencode"
-env -u GILIR_OPENCODE_URL PATH="$work/startbin:$PATH" XDG_DATA_HOME="$work/cancelled" \
-  "$bin" service start >"$work/cancel.out" 2>"$work/cancel.err" &
+# Interrupting `service start` while its worker is still starting (here, held
+# reading its hook config from a pipe nobody writes) reports the cancelled
+# launch and must not leave a worker behind.
+mkfifo "$work/hooks.pipe"
+XDG_DATA_HOME="$work/cancelled" GILIR_HOOKS="$work/hooks.pipe" \
+  "$bin" service start --db "$fg_db" >"$work/cancel.out" 2>"$work/cancel.err" &
 cancelled=$!
 sleep 1
-kill -INT "$cancelled"
+kill -INT "$cancelled" || fail "start did not wait for its worker: $(cat "$work/cancel.err")"
 code=0
 wait "$cancelled" || code=$?
-test "$code" = 1 || fail "interrupted start exited $code"
+test "$code" = 1 || fail "interrupted start exited $code: $(cat "$work/cancel.err")"
 grep -q 'context canceled' "$work/cancel.err" || fail "interrupted start: $(cat "$work/cancel.err")"
-sleep 5
-if pgrep -f 'GILIR_SERVICE_LISTEN' >/dev/null 2>&1 &&
-  pgrep -af 'service-worker' | grep -q "$work/cancelled"; then
-  fail "an interrupted start left its worker running"
-fi
-
-# A signal during slow OpenCode discovery is still a clean stop.
-mkdir -p "$work/bin"
-printf '#!/bin/sh\nsleep 5\n' >"$work/bin/opencode"
-chmod +x "$work/bin/opencode"
-slow_port="$(port)"
-env -u GILIR_OPENCODE_URL PATH="$work/bin:$PATH" \
-  "$bin" serve --port "$slow_port" --db "$work/slow.sqlite" >/dev/null 2>"$work/slow.err" &
-slow=$!
-background+=("$slow")
-sleep 0.5
-kill -TERM "$slow"
-started="$(date +%s)"
-code=0
-wait "$slow" || code=$?
-test "$code" = 0 || fail "SIGTERM during discovery exited $code: $(cat "$work/slow.err")"
-test $(($(date +%s) - started)) -lt 4 || fail "SIGTERM during discovery waited for discovery"
-lock_free "$work/slow.sqlite" || fail "early stop left the database lock held"
-if curl -fsS "http://127.0.0.1:$slow_port/api/v1/health" >/dev/null 2>&1; then
-  fail "early stop left the port bound"
-fi
+for _ in $(seq 1 50); do lock_free "$fg_db" && break; sleep 0.1; done
+lock_free "$fg_db" || fail "an interrupted start left its worker running"
+test ! -e "$work/cancelled/gilir/service.json" || fail "an interrupted start left service.json"
 
 # --- managed service --------------------------------------------------------
 
@@ -263,14 +234,13 @@ python3 - "$work/status.json" "$GILIR_SERVICE_PORT" "$GILIR_SERVICE_DB" "$state/
 import json, sys
 status = json.load(open(sys.argv[1]))
 want = ["running", "pid", "host", "port", "url", "db_path", "started_at",
-        "log_path", "paused", "max_concurrency", "occupied"]
-assert list(status)[:len(want)] == want, list(status)
+        "log_path"]
+assert list(status) == want, list(status)
 assert status["running"] is True
 assert status["port"] == int(sys.argv[2]), status
 assert status["db_path"] == sys.argv[3], status
 assert status["log_path"] == sys.argv[4], status
 assert status["started_at"].endswith("Z") and "." not in status["started_at"], status
-assert "token" not in status and "instance" not in status, status
 PY
 
 # A different host, port or database is refused.
@@ -282,42 +252,17 @@ for args in "--port $(port)" "--host 0.0.0.0" "--db $work/other.sqlite"; do
   grep -q 'gilir service stop' "$work/mismatch.err" || fail "mismatched start ($args): $(cat "$work/mismatch.err")"
 done
 
-"$bin" service pause >/dev/null
-"$bin" service status --json | grep -q '"paused": true'
-# A queue result prints updated_at as RFC 3339 text, like main.
-"$bin" service resume --json >"$work/queue.json"
-python3 - "$work/queue.json" <<'PY'
-import json, re, sys
-result = json.load(open(sys.argv[1]))
-assert re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z",
-                    result["updated_at"]), result
-PY
-# Repeating an already-applied setting is not a write: updated_at stays put.
-before="$(json_field "$work/queue.json" updated_at)"
-"$bin" service resume --json >"$work/queue2.json"
-after="$(json_field "$work/queue2.json" updated_at)"
-test "$before" = "$after" || fail "a no-op queue control moved updated_at"
-"$bin" service concurrency 3 >/dev/null
-"$bin" service status --json | grep -q '"max_concurrency": 3'
-
 # A second serve on the managed database is refused by the database lock.
 code=0
 "$bin" serve --port "$(port)" --db "$GILIR_SERVICE_DB" >/dev/null 2>"$work/second.err" || code=$?
 test "$code" = 1 || fail "second serve exited $code"
 grep -q 'another gilir service is already running for' "$work/second.err" || fail "second serve: $(cat "$work/second.err")"
 
-# Queue controls go to the recorded service, never to GILIR_URL.
 other_port="$(port)"
 "$bin" serve --port "$other_port" --db "$work/other-fg.sqlite" >/dev/null 2>"$work/other.err" &
 other=$!
 background+=("$other")
 wait_line "$work/other.err"
-GILIR_URL="http://127.0.0.1:$other_port" "$bin" service pause >/dev/null
-GILIR_URL="http://127.0.0.1:$other_port" "$bin" service concurrency 5 >/dev/null
-status_at "http://127.0.0.1:$other_port" | grep -q '"paused":false,"max_concurrency":1' ||
-  fail "queue controls reached GILIR_URL: $(status_at "http://127.0.0.1:$other_port")"
-"$bin" service status --json | grep -q '"max_concurrency": 5' || fail "concurrency missed the managed service"
-"$bin" service resume >/dev/null
 
 # A forged record names a live service that answers as another instance: it
 # is reported stopped, stop refuses to touch it, and the worker keeps running.
@@ -342,14 +287,8 @@ GILIR_URL="http://127.0.0.1:1" "$bin" service status --json >"$work/status.json"
 python3 - "$work/status.json" "$state/service.log" <<'PY'
 import json, sys
 status = json.load(open(sys.argv[1]))
-assert status == {"running": False, "log_path": sys.argv[2], "paused": False,
-                  "max_concurrency": 0, "occupied": None}, status
+assert status == {"running": False, "log_path": sys.argv[2]}, status
 PY
-if "$bin" service pause >/dev/null 2>"$work/pause.err"; then
-  fail "pause succeeded with no service"
-fi
-grep -q 'gilir service is not running; start it with "gilir service start"' "$work/pause.err"
-
 # A foreground serve that owns the database blocks start before a worker is
 # spawned, and no record is published.
 code=0
@@ -396,28 +335,27 @@ test "$(json_field "$state/service.json" requested_port)" = "$GILIR_SERVICE_PORT
 GILIR_URL="http://127.0.0.1:$GILIR_SERVICE_PORT" "$bin" project list --json | grep -q Remote
 "$bin" service stop >/dev/null
 
-# The Go schema must be refused before initialization changes the database.
-legacy_db="$work/legacy.sqlite"
-python3 - "$legacy_db" <<'PY'
-import sqlite3
-import sys
-
-with sqlite3.connect(sys.argv[1]) as db:
-    db.execute("CREATE TABLE tasks (seq INTEGER PRIMARY KEY, id TEXT GENERATED ALWAYS AS ('GILIR-' || seq) STORED)")
-    db.execute("INSERT INTO tasks (seq) VALUES (1)")
+# A database from any other schema is refused before anything changes in it:
+# one with an older version, and one that never carried a Gilir version.
+for version in 0 1; do
+  legacy_db="$work/legacy-$version.sqlite"
+  python3 - "$legacy_db" "$version" <<'PY'
+import sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+db.execute("CREATE TABLE tasks (id INTEGER PRIMARY KEY)")
+db.execute("INSERT INTO tasks VALUES (1)")
+db.execute("PRAGMA user_version=" + sys.argv[2])
+db.commit()
+db.close()
 PY
-if GILIR_DB="$legacy_db" "$bin" serve --port "$(port)" >"$work/legacy.log" 2>&1; then
-  fail "serve: a Go-era database was accepted"
-fi
-grep -q 'uses the Go-era schema.*move or remove the database' "$work/legacy.log"
-python3 - "$legacy_db" <<'PY'
-import sqlite3
-import sys
-
-with sqlite3.connect(sys.argv[1]) as db:
-    assert db.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall() == [("tasks",)]
-    assert db.execute("SELECT id FROM tasks").fetchall() == [("GILIR-1",)]
-PY
+  before="$(sha256sum <"$legacy_db")"
+  if "$bin" serve --port "$(port)" --db "$legacy_db" >"$work/legacy.log" 2>&1; then
+    fail "serve: a version $version database was accepted"
+  fi
+  grep -q 'delete the database file and restart' "$work/legacy.log" ||
+    fail "version $version refusal: $(cat "$work/legacy.log")"
+  test "$(sha256sum <"$legacy_db")" = "$before" || fail "a refused database was changed"
+done
 
 # Bind conflicts must fail instead of printing "listening" and exiting 0.
 conflict_port="$(port)"

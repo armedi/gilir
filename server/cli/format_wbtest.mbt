@@ -168,46 +168,21 @@ test "go_trim_space strips Go's whitespace set" {
 }
 
 ///|
-test "status labels and detail headings" {
-  let cases : Array[(String, String)] = [
-    ("backlog", "Backlog"),
-    ("todo.queued", "Todo"),
-    ("todo.changes_requested", "Todo (changes requested)"),
-    ("todo.unblocked", "Todo (unblocked)"),
-    ("in-progress.starting", "In progress (starting)"),
-    ("in-progress.running", "In progress (running)"),
-    ("in-progress.settling", "In progress (settling)"),
-    ("waiting.input", "Waiting (needs input)"),
-    ("waiting.idle", "Waiting (idle)"),
-    ("blocked.manual", "Blocked"),
-    ("blocked.timeout_input", "Blocked (timed out · input)"),
-    ("blocked.timeout_idle", "Blocked (timed out · idle)"),
-    ("failed", "Failed"),
-    ("in-review", "In review"),
-    ("done", "Done"),
-  ]
-  for entry in cases {
-    assert_eq(status_label(entry.0), entry.1)
-  }
-  assert_eq(status_detail_heading("waiting.input"), "Waiting for")
-  assert_eq(status_detail_heading("blocked.manual"), "Blocked because")
-  assert_eq(status_detail_heading("failed"), "Failure")
-  assert_eq(status_detail_heading("in-review"), "Status detail")
+test "status labels" {
+  assert_eq(@domain.task_list_group_order().map(status_label), [
+    "In review", "In progress", "Blocked", "Todo", "Backlog", "Done",
+  ])
 }
 
 ///|
-test "issue labels, times and session states" {
+test "issue labels and times" {
   inspect(issue_label("in-progress"), content="In progress")
-  inspect(issue_label("task.claimed"), content="Task claimed")
+  inspect(issue_label("session.linked"), content="Session linked")
   inspect(issue_label("high"), content="High")
   inspect(issue_label(""), content="")
   inspect(issue_time(0L), content="")
   // 2026-11-29T08:00:00Z
   inspect(issue_time(1795939200000L), content="29 Nov 2026 08:00 UTC · ")
-  inspect(session_state("success"), content="Succeeded")
-  inspect(session_state("failure"), content="Failed")
-  inspect(session_state("interrupted"), content="Interrupted")
-  inspect(session_state("linked"), content="Linked")
 }
 
 ///|
@@ -233,39 +208,14 @@ fn show_task(status : String, detail : String) -> @json.Json {
 }
 
 ///|
-test "show: every status family header" {
-  // A non-empty detail always renders under its heading, whatever the parent
-  // state; only the heading changes.
-  let cases : Array[(String, String, String)] = [
-    ("backlog", "Status detail", "Backlog"),
-    ("todo.queued", "Status detail", "Todo"),
-    ("todo.changes_requested", "Status detail", "Todo (changes requested)"),
-    ("todo.unblocked", "Status detail", "Todo (unblocked)"),
-    ("in-progress.starting", "Status detail", "In progress (starting)"),
-    ("in-progress.running", "Status detail", "In progress (running)"),
-    ("in-progress.settling", "Status detail", "In progress (settling)"),
-    ("waiting.input", "Waiting for", "Waiting (needs input)"),
-    ("waiting.idle", "Waiting for", "Waiting (idle)"),
-    ("blocked.manual", "Blocked because", "Blocked"),
-    ("blocked.timeout_input", "Blocked because", "Blocked (timed out · input)"),
-    ("blocked.timeout_idle", "Blocked because", "Blocked (timed out · idle)"),
-    ("failed", "Failure", "Failed"),
-    ("in-review", "Status detail", "In review"),
-    ("done", "Status detail", "Done"),
-  ]
-  for entry in cases {
-    let payload = show_task(entry.0, "Waiting on X")
-    let expected = "GILIR-9 · " +
-      entry.2 +
-      " · High priority\nT\n\n" +
-      entry.1 +
-      "\n  Waiting on X\n"
-    assert_eq(render_task_detail(payload), expected)
-  }
-  // With no detail, no heading is printed at all.
+test "show: the header names the status and only a block has a reason" {
   assert_eq(
-    render_task_detail(show_task("blocked.manual", "")),
-    "GILIR-9 · Blocked · High priority\nT\n",
+    render_task_detail(show_task("blocked", "Waiting on X")),
+    "GILIR-9 · Blocked · High priority\nT\n\nBlocked because\n  Waiting on X\n",
+  )
+  assert_eq(
+    render_task_detail(show_task("in-progress", "")),
+    "GILIR-9 · In progress · High priority\nT\n",
   )
 }
 
@@ -285,7 +235,7 @@ test "show: sections render in main's order with skipped activity" {
         ("id", str("GILIR-2")),
         ("title", str("Ship")),
         ("body", str("## Requirements\n\n- Run checks")),
-        ("status", str("blocked.timeout_input")),
+        ("status", str("blocked")),
         ("status_detail", str("Waiting on question: Which DB?")),
         ("priority", str("high")),
         ("worktree", str("/work/gilir-2")),
@@ -299,18 +249,13 @@ test "show: sections render in main's order with skipped activity" {
       @json.Json::array([
         obj([
           ("id", str("ses_gilir_1")),
-          ("state", str("linked")),
-          ("attempt_id", str("abc")),
           ("worktree", str("/work/gilir-1")),
           ("url", str("http://127.0.0.1:4096/session/x")),
           ("created_at", @json.Json::number(1795939200000.0)),
         ]),
       ]),
     ),
-    (
-      "attempt",
-      obj([("id", str("abc")), ("created_at", @json.Json::number(1795939200000.0))]),
-    ),
+    ("repo_path", str("/srv/gilir")),
     (
       "activity",
       @json.Json::array([
@@ -323,20 +268,20 @@ test "show: sections render in main's order with skipped activity" {
         ]),
         obj([
           ("id", @json.Json::number(2.0)),
-          ("type", str("task.claimed")),
-          ("actor", str("scheduler")),
+          ("type", str("task.worktree_recorded")),
+          ("actor", str("agent:ses_1")),
           ("timestamp", @json.Json::number(1795932000000.0)),
           ("data", @json.Json::object(Map([]))),
         ]),
         obj([
           ("id", @json.Json::number(3.0)),
           ("type", str("task.status_changed")),
-          ("actor", str("scheduler")),
+          ("actor", str("agent:ses_1")),
           ("timestamp", @json.Json::number(1795939200000.0)),
           ("data", obj([
-            ("old", str("in-progress.starting")),
-            ("new", str("in-progress.running")),
-            ("reason", str("prompt_accepted")),
+            ("old", str("todo")),
+            ("new", str("in-progress")),
+            ("reason", str("claimed")),
           ])),
         ]),
         obj([
@@ -345,17 +290,10 @@ test "show: sections render in main's order with skipped activity" {
           ("actor", str("agent:ses_1")),
           ("timestamp", @json.Json::number(1795950000000.0)),
           ("data", obj([
-            ("old", str("in-progress.running")),
+            ("old", str("in-progress")),
             ("new", str("in-review")),
-            ("reason", str("mark_in_review")),
+            ("reason", str("moved")),
           ])),
-        ]),
-        obj([
-          ("id", @json.Json::number(5.0)),
-          ("type", str("session.outcome")),
-          ("actor", str("scheduler")),
-          ("timestamp", @json.Json::number(1795950000000.0)),
-          ("data", obj([("outcome", str("success"))])),
         ]),
         obj([
           ("id", @json.Json::number(6.0)),
@@ -381,7 +319,7 @@ test "show: sections render in main's order with skipped activity" {
       ]),
     ),
   ])
-  let expected = "GILIR-2 · Blocked (timed out · input) · High priority\n" +
+  let expected = "GILIR-2 · Blocked · High priority\n" +
     "Ship\n" +
     "\n" +
     "## Requirements\n" +
@@ -394,21 +332,21 @@ test "show: sections render in main's order with skipped activity" {
     "Blockers\n" +
     "  GILIR-1\n" +
     "\n" +
+    "Repository\n" +
+    "  /srv/gilir\n" +
+    "\n" +
     "Worktree\n" +
     "  /work/gilir-2\n" +
     "\n" +
-    "Current attempt\n" +
-    "  29 Nov 2026 08:00 UTC · abc\n" +
-    "\n" +
     "Sessions\n" +
-    "  29 Nov 2026 08:00 UTC · Linked · ses_gilir_1\n" +
+    "  29 Nov 2026 08:00 UTC · ses_gilir_1\n" +
     "    Worktree: /work/gilir-1\n" +
     "    http://127.0.0.1:4096/session/x\n" +
     "\n" +
     "Activity\n" +
     "  29 Nov 2026 05:00 UTC · Created task · user\n" +
+    "  29 Nov 2026 08:00 UTC · Claimed; moved to In progress · agent:ses_1\n" +
     "  29 Nov 2026 11:00 UTC · Moved to In review · agent:ses_1\n" +
-    "  29 Nov 2026 11:00 UTC · Session: Succeeded · scheduler\n" +
     "  29 Nov 2026 11:20 UTC · Comment #6 · agent:ses_1\n" +
     "\n" +
     "Progress\n" +
@@ -429,7 +367,7 @@ test "show: the worktree section is skipped when a session shows it" {
         ("id", str("GILIR-9")),
         ("title", str("T")),
         ("body", str("")),
-        ("status", str("todo.queued")),
+        ("status", str("todo")),
         ("status_detail", str("")),
         ("priority", str("low")),
         ("worktree", str("/w/task")),
@@ -443,7 +381,6 @@ test "show: the worktree section is skipped when a session shows it" {
       @json.Json::array([
         obj([
           ("id", str("s1")),
-          ("state", str("active")),
           ("worktree", str("/w/task")),
           ("url", str("")),
           ("created_at", @json.Json::number(0.0)),
@@ -453,7 +390,7 @@ test "show: the worktree section is skipped when a session shows it" {
     ("activity", @json.Json::array([])),
   ])
   let rendered = render_task_detail(payload)
-  inspect(rendered, content="GILIR-9 · Todo · Low priority\nT\n\nSessions\n  Active · s1\n    Worktree: /w/task\n")
+  inspect(rendered, content="GILIR-9 · Todo · Low priority\nT\n\nSessions\n  s1\n    Worktree: /w/task\n")
   assert_false(rendered.contains("\nWorktree\n"))
 }
 
@@ -533,8 +470,7 @@ test "issue_label humanises the status vocabulary" {
     ("backlog", "Backlog"),
     ("in-progress", "In progress"),
     ("in-review", "In review"),
-    ("todo.changes_requested", "Todo changes requested"),
-    ("blocked.timeout_idle", "Blocked timeout idle"),
+    ("task.status_changed", "Task status changed"),
     ("", ""),
     ("a", "A"),
     ("_x", " x"),

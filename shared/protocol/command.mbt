@@ -7,16 +7,12 @@ using @domain {
   type Task,
   type TaskId,
   type TaskStatus,
-  type StatusFilter,
   type Priority,
-  type QueueSettings,
   type TaskDetail,
   type TaskListPage,
   type Comment,
   type Activity,
   type Session,
-  type DispatchAttempt,
-  type AttemptState,
   project_json,
   repo_json,
   task_json,
@@ -24,8 +20,6 @@ using @domain {
   comment_json,
   activity_json,
   session_json,
-  int64_json,
-  int_json,
   exact_int64,
   exact_int,
 }
@@ -99,8 +93,9 @@ pub(all) enum Command {
   TaskList(
     project_id~ : Int64?,
     repo_id~ : Int64?,
-    statuses~ : Array[StatusFilter],
+    statuses~ : Array[TaskStatus],
     include_all~ : Bool,
+    ready~ : Bool,
     priority~ : Priority?,
     search~ : String?,
     limit~ : Int32,
@@ -121,8 +116,21 @@ pub(all) enum Command {
     body~ : String?,
     priority~ : Priority?,
     repo_id~ : Int64?,
-    status~ : StatusFilter?,
+    status~ : TaskStatus?,
     message~ : String?,
+  )
+  /// Atomically start a ready `todo` task, optionally recording where it runs.
+  TaskClaim(
+    id~ : TaskId,
+    session_id~ : String?,
+    worktree~ : String?,
+    url~ : String?,
+  )
+  TaskSessionAdd(
+    id~ : TaskId,
+    session_id~ : String,
+    worktree~ : String?,
+    url~ : String?,
   )
   TaskBlock(id~ : TaskId, message~ : String)
   TaskUnblock(id~ : TaskId, message~ : String?)
@@ -132,7 +140,6 @@ pub(all) enum Command {
   TaskCommentRemove(id~ : TaskId, comment_id~ : Int64)
   TaskReview(id~ : TaskId, approve~ : Bool, message~ : String?)
   ServiceStatus
-  ServiceUpdate(paused~ : Bool?, max_concurrency~ : Int32?)
 }
 
 ///|
@@ -152,6 +159,8 @@ pub fn Command::name(self : Command) -> String {
     TaskShow(..) => "task.show"
     TaskDelete(..) => "task.delete"
     TaskUpdate(..) => "task.update"
+    TaskClaim(..) => "task.claim"
+    TaskSessionAdd(..) => "task.session.add"
     TaskBlock(..) => "task.block"
     TaskUnblock(..) => "task.unblock"
     TaskDepend(..) => "task.depend"
@@ -160,25 +169,13 @@ pub fn Command::name(self : Command) -> String {
     TaskCommentRemove(..) => "task.comment.remove"
     TaskReview(..) => "task.review"
     ServiceStatus => "service.status"
-    ServiceUpdate(..) => "service.update"
   }
 }
 
 ///|
-/// The service state before the first watcher tick. main's watcher starts with
-/// `Error: "not yet polled"`, so the header (and the banner) show unknown health
-/// rather than a healthy service that simply has no data yet.
-pub const NOT_YET_POLLED : String = "not yet polled"
-
-///|
 pub(all) struct ServiceStatus {
   running : Bool
-  paused : Bool
-  max_concurrency : Int32
-  /// Slots held by this database's open attempts, the value `max_concurrency`
-  /// is compared with. `None` means watcher health is unknown.
-  occupied : Int32?
-  watcher_error : String
+  /// The managed worker's per-launch token, empty for a foreground `serve`.
   instance : String
 }
 
@@ -193,7 +190,7 @@ pub(all) enum CommandResult {
   Detail(TaskDetail)
   CommentResult(Comment)
   Activity(Activity)
-  Queue(QueueSettings)
+  Session(Session)
   Status(ServiceStatus)
   Ok
 }
@@ -372,16 +369,26 @@ pub fn Command::from_wire(
         project_id=reader.id("project_id"),
       )
     "repo.remove" => RepoRemove(id=reader.id("id"))
-    "task.list" =>
+    "task.list" => {
+      let project_id = reader.opt_id("project_id")
+      let repo_id = reader.opt_positive_int("repo_id")
+      let statuses = reader.statuses("statuses")
+      let include_all = reader.opt_bool("include_all").unwrap_or(false)
+      let ready = reader.opt_bool("ready").unwrap_or(false)
+      if ready && (include_all || !statuses.is_empty()) {
+        reader.fail_value("ready cannot be combined with statuses or include_all")
+      }
       TaskList(
-        project_id=reader.opt_id("project_id"),
-        repo_id=reader.opt_positive_int("repo_id"),
-        statuses=reader.status_filters("statuses"),
-        include_all=reader.opt_bool("include_all").unwrap_or(false),
+        project_id~,
+        repo_id~,
+        statuses~,
+        include_all~,
+        ready~,
         priority=reader.priority("priority"),
-        search=reader.search("search"),
+        search=reader.opt_text("search"),
         limit=reader.task_list_limit("limit"),
       )
+    }
     "task.create" => {
       // Main's command layer validates the ids before the title, and the title
       // before the store sees the status.
@@ -415,7 +422,7 @@ pub fn Command::from_wire(
         None => None
       }
       let priority = reader.priority("priority", empty_absent=false)
-      let status = reader.status_filter("status", empty_absent=false)
+      let status = reader.status("status")
       let repo_id = reader.opt_int64("repo_id")
       if repo_id is Some(id) && id <= 0L {
         reader.fail_value("repository must be a positive ID")
@@ -430,6 +437,20 @@ pub fn Command::from_wire(
         message=reader.opt_string("message"),
       )
     }
+    "task.claim" =>
+      TaskClaim(
+        id=reader.task_id("id"),
+        session_id=reader.opt_text("session_id"),
+        worktree=reader.opt_text("worktree"),
+        url=reader.opt_text("url"),
+      )
+    "task.session.add" =>
+      TaskSessionAdd(
+        id=reader.task_id("id"),
+        session_id=reader.nonblank("session_id", "session_id is required"),
+        worktree=reader.opt_text("worktree"),
+        url=reader.opt_text("url"),
+      )
     "task.block" =>
       TaskBlock(
         id=reader.task_id("id"),
@@ -478,11 +499,6 @@ pub fn Command::from_wire(
       TaskReview(id~, approve~, message~)
     }
     "service.status" => ServiceStatus
-    "service.update" =>
-      ServiceUpdate(
-        paused=reader.opt_bool("paused"),
-        max_concurrency=reader.opt_int32("max_concurrency"),
-      )
     _ => raise Invalid("unknown command \{quote(command)}")
   }
   reader.finish()
@@ -502,7 +518,7 @@ pub fn CommandResult::to_json(self : CommandResult) -> @json.Json {
     Detail(detail) => task_detail_json(detail)
     CommentResult(comment) => comment_json(comment)
     Activity(activity) => activity_json(activity)
-    Queue(settings) => queue_json(settings)
+    Session(session) => session_json(session)
     Status(status) => status_json(status)
     Ok => @json.Json::object({ "ok": @json.Json::boolean(true) })
   }
@@ -526,80 +542,22 @@ pub fn task_detail_json(detail : TaskDetail) -> @json.Json {
   for item in detail.comments {
     comments.push(comment_json(item))
   }
-  let fields = {
+  @json.Json::object({
     "task": task_json(detail.task),
+    "repo_path": @json.Json::string(detail.repo_path),
     "blockers": @json.Json::array(blockers),
     "sessions": @json.Json::array(sessions),
     "activity": @json.Json::array(activity),
     "comments": @json.Json::array(comments),
-  }
-  match detail.attempt {
-    Some(attempt) => fields["attempt"] = attempt_json(attempt)
-    None => ()
-  }
-  @json.Json::object(fields)
-}
-
-///|
-pub fn attempt_json(attempt : DispatchAttempt) -> @json.Json {
-  let fields = {
-    "id": @json.Json::string(attempt.id),
-    "task_id": @json.Json::string(attempt.task_id.to_string()),
-    "repo_path": @json.Json::string(attempt.repo_path),
-    "server_url": @json.Json::string(attempt.server_url),
-    "server_pid": int64_json(attempt.server_pid),
-    "state": @json.Json::string(attempt.state.to_string()),
-    "detail": @json.Json::string(attempt.detail),
-    "created_at": int64_json(attempt.created_at),
-    "prompt_claimed": @json.Json::boolean(attempt.prompt_claimed),
-    "task_status": @json.Json::string(attempt.task_status.to_string()),
-    "task_status_detail": @json.Json::string(attempt.task_status_detail),
-    "task_status_since": int64_json(attempt.task_status_since),
-  }
-  match attempt.worktree {
-    Some(path) => fields["worktree"] = @json.Json::string(path)
-    None => ()
-  }
-  match attempt.session_id {
-    Some(id) => fields["session_id"] = @json.Json::string(id)
-    None => ()
-  }
-  match attempt.outcome {
-    Some(outcome) => fields["outcome"] = @json.Json::string(outcome)
-    None => ()
-  }
-  match attempt.finished_at {
-    Some(ts) => fields["finished_at"] = int64_json(ts)
-    None => ()
-  }
-  @json.Json::object(fields)
-}
-
-///|
-pub fn queue_json(settings : QueueSettings) -> @json.Json {
-  @json.Json::object({
-    "paused": @json.Json::boolean(settings.paused),
-    "max_concurrency": int_json(settings.max_concurrency),
-    "updated_at": int64_json(settings.updated_at),
   })
 }
 
 ///|
 pub fn status_json(status : ServiceStatus) -> @json.Json {
-  let fields = {
+  @json.Json::object({
     "running": @json.Json::boolean(status.running),
-    "paused": @json.Json::boolean(status.paused),
-    "max_concurrency": int_json(status.max_concurrency),
-    // Always present: `null` says watcher health is unknown, which is different
-    // from a healthy worker with no slots in use.
-    "occupied": match status.occupied {
-      Some(n) => int_json(n)
-      None => @json.Json::null()
-    },
-    "watcher_error": @json.Json::string(status.watcher_error),
     "instance": @json.Json::string(status.instance),
-  }
-  @json.Json::object(fields)
+  })
 }
 
 // ---------------------------------------------------------------------------
@@ -680,70 +638,58 @@ pub fn comment_from_json(value : @json.Json) -> Comment raise AppError {
     message: required_string(fields, "message"),
     created_at: optional_int64(fields, "created_at").unwrap_or(0L),
     edited_at: optional_int64(fields, "edited_at"),
-    purpose: optional_string(fields, "purpose").unwrap_or("comment"),
   }
 }
 
 ///|
 pub fn session_from_json(value : @json.Json) -> Session raise AppError {
   let fields = json_object(value)
-  let worktree = optional_string(fields, "worktree")
   {
     id: required_string(fields, "id"),
-    url: optional_string(fields, "url").unwrap_or(""),
-    state: optional_string(fields, "state").unwrap_or(""),
-    attempt_id: optional_string(fields, "attempt_id").unwrap_or(""),
-    worktree,
-    created_at: optional_int64(fields, "created_at").unwrap_or(0L),
-  }
-}
-
-///|
-/// The wire spelling of an attempt's lifecycle state. An unknown value is
-/// rejected rather than read as a live attempt, so a decoder bug can never make
-/// the pane claim a running session (and offer "Unblock").
-fn attempt_state_from_text(text : String) -> AttemptState raise AppError {
-  match text {
-    "reserved" => @domain.Reserved
-    "success" => @domain.Success
-    "failure" => @domain.Failure
-    "abandoned" => @domain.Abandoned
-    _ => raise Invalid("invalid attempt state \{text}")
-  }
-}
-
-///|
-pub fn attempt_from_json(value : @json.Json) -> DispatchAttempt raise AppError {
-  let fields = json_object(value)
-  let task_id = match TaskId::parse(required_string(fields, "task_id")) {
-    Some(id) => id
-    None => raise Invalid("invalid attempt task_id")
-  }
-  {
-    id: required_string(fields, "id"),
-    task_id,
-    repo_path: optional_string(fields, "repo_path").unwrap_or(""),
+    url: optional_string(fields, "url"),
     worktree: optional_string(fields, "worktree"),
-    server_url: optional_string(fields, "server_url").unwrap_or(""),
-    server_pid: optional_int64(fields, "server_pid").unwrap_or(0L),
-    // `attempt_json` always writes the state, so it is required: a decoder bug
-    // must not silently turn a finished attempt into a live one.
-    state: attempt_state_from_text(required_string(fields, "state")),
-    outcome: optional_string(fields, "outcome"),
-    detail: optional_string(fields, "detail").unwrap_or(""),
-    session_id: optional_string(fields, "session_id"),
     created_at: optional_int64(fields, "created_at").unwrap_or(0L),
-    finished_at: optional_int64(fields, "finished_at"),
-    prompt_claimed: optional_bool(fields, "prompt_claimed").unwrap_or(false),
-    task_status: match
-      TaskStatus::parse(optional_string(fields, "task_status").unwrap_or("")) {
-      Some(status) => status
-      None => raise Invalid("invalid attempt task_status")
-    },
-    task_status_detail: optional_string(fields, "task_status_detail").unwrap_or(
-      "",
-    ),
-    task_status_since: optional_int64(fields, "task_status_since").unwrap_or(0L),
+  }
+}
+
+///|
+/// Decode a `task.show` or `task.claim` result.
+pub fn task_detail_from_json(
+  value : @json.Json,
+) -> TaskDetail raise AppError {
+  let fields = json_object(value)
+  let task = match fields.get("task") {
+    Some(json) => task_from_json(json)
+    None => raise Invalid("task is required")
+  }
+  let blockers : Array[TaskId] = []
+  for item in json_items(fields, "blockers") {
+    match item {
+      @json.Json::String(text) if TaskId::parse(text) is Some(id) =>
+        blockers.push(id)
+      _ => raise Invalid("invalid blocker id")
+    }
+  }
+  {
+    task,
+    repo_path: optional_string(fields, "repo_path").unwrap_or(""),
+    blockers,
+    sessions: json_items(fields, "sessions").map(session_from_json),
+    activity: json_items(fields, "activity").map(activity_from_json),
+    comments: json_items(fields, "comments").map(comment_from_json),
+  }
+}
+
+///|
+/// The members of an array field, or none when it is absent.
+fn json_items(
+  fields : Map[String, @json.Json],
+  key : String,
+) -> Array[@json.Json] raise AppError {
+  match fields.get(key) {
+    Some(@json.Json::Array(items)) => items
+    None => []
+    Some(_) => raise Invalid("\{key} must be an array")
   }
 }
 
@@ -942,108 +888,4 @@ pub fn quote(text : String) -> String {
 /// the value exactly as the caller typed it.
 pub fn uncreatable_status(text : String) -> AppError {
   Invalid("a task cannot be created as \{quote(text)}; use backlog, todo, in-review or done")
-}
-
-///|
-/// `task.create` status: absent or empty defaults to backlog, and anything but
-/// the human entry states is refused with main's echoed-value message.
-pub fn creation_status(
-  fields : Map[String, @json.Json],
-  key : String,
-) -> TaskStatus? raise AppError {
-  match optional_string(fields, key) {
-    None | Some("") => None
-    Some(text) =>
-      match TaskStatus::parse(text) {
-        Some(status) =>
-          match @domain.creatable_status(status) {
-            Some(leaf) => Some(leaf)
-            None => raise uncreatable_status(text)
-          }
-        None => raise uncreatable_status(text)
-      }
-  }
-}
-
-///|
-/// `task.create` priority: empty means the default, and an invalid value is
-/// quoted the way main's store reports it.
-pub fn create_priority(
-  fields : Map[String, @json.Json],
-  key : String,
-) -> Priority? raise AppError {
-  match optional_string(fields, key) {
-    None | Some("") => None
-    Some(text) =>
-      match Priority::parse(text) {
-        Some(priority) => Some(priority)
-        None => raise Invalid("unsupported task priority \{quote(text)}")
-      }
-  }
-}
-
-///|
-/// `task.update` status: a patch field, so an empty string is a value to
-/// validate rather than an absent field. A group name stays a `Group` so an
-/// already-held superstate is a no-op.
-pub fn patch_status(
-  fields : Map[String, @json.Json],
-  key : String,
-) -> StatusFilter? raise AppError {
-  match optional_string(fields, key) {
-    None => None
-    Some(text) =>
-      match StatusFilter::parse(text) {
-        Some(status) => Some(status)
-        None => raise Invalid("unsupported task status \{quote(text)}")
-      }
-  }
-}
-
-///|
-/// `task.update` priority: like status, `""` is rejected rather than ignored.
-pub fn patch_priority(
-  fields : Map[String, @json.Json],
-  key : String,
-) -> Priority? raise AppError {
-  match optional_string(fields, key) {
-    None => None
-    Some(text) =>
-      match Priority::parse(text) {
-        Some(priority) => Some(priority)
-        None => raise Invalid("unsupported task priority \{quote(text)}")
-      }
-  }
-}
-
-///|
-pub fn optional_status(
-  fields : Map[String, @json.Json],
-  key : String,
-) -> StatusFilter? raise AppError {
-  match optional_string(fields, key) {
-    None => None
-    Some("") => None
-    Some(text) =>
-      match StatusFilter::parse(text) {
-        Some(status) => Some(status)
-        None => raise Invalid("unsupported task status \{text}")
-      }
-  }
-}
-
-///|
-pub fn optional_priority(
-  fields : Map[String, @json.Json],
-  key : String,
-) -> Priority? raise AppError {
-  match optional_string(fields, key) {
-    None => None
-    Some("") => None
-    Some(text) =>
-      match Priority::parse(text) {
-        Some(priority) => Some(priority)
-        None => raise Invalid("unsupported task priority \{text}")
-      }
-  }
 }

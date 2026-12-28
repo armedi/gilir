@@ -52,7 +52,7 @@ test "the status filter shapes a creatable default and falls back to todo" {
   // A runtime status is not a valid start for a new task.
   let runtime : NewTaskScope = {
     ..default_scope(),
-    status: Some(@domain.Blocked(@domain.Manual)),
+    status: Some(@domain.Blocked),
   }
   assert_eq(
     new_task_defaults(runtime, single_project_repos()).status,
@@ -463,10 +463,10 @@ test "the draft status must be one of the four exact values" {
   let repos = single_project_repos()
   let projects = single_project_projects()
   let defaults = new_task_defaults(default_scope(), repos)
-  // `todo.queued` is a leaf but not a creatable option, so main's
+  // `todo` is a leaf but not a creatable option, so main's
   // `includes(stored.status)` rejects it.
   let stored = NewTaskDraft::from_json(@json.parse(
-    "{\"status\":\"todo.queued\"}",
+    "{\"status\":\"todo\"}",
   ) catch {
     _ => fail("the fixture must parse")
   })

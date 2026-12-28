@@ -34,14 +34,15 @@ test "a URL change and a navigation request differ" {
 }
 
 ///|
-test "a service frame leaves an in-flight detail request to finish" {
+test "an idle tick leaves an in-flight detail request to finish" {
   let (model, _) = update(initial(), UrlChanged("/tasks/GILIR-1"), no_emit())
   let seq = model.detail_seq
   assert_true(model.detail_pending)
-  // A non-restart service frame updates the header only. It must not abort the
-  // detail read: a server slower than the frame would otherwise never answer.
+  // A failed list keeps the retry tick running. The tick must not abort the
+  // detail read: a server slower than the tick would otherwise never answer.
   // A live domain event (ServerEvent) is different and forces a fresh read.
-  let (model, _) = update(model, ServiceEvent("not json"), no_emit())
+  let (model, _) = update(model, TasksFailed(model.filters, "offline"), no_emit())
+  let (model, _) = update(model, LiveIdle, no_emit())
   assert_eq(model.detail_seq, seq)
   // The reply that was in flight still applies.
   let detail = body_detail(body_task(1, "new", 20L))
@@ -136,7 +137,7 @@ test "navigating away from a missing task clears the missing state" {
 ///|
 test "a tombstoned task short-circuits to the not-found state" {
   let query = (initial()).filters
-  let task = named_queue_task(4, "doomed", "todo.queued")
+  let task = named_queue_task(4, "doomed", "todo")
   let (model, _) = update(initial(), TasksLoaded(query, [task]), no_emit())
   assert_eq(model.tasks.length(), 1)
   let model = model.forget_task("GILIR-4")
@@ -185,7 +186,7 @@ test "creating a task lands on the created task, or the queue without an id" {
   // otherwise the loading state and an edit is refused (GILIR-29).
   let repo : @domain.Repo = {
     id: 1L,
-    path: "/tmp/opencode/repo",
+    path: "/srv/repo",
     project_ids: [],
   }
   let (model, _) = update(initial(), ReposLoaded([repo]), emit)
@@ -212,7 +213,7 @@ test "a create that resolves after leaving does not replace the newer page" {
   let emit = no_emit()
   let repo : @domain.Repo = {
     id: 1L,
-    path: "/tmp/opencode/repo",
+    path: "/srv/repo",
     project_ids: [],
   }
   let (model, _) = update(initial(), ReposLoaded([repo]), emit)

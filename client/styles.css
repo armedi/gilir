@@ -27,9 +27,6 @@
   --status-todo: #0e7490;
   --status-backlog: #545b66;
   --status-done: #0f6b4e;
-  /* Waiting needs a person: amber, the attention color. */
-  --status-waiting: #a16207;
-  --status-failed: #b91c1c;
 
   --danger: #b91c1c;
   --danger-soft: #fef2f2;
@@ -503,16 +500,8 @@ p {
   color: var(--status-backlog);
 }
 
-.semantic-status-waiting {
-  color: var(--status-waiting);
-}
-
 .semantic-status-blocked {
   color: var(--blocked);
-}
-
-.semantic-status-failed {
-  color: var(--status-failed);
 }
 
 .semantic-status-done {
@@ -574,7 +563,7 @@ p {
 }
 
 /* ==========================================================================
-   Workbench Shell & Compact Top Chrome (OpenCode-inspired)
+   Workbench Shell & Compact Top Chrome
    ========================================================================== */
 
 .app {
@@ -680,158 +669,7 @@ p {
   background: var(--accent);
 }
 
-/* Docked inline service bar */
-.service-strip {
-  display: inline-flex;
-  align-items: center;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-  background: var(--surface-muted);
-  height: 32px;
-}
-
-.service-segment {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  height: 100%;
-  padding: 0 9px;
-  font-size: var(--text-sm);
-  white-space: nowrap;
-}
-
-.service-segment + .service-segment {
-  border-left: 1px solid var(--border);
-}
-
-.service-state {
-  font-weight: 600;
-  color: var(--ink);
-}
-
-.service-dot {
-  width: 7px;
-  height: 7px;
-  flex: none;
-  border-radius: 50%;
-  background: var(--muted);
-}
-
-.service-strip.running .service-dot {
-  background: var(--accent);
-}
-
-.service-strip.paused .service-dot {
-  background: var(--status-progress);
-}
-
-.service-strip.warning .service-dot {
-  background: var(--danger);
-}
-
-.service-meter {
-  gap: 6px;
-  color: var(--muted);
-  font-family: var(--font-mono);
-  font-variant-numeric: tabular-nums;
-}
-
-.service-slots {
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-}
-
-.service-slot {
-  width: 3.5px;
-  height: 10px;
-  border-radius: 1px;
-  background: var(--border-strong);
-}
-
-.service-slot.busy {
-  background: var(--accent);
-}
-
-.service-strip.paused .service-slot.busy {
-  background: var(--status-progress);
-}
-
-.service-strip.warning .service-slot.busy {
-  background: var(--danger);
-}
-
-.stepper-group {
-  display: inline-flex;
-  align-items: center;
-  height: 100%;
-  border-left: 1px solid var(--border);
-}
-
-.stepper-btn {
-  display: inline-grid;
-  place-items: center;
-  width: 26px;
-  height: 100%;
-  border: 0;
-  background: transparent;
-  color: var(--ink-secondary);
-  font-size: var(--text-body);
-  font-weight: 500;
-  line-height: 1;
-  transition: background-color 140ms var(--ease-out), color 140ms var(--ease-out);
-}
-
-.stepper-btn:hover:not(:disabled) {
-  background: var(--surface-subtle);
-  color: var(--ink);
-}
-
-.stepper-btn:disabled {
-  opacity: 0.35;
-  cursor: not-allowed;
-}
-
-.stepper-btn + .stepper-btn {
-  border-left: 1px solid var(--border);
-}
-
-.service-toggle-btn {
-  display: inline-flex;
-  align-items: center;
-  height: 100%;
-  border: 0;
-  border-left: 1px solid var(--border);
-  border-radius: 0 5px 5px 0;
-  background: transparent;
-  padding: 0 10px;
-  color: var(--ink-secondary);
-  font-size: var(--text-sm);
-  font-weight: 600;
-  transition: background-color 140ms var(--ease-out), color 140ms var(--ease-out);
-}
-
-.service-toggle-btn:hover:not(:disabled) {
-  background: var(--surface-subtle);
-  color: var(--ink);
-}
-
-.service-toggle-btn:disabled {
-  opacity: 0.45;
-  cursor: not-allowed;
-}
-
-.service-strip.paused .service-toggle-btn {
-  color: var(--accent-ink);
-  background: var(--accent-soft);
-}
-
-.service-strip.paused .service-toggle-btn:hover:not(:disabled) {
-  background: var(--accent);
-  color: #ffffff;
-}
-
-.watcher-banner {
+.live-banner {
   flex: none;
   display: flex;
   align-items: center;
@@ -844,7 +682,7 @@ p {
   line-height: 1.4;
 }
 
-.watcher-banner-dot {
+.live-banner-dot {
   width: 7px;
   height: 7px;
   flex: none;
@@ -852,7 +690,7 @@ p {
   background: var(--status-progress);
 }
 
-.watcher-banner-text {
+.live-banner-text {
   flex: 1;
   min-width: 0;
   overflow-wrap: anywhere;
@@ -1173,16 +1011,8 @@ p {
   background: var(--status-done);
 }
 
-.task-group-dot.status-waiting {
-  background: var(--status-waiting);
-}
-
 .task-group-dot.status-blocked {
   background: var(--blocked);
-}
-
-.task-group-dot.status-failed {
-  background: var(--status-failed);
 }
 
 .task-group-label {
@@ -1327,7 +1157,7 @@ p {
   font-variant-numeric: tabular-nums;
 }
 
-/* A compact substate tag on a queue row ("Needs input", "Timed out (idle)"). */
+/* A compact substate tag on a queue row ("Ready", "Waits on GILIR-7"). */
 .substate-inline {
   display: inline-flex;
   align-items: center;
@@ -1346,23 +1176,8 @@ p {
   content: '';
 }
 
-.substate-inline.tone-changes {
-  color: var(--warning);
-}
-
-.substate-inline.tone-waiting {
-  color: var(--status-waiting);
-}
-
-.substate-inline.tone-blocked {
-  color: var(--blocked);
-  font-weight: 650;
-  letter-spacing: 0.01em;
-}
-
-.substate-inline.tone-blocked::before {
-  background: var(--blocked);
-  box-shadow: 0 0 0 2px var(--blocked-soft);
+.substate-inline.tone-waits {
+  color: var(--muted);
 }
 
 .composer-status-detail {
@@ -1973,10 +1788,8 @@ p {
 
 .session-link {
   display: inline-flex;
-  align-items: center;
-  margin-top: 2px;
+  align-self: flex-start;
   color: var(--accent);
-  font-size: var(--text-sm);
   font-weight: 600;
   text-decoration: none;
 }
@@ -1987,7 +1800,7 @@ p {
 }
 
 /* ==========================================================================
-   Compact OpenCode-style Activity Stream & Comments
+   Compact Activity Stream & Comments
    ========================================================================== */
 
 .activity-list {
@@ -2992,16 +2805,6 @@ p {
     margin-left: auto;
   }
 
-  .service-strip {
-    order: 3;
-    width: 100%;
-  }
-
-  .service-state {
-    flex: 1;
-  }
-
-  .service-slots,
   .header-notice,
   .header-divider {
     display: none;

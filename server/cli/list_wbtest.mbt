@@ -87,7 +87,7 @@ async test "list renders urgency groups with compact aligned rows" {
     tasks=[
       list_row_json(
         "GILIR-42",
-        "waiting.input",
+        "in-progress",
         "high",
         "Fix ledger rounding",
         "payments",
@@ -99,7 +99,7 @@ async test "list renders urgency groups with compact aligned rows" {
       ),
       list_row_json(
         "GILIR-7",
-        "todo.changes_requested",
+        "todo",
         "medium",
         "Ship notes",
         "payments",
@@ -119,7 +119,7 @@ async test "list renders urgency groups with compact aligned rows" {
       ),
       list_row_json(
         "GILIR-3",
-        "blocked.manual",
+        "blocked",
         "urgent",
         "Blocked",
         "api",
@@ -134,19 +134,19 @@ async test "list renders urgency groups with compact aligned rows" {
   let outcome = list_run(payload, ["list"], now)
   assert_eq(outcome.code, 0)
   assert_eq(outcome.stderr, "")
-  let expected = "Waiting (1)\n" +
-    "  GILIR-42  high    [payments]         waiting.input           Fix ledger rounding — \"Approve migration?\" (waits: GILIR-12, GILIR-46)  5m\n" +
-    "In review (1)\n" +
-    "  GILIR-10  low     [ledger/api]       in-review               Add tests  3d\n" +
+  let expected = "In review (1)\n" +
+    "  GILIR-10  low     [ledger/api]       Add tests  3d\n" +
+    "In progress (1)\n" +
+    "  GILIR-42  high    [payments]         Fix ledger rounding — \"Approve migration?\" (waits: GILIR-12, GILIR-46)  5m\n" +
     "Blocked (1)\n" +
-    "  GILIR-3   urgent  [api]              blocked.manual          Blocked — \"Wait\"  1w\n" +
+    "  GILIR-3   urgent  [api]              Blocked — \"Wait\"  1w\n" +
     "Todo (1)\n" +
-    "  GILIR-7   medium  [payments/ledger]  todo.changes_requested  Ship notes  2h\n"
+    "  GILIR-7   medium  [payments/ledger]  Ship notes  2h\n"
   assert_eq(outcome.stdout, expected)
   // --repo drops the repository tag column entirely.
   let without_repo = list_run(payload, ["list", "--repo", "1"], now)
   assert_false(without_repo.stdout.contains("[payments]"))
-  assert_true(without_repo.stdout.contains("  GILIR-42  high    waiting.input"))
+  assert_true(without_repo.stdout.contains("  GILIR-42  high    Fix ledger"))
   // --json emits the exact RPC envelope unchanged.
   let json = list_run(payload, ["list", "--json"], now)
   assert_eq(
@@ -161,9 +161,9 @@ async test "list renders headings with group totals and footers" {
   let tasks = [
     list_row_json(
       "GILIR-1",
-      "waiting.input",
+      "in-review",
       "high",
-      "Waiting",
+      "Reviewed",
       "p",
       "r",
       now - 60_000L,
@@ -171,7 +171,7 @@ async test "list renders headings with group totals and footers" {
     ),
     list_row_json(
       "GILIR-2",
-      "todo.queued",
+      "todo",
       "medium",
       "Queued",
       "p",
@@ -185,10 +185,10 @@ async test "list renders headings with group totals and footers" {
     total=45,
     truncated=43,
     hidden=[("backlog", 14), ("done", 182)],
-    group_totals=[("waiting", 1), ("todo", 44)],
+    group_totals=[("in-review", 1), ("todo", 44)],
   )
   let outcome = list_run(truncated, ["list"], now)
-  assert_true(outcome.stdout.contains("Waiting (1)\n"))
+  assert_true(outcome.stdout.contains("In review (1)\n"))
   assert_true(outcome.stdout.contains("Todo (1 of 44)\n"))
   assert_true(
     outcome.stdout.has_suffix(
@@ -199,7 +199,7 @@ async test "list renders headings with group totals and footers" {
     tasks=tasks,
     total=45,
     truncated=43,
-    group_totals=[("waiting", 1), ("todo", 44)],
+    group_totals=[("in-review", 1), ("todo", 44)],
   )
   let plain = list_run(no_hidden, ["list"], now)
   assert_true(
@@ -250,7 +250,7 @@ async test "list keeps multiline titles on one line" {
     tasks=[
       list_row_json(
         "GILIR-1",
-        "todo.queued",
+        "todo",
         "medium",
         "First\nline\tsecond",
         "p",
@@ -287,7 +287,7 @@ async test "list truncates detail to 80 characters and ages compactly" {
     rows.push(
       list_row_json(
         "GILIR-" + (i + 1).to_string(),
-        "todo.queued",
+        "todo",
         "medium",
         "T" + i.to_string(),
         "p",

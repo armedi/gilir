@@ -3,10 +3,10 @@
 Gilir is a MoonBit workspace. The three members are:
 
 - `shared/` — target-agnostic `domain` (task state machine, dependency DAG,
-  watcher planner, hooks cursor) and `protocol` (typed commands, results and
+  readiness, hooks cursor) and `protocol` (typed commands, results and
   JSON codecs). No I/O, no platform dependencies.
-- `server/` — native service: SQLite store, HTTP RPC + SSE, OpenCode client,
-  passive watcher, hooks, POSIX helpers, updater and CLI. The `cmd/main`
+- `server/` — native service: SQLite store, HTTP RPC + SSE, hooks, POSIX
+  helpers, updater and CLI. The `cmd/main`
   package builds the `gilir` executable and embeds the compiled dashboard.
 - `client/` — JS Rabbita dashboard. Pure TEA `update`; effects call
   `shared/protocol` over `POST /api/v1/rpc`.
@@ -56,16 +56,17 @@ gilir service stop
   converts at the display boundary, never in the domain.
 - Server-internal task IDs are integers; `GILIR-<n>` is formatted only at the
   CLI/UI boundary.
-- Manual blocks are human-owned: scheduler triggers must never change
-  `Blocked(Manual)`. Passive observation must never reach `in-review`/`done`.
-- Queue dispatch is fail-closed: no reservation on unavailable OpenCode or a
-  paused queue, and never more than `max_concurrency`. Slots are counted only
-  from this database's open attempts (`shared/domain.attempt_holds_slot`, shared
-  with `Store::open_slot_count`); sessions Gilir did not dispatch never count.
-  A session a person resumes is re-attached as a fresh open attempt, so it
-  counts and may exceed the limit; dispatch then holds back until capacity
-  frees. A task that left the run keeps its attempt open while its session tree
-  still runs, so a wrap-up turn cannot bounce it back.
+- Gilir is harness-agnostic: it never starts, watches or prompts an agent. Code
+  that knows a harness belongs in a skill (`skills/gilir-run`), and session and
+  worktree records stay passive.
+- Statuses are flat: `backlog`, `todo`, `in-progress`, `blocked`, `in-review`,
+  `done`. Only `done` clears a dependency. Status rules live in
+  `shared/domain.step` and `update_trigger`; the store and the dashboard ask
+  them instead of repeating them.
+- `task.claim` is the only way to start work atomically; keep its readiness check
+  and its write in one transaction.
+- The schema has no migrations. Changing it means bumping `SCHEMA_VERSION`, which
+  makes existing databases refused.
 - Use `moon ide doc` to verify stdlib and package APIs instead of guessing.
 - Add focused tests for behavior changes. Domain tests are white-box; store
   tests run native against a fresh SQLite file.

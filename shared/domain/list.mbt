@@ -6,8 +6,10 @@
 pub(all) struct TaskListQuery {
   project_id : Int64?
   repo_id : Int64?
-  statuses : Array[StatusFilter]
+  statuses : Array[TaskStatus]
   include_all : Bool
+  /// Only tasks that can be claimed now, in the order to claim them.
+  ready : Bool
   priority : Priority?
   /// Already trimmed by the caller; blank is treated as absent here too.
   search : String?
@@ -32,6 +34,7 @@ pub(all) struct TaskSummary {
   status : TaskStatus
   status_detail : String
   priority : Priority
+  /// Direct blockers that are not done yet.
   blocked_by : Array[TaskId]
   status_since : Int64
   updated_at : Int64
@@ -110,49 +113,27 @@ pub fn repo_basename(path : String) -> String {
 }
 
 ///|
-/// The parent status name used in group headings and `group_totals`.
-pub fn TaskStatus::list_group_key(self : TaskStatus) -> String {
-  match self {
-    Backlog => "backlog"
-    Todo(_) => "todo"
-    InProgress(_) => "in-progress"
-    Waiting(_) => "waiting"
-    Blocked(_) => "blocked"
-    Failed => "failed"
-    InReview => "in-review"
-    Done => "done"
-  }
-}
-
-///|
-/// Urgency order of the parent groups: waiting, in-review, in-progress,
-/// blocked, failed, todo, backlog, done.
+/// Urgency order of the status groups: work waiting on a person first, then
+/// live work, then what is queued, parked or finished.
 pub fn TaskStatus::list_group_rank(self : TaskStatus) -> Int32 {
   match self {
-    Waiting(_) => 0
-    InReview => 1
-    InProgress(_) => 2
-    Blocked(_) => 3
-    Failed => 4
-    Todo(_) => 5
-    Backlog => 6
-    Done => 7
+    InReview => 0
+    InProgress => 1
+    Blocked => 2
+    Todo => 3
+    Backlog => 4
+    Done => 5
   }
 }
 
 ///|
-/// Parent status names in urgency order, for deterministic JSON and CLI output.
+/// Status names in urgency order, for deterministic JSON and CLI output.
 pub fn task_list_group_order() -> Array[String] {
-  [
-    "waiting",
-    "in-review",
-    "in-progress",
-    "blocked",
-    "failed",
-    "todo",
-    "backlog",
-    "done",
-  ]
+  let statuses = all_statuses()
+  statuses.sort_by(fn(left, right) {
+    left.list_group_rank() - right.list_group_rank()
+  })
+  statuses.map(fn(status) { status.to_string() })
 }
 
 ///|
@@ -242,30 +223,14 @@ pub fn build_task_list_page(
   }
   // Blocker status comes from the complete task set, even for tasks filtered
   // out of this page.
-  let statuses_by_id : Map[Int64, TaskStatus] = Map([])
-  for task in tasks {
-    statuses_by_id[task.id.value] = task.status
-  }
-  // Group direct unresolved blockers by dependent id once, so summarizing the
-  // displayed rows never rescans every dependency.
-  let unresolved_by_task : Map[Int64, Array[TaskId]] = Map([])
-  for edge in dependencies {
-    match statuses_by_id.get(edge.depends_on.value) {
-      Some(status) if !status.clears_dependency() => {
-        let key = edge.task_id.value
-        let existing = unresolved_by_task.get(key).unwrap_or([])
-        if !existing.contains(edge.depends_on) {
-          existing.push(edge.depends_on)
-        }
-        unresolved_by_task[key] = existing
-      }
-      _ => ()
-    }
-  }
+  let unresolved_by_task = unresolved_blockers(tasks, dependencies)
   let tokens = search_tokens(query.search)
   let has_statuses = query.statuses.length() > 0
   let has_search = tokens.length() > 0
-  let default_active = !has_statuses && !query.include_all && !has_search
+  let default_active = !has_statuses &&
+    !query.include_all &&
+    !has_search &&
+    !query.ready
   let mut hidden_backlog = 0
   let mut hidden_done = 0
   let matched : Array[Task] = []
@@ -297,17 +262,12 @@ pub fn build_task_list_page(
         }
         _ => ()
       }
-    } else if has_statuses {
-      let mut accepted = false
-      for filter in query.statuses {
-        if filter.matches(task.status) {
-          accepted = true
-          break
-        }
-      }
-      if !accepted {
-        continue
-      }
+    } else if has_statuses && !query.statuses.contains(task.status) {
+      continue
+    }
+    let unresolved = unresolved_by_task.get(task.id.value).unwrap_or([])
+    if query.ready && !is_ready(task.status, unresolved) {
+      continue
     }
     if has_search && !matches_search(task, tokens) {
       continue
@@ -316,11 +276,11 @@ pub fn build_task_list_page(
   }
   let group_totals : Map[String, Int32] = Map([])
   for task in matched {
-    let key = task.status.list_group_key()
+    let key = task.status.to_string()
     group_totals[key] = group_totals.get(key).unwrap_or(0) + 1
   }
   let total = matched.length()
-  matched.sort_by(compare_list_tasks)
+  matched.sort_by(if query.ready { compare_ready } else { compare_list_tasks })
   let limit = query.limit
   let shown = if limit > 0 && limit < total { limit } else { total }
   let summaries : Array[TaskSummary] = []
@@ -330,11 +290,6 @@ pub fn build_task_list_page(
       collapse_whitespace(task.status_detail),
       200,
     )
-    let blockers = match unresolved_by_task.get(task.id.value) {
-      Some(list) => list.copy()
-      None => []
-    }
-    blockers.sort_by(fn(left, right) { left.compare(right) })
     summaries.push({
       id: task.id,
       project_id: task.project_id,
@@ -345,7 +300,7 @@ pub fn build_task_list_page(
       status: task.status,
       status_detail: detail,
       priority: task.priority,
-      blocked_by: blockers,
+      blocked_by: unresolved_by_task.get(task.id.value).unwrap_or([]),
       status_since: task.status_since,
       updated_at: task.updated_at,
     })

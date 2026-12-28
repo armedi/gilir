@@ -3,7 +3,7 @@
 /// plain JS policy — backoff, hidden-tab pause, and when a connection counts as
 /// recovered — and none of it is reachable from the pure MoonBit `update`, so a
 /// fake `EventSource` and `document` drive it here and the observable calls
-/// (`onOpen`, `onError`, `onService`) are recorded in MoonBit.
+/// (`onOpen`, `onError`, `onEvent`) are recorded in MoonBit.
 
 ///|
 /// Install the fake browser and reset its state. `timers` holds pending
@@ -84,15 +84,6 @@ extern "js" fn js_fake_source_closed(index : Int32) -> Bool =
   #|(index) => globalThis.__fake.sources[index].closed
 
 ///|
-/// Deliver the opening `service` frame (the first frame the server sends).
-extern "js" fn js_fake_deliver_service(index : Int32) -> Unit =
-  #|(index) => {
-  #|  const source = globalThis.__fake.sources[index]
-  #|  const fns = source.listeners['service'] || []
-  #|  for (const fn of fns) fn({ data: '{"paused":false}' })
-  #|}
-
-///|
 /// Deliver a domain event frame carrying `id`, the field the bridge remembers
 /// for the next attempt's resume cursor.
 extern "js" fn js_fake_deliver_event(index : Int32, id : Int32) -> Unit =
@@ -147,49 +138,42 @@ extern "js" fn js_fake_set_visibility(hidden : Bool) -> Unit =
 struct FakeRecorder {
   mut opens : Int32
   mut errors : Int32
-  mut services : Int32
   mut events : Int32
-  mut last_service : String
 }
 
 ///|
 fn fake_recorder() -> FakeRecorder {
-  { opens: 0, errors: 0, services: 0, events: 0, last_service: "" }
+  { opens: 0, errors: 0, events: 0 }
 }
 
 ///|
-test "the bridge signals recovery on the first frame, not on open" {
+test "the bridge signals recovery when the stream opens" {
   js_fake_browser_install()
   let recorder = fake_recorder()
   subscribe_events(
     fn(_text) { recorder.events = recorder.events + 1 },
-    fn(text) {
-      recorder.services = recorder.services + 1
-      recorder.last_service = text
-    },
     fn() { recorder.opens = recorder.opens + 1 },
     fn(_message) { recorder.errors = recorder.errors + 1 },
   )
   assert_eq(js_fake_source_count(), 1)
   assert_eq(js_fake_source_url(0), "/api/v1/events")
-  // An open with no frame is not proof the stream works.
-  js_fake_open(0)
   assert_eq(recorder.opens, 0)
-  // The first frame is.
-  js_fake_deliver_service(0)
+  // An idle server sends no frame, so the open alone counts.
+  js_fake_open(0)
   assert_eq(recorder.opens, 1)
-  assert_eq(recorder.services, 1)
-  assert_eq(recorder.last_service, "{\"paused\":false}")
+  // An event is delivered once and does not signal another recovery.
+  js_fake_deliver_event(0, 1)
+  assert_eq(recorder.events, 1)
+  assert_eq(recorder.opens, 1)
   unsubscribe_events()
   js_fake_browser_restore()
 }
 
 ///|
-test "an open that never sends a frame keeps backing off" {
+test "a stream that opens and drops keeps backing off" {
   js_fake_browser_install()
   let recorder = fake_recorder()
   subscribe_events(
-    fn(_text) { () },
     fn(_text) { () },
     fn() { recorder.opens = recorder.opens + 1 },
     fn(_message) { recorder.errors = recorder.errors + 1 },
@@ -203,8 +187,12 @@ test "an open that never sends a frame keeps backing off" {
   js_fake_open(1)
   js_fake_error(1)
   assert_eq(js_fake_next_timer(), 2000)
-  // Recovery was never signalled, because no frame ever arrived.
-  assert_eq(recorder.opens, 0)
+  // An event proves the stream works, so the next failure starts over at 1 s.
+  js_fake_fire_timer()
+  js_fake_open(2)
+  js_fake_deliver_event(2, 1)
+  js_fake_error(2)
+  assert_eq(js_fake_next_timer(), 1000)
   unsubscribe_events()
   js_fake_browser_restore()
 }
@@ -215,11 +203,10 @@ test "a hidden tab pauses and the resume signals recovery again" {
   let recorder = fake_recorder()
   subscribe_events(
     fn(_text) { () },
-    fn(_text) { () },
     fn() { recorder.opens = recorder.opens + 1 },
     fn(_message) { () },
   )
-  js_fake_deliver_service(0)
+  js_fake_open(0)
   assert_eq(recorder.opens, 1)
   // Hiding closes the stream.
   js_fake_set_visibility(true)
@@ -229,7 +216,7 @@ test "a hidden tab pauses and the resume signals recovery again" {
   js_fake_set_visibility(false)
   assert_eq(js_fake_source_count(), 2)
   assert_eq(recorder.opens, 1)
-  js_fake_deliver_service(1)
+  js_fake_open(1)
   assert_eq(recorder.opens, 2)
   unsubscribe_events()
   js_fake_browser_restore()
@@ -241,25 +228,28 @@ test "a reconnect resumes from the last event id" {
   let recorder = fake_recorder()
   subscribe_events(
     fn(_text) { () },
-    fn(_text) { () },
     fn() { recorder.opens = recorder.opens + 1 },
     fn(_message) { recorder.errors = recorder.errors + 1 },
   )
-  js_fake_deliver_service(0)
+  js_fake_open(0)
   // A domain event carries an id; the next attempt must resume after it.
   js_fake_deliver_event(0, 7)
   js_fake_error(0)
   js_fake_fire_timer()
   assert_eq(js_fake_source_url(1), "/api/v1/events?last_event_id=7")
+  // A server restarted on another database counts from a lower id.
+  js_fake_deliver_event(1, 2)
+  js_fake_error(1)
+  js_fake_fire_timer()
+  assert_eq(js_fake_source_url(2), "/api/v1/events?last_event_id=2")
   // Without an event the reconnect starts at the live edge.
   js_fake_browser_install()
   subscribe_events(
     fn(_text) { () },
-    fn(_text) { () },
     fn() { () },
     fn(_message) { () },
   )
-  js_fake_deliver_service(0)
+  js_fake_open(0)
   js_fake_error(0)
   js_fake_fire_timer()
   assert_eq(js_fake_source_url(1), "/api/v1/events")
@@ -273,16 +263,14 @@ test "Retry opens a fresh connection immediately" {
   let recorder = fake_recorder()
   subscribe_events(
     fn(_text) { () },
-    fn(_text) { () },
     fn() { recorder.opens = recorder.opens + 1 },
     fn(_message) { () },
   )
-  js_fake_deliver_service(0)
+  js_fake_open(0)
   retry_events()
   assert_eq(js_fake_source_count(), 2)
-  // The new source still has to prove itself with a frame.
   assert_eq(recorder.opens, 1)
-  js_fake_deliver_service(1)
+  js_fake_open(1)
   assert_eq(recorder.opens, 2)
   unsubscribe_events()
   js_fake_browser_restore()
@@ -291,7 +279,7 @@ test "Retry opens a fresh connection immediately" {
 ///|
 test "stop closes the stream and detaches visibility" {
   js_fake_browser_install()
-  subscribe_events(fn(_text) { () }, fn(_text) { () }, fn() { () }, fn(_m) { () })
+  subscribe_events(fn(_text) { () }, fn() { () }, fn(_m) { () })
   unsubscribe_events()
   assert_true(js_fake_source_closed(0))
   // Hiding after stop must not reopen anything.

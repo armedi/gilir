@@ -154,44 +154,19 @@ fn record_string(
 }
 
 ///|
-/// The live `service.status` answer a lifecycle command needs.
-priv struct LiveStatus {
-  paused : Bool
-  max_concurrency : Int
-  occupied : Int?
-  watcher_error : String
-  instance : String
-}
-
-///|
-fn decode_live_status(value : @json.Json) -> LiveStatus raise Failure {
+/// The instance a live `service.status` answer names.
+fn decode_live_instance(value : @json.Json) -> String raise Failure {
   guard value is @json.Json::Object(fields) else {
     raise Failure("decode service status: not an object")
   }
-  let paused = match fields.get("paused") {
-    Some(@json.Json::True) => true
-    None | Some(@json.Json::False) | Some(@json.Json::Null) => false
-    _ => raise Failure("decode service status: paused is not a boolean")
-  }
-  let occupied = match fields.get("occupied") {
-    None | Some(@json.Json::Null) => None
-    Some(@json.Json::Number(value, ..)) => Some(value.to_int())
-    _ => raise Failure("decode service status: occupied is not a number")
-  }
-  {
-    paused,
-    max_concurrency: record_int(fields, "max_concurrency"),
-    occupied,
-    watcher_error: record_string(fields, "watcher_error"),
-    instance: record_string(fields, "instance"),
-  }
+  record_string(fields, "instance")
 }
 
 ///|
 /// The `service start`/`service status` result for a running service, in
 /// main's `serviceStatus` field order. `started_at` is RFC 3339 to the
 /// second, as Go's `time.RFC3339` prints it.
-fn running_status(record : ServiceRecord, live : LiveStatus) -> @json.Json {
+fn running_status(record : ServiceRecord) -> @json.Json {
   let fields : Map[String, @json.Json] = Map([])
   fields["running"] = @json.Json::boolean(true)
   if record.pid != 0 {
@@ -214,39 +189,18 @@ fn running_status(record : ServiceRecord, live : LiveStatus) -> @json.Json {
   if record.log_path.length() > 0 {
     fields["log_path"] = @json.Json::string(record.log_path)
   }
-  queue_fields(fields, live.paused, live.max_concurrency, live.occupied)
-  if live.watcher_error.length() > 0 {
-    fields["watcher_error"] = @json.Json::string(live.watcher_error)
-  }
   @json.Json::object(fields)
 }
 
 ///|
-/// The result when no managed service is running: only the log path and the
-/// zero queue values.
+/// The result when no managed service is running: only the log path.
 fn stopped_status(log_path : String) -> @json.Json {
   let fields : Map[String, @json.Json] = Map([])
   fields["running"] = @json.Json::boolean(false)
   if log_path.length() > 0 {
     fields["log_path"] = @json.Json::string(log_path)
   }
-  queue_fields(fields, false, 0, None)
   @json.Json::object(fields)
-}
-
-///|
-fn queue_fields(
-  fields : Map[String, @json.Json],
-  paused : Bool,
-  max_concurrency : Int,
-  occupied : Int?,
-) -> Unit {
-  fields["paused"] = @json.Json::boolean(paused)
-  fields["max_concurrency"] = @json.Json::number(max_concurrency.to_double())
-  fields["occupied"] = match occupied {
-    Some(value) => @json.Json::number(value.to_double())
-    None => @json.Json::null()
-  }
 }
 
 ///|

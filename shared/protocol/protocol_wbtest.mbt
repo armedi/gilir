@@ -73,41 +73,12 @@ test "app errors map to HTTP statuses" {
 }
 
 ///|
-/// `service.status` reports exactly one slot count. `occupied` is always
-/// present: `null` means watcher health is unknown, which is different from a
-/// healthy worker with no slots in use.
-test "service status reports occupied as the only slot count" {
-  let known : ServiceStatus = {
-    running: true,
-    paused: false,
-    max_concurrency: 2,
-    occupied: Some(1),
-    watcher_error: "",
-    instance: "inst-1",
-  }
-  match status_json(known) {
-    @json.Json::Object(fields) => {
-      assert_eq(fields.length(), 6)
-      assert_eq(fields.get("occupied"), Some(@json.Json::number(1.0)))
-      assert_eq(fields.get("active_parents"), None)
-    }
-    _ => fail("status must encode as an object")
-  }
-  let unknown : ServiceStatus = {
-    ..known,
-    occupied: None,
-    watcher_error: "OpenCode is not reachable",
-  }
-  match status_json(unknown) {
-    @json.Json::Object(fields) => {
-      assert_eq(fields.get("occupied"), Some(@json.Json::null()))
-      assert_eq(
-        fields.get("watcher_error"),
-        Some(@json.Json::string("OpenCode is not reachable")),
-      )
-    }
-    _ => fail("status must encode as an object")
-  }
+test "service status is liveness and identity" {
+  let status : ServiceStatus = { running: true, instance: "inst-1", }
+  assert_eq(
+    status_json(status).stringify(),
+    "{\"running\":true,\"instance\":\"inst-1\"}",
+  )
 }
 
 ///|
@@ -152,28 +123,6 @@ test "task update rejects empty status and priority" {
   match bogus {
     Some(error) => assert_eq(error.message(), "unsupported task status \"bogus\"")
     None => fail("unknown status must be rejected")
-  }
-}
-
-///|
-/// A group name stays a `Group` so the store can treat an already-held
-/// superstate as a no-op; a leaf name stays a `Leaf`.
-test "task update keeps group and leaf status distinct" {
-  let args = @json.parse("{\"id\":\"GILIR-1\",\"status\":\"todo\"}") catch {
-    _ => fail("bad json")
-  }
-  match Command::from_wire("task.update", args) {
-    TaskUpdate(status~, ..) =>
-      assert_eq(status, Some(Group(Todo(Queued))))
-    _ => fail("wrong command")
-  }
-  let leaf = @json.parse("{\"id\":\"GILIR-1\",\"status\":\"todo.queued\"}") catch {
-    _ => fail("bad json")
-  }
-  match Command::from_wire("task.update", leaf) {
-    TaskUpdate(status~, ..) =>
-      assert_eq(status, Some(Leaf(Todo(Queued))))
-    _ => fail("wrong command")
   }
 }
 
@@ -238,69 +187,67 @@ test "task block without a message is refused with the block wording" {
 }
 
 ///|
-test "sessions and the open attempt decode from task.show" {
-  let session : @domain.Session = {
-    id: "ses_gilir_abc",
-    url: "http://127.0.0.1:4096/session/ses_gilir_abc",
-    state: "running",
-    attempt_id: "attempt-1",
-    worktree: Some("/tmp/worktree"),
-    created_at: 1700L,
+test "a task detail decodes to what was encoded" {
+  let id = @domain.TaskId::new(7L).unwrap()
+  let detail : @domain.TaskDetail = {
+    task: {
+      id,
+      project_id: 1L,
+      repo_id: 2L,
+      title: "Fix",
+      body: "body",
+      status: @domain.Blocked,
+      status_detail: "why",
+      status_since: 3L,
+      priority: @domain.High,
+      worktree: Some("/tmp/wt"),
+      created_at: 1L,
+      updated_at: 3L,
+    },
+    repo_path: "/srv/repo",
+    blockers: [@domain.TaskId::new(5L).unwrap()],
+    sessions: [
+      {
+        id: "s1",
+        url: Some("http://localhost/s1"),
+        worktree: Some("/tmp/wt"),
+        created_at: 4L,
+      },
+      { id: "s2", url: None, worktree: None, created_at: 5L, },
+    ],
+    activity: [],
+    comments: [
+      { id: 9L, task_id: id, actor: "a", message: "m", created_at: 6L, edited_at: None, },
+    ],
   }
-  let decoded = session_from_json(session_json(session)) catch {
-    _ => fail("session decode")
-  }
-  assert_eq(decoded.id, "ses_gilir_abc")
-  assert_eq(decoded.url, session.url)
-  assert_eq(decoded.state, "running")
-  assert_eq(decoded.attempt_id, "attempt-1")
-  assert_eq(decoded.worktree, Some("/tmp/worktree"))
-  assert_eq(decoded.created_at, 1700L)
-  let attempt : @domain.DispatchAttempt = {
-    id: "attempt-1",
-    task_id: @domain.TaskId::new(7L).unwrap(),
-    repo_path: "/repo",
-    worktree: Some("/tmp/worktree"),
-    server_url: "http://127.0.0.1:4096",
-    server_pid: 42L,
-    state: @domain.Reserved,
-    outcome: None,
-    detail: "",
-    session_id: Some("ses_gilir_abc"),
-    created_at: 1700L,
-    finished_at: None,
-    prompt_claimed: true,
-    task_status: @domain.InProgress(@domain.Running),
-    task_status_detail: "",
-    task_status_since: 1700L,
-  }
-  let decoded = attempt_from_json(attempt_json(attempt)) catch {
-    _ => fail("attempt decode")
-  }
-  assert_eq(decoded.id, "attempt-1")
-  assert_eq(decoded.task_id.to_string(), "GILIR-7")
-  assert_eq(decoded.state, @domain.Reserved)
-  assert_eq(decoded.session_id, Some("ses_gilir_abc"))
-  assert_eq(decoded.task_status, @domain.InProgress(@domain.Running))
-  assert_true(decoded.prompt_claimed)
+  let json = task_detail_json(detail)
+  assert_eq(task_detail_json(task_detail_from_json(json)), json)
+  // A harness without links or worktrees sends neither key.
+  assert_eq(
+    @domain.session_json(detail.sessions[1]).stringify(),
+    "{\"id\":\"s2\",\"created_at\":5}",
+  )
 }
 
 ///|
-test "an unknown or missing attempt state is rejected rather than read as live" {
-  for payload in [
-    "{\"id\":\"a1\",\"task_id\":\"GILIR-1\",\"state\":\"bogus\",\"task_status\":\"blocked.manual\"}",
-    "{\"id\":\"a1\",\"task_id\":\"GILIR-1\",\"task_status\":\"blocked.manual\"}",
-  ] {
-    let args = @json.parse(payload) catch { _ => fail("bad json") }
-    let rejected = try {
-      ignore(attempt_from_json(args))
-      false
-    } catch {
-      Invalid(_) => true
-      _ => false
+test "claim and session add decode optional run metadata" {
+  let args = @json.parse(
+    "{\"id\":\"GILIR-7\",\"session_id\":\" s1 \",\"worktree\":\"/wt\",\"url\":\"\"}",
+  )
+  match Command::from_wire("task.claim", args) {
+    TaskClaim(id~, session_id~, worktree~, url~) => {
+      assert_eq(id.value, 7L)
+      assert_eq(session_id, Some("s1"))
+      assert_eq(worktree, Some("/wt"))
+      assert_eq(url, None)
     }
-    assert_true(rejected)
+    _ => fail("wrong command")
   }
+  assert_eq(command_error("task.claim", "{\"id\":\"GILIR-7\"}"), "")
+  assert_eq(
+    command_error("task.session.add", "{\"id\":\"GILIR-7\",\"session_id\":\" \"}"),
+    "session_id is required",
+  )
 }
 
 ///|
@@ -470,10 +417,6 @@ test "unknown args fields are rejected per command" {
     command_error("task.show", "{\"id\":\"GILIR-1\",\"zz\":1}"),
     "unknown field \"zz\"",
   )
-  assert_eq(
-    command_error("service.update", "{\"paused\":true,\"zz\":1}"),
-    "unknown field \"zz\"",
-  )
   // An unknown key is reported before a type problem in a known key.
   assert_eq(
     command_error("project.rename", "{\"id\":1.5,\"zz\":1,\"name\":\"x\"}"),
@@ -542,51 +485,16 @@ test "numbers must be exact integers for ids and counts" {
     command_error("task.comment.remove", "{\"id\":\"GILIR-1\",\"comment_id\":2.5}"),
     "comment_id must be an integer",
   )
-  assert_eq(
-    command_error("service.update", "{\"max_concurrency\":1.5}"),
-    "max_concurrency must be an integer",
-  )
-  // A JSON number built directly (the CLI) is accepted when it is integral.
-  let args = @json.Json::object({
-    "max_concurrency": @json.Json::number(2.0),
-  })
-  match Command::from_wire("service.update", args) {
-    ServiceUpdate(max_concurrency~, ..) => assert_eq(max_concurrency, Some(2))
+  // A JSON number built directly (the CLI) is accepted only when integral.
+  let limit = fn(value : Double) { @json.Json::object({ "limit": @json.Json::number(value) }) }
+  match Command::from_wire("task.list", limit(2.0)) {
+    TaskList(limit~, ..) => assert_eq(limit, 2)
     _ => fail("wrong command")
   }
-  // and rejected when it is not.
-  let fractional = @json.Json::object({
-    "max_concurrency": @json.Json::number(2.5),
-  })
-  ignore(Command::from_wire("service.update", fractional)) catch {
-    (error : AppError) =>
-      assert_eq(error.message(), "max_concurrency must be an integer")
-  }
-}
-
-///|
-test "service.update type-checks its members" {
   assert_eq(
-    command_error("service.update", "{\"paused\":\"true\"}"),
-    "paused must be a boolean",
+    command_error("task.list", limit(2.5).stringify()),
+    "limit must be an integer",
   )
-  assert_eq(
-    command_error("service.update", "{\"paused\":1}"),
-    "paused must be a boolean",
-  )
-  assert_eq(
-    command_error("service.update", "{\"max_concurrency\":\"2\"}"),
-    "max_concurrency must be an integer",
-  )
-  assert_eq(
-    command_error("service.update", "{\"max_concurrency\":true}"),
-    "max_concurrency must be an integer",
-  )
-  assert_eq(
-    command_error("service.update", "{\"max_concurrency\":3000000000}"),
-    "max_concurrency must be a 32-bit integer",
-  )
-  assert_eq(command_error("service.update", "{\"paused\":null}"), "")
 }
 
 ///|
@@ -684,18 +592,17 @@ test "a type error beats a semantic error from another field" {
 ///|
 test "task.list decodes scope, statuses, search and limit" {
   let args = @json.parse(
-    "{\"project_id\":3,\"repo_id\":4,\"statuses\":[\"waiting\",\"todo.changes_requested\"],\"include_all\":true,\"priority\":\"high\",\"search\":\"  ledger  \",\"limit\":0}",
+    "{\"project_id\":3,\"repo_id\":4,\"statuses\":[\"in-review\",\"todo\"],\"include_all\":true,\"priority\":\"high\",\"search\":\"  ledger  \",\"limit\":0}",
   ) catch {
     _ => fail("bad json")
   }
   match Command::from_wire("task.list", args) {
-    TaskList(project_id~, repo_id~, statuses~, include_all~, priority~, search~, limit~) => {
+    TaskList(project_id~, repo_id~, statuses~, include_all~, ready~, priority~, search~, limit~) => {
       assert_eq(project_id, Some(3L))
       assert_eq(repo_id, Some(4L))
-      assert_eq(statuses.length(), 2)
-      assert_true(statuses[0] is Group(_))
-      assert_true(statuses[1] is Leaf(_))
+      assert_eq(statuses, [@domain.InReview, @domain.Todo])
       assert_true(include_all)
+      assert_false(ready)
       assert_eq(priority, Some(@domain.High))
       assert_eq(search, Some("ledger"))
       assert_eq(limit, 0)
@@ -704,11 +611,12 @@ test "task.list decodes scope, statuses, search and limit" {
   }
   let defaults = @json.parse("{}") catch { _ => fail("bad json") }
   match Command::from_wire("task.list", defaults) {
-    TaskList(project_id~, repo_id~, statuses~, include_all~, priority~, search~, limit~) => {
+    TaskList(project_id~, repo_id~, statuses~, include_all~, ready~, priority~, search~, limit~) => {
       assert_eq(project_id, None)
       assert_eq(repo_id, None)
       assert_eq(statuses.length(), 0)
       assert_false(include_all)
+      assert_false(ready)
       assert_eq(priority, None)
       assert_eq(search, None)
       assert_eq(limit, 30)
@@ -730,6 +638,23 @@ test "task.list decodes scope, statuses, search and limit" {
     command_error("task.list", "{\"statuses\":null}"),
     "statuses must be an array",
   )
+}
+
+///|
+test "ready is its own scope" {
+  match Command::from_wire("task.list", @json.parse("{\"ready\":true,\"repo_id\":4}")) {
+    TaskList(ready~, repo_id~, ..) => {
+      assert_true(ready)
+      assert_eq(repo_id, Some(4L))
+    }
+    _ => fail("wrong command")
+  }
+  for args in ["\"include_all\":true", "\"statuses\":[\"todo\"]"] {
+    assert_eq(
+      command_error("task.list", "{\"ready\":true," + args + "}"),
+      "ready cannot be combined with statuses or include_all",
+    )
+  }
 }
 
 ///|
@@ -757,6 +682,10 @@ test "task.list rejects invalid statuses, search types and limits" {
   assert_eq(
     command_error("task.list", "{\"statuses\":[\"bogus\"]}"),
     "unsupported task status \"bogus\"",
+  )
+  assert_eq(
+    command_error("task.list", "{\"statuses\":[\"todo.queued\"]}"),
+    "unsupported task status \"todo.queued\"",
   )
   assert_eq(
     command_error("task.list", "{\"search\":7}"),
@@ -787,7 +716,7 @@ fn list_summary_json_fixture() -> @json.Json {
         repo_id: 1L,
         repo: "payments",
         title: "Fix ledger rounding",
-        status: @domain.Waiting(@domain.Input),
+        status: @domain.Blocked,
         status_detail: "Approve migration?",
         priority: @domain.High,
         blocked_by: [@domain.TaskId::new(12L).unwrap()],
@@ -801,7 +730,7 @@ fn list_summary_json_fixture() -> @json.Json {
         repo_id: 1L,
         repo: "payments",
         title: "Minimal",
-        status: @domain.Todo(@domain.Queued),
+        status: @domain.Todo,
         status_detail: "",
         priority: @domain.Medium,
         blocked_by: [],
@@ -812,7 +741,7 @@ fn list_summary_json_fixture() -> @json.Json {
     total: 2,
     hidden: Map([]),
     truncated: 0,
-    group_totals: Map([("waiting", 1), ("todo", 1)]),
+    group_totals: Map([("blocked", 1), ("todo", 1)]),
   }
   @domain.task_list_page_json(page)
 }
@@ -871,7 +800,7 @@ test "task list envelope JSON includes hidden counts and group totals when cut" 
     total: 45,
     hidden: Map([("backlog", 14), ("done", 182)]),
     truncated: 15,
-    group_totals: Map([("waiting", 1), ("in-review", 2), ("todo", 42)]),
+    group_totals: Map([("blocked", 1), ("in-review", 2), ("todo", 42)]),
   }
   let json = @domain.task_list_page_json(page)
   match json {
@@ -885,7 +814,7 @@ test "task list envelope JSON includes hidden counts and group totals when cut" 
       }
       match fields.get("group_totals") {
         Some(@json.Json::Object(totals)) => {
-          assert_eq(totals.get("waiting"), Some(@json.Json::number(1.0)))
+          assert_eq(totals.get("blocked"), Some(@json.Json::number(1.0)))
           assert_eq(totals.get("in-review"), Some(@json.Json::number(2.0)))
           assert_eq(totals.get("todo"), Some(@json.Json::number(42.0)))
           assert_eq(totals.get("done"), None)

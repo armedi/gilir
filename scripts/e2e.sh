@@ -31,6 +31,64 @@ test -f "$db"
 "$bin" update GILIR-1 --status in-review >/dev/null
 "$bin" show GILIR-1 --json | grep -q '"status": "in-review"'
 
+# rpc_code <command> <args>: post one command, leave its body in rpc.json and
+# print the HTTP status.
+rpc_code() {
+  curl -sS -o "$data/rpc.json" -w '%{http_code}' -H 'content-type: application/json' \
+    -d "{\"id\":\"e2e\",\"command\":\"$1\",\"args\":$2}" "$base/api/v1/rpc"
+}
+
+# ready: the claimable task IDs, in the order they are offered.
+ready() {
+  "$bin" list --ready --json |
+    python3 -c 'import json,sys;print(*[t["id"] for t in json.load(sys.stdin)["tasks"]])'
+}
+
+expect_ready() {
+  test "$(ready)" = "$1" || { echo "e2e: ready is '$(ready)', not '$1' ($2)" >&2; exit 1; }
+}
+
+expect_conflict() {
+  code="$(rpc_code task.claim "{\"id\":\"$1\"}")"
+  test "$code" = 409 || { echo "e2e: claiming $2 was not 409 ($code)" >&2; exit 1; }
+  if "$bin" claim "$1" >/dev/null 2>&1; then echo "e2e: claimed $2" >&2; exit 1; fi
+}
+
+# The lifecycle a harness drives: find ready work, claim it once, record
+# sessions, and unlock dependents only when the blocker is done.
+"$bin" create "Blocker" --repo 1 --status todo >/dev/null
+"$bin" create "Dependent" --repo 1 --status todo --priority urgent >/dev/null
+"$bin" depend GILIR-3 GILIR-2 >/dev/null
+expect_ready GILIR-2 "a blocked task is not ready"
+expect_conflict GILIR-3 "a task with an unfinished blocker"
+"$bin" claim GILIR-2 --session s-1 --worktree "$data/wt" --url http://127.0.0.1:1/s-1 --json \
+  >"$data/claim.json"
+python3 - "$data/claim.json" "$data/wt" <<'PY'
+import json, sys
+detail = json.load(open(sys.argv[1]))
+assert detail["task"]["status"] == "in-progress", detail
+assert detail["task"]["worktree"] == sys.argv[2], detail
+assert [s["id"] for s in detail["sessions"]] == ["s-1"], detail
+assert detail["repo_path"], detail
+PY
+expect_conflict GILIR-2 "a task that is already claimed"
+expect_ready "" "a claimed task is not ready"
+"$bin" session add GILIR-2 s-2 >/dev/null
+"$bin" show GILIR-2 --json | grep -q '"s-2"'
+"$bin" update GILIR-2 --status in-review >/dev/null
+expect_ready "" "in-review does not clear a dependency"
+"$bin" approve GILIR-2 >/dev/null
+expect_ready GILIR-3 "done clears a dependency"
+code="$(rpc_code service.status '{}')"
+test "$code" = 200 || { echo "e2e: service.status was $code" >&2; exit 1; }
+python3 - "$data/rpc.json" <<'PY'
+import json, sys
+result = json.load(open(sys.argv[1]))["result"]
+assert sorted(result) == ["instance", "running"] and result["running"] is True, result
+PY
+code="$(rpc_code service.update '{"paused":true}')"
+test "$code" = 400 || { echo "e2e: service.update was not refused ($code)" >&2; exit 1; }
+
 curl -fsS "$base/" | grep -q 'assets/app.js'
 curl -fsS -D "$data/index.headers" -o "$data/index.html" "$base/"
 grep -q 'id="root"' "$data/index.html"

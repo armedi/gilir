@@ -5,7 +5,6 @@ import {
   "gilir/server/embedded",
   "gilir/server/sys",
   "moonbitlang/async",
-  "moonbitlang/async/cond_var",
   "moonbitlang/async/fs",
   "moonbitlang/async/http",
   "moonbitlang/async/socket",
@@ -13,7 +12,6 @@ import {
   "moonbitlang/core/json",
   "moonbitlang/core/string",
   "moonbitlang/core/encoding/utf8",
-  "moonbitlang/core/debug",
 }
 
 supported_targets = "native"

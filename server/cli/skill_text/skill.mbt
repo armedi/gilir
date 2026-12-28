@@ -3,106 +3,106 @@ pub fn skill_markdown() -> String {
   (
     #|# Gilir manual
     #|
-    #|Gilir is a task queue for coding agents. This manual carries the workflows and
-    #|invariants; for flags and arguments, run `gilir --help` or
-    #|`gilir <command> --help`.
+    #|Gilir is a task queue for coding agents: tasks, their dependencies, their
+    #|comments and a record of the sessions that worked on them. It never starts,
+    #|watches or stops an agent. Whoever works a task, a person, an agent or an
+    #|orchestrator, moves it through its states with the commands below. This manual
+    #|carries the workflows and invariants; for flags and arguments, run
+    #|`gilir --help` or `gilir <command> --help`.
     #|
     #|## IDs
     #|
     #|`<task_id>` is the full task ID, including the `GILIR-` prefix. Project,
-    #|repository and comment IDs are bare positive integers.
+    #|repository and comment IDs are bare positive integers. Session IDs are whatever
+    #|your harness calls its sessions; Gilir stores them as given.
     #|
     #|## Task states
     #|
-    #|Every task is in exactly one state. The parent states are `backlog`, `todo`,
-    #|`in-progress`, `waiting`, `blocked`, `failed`, `in-review` and `done`; the
-    #|exact substate (`todo.changes_requested`, `waiting.input`,
-    #|`blocked.timeout_idle`, ...) is the task's `status`, and `status_detail` says
-    #|what it waits on or why it failed. `gilir list --status <parent>` matches every
-    #|substate below it.
+    #|Every task is in exactly one state:
     #|
-    #|- `backlog`: not queued. `todo`: queued for dispatch; `todo.changes_requested`
-    #|  and `todo.unblocked` go ahead of others at the same priority.
-    #|- `in-progress`: a dispatched OpenCode session tree is working. Subagents and
-    #|  background shells in the task worktree count as work.
-    #|- `waiting`: the session waits on a person, either a pending question or
-    #|  permission (`waiting.input`) or because it went idle without moving the task
-    #|  to review (`waiting.idle`). A waiting task keeps its concurrency slot.
-    #|- `blocked`: `blocked.manual` comes from `gilir block`. After 15 minutes in
-    #|  `waiting`, Gilir moves the task to `blocked.timeout_input` or
-    #|  `blocked.timeout_idle` and frees its slot so the queue moves on. The
-    #|  OpenCode session is never interrupted, and when the session continues, the
-    #|  task resumes `in-progress` by itself.
-    #|- `failed`: the session failed or vanished. Moving the task to `todo` retries
-    #|  it.
+    #|- `backlog`: written down, not queued.
+    #|- `todo`: queued. It is *ready* once every direct blocker is `done`.
+    #|- `in-progress`: claimed; someone is working on it.
+    #|- `blocked`: cannot proceed; `status_detail` says why.
+    #|- `in-review`: the work is finished and waits for a verdict.
+    #|- `done`: accepted.
     #|
-    #|Continuing any linked OpenCode session of a task moves it back to
-    #|`in-progress` automatically, except when it is `blocked.manual`: a manual block
-    #|is a human decision and OpenCode activity never lifts it.
+    #|Only `done` clears a dependency. Work in review may still change, so it keeps
+    #|its dependents waiting.
     #|
-    #|## Listing tasks
+    #|`gilir update <task_id> --status <status>` sets any state directly. Steps with
+    #|a rule of their own keep it, whichever command spells them:
     #|
-    #|`gilir list` shows the active queue only (everything except `backlog` and
-    #|`done`), grouped by urgency and capped at 30 rows. `--all` widens the scope
-    #|to every status, `--status <s1,s2>` selects comma-separated parent or leaf
-    #|states, and `--search <query>` matches every whitespace-separated term
-    #|case-insensitively across title, body and status detail in all statuses
-    #|(including backlog and done). The cap is independent of `--all`: use
-    #|`--limit <n>` for another cap or `--limit 0` for unlimited. The list rows
-    #|are summaries; run `gilir show <task_id>` for the full body and activity.
+    #|- into `blocked` needs `--message`, and only from `todo`, `in-progress` or
+    #|  `in-review`; the message becomes `status_detail` until the task leaves
+    #|  `blocked`.
+    #|- `in-review` to `todo` needs `--message`: the changes to make.
+    #|
+    #|Those messages are also recorded as comments.
+    #|
+    #|## Finding work
+    #|
+    #|`gilir list --ready` prints the tasks that can be claimed now, in the order to
+    #|take them: urgent, high, medium, low, then oldest first. Narrow it with `--repo`,
+    #|`--project` or `--priority`.
+    #|
+    #|Plain `gilir list` shows everything except `backlog` and `done`, most urgent
+    #|first, capped at 30 rows. `--all` widens it to every status, `--status <s1,s2>`
+    #|selects states, and `--search <query>` matches every term case-insensitively
+    #|across title, body and status detail in all states. `--limit <n>` changes the
+    #|cap and `--limit 0` removes it. Rows are summaries; `gilir show <task_id>` has
+    #|the body, comments, sessions and activity.
     #|
     #|## Working a task
     #|
-    #|The brief in your opening message is the task as dispatched. Run
-    #|`gilir show <task_id>` for later comments, and when resuming a prior attempt,
-    #|read its `sessions` and `activity` before editing.
-    #|
-    #|Work in the OpenCode worktree listed on the task's latest session, not in the
-    #|repository's main checkout. Gilir neither creates nor tracks branches. The
-    #|worktree is reused for every attempt, and Gilir never deletes it.
-    #|
-    #|### Updating a task
-    #|
-    #|Tag every write with your own actor. Comment edit and removal require the actor
-    #|that wrote the comment. A dispatched parent reads its session ID from
-    #|`sessions` in `gilir show <task_id>`; a subagent uses its own.
+    #|Tag every write with your own actor. Editing or removing a comment requires the
+    #|actor that wrote it.
     #|
     #|```sh
-    #|task_id='<task_id>'
-    #|session_id=ses_your_opencode_session
-    #|gilir comment "$task_id" "Progress: parser and tests are in place." --actor "agent:$session_id"
+    #|export GILIR_ACTOR="agent:$session_id"
+    #|
+    #|gilir claim "$task_id" --session "$session_id" --worktree "$PWD" --json
     #|```
     #|
-    #|When the work is ready, you must move the task to review yourself. Gilir never
-    #|does it for you: a session that stops without this step only reaches `waiting`,
-    #|and is blocked after 15 minutes.
+    #|The export lasts only as long as its shell. If your harness runs each command in
+    #|a new one, pass `--actor "agent:$session_id"` on every write instead; a write
+    #|with neither is recorded as `user`.
+    #|
+    #|`claim` moves a ready task from `todo` to `in-progress` and returns the whole
+    #|brief in one call: body, comments, blockers, repository path, recorded worktree
+    #|and earlier sessions. It is atomic: of two callers exactly one wins. A conflict
+    #|means the task was taken, moved, or still has a blocker that is not `done`; pick
+    #|another one. If earlier sessions or comments exist, read them before editing:
+    #|the task has been tried or reviewed before.
+    #|
+    #|`--session`, `--worktree` and `--url` are optional records for whoever looks at
+    #|the task later. When a further session takes over the same task, record it with
+    #|`gilir session add "$task_id" "$session_id" --worktree <path>`. Neither command
+    #|creates a worktree or a session, and recording one never changes the status.
     #|
     #|```sh
-    #|gilir update "$task_id" --status in-review --actor "agent:$session_id"
+    #|gilir comment "$task_id" "Parser and tests are in place."
+    #|gilir update "$task_id" --status in-review
+    #|gilir block "$task_id" --message "Needs the **ledger** credentials."
+    #|gilir unblock "$task_id" --message "Credentials are in the vault."
     #|```
     #|
-    #|If you cannot continue without a person, block the task instead of finishing
-    #|it:
+    #|- Move finished work to `in-review` yourself; nothing else will.
+    #|- Block a task you cannot continue without a person, and say exactly what you
+    #|  need. `unblock` returns it to `todo`, so it has to be claimed again.
+    #|- To give up a claim without blocking, move the task back to `todo`.
+    #|
+    #|## Reviewing
+    #|
+    #|Review only when asked to, and not work you did yourself unless your
+    #|instructions say so.
     #|
     #|```sh
-    #|gilir block "$task_id" --message "Waiting on the **ledger** migration." --actor "agent:$session_id"
+    #|gilir approve "$task_id"                                          # in-review -> done
+    #|gilir request-changes "$task_id" --message "Add a rounding test." # in-review -> todo
     #|```
     #|
-    #|Only `todo`, `in-progress` and `waiting` tasks can be blocked; `backlog` is not
-    #|queued, so there is nothing to block. A blocked task is never dispatched and
-    #|never reaches review, so its dependents stay held, and OpenCode activity never
-    #|lifts a manual block. Clearing the block takes an optional message:
-    #|
-    #|```sh
-    #|gilir unblock "$task_id" --message "Migration landed." --actor "agent:$session_id"
-    #|```
-    #|
-    #|Unblocking resumes a task whose session is still open, or returns it to
-    #|`todo.unblocked`, queued ahead of other tasks at the same priority. A task timed
-    #|out on a pending question or permission cannot be unblocked: answer it in the
-    #|OpenCode session `gilir show` links to, and the task resumes by itself.
-    #|
-    #|## Human-requested queue and planning work
+    #|## Planning work
     #|
     #|Only do these when the human asks.
     #|
@@ -118,47 +118,14 @@ pub fn skill_markdown() -> String {
     #|- Repository paths resolve on the service host, not yours. A repository shared
     #|  by several projects needs `--project` on `create`; a single-project
     #|  repository infers it.
-    #|- `create` defaults to `backlog`; `--status todo` enqueues it. Runtime states
-    #|  (`in-progress`, `waiting`, `blocked`, `failed`) cannot be set directly.
-    #|- `depend` requires both tasks in one project. A dependency clears when the
-    #|  blocker reaches `in-review` or `done`, so a blocked blocker keeps dependents
-    #|  waiting.
-    #|- `delete` refuses a task with a reserved dispatch attempt or with dependents.
-    #|  The audit history survives.
-    #|- Queue controls run only on the machine hosting the service, never through a
-    #|  remote `GILIR_URL`: `gilir service status`, `gilir service pause`,
-    #|  `gilir service resume`, `gilir service concurrency 2`, `gilir service reload`.
+    #|- `create` defaults to `backlog`; `--status todo` queues it.
+    #|- `depend` requires both tasks in one project and refuses a cycle.
+    #|- `delete` refuses a task that others depend on. The audit history survives.
+    #|- A task's repository cannot change once a worktree is recorded on it.
+    #|- `gilir service` commands act on the machine hosting the service, never on a
+    #|  remote `GILIR_URL`.
     #|- `gilir self-update` replaces the binary under the running service. When a
     #|  task needs a newer release, tell the human rather than running it.
-    #|
-    #|### Hooks
-    #|
-    #|Managed `gilir service` loads one hook object per `*.json` file from
-    #|`$XDG_DATA_HOME/gilir/hooks/` (default `~/.local/share/gilir/hooks/`);
-    #|non-`.json` files are ignored. After adding, editing, or removing a file, run
-    #|`gilir service reload` on the host. Standalone `gilir serve` loads hooks only
-    #|when `GILIR_HOOKS` points to a JSON array file (which overrides the default
-    #|folder if set on `gilir service`).
-    #|
-    #|```json
-    #|{"name": "watcher", "events": ["task.status_changed"], "command": ["/path/to/hook.sh"]}
-    #|```
-    #|
-    #|- Fields: `name` (cursor key, unique across files), optional `events`
-    #|  (defaults to task/dependency/session events), and exactly one of `command`
-    #|  (argv array, no shell, event JSON on stdin) or `url` (HTTP POST).
-    #|- Envelope: `{"id", "timestamp", "actor", "type", "data"}`. For
-    #|  `task.status_changed`, `data` has `task_id`, `old`, `new`, `reason`, `detail`.
-    #|  Other key events: `task.commented`, `session.outcome`.
-    #|- **30s timeout and process-group kill:** Finish synchronously within 30s —
-    #|  trigger long work via an async HTTP/API call before exiting 0. Gilir runs
-    #|  command hooks in their own process group and sends `SIGKILL` to the group on
-    #|  exit, terminating backgrounded children.
-    #|- New hooks start at the latest event (no history replay). Delivery is
-    #|  at-least-once with backoff retry (blocking only that hook's cursor). Command
-    #|  hooks receive `GILIR_ACTOR=hook:<name>`, `GILIR_EVENT_ID`, and the service's
-    #|  own `GILIR_URL` (OpenCode passwords stripped), and never receive their own
-    #|  writes back.
     #|
     #|### Writing task bodies
     #|
@@ -167,17 +134,34 @@ pub fn skill_markdown() -> String {
     #|or decide again: the outcome, the files and facts it needs, every decision
     #|already made with its reason, constraints, and completion criteria.
     #|
-    #|## Human-requested reviews
+    #|## Hooks
     #|
-    #|Review only when the human asks, and never approve a task you worked on.
-    #|Approval moves an `in-review` task to `done`. Requesting changes requires a
-    #|message, returns the task to `todo.changes_requested`, and records the message
-    #|as a comment:
+    #|Hooks run a command or call a URL when something changes in Gilir. Managed
+    #|`gilir service` loads one hook object per `*.json` file from
+    #|`$XDG_DATA_HOME/gilir/hooks/` (default `~/.local/share/gilir/hooks/`);
+    #|non-`.json` files are ignored. After adding, editing or removing a file, run
+    #|`gilir service reload` on the host. Standalone `gilir serve` loads hooks only
+    #|when `GILIR_HOOKS` points to a JSON array file (which overrides the default
+    #|folder if set on `gilir service`).
     #|
-    #|```sh
-    #|gilir approve '<task_id>' --actor "agent:$session_id"
-    #|gilir request-changes '<task_id>' --message "Add a rounding test." --actor "agent:$session_id"
+    #|```json
+    #|{"name": "notify", "events": ["task.status_changed"], "command": ["/path/to/hook.sh"]}
     #|```
+    #|
+    #|- Fields: `name` (cursor key, unique across files), optional `events`
+    #|  (defaults to task, dependency and session events), and exactly one of
+    #|  `command` (argv array, no shell, event JSON on stdin) or `url` (HTTP POST).
+    #|- Envelope: `{"id", "timestamp", "actor", "type", "data"}`. For
+    #|  `task.status_changed`, `data` has `task_id`, `old`, `new`, `reason`, `detail`.
+    #|  Other key events: `task.created`, `task.commented`, `session.linked`.
+    #|- **30s timeout and process-group kill:** finish synchronously within 30s, and
+    #|  trigger long work via an async HTTP/API call before exiting 0. Gilir runs
+    #|  command hooks in their own process group and sends `SIGKILL` to the group on
+    #|  exit, terminating backgrounded children.
+    #|- New hooks start at the latest event (no history replay). Delivery is
+    #|  at-least-once with backoff retry (blocking only that hook's cursor). Command
+    #|  hooks receive `GILIR_ACTOR=hook:<name>`, `GILIR_EVENT_ID` and the service's
+    #|  own `GILIR_URL`, and never receive their own writes back.
   ) +
   "\n"
 }

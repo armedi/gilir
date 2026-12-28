@@ -93,9 +93,9 @@ async fn start_locked(
     Some(record) => {
       let live = try_probe(record.url)
       match live {
-        Some(live) if live.instance == record.instance => {
+        Some(live) if live == record.instance => {
           if record_matches(record, requested, db_path) {
-            return running_status(record, live)
+            return running_status(record)
           }
           raise @protocol.Conflict(
             "gilir service is already running at \{record.url} for \{record.db_path}; run \"gilir service stop\" first",
@@ -272,8 +272,8 @@ async fn wait_until_ready(
             // path: a stale record may name a port another database's service
             // now answers on, so a mere successful probe is not enough.
             match live {
-              Some(live) if live.instance == instance =>
-                return running_status(record, live)
+              Some(live) if live == instance =>
+                return running_status(record)
               _ => ()
             }
           }
@@ -372,14 +372,14 @@ async fn stop_locked(paths : ServicePaths) -> @json.Json raise @protocol.AppErro
     // an unrelated process.
     let live = try_probe(record.url)
     match live {
-      Some(live) if live.instance == record.instance => ()
+      Some(live) if live == record.instance => ()
       _ => {
         remove_record(paths)
         return stopped_result(false)
       }
     }
   }
-  // The listener closes before the watcher, hooks and store finish, so wait
+  // The listener closes before the hooks and store finish, so wait
   // for the database lock rather than for HTTP to fail.
   let deadline = @sys.monotonic_ms() + STOP_TIMEOUT_MS
   while database_lock_held(record.db_path) {
@@ -417,7 +417,7 @@ async fn restart_service(
     Some(record) => {
       let live = try_probe(record.url)
       match live {
-        Some(live) if live.instance == record.instance => Some(record)
+        Some(live) if live == record.instance => Some(record)
         _ => None
       }
     }
@@ -457,8 +457,8 @@ async fn query_service_status() -> @json.Json raise @protocol.AppError {
   }
   match live {
     // Another service reused this address; this record is stale.
-    Some(live) if live.instance == record.instance =>
-      running_status(record, live)
+    Some(live) if live == record.instance =>
+      running_status(record)
     _ => stopped_status(paths.log)
   }
 }
@@ -487,7 +487,7 @@ async fn reload_service() -> @json.Json raise @protocol.AppError {
       )
   }
   match live {
-    Some(live) if live.instance == record.instance => ()
+    Some(live) if live == record.instance => ()
     _ =>
       raise @protocol.Conflict(
         "gilir service at \{record.url} is not the one recorded in \{paths.state}; run \"gilir service status\"",
@@ -544,65 +544,6 @@ async fn reload_service() -> @json.Json raise @protocol.AppError {
 }
 
 ///|
-/// The host-local path for pause, resume and concurrency: the singleton
-/// record, never `GILIR_URL`, checked for a held database lock and the live
-/// instance before `service.update` is forwarded.
-async fn update_service_queue(
-  actor : String,
-  args : @json.Json,
-) -> @json.Json raise @protocol.AppError {
-  let paths = service_paths()
-  guard read_record(paths) is Some(record) else {
-    raise @protocol.Conflict(
-      "gilir service is not running; start it with \"gilir service start\"",
-    )
-  }
-  if !database_lock_held(record.db_path) {
-    raise @protocol.Conflict(
-      "gilir service is not running (stale state file \{paths.state}); start it with \"gilir service start\"",
-    )
-  }
-  let live = try {
-    Some(probe_status(record.url))
-  } catch {
-    error =>
-      raise @protocol.Internal(
-        "gilir service is not responding at \{record.url}: \{error_text(error)}",
-      )
-  }
-  match live {
-    Some(live) if live.instance == record.instance => ()
-    _ =>
-      raise @protocol.Conflict(
-        "gilir service at \{record.url} is not the one recorded in \{paths.state}; run \"gilir service status\"",
-      )
-  }
-  let result = call_service(record.url, "service.update", actor, args)
-  // Queue settings are stored as epoch milliseconds, but main prints
-  // `updated_at` as RFC 3339 text, so the CLI boundary formats it.
-  format_queue_result(result)
-}
-
-///|
-/// Replace a queue result's numeric `updated_at` with main's RFC 3339 text.
-/// A result of any other shape is passed through unchanged.
-fn format_queue_result(value : @json.Json) -> @json.Json {
-  guard value is @json.Json::Object(fields) else { return value }
-  guard fields.get("updated_at") is Some(@json.Json::Number(ms, ..)) else {
-    return value
-  }
-  let formatted : Map[String, @json.Json] = Map([])
-  for key, field in fields {
-    if key == "updated_at" {
-      formatted[key] = @json.Json::string(@domain.format_time(ms.to_int64()))
-    } else {
-      formatted[key] = field
-    }
-  }
-  @json.Json::object(formatted)
-}
-
-///|
 /// Largest reply a lifecycle probe reads. Commands return small objects; a
 /// larger body is not Gilir's and must not be buffered.
 const MAX_RESPONSE_BYTES : Int32 = 1 << 20
@@ -640,16 +581,16 @@ async fn read_bounded(body : &@io.Reader, limit : Int32) -> String {
 
 ///|
 /// Ask a service for `service.status` over its public API.
-async fn probe_status(url : String) -> LiveStatus raise @protocol.AppError {
+async fn probe_status(url : String) -> String raise @protocol.AppError {
   let value = call_service(url, "service.status", "", @json.Json::object(Map([])))
-  decode_live_status(value) catch {
+  decode_live_instance(value) catch {
     Failure(message) => raise @protocol.Internal(message)
   }
 }
 
 ///|
-/// The live status at `url`, or `None` when it does not answer as a service.
-async fn try_probe(url : String) -> LiveStatus? noraise {
+/// The instance serving `url`, or `None` when it does not answer as a service.
+async fn try_probe(url : String) -> String? noraise {
   Some(probe_status(url)) catch {
     _ => None
   }

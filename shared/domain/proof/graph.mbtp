@@ -1,0 +1,25 @@
+///|
+/// The part of an acyclic graph's reachability that inserting `task -> blocker`
+/// depends on, for every task `x`:
+///
+/// - `cyclic[x]`: `x` reaches itself
+/// - `to_task[x]`: `x` reaches `task`
+/// - `from_blocker[x]`: `blocker` reaches `x`
+///
+/// The last clause is transitivity through `x`.
+predicate acyclic_graph(
+  cyclic : FixedArray[Bool],
+  to_task : FixedArray[Bool],
+  from_blocker : FixedArray[Bool],
+  task : Int,
+  blocker : Int
+) {
+  0 <= task && task < cyclic.length() &&
+  0 <= blocker && blocker < cyclic.length() &&
+  to_task.length() == cyclic.length() &&
+  from_blocker.length() == cyclic.length() &&
+  to_task[blocker] == from_blocker[task] &&
+  (∀ x : Int, 0 <= x && x < cyclic.length() → !cyclic[x]) &&
+  (∀ x : Int, 0 <= x && x < cyclic.length() →
+    from_blocker[x] && to_task[x] → to_task[blocker])
+}

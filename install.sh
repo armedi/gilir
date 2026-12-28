@@ -279,7 +279,7 @@ path_hint() {
   esac
 
   printf '\n%s is not on PATH. Add it with:\n  %s\nand restart your shell.\n' "$dir" "$hint"
-  printf 'OpenCode agents run gilir too, so the OpenCode server needs it on PATH as well.\n'
+  printf 'Coding agents run gilir too, so whatever launches them needs it on PATH as well.\n'
 }
 
 # Remove what a failed or interrupted run left behind and keep its status. An
