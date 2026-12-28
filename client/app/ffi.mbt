@@ -398,9 +398,10 @@ extern "js" fn js_bind_graph_gestures(
   #|  const release = (event) => {
   #|    if (!pointers.delete(event.pointerId) || pointers.size > 0) return
   #|    canvas.removeAttribute('data-panning')
-  #|    if (moved) {
-  #|      if (camera) finish()
-  #|    } else if (!onControl && event.type === 'pointerup') onBackground()
+  #|    // A press without movement can still outlast the wheel timer, which then
+  #|    // leaves its zoom for this release to report.
+  #|    if (camera) finish()
+  #|    if (!moved && !onControl && event.type === 'pointerup') onBackground()
   #|  }
   #|  document.addEventListener('pointerup', release)
   #|  document.addEventListener('pointercancel', release)
