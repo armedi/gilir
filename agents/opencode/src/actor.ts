@@ -1,6 +1,6 @@
 import { basename } from "node:path"
 
-const POSIX_SHELLS = new Set(["sh", "bash", "zsh", "dash", "ksh"])
+const POSIX_SHELLS = new Set(["sh", "bash", "zsh", "dash", "ash", "ksh"])
 
 /**
  * Make `gilir` writes in an agent's shell command carry the agent's session.

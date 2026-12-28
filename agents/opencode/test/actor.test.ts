@@ -23,6 +23,10 @@ test("a command typed by the user keeps the default actor", () => {
   expect(actor("gilir", {})).toBe("user")
 })
 
+test("ash, the default shell on Alpine, carries the session too", () => {
+  expect(withActor("gilir list", "/bin/ash")).toContain("GILIR_ACTOR=")
+})
+
 test("other commands and shells without POSIX syntax are left alone", () => {
   expect(withActor("git status", "/bin/bash")).toBe("git status")
   expect(withActor("gilir list", "/usr/bin/fish")).toBe("gilir list")

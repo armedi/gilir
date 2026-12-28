@@ -40,20 +40,30 @@ pub async fn run(
   // leading token keeps the later help and validation checks on the same path
   // as `gilir version`.
   let mut positionals = args.positionals
+  let mut before_separator = args.before_separator
   if args.version {
     let with_version = ["version"]
     for positional in positionals {
       with_version.push(positional)
     }
     positionals = with_version
+    before_separator = before_separator + 1
   }
 
-  // `-h` is `--help`, but only in the command position, so a value such as
-  // `gilir comment GILIR-1 -h` still reaches the command as written.
+  // `-h` is `--help`, but only before the command or right after a command or
+  // group name, so a value such as `gilir comment GILIR-1 -h` still reaches the
+  // command as written. After `--` it is always a value.
   let mut help = args.help
-  if positionals.length() > 0 && positionals[0] == "-h" {
-    help = true
-    positionals = positionals[1:].to_owned()
+  match short_help_index(positionals, before_separator) {
+    Some(index) => {
+      help = true
+      let without = positionals[:index].to_owned()
+      for positional in positionals[index + 1:] {
+        without.push(positional)
+      }
+      positionals = without
+    }
+    None => ()
   }
 
   if help {

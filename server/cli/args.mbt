@@ -10,6 +10,8 @@
 ///|
 pub(all) struct Arguments {
   positionals : Array[String]
+  /// How many leading positionals came before `--`. The rest are literal values.
+  before_separator : Int32
   json : Bool
   help : Bool
   version : Bool
@@ -33,6 +35,7 @@ pub fn parse_arguments(
   known_bool_flags : Map[String, Bool],
 ) -> (Arguments, String?) {
   let positionals : Array[String] = []
+  let mut before_separator : Int32? = None
   let flags : Map[String, String] = Map([])
   let flag_order : Array[String] = []
   let seen : Map[String, Bool] = Map([])
@@ -51,6 +54,7 @@ pub fn parse_arguments(
   while i < args.length() {
     let arg = args[i]
     if arg == "--" {
+      before_separator = Some(positionals.length())
       let mut rest = i + 1
       while rest < args.length() {
         positionals.push(args[rest])
@@ -173,6 +177,7 @@ pub fn parse_arguments(
   }
   let arguments : Arguments = {
     positionals,
+    before_separator: before_separator.unwrap_or(positionals.length()),
     json,
     help,
     version,

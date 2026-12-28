@@ -159,6 +159,20 @@ async test "flag placement and actor precedence" {
       "ok\n",
     ),
     (
+      ["comment", "GILIR-7", "-h"],
+      "user",
+      "task.comment",
+      obj([("id", str("GILIR-7")), ("message", str("-h"))]),
+      "ok\n",
+    ),
+    (
+      ["create", "--repo", "1", "--", "-h"],
+      "user",
+      "task.create",
+      obj([("title", str("-h")), ("repo_id", id(1))]),
+      "ok\n",
+    ),
+    (
       ["create", "-v", "--repo", "1"],
       "user",
       "task.create",
@@ -843,6 +857,10 @@ async test "help dispatches per command and group" {
     ),
     (["-h"], ["Usage:", "Task states:"]),
     (["-h", "claim"], ["gilir claim <task-id>"]),
+    (["claim", "-h"], ["gilir claim <task-id>"]),
+    (["service", "-h"], ["gilir service <command> [arguments]"]),
+    (["service", "start", "-h"], ["gilir service start [--host <host>]"]),
+    (["--version", "-h"], ["gilir version", "are aliases"]),
     (
       ["service", "--help"],
       [

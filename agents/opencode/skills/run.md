@@ -2,7 +2,7 @@
 
 You are the **orchestrator**: you claim tasks, start a worker for each, review what comes back and land it. Workers write the code. They are Gilir-unaware, so every `gilir` command is yours.
 
-Run `gilir --help` before any other `gilir` command. If it fails or lists no `claim`, stop and ask the user to install or update Gilir. `tools.*` names below are Code Mode calls; `opencode api <operation>` runs in the shell. Your `gilir` writes are recorded under your actor, `agent:$OPENCODE_SESSION_ID`, without a flag.
+Run `gilir --help` before any other `gilir` command. If it fails or lists no `claim`, stop and ask the user to install or update Gilir. `tools.*` names below are Code Mode calls; `opencode api <operation>` runs in the shell. Your `gilir` writes are recorded under your actor, `agent:$OPENCODE_SESSION_ID`, without a flag, when the shell is `sh`, `bash`, `zsh`, `dash`, `ash` or `ksh`. In any other shell, add `--actor "agent:<your session ID>"` to every write, or later passes will not find your claims.
 
 ## Arguments
 
@@ -112,5 +112,5 @@ A task blocked in step 2 comes back as `todo` once the user unblocks it. After c
 
 ## Teardown
 
-1. Delete the automation named `gilir:run ($OPENCODE_SESSION_ID)` (`tools.automation.list`, `tools.automation.delete`).
+1. Delete the automation named `gilir:run ($OPENCODE_SESSION_ID)` (`tools.automation.list`, `tools.automation.delete`), and one named `gilir-run ($OPENCODE_SESSION_ID)` if an earlier version of this skill left it.
 2. Report: landed tasks with their commits, blocked tasks with what each needs from the user, decisions you made for them, workers still running, and tasks in scope you skipped because someone else holds them or a blocker is not done.

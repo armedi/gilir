@@ -63,6 +63,34 @@ fn group_summaries() -> Map[String, String] {
 }
 
 ///|
+/// Where `-h` stands for `--help`: first, or right after a group or command
+/// name. `limit` is the number of positionals before `--`.
+fn short_help_index(positionals : Array[String], limit : Int32) -> Int32? {
+  let is_help = fn(index : Int32) { index < limit && positionals[index] == "-h" }
+  if is_help(0) {
+    return Some(0)
+  }
+  if limit < 2 {
+    return None
+  }
+  let first = canonical_command_name(positionals[0])
+  let commands = command_by_path()
+  if group_names().contains(first) {
+    if is_help(1) {
+      return Some(1)
+    }
+    if is_help(2) && commands.contains(first + " " + positionals[1]) {
+      return Some(2)
+    }
+    return None
+  }
+  if is_help(1) && commands.contains(first) {
+    return Some(1)
+  }
+  None
+}
+
+///|
 /// The help page for a command path. An unknown first token falls back to the
 /// general help; a group with an unknown sub-command shows the group help.
 pub fn help_for(positionals : Array[String]) -> String {
@@ -147,7 +175,7 @@ pub fn general_help() -> String {
   builder.write_string("  --json           Machine-readable JSON output\n")
   builder.write_string("  --help, -h       Show help\n")
   builder.write_string("  --version, -v    Print the version\n")
-  builder.write_string("\nUse -- to pass values that begin with --.\n\n")
+  builder.write_string("\nUse -- to pass values that begin with --, or a first value of -h.\n\n")
   builder.write_string(workflow_guide())
   builder.to_string()
 }
@@ -178,7 +206,7 @@ fn group_help(group : String) -> String {
     )
     builder.write_string(hooks_guide())
   }
-  builder.write_string("\nGlobal options: --actor <actor>, --json, --help\n")
+  builder.write_string("\nGlobal options: --actor <actor>, --json, --help, -h\n")
   builder.to_string()
 }
 
@@ -220,7 +248,7 @@ pub fn Spec::help_text(self : Spec) -> String {
     "  --actor <actor>  Audit identity (default: GILIR_ACTOR or \"user\")\n",
   )
   builder.write_string("  --json           Machine-readable JSON output\n")
-  builder.write_string("  --help           Show help\n")
+  builder.write_string("  --help, -h       Show help\n")
   builder.to_string()
 }
 
