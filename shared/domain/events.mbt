@@ -69,7 +69,7 @@ pub(all) enum DomainEvent {
   RepoRemoved(repo_id~ : Int64)
   TaskCreated(task~ : Task)
   TaskUpdated(task~ : Task, old~ : Task, patch~ : TaskPatch)
-  TaskDeleted(task_id~ : TaskId)
+  TaskDeleted(task~ : Task)
   TaskStatusChanged(
     task_id~ : TaskId,
     old_status~ : TaskStatus,
@@ -167,8 +167,13 @@ pub fn EventEnvelope::to_json(self : EventEnvelope) -> @json.Json {
         "old": patch.old_json(old),
         "new": patch.new_json(),
       })
-    TaskDeleted(task_id~) =>
-      @json.Json::object({ "task_id": @json.Json::string(task_id.to_string()) })
+    // The task can no longer be looked up, so the event says where it was.
+    TaskDeleted(task~) =>
+      @json.Json::object({
+        "task_id": @json.Json::string(task.id.to_string()),
+        "project_id": int64_json(task.project_id),
+        "repo_id": int64_json(task.repo_id),
+      })
     TaskStatusChanged(task_id~, old_status~, new_status~, reason~, detail~) =>
       @json.Json::object({
         "task_id": @json.Json::string(task_id.to_string()),
