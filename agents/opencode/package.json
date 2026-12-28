@@ -1,0 +1,30 @@
+{
+  "name": "opencode-gilir",
+  "version": "0.1.0",
+  "description": "OpenCode plugin for Gilir: skills to write tasks and work through the queue.",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "files": [
+    "src",
+    "skills",
+    "README.md"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/armedi/gilir.git",
+    "directory": "agents/opencode"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "bun test"
+  },
+  "dependencies": {
+    "@opencode/plugin": "^2.6.7"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.3.0",
+    "typescript": "^5.9.3"
+  }
+}

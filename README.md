@@ -15,7 +15,7 @@ client for that service and never opens SQLite itself.
 Gilir does not run agents. It has no scheduler and knows no harness: whoever
 works a task claims it, records the session and worktree if they like, and moves
 it to review. That can be a person, an agent in any harness, or an orchestrator
-such as the [`gilir-run`](#agent-skills) skill.
+such as [`gilir:run`](#opencode-plugin).
 
 It is written in MoonBit end to end:
 
@@ -23,6 +23,7 @@ It is written in MoonBit end to end:
 shared/   target-agnostic domain and protocol (ADTs, JSON codecs, proofs)
 server/   native service: SQLite, HTTP/SSE, hooks, CLI, self-update
 client/   JS dashboard built with Rabbita (Elm/TEA)
+agents/   integrations that know one harness, such as OpenCode
 ```
 
 ## Install
@@ -88,30 +89,36 @@ points at a different release base; a plain-HTTP mirror needs
 
 There is no npm launcher or Windows build.
 
-### Agent skills
+### OpenCode plugin
 
-Install the skills so coding agents pick up the manual whenever a request
-mentions gilir or a `GILIR-<n>` task:
+```sh
+opencode plugin add 'github:armedi/gilir#main::path:agents/opencode'
+```
+
+The plugin gives OpenCode three skills and records each agent's `gilir` writes
+under its session ID. Mention a skill in a prompt to use it:
+
+- `gilir` loads by itself when a request mentions gilir or a `GILIR-<n>` task,
+  and points the agent at `gilir --help`.
+- `@gilir:write <what>` turns an idea or the conversation into well-formed tasks,
+  and creates them once you approve.
+- `@gilir:run [instructions | stop]` works through ready tasks: it claims them,
+  starts a worker session for each in its own worktree, reviews the result,
+  merges it locally and approves the task. By default it takes the current
+  repository's tasks, two at a time, and stops when none are left.
+
+See [`agents/opencode`](agents/opencode/README.md) for details.
+
+### Other harnesses
+
+A small skill points agents in any harness at `gilir --help`, which comes from
+the installed binary and so matches the version you run:
 
 ```sh
 npx skills add armedi/gilir
 ```
 
-The `gilir` skill points agents at `gilir skill`, which prints the manual
-embedded in the installed binary, so it stays in step with the version you run.
-
-The package also includes the user-invoked `gilir-run` skill, an orchestrator
-that claims ready tasks, starts a worker session for each in its own worktree,
-reviews the result, merges it locally and approves the task. Its
-[`SKILL.md`](skills/gilir-run/SKILL.md) names the harness it drives.
-
-- `gilir-run` works through the current repository's ready tasks, two at a time,
-  and stops when none are left.
-- `gilir-run <instructions>` takes a scope, a concurrency, a cutoff to keep
-  watching until, or rules of your own.
-- `gilir-run stop` ends the run and reports.
-
-Any other harness can do the same with [`claim`](#claiming-work).
+An orchestrator for another harness can be built on [`claim`](#claiming-work).
 
 ## Build
 
@@ -239,7 +246,7 @@ the service must be running. If it cannot be reached, the command exits with an
 error naming the target and never opens a local database or retries the
 request. `gilir serve` runs the service itself.
 `service start|stop|restart|status|reload` read the local service record and
-never use `GILIR_URL`; `--help`, `gilir skill`,
+never use `GILIR_URL`; `--help`,
 `gilir version`, and `gilir self-update` use no service. Add `--json` to get
 machine-readable output on stdout.
 
@@ -274,8 +281,8 @@ gilir service reload                               # hot-reload hooks without re
 gilir delete GILIR-1                             # keep the audit history
 gilir self-update --check                        # newer release? changes nothing
 gilir self-update                                # replace an install.sh binary in place
-gilir --help
-gilir skill                                      # embedded agent manual
+gilir --help                                     # states, workflow and every command
+gilir claim --help                               # one command's flags and rules
 gilir --version                                  # or: gilir -v, gilir version
 ```
 

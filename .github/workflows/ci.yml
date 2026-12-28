@@ -41,3 +41,15 @@ jobs:
           ./scripts/e2e-service.sh
           ./scripts/e2e-selfupdate.sh
           ./scripts/e2e-install.sh
+
+  opencode-plugin:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: agents/opencode
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+      - run: bun install --frozen-lockfile
+      - run: bun run typecheck
+      - run: bun test

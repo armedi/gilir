@@ -11,6 +11,9 @@ Gilir is a MoonBit workspace. The three members are:
 - `client/` — JS Rabbita dashboard. Pure TEA `update`; effects call
   `shared/protocol` over `POST /api/v1/rpc`.
 
+Outside the workspace, `agents/opencode/` is the OpenCode plugin (TypeScript,
+Bun): `bun install`, `bun run typecheck` and `bun test` from that directory.
+
 ## Commands
 
 ```sh
@@ -57,8 +60,11 @@ gilir service stop
 - Server-internal task IDs are integers; `GILIR-<n>` is formatted only at the
   CLI/UI boundary.
 - Gilir is harness-agnostic: it never starts, watches or prompts an agent. Code
-  that knows a harness belongs in a skill (`skills/gilir-run`), and session and
-  worktree records stay passive.
+  that knows a harness belongs in `agents/<harness>/`; `skills/` works in any
+  harness. Session and worktree records stay passive.
+- `--help` is the only manual and covers how Gilir behaves: a command's rules go
+  in its `Spec.notes`, the rest in `server/cli/guide.mbt`. How to write a good
+  task belongs in `agents/opencode/skills/write.md`.
 - Statuses are flat: `backlog`, `todo`, `in-progress`, `blocked`, `in-review`,
   `done`. Only `done` clears a dependency. Status rules live in
   `shared/domain.step` and `update_trigger`; the store and the dashboard ask
