@@ -74,19 +74,6 @@ pub async fn run(
   }
 
   match spec.kind {
-    Skill => {
-      let manual = @skill_text.skill_markdown()
-      if args.json {
-        return {
-          code: 0,
-          stdout: json_text(@json.Json::object({
-            "skill": @json.Json::string(manual),
-          })),
-          stderr: "",
-        }
-      }
-      return { code: 0, stdout: text_block(manual), stderr: "" }
-    }
     Version => {
       if args.json {
         return {

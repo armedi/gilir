@@ -88,17 +88,17 @@ pub fn help_for(positionals : Array[String]) -> String {
 }
 
 ///|
-/// The top-level help: every command grouped by area, plus the global options
-/// and the trailer about IDs and `--`.
+/// The top-level help: every command grouped by area, the global options and
+/// the workflow guide.
 pub fn general_help() -> String {
   let builder = StringBuilder()
   builder.write_string(
     "gilir tracks projects, repositories, and tasks for coding agents.\n",
   )
   builder.write_string(
-    "Agents: run `gilir skill` first; it prints the workflows and invariants\n",
+    "Before using a command for the first time, run `gilir <command> --help`: its\n",
   )
-  builder.write_string("this help omits.\n\n")
+  builder.write_string("rules are there, not here.\n\n")
   builder.write_string(
     "Usage:\n  gilir [--actor <actor>] [--json] <command> [arguments]\n\n",
   )
@@ -147,13 +147,8 @@ pub fn general_help() -> String {
   builder.write_string("  --json           Machine-readable JSON output\n")
   builder.write_string("  --help           Show help\n")
   builder.write_string("  --version, -v    Print the version\n")
-  builder.write_string(
-    "\nProject, repository, and comment IDs are positive integers. Task IDs\n",
-  )
-  builder.write_string(
-    "carry the GILIR- prefix, for example GILIR-42. Use -- to pass values that\n",
-  )
-  builder.write_string("begin with --.\n")
+  builder.write_string("\nUse -- to pass values that begin with --.\n\n")
+  builder.write_string(workflow_guide())
   builder.to_string()
 }
 
@@ -177,15 +172,25 @@ fn group_help(group : String) -> String {
     }
     builder.write_string("  " + pad_right(usage, 32) + "  " + spec.summary + "\n")
   }
+  if group == "service" {
+    builder.write_string(
+      "\nThese act on the machine hosting the service, never on a remote GILIR_URL.\n\n",
+    )
+    builder.write_string(hooks_guide())
+  }
   builder.write_string("\nGlobal options: --actor <actor>, --json, --help\n")
   builder.to_string()
 }
 
 ///|
-/// One command's page: usage, summary, its own options, then the global ones.
+/// One command's page: usage, summary, notes, its own options, then the global
+/// ones.
 pub fn Spec::help_text(self : Spec) -> String {
   let builder = StringBuilder()
   builder.write_string("Usage:\n  " + self.usage + "\n\n" + self.summary + "\n")
+  if self.notes.length() > 0 {
+    builder.write_string("\n" + self.notes + "\n")
+  }
   if self.flags.length() + self.bool_flags.length() > 0 {
     builder.write_string("\nOptions:\n")
     for flag in self.flags {

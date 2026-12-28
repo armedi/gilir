@@ -672,52 +672,6 @@ async test "no arguments is a missing command" {
 }
 
 ///|
-async test "skill prints the manual and its json payload" {
-  let executor = recorder()
-  let plain = run_cli(executor, ["skill"])
-  assert_eq(plain.code, 0)
-  assert_eq(plain.stderr, "")
-  assert_false(plain.stdout.has_prefix("---"))
-  for want in [
-    "gilir show <task_id>",
-    "gilir list --ready",
-    "gilir claim \"$task_id\" --session",
-    "gilir session add \"$task_id\"",
-    "--search <query>",
-    "--limit 0",
-    "gilir comment \"$task_id\"",
-    "GILIR_ACTOR=\"agent:$session_id\"",
-    "gilir update \"$task_id\" --status in-review",
-    "gilir --help",
-    "gilir repo add /srv/payments",
-    "### Writing task bodies",
-    "gilir block \"$task_id\" --message",
-    "gilir request-changes \"$task_id\" --message",
-    "gilir service reload",
-    "$XDG_DATA_HOME/gilir/hooks/",
-    "GILIR_HOOKS",
-    "SIGKILL",
-  ] {
-    assert_true(plain.stdout.contains(want), msg="skill missing \{want}")
-  }
-  let json = run_cli(executor, ["skill", "--json"])
-  assert_eq(json.code, 0)
-  assert_eq(json.stderr, "")
-  let payload = @json.parse(json.stdout) catch { _ => panic() }
-  let text = match payload {
-    @json.Json::Object(fields) =>
-      match fields.get("skill") {
-        Some(@json.Json::String(value)) => value
-        _ => panic()
-      }
-    _ => panic()
-  }
-  // The plain manual already ends with its one newline.
-  assert_eq(text, plain.stdout)
-  assert_eq(executor.calls.length(), 0)
-}
-
-///|
 async test "version has four spellings and a json form" {
   let wants : Array[Array[String]] = [
     ["version"],
@@ -880,9 +834,11 @@ async test "help dispatches per command and group" {
         "service start [--host <host>] [--port <port>] [--db <path>]",
         "service status",
         "Local commands:",
-        "skill",
         "version",
         "--version, -v    Print the version",
+        "run `gilir <command> --help`",
+        "Task states:",
+        "--actor \"agent:<session-id>\"",
       ],
     ),
     (
@@ -893,6 +849,9 @@ async test "help dispatches per command and group" {
         "restart [--host <host>] [--port <port>] [--db <path>]",
         "reload",
         "status",
+        "$XDG_DATA_HOME/gilir/hooks/",
+        "GILIR_HOOKS",
+        "SIGKILL",
       ],
     ),
     (
@@ -933,6 +892,7 @@ async test "help dispatches per command and group" {
         "gilir create <title> --repo <id> [--project <id>]",
         "--repo <id>                 Repository ID (required)",
         "--project <id>              Project ID",
+        "The body is the whole brief",
       ],
     ),
     (

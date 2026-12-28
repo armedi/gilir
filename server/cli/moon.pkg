@@ -6,7 +6,6 @@ import {
   "gilir/server/hooks",
   "gilir/server/updater",
   "gilir/server/version",
-  "gilir/server/cli/skill_text",
   "gilir/server/sys",
   "moonbitlang/async",
   "moonbitlang/async/http",

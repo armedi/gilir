@@ -17,8 +17,6 @@ pub(all) suberror Usage {
 pub(all) enum CommandKind {
   /// Sent to the service over the command API.
   Execute
-  /// `gilir skill`: the embedded manual.
-  Skill
   /// `gilir version`: the binary's version.
   Version
   /// `gilir self-update`: local update, listed with the other local commands.
@@ -44,6 +42,9 @@ pub(all) struct Spec {
   wire : String
   usage : String
   summary : String
+  /// Rules and behavior the usage line cannot show, printed on the command's own
+  /// help page.
+  notes : String
   positionals : Array[String]
   /// Positionals accepted after the required ones. Every command defaults to
   /// none, so positional counts stay strict unless a command opts in.
@@ -68,6 +69,7 @@ fn spec(
   wire? : String = "",
   usage? : String = "",
   summary? : String = "",
+  notes? : String = "",
   positionals? : Array[String] = [],
   optional? : Int = 0,
   flags? : Array[String] = [],
@@ -84,6 +86,7 @@ fn spec(
     wire,
     usage,
     summary,
+    notes,
     positionals,
     optional,
     flags,
@@ -162,6 +165,9 @@ pub fn command_specs() -> Array[Spec] {
       wire="repo.add",
       usage="gilir repo add <path> [--project <id>]",
       summary="Add a repository, creating a project from its basename when --project is omitted.",
+      notes=(
+        #|The path resolves on the service host, not on yours.
+      ),
       positionals=["<path>"],
       flags=["project"],
       build=Some(fn(positionals, flags) raise Usage {
@@ -215,6 +221,18 @@ pub fn command_specs() -> Array[Spec] {
       wire="task.list",
       usage="gilir list [--project <id>] [--repo <id>] [--status <s1,s2>] [--priority <priority>] [--search <query>] [--limit <n>] [--all | --ready]",
       summary="List tasks, most urgent first. --ready lists the ones that can be claimed now.",
+      notes=(
+        #|Without --all, --status, --search or --ready, backlog and done are left out.
+        #|--status takes comma-separated states. --search matches every
+        #|whitespace-separated term, case-insensitively, across title, body and status
+        #|detail in all states.
+        #|
+        #|--ready is in the order to take tasks: urgent, high, medium, low, then oldest
+        #|first. It cannot be combined with --all or --status.
+        #|
+        #|Rows are summaries, capped at 30 whatever the scope; --limit 0 removes the
+        #|cap. `gilir show <task-id>` has the body, comments, sessions and activity.
+      ),
       flags=["project", "repo", "status", "priority", "search", "limit"],
       bool_flags=["all", "ready"],
       build=Some(fn(_positionals, flags) raise Usage {
@@ -273,6 +291,13 @@ pub fn command_specs() -> Array[Spec] {
       wire="task.create",
       usage="gilir create <title> --repo <id> [--project <id>] [--body <markdown>] [--status <status>] [--priority <priority>]",
       summary="Create a task.",
+      notes=(
+        #|A task starts in backlog; --status todo queues it. A repository in several
+        #|projects needs --project; otherwise the project is inferred.
+        #|
+        #|The body is the whole brief: whoever claims the task sees only what is
+        #|written there.
+      ),
       positionals=["<title>"],
       flags=["project", "repo", "body", "status", "priority"],
       required=["repo"],
@@ -306,6 +331,9 @@ pub fn command_specs() -> Array[Spec] {
       wire="task.delete",
       usage="gilir delete <task-id>",
       summary="Delete a task, its comments and its session records.",
+      notes=(
+        #|Refused while another task depends on it. The activity history survives.
+      ),
       positionals=["<task-id>"],
       build=Some(fn(positionals, _flags) raise Usage {
         @json.Json::object({
@@ -318,6 +346,17 @@ pub fn command_specs() -> Array[Spec] {
       wire="task.update",
       usage="gilir update <task-id> [--title <title>] [--body <markdown>] [--repo <id>] [--status <status>] [--priority <priority>] [--message <markdown>]",
       summary="Update task fields. Moving to blocked, or from in-review to todo, requires --message.",
+      notes=(
+        #|--status sets any state directly, except where a step has a rule of its own:
+        #|
+        #|- To blocked: only from todo, in-progress or in-review, and --message says
+        #|  why. It becomes status_detail until the task leaves blocked.
+        #|- From in-review to todo: --message says what to change.
+        #|
+        #|Both messages are also recorded as comments.
+        #|
+        #|The repository cannot change once a worktree is recorded on the task.
+      ),
       positionals=["<task-id>"],
       flags=["title", "body", "repo", "status", "priority", "message"],
       build=Some(fn(positionals, flags) raise Usage {
@@ -338,6 +377,17 @@ pub fn command_specs() -> Array[Spec] {
       wire="task.claim",
       usage="gilir claim <task-id> [--session <id>] [--worktree <path>] [--url <url>]",
       summary="Atomically move a ready todo task to in-progress and print its full brief. Fails if it is already claimed or a blocker is not done.",
+      notes=(
+        #|Of two callers exactly one wins. A conflict means the task was taken, moved,
+        #|or still has a blocker that is not done: pick another one.
+        #|
+        #|The brief has the body, comments, blockers, repository path, recorded worktree
+        #|and earlier sessions. When there are earlier sessions or comments, the task has
+        #|been tried or reviewed before: read them before editing.
+        #|
+        #|--session, --worktree and --url are records for whoever looks at the task
+        #|later. Claiming creates neither a session nor a worktree.
+      ),
       positionals=["<task-id>"],
       flags=["session", "worktree", "url"],
       build=Some(fn(positionals, flags) raise Usage {
@@ -356,6 +406,9 @@ pub fn command_specs() -> Array[Spec] {
       wire="task.session.add",
       usage="gilir session add <task-id> <session-id> [--worktree <path>] [--url <url>]",
       summary="Record an agent session on a task without changing its status.",
+      notes=(
+        #|Use it when a further session takes over a claimed task.
+      ),
       positionals=["<task-id>", "<session-id>"],
       flags=["worktree", "url"],
       build=Some(fn(positionals, flags) raise Usage {
@@ -373,6 +426,10 @@ pub fn command_specs() -> Array[Spec] {
       wire="task.block",
       usage="gilir block <task-id> --message <markdown>",
       summary="Block a todo, in-progress or in-review task with a required message saying why.",
+      notes=(
+        #|Block a task you cannot continue without a person, and say exactly what you
+        #|need. The message is also recorded as a comment.
+      ),
       positionals=["<task-id>"],
       flags=["message"],
       required=["message"],
@@ -385,6 +442,9 @@ pub fn command_specs() -> Array[Spec] {
       wire="task.unblock",
       usage="gilir unblock <task-id> [--message <markdown>]",
       summary="Return a blocked task to todo, optionally with a message.",
+      notes=(
+        #|The task has to be claimed again. The message is recorded as a comment.
+      ),
       positionals=["<task-id>"],
       flags=["message"],
       build=Some(fn(positionals, flags) raise Usage {
@@ -396,6 +456,10 @@ pub fn command_specs() -> Array[Spec] {
       wire="task.depend",
       usage="gilir depend <task-id> <blocker-task-id>",
       summary="Record that a task is blocked by another task.",
+      notes=(
+        #|The first task waits until the second is done; work in review may still change,
+        #|so it does not count. Both must be in one project, and a cycle is refused.
+      ),
       positionals=["<task-id>", "<blocker-task-id>"],
       build=Some(fn(positionals, _flags) raise Usage {
         build_dependency(positionals, true)
@@ -429,6 +493,9 @@ pub fn command_specs() -> Array[Spec] {
       wire="task.comment.edit",
       usage="gilir edit-comment <task-id> <comment-id> <markdown>",
       summary="Edit one of your task comments.",
+      notes=(
+        #|Only the actor that wrote a comment can edit it.
+      ),
       positionals=["<task-id>", "<comment-id>", "<markdown>"],
       build=Some(fn(positionals, _flags) raise Usage {
         @json.Json::object({
@@ -443,6 +510,9 @@ pub fn command_specs() -> Array[Spec] {
       wire="task.comment.remove",
       usage="gilir remove-comment <task-id> <comment-id>",
       summary="Remove one of your task comments.",
+      notes=(
+        #|Only the actor that wrote a comment can remove it.
+      ),
       positionals=["<task-id>", "<comment-id>"],
       build=Some(fn(positionals, _flags) raise Usage {
         @json.Json::object({
@@ -456,6 +526,10 @@ pub fn command_specs() -> Array[Spec] {
       wire="task.review",
       usage="gilir approve <task-id> [--message <markdown>]",
       summary="Approve a task, optionally with a message.",
+      notes=(
+        #|Moves the task from in-review to done, which clears it as a blocker. Do not
+        #|approve your own work unless your instructions say so.
+      ),
       positionals=["<task-id>"],
       flags=["message"],
       build=Some(fn(positionals, flags) raise Usage {
@@ -467,6 +541,9 @@ pub fn command_specs() -> Array[Spec] {
       wire="task.review",
       usage="gilir request-changes <task-id> --message <markdown>",
       summary="Request changes on a task with a required message.",
+      notes=(
+        #|Moves the task from in-review to todo and records the message as a comment.
+      ),
       positionals=["<task-id>"],
       flags=["message"],
       required=["message"],
@@ -522,17 +599,15 @@ pub fn command_specs() -> Array[Spec] {
       build=Some(fn(_positionals, _flags) { @json.Json::object(Map([])) }),
     ),
     spec(
-      "skill",
-      kind=Skill,
-      usage="gilir skill",
-      summary="Print the agent manual: workflows and invariants --help omits.",
-    ),
-    spec(
       "self-update",
       kind=SelfUpdate,
       wire="self.update",
       usage="gilir self-update [<version>] [--check]",
       summary="Update a standalone install.sh binary from GitHub Releases (macOS and Linux).",
+      notes=(
+        #|It replaces the binary under the running service. Agents: when a task needs a
+        #|newer release, tell the human instead of running this.
+      ),
       optional=1,
       bool_flags=["check"],
       build=Some(fn(positionals, flags) raise Usage {
