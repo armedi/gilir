@@ -64,6 +64,10 @@ pub fn skill_markdown() -> String {
     #|gilir claim "$task_id" --session "$session_id" --worktree "$PWD" --json
     #|```
     #|
+    #|The export lasts only as long as its shell. If your harness runs each command in
+    #|a new one, pass `--actor "agent:$session_id"` on every write instead; a write
+    #|with neither is recorded as `user`.
+    #|
     #|`claim` moves a ready task from `todo` to `in-progress` and returns the whole
     #|brief in one call: body, comments, blockers, repository path, recorded worktree
     #|and earlier sessions. It is atomic: of two callers exactly one wins. A conflict

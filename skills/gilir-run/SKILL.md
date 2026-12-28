@@ -8,7 +8,7 @@ disable-model-invocation: true
 
 You are the **orchestrator**: you claim tasks, start a worker for each, review what comes back and land it. Workers write the code. They are Gilir-unaware, so every `gilir` command is yours.
 
-Run `gilir skill` before any other `gilir` command. `tools.*` names below are Code Mode calls; `opencode api <operation>` runs in the shell. Tag your writes: `export GILIR_ACTOR="agent:$OPENCODE_SESSION_ID"`.
+Run `gilir skill` before any other `gilir` command. `tools.*` names below are Code Mode calls; `opencode api <operation>` runs in the shell. Pass `--actor "agent:$OPENCODE_SESSION_ID"` on every `gilir` write, also where the commands below leave it out: each shell call is a new process, so an earlier `export` is gone, and a write without the flag is recorded as `user`.
 
 ## Arguments
 
@@ -61,7 +61,7 @@ Take the first case that matches:
 Slots are the concurrency minus your `in-progress` tasks. For each free one, take from the top of:
 
 ```sh
-gilir list --ready --repo <repo_id> --json
+gilir list --ready --repo <repo_id> --json   # add --project <project_id> when the scope names a project
 ```
 
 Prefer a task whose files are disjoint from what is running, then Start a worker. When `claim` conflicts, take the next task.
@@ -74,7 +74,7 @@ Otherwise end the turn with one line; the automation starts the next pass.
 
 ## Start a worker
 
-1. `gilir claim <id> --json`. The reply is the brief: title, body, comments, `repo_path`, and `worktree` and `sessions` from earlier tries.
+1. `gilir claim <id> --actor "agent:$OPENCODE_SESSION_ID" --json`. Later passes find the task by that actor. The reply is the brief: title, body, comments, `repo_path`, and `worktree` and `sessions` from earlier tries.
 2. **Worktree.** Reuse the recorded `worktree` when there is one; if its directory is gone, `gilir block`. Otherwise create it from the active checkout's HEAD. `from` matters, because the default may start from another branch:
 
    ```sh
@@ -100,7 +100,7 @@ The brief is all the worker gets, so make it self-contained: the task's title an
 Work lands as a local merge into the active checkout's current branch. `git push` only when the standing instructions say so.
 
 1. If `git log --merges` on the target already has this task's merge, continue at step 5.
-2. `git status --porcelain` in the active checkout must be empty. Otherwise `gilir block <id> --message` naming the uncommitted files: they are the user's.
+2. The active checkout must still be on the target branch (`git branch --show-current`), and its `git status --porcelain` must be empty. Otherwise `gilir block <id> --message` naming the branch it is on or the uncommitted files. Both are the user's: never switch the branch or clean up yourself.
 3. The worktree must be clean too, and the dry run must exit 0:
 
    ```sh
@@ -108,6 +108,8 @@ Work lands as a local merge into the active checkout's current branch. `git push
    ```
 
    On uncommitted work or a conflict, set the task back to `in-progress` and prompt the worker to commit and rebase onto `<head-sha>`, resolve, and re-run the tests. When it is done, Review again from the start.
+
+   A clean dry run does not prove that the combination works. When `git merge-base --is-ancestor <head-sha> <branch>` fails, the target has commits the branch was never tested with: run `git merge <head-sha>` in the worktree, then the relevant tests. If they fail, set the task back to `in-progress` and prompt the worker with the failure.
 4. In the active checkout: `git merge --no-ff <branch> -m "GILIR-<n>: <title>"`.
 5. `gilir approve <id>`, then `gilir comment <id>` with the merge commit SHA, how it was verified and the key decisions.
 6. `tools.opencode.worktree_remove({ directory: <worktree> })`, without `force`, then `git branch -d <branch>`. If either refuses, leave it and mention it in the report.
