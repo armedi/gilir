@@ -69,7 +69,7 @@ With a cutoff, check `date` first; once passed, skip to Drain. Free slots are co
    Its HEAD must equal the active checkout's.
 3. **Session.** Start workers only with `tools.gilir.start_worker` (`tools.opencode.session.create` puts them on your model and drops their wake events). Pass `model` only when the user named one, as the exact reference from `tools.opencode.models`.
 4. `gilir session add <id> <sid> --worktree <worktree>` (pass `--url` if known).
-5. Tell the user, once per session started: `GILIR-<n>: session <sid>, worktree <worktree>`.
+5. Report the task ID, session ID and worktree path.
 
 Include in `brief`: the task's title and body, relevant comments, applicable standing instructions, and the state of a reused worktree. End with the contract: implement this in the current worktree, run the relevant tests until they pass, commit everything on the current branch, then stop and summarize what changed and how it was verified; merging, pushing and task tracking are handled elsewhere.
 
