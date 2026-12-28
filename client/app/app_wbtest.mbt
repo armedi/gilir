@@ -24,9 +24,9 @@ fn memory_model() -> Model {
 ///|
 test "filters and routes update purely" {
   let emit = no_emit()
-  let (model, _) = update(initial(), SetFilter(Status, "in-review"), emit)
-  assert_eq(model.filters.status, "in-review")
-  // A status change that is not the row's own group requests a filtered list.
+  let (model, _) = update(initial(), SetFilter(Priority, "high"), emit)
+  assert_eq(model.filters.priority, "high")
+  // A scope change requests a filtered list.
   assert_true(model.tasks_query == model.filters)
   let (model, _) = update(model, UrlChanged("/projects"), emit)
   assert_eq(model.route, Projects)
@@ -408,17 +408,15 @@ test "the queue groups tasks in main's display order" {
       worktree: None,
     }
   }
-  let groups = group_queue_tasks([
+  let tasks = sort_queue_tasks([
     task(1, "low", 500L),
     task(2, "urgent", 100L),
     task(3, "urgent", 400L),
     task(4, "urgent", 400L),
   ])
-  assert_eq(groups.length(), 1)
-  assert_eq(groups[0].status, "todo")
   // Urgent first; the newer update wins; equal timestamps fall back to the
   // larger id first, exactly as main's localeCompare(numeric) does.
-  assert_eq(groups[0].tasks.map(fn(item) { item.id }), [
+  assert_eq(tasks.map(fn(item) { item.id }), [
     "GILIR-4", "GILIR-3", "GILIR-2", "GILIR-1",
   ])
 }
@@ -1108,7 +1106,7 @@ test "repo basenames keep non-BMP characters" {
 ///|
 test "the idle signal does not supersede an outstanding task list request" {
   let emit = no_emit()
-  let (model, _) = update(initial(), SetFilter(Status, "todo"), emit)
+  let (model, _) = update(initial(), SetFilter(Priority, "high"), emit)
   assert_true(model.tasks_pending)
   // The live stream is the refresh signal; the idle keepalive only retries a
   // failed read, so it leaves the pending list request alone. The transport

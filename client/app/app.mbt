@@ -41,7 +41,6 @@ using @html {
   label,
   time,
   form,
-  footer,
   main_,
 }
 
@@ -202,12 +201,16 @@ pub struct Model {
   /// `new_task_scope`) and the scope the Projects card's metrics button sets
   /// (GILIR-30), so both features read one source.
   filters : QueueFilters
-  /// Whether the "More filters" panel was opened by the user. The panel also
-  /// shows while a repository or priority filter is set, matching main's
-  /// `showExtra = moreOpen || extraCount > 0`.
-  more_filters : Bool
-  /// Group collapse overrides, keyed by parent status.
-  collapsed : Map[String, Bool]
+  /// The canvas's own filters: status pills and search.
+  graph_filter : GraphFilter
+  /// The card under the pointer; its lineage is lit before the open task's.
+  hovered : String?
+  /// Where the last gesture or move left the camera. A refresh never moves it.
+  camera : Camera
+  /// Whether the camera's latest change should animate.
+  camera_glide : Bool
+  /// A camera move waiting for the canvas to have cards.
+  camera_due : CameraMove?
   /// The new-task composer, including its own form-local error. The URL decides
   /// whether it is shown; the form itself is restored when the composer route
   /// opens (GILIR-29).
@@ -237,16 +240,10 @@ pub struct Model {
   /// The 4-second action notice and the sequence that expires it.
   notice : String
   notice_seq : Int32
-  /// Panel chrome: open state, width in px, and the side currently being
-  /// dragged. Widths start from `localStorage` and are persisted on release.
-  left_open : Bool
-  right_open : Bool
-  left_width : Int32
-  right_width : Int32
-  dragging : PanelSide?
-  /// The task whose inspector is open as the mobile overlay, if any. Keyed by
-  /// canonical id so returning to a task does not reopen an earlier overlay.
-  mobile_inspector_for : String?
+  /// The drawer's width in px, kept in `localStorage`, and its live state.
+  drawer_width : Int32
+  drawer_dragging : Bool
+  drawer_maximized : Bool
   last_event : Int64
   comment : String
   /// A comment request is in flight: the composer is disabled so a double
@@ -307,14 +304,6 @@ pub struct Model {
   /// Per-row transient state, keyed by id. A missing key is the idle state.
   repo_rows : Map[Int64, RepoRowState]
   project_rows : Map[Int64, ProjectRowState]
-}
-
-///|
-/// Which panel a resizer drag belongs to.
-#derive(Eq, @debug.Debug)
-pub(all) enum PanelSide {
-  QueueSide
-  InspectorSide
 }
 
 ///|
@@ -380,14 +369,23 @@ pub(all) enum Msg {
   /// Request a navigation to a path; the effect pushes it and reports back
   /// through `UrlChanged`.
   Navigate(String)
-  /// Set one of the four queue filters.
+  /// Set one of the server-side filters.
   SetFilter(FilterField, String)
-  /// Clear every queue filter.
+  /// Return to the default view: no filter, no search, the default statuses.
   ClearFilters
-  /// Open or close the "More filters" panel.
-  ToggleMoreFilters
-  /// Collapse or expand one queue group.
-  ToggleGroup(String)
+  SearchChanged(String)
+  ToggleStatus(String)
+  /// Show only this status.
+  SoloStatus(String)
+  /// The pointer entered or left a card.
+  CardEntered(String)
+  CardLeft(String)
+  /// A toolbar camera control.
+  CameraRequested(CameraMove)
+  /// The canvas size a requested move was waiting for.
+  CameraMeasured(CameraMove, Double, Double)
+  /// A drag or wheel gesture ended here.
+  CameraMoved(Camera)
   /// Retry the task list without reloading the other lists.
   TasksRetry
   /// Switch the center pane. The URL stays the source of truth: this applies
@@ -456,11 +454,16 @@ pub(all) enum Msg {
   NoticeExpired(Int32)
   /// An action succeeded; carries its notice and asks for a refresh.
   ActionSucceeded(String)
-  ToggleLeftPanel
-  ToggleRightPanel
-  ResizeStarted(PanelSide, Double)
-  ResizeEnded(PanelSide, Int32)
   Failed(String)
+  /// Follow a blocker chip: open the task and centre its card.
+  FocusTask(String)
+  /// Close the drawer, from its × or a click on the empty canvas.
+  CloseDrawer
+  /// Escape was pressed and no control claimed it.
+  EscapePressed
+  ToggleMaximize
+  ResizeStarted(Double)
+  ResizeEnded(Int32)
   ServerEvent(String)
   CommentChanged(String)
   /// Composer actions. Every one of them reads `model.comment` as its message.
@@ -490,10 +493,6 @@ pub(all) enum Msg {
   /// The blocker picker's project-scoped task list arrived, or failed.
   BlockerTasksLoaded(Int64, Array[Task])
   BlockerTasksFailed(Int64, String)
-  /// The phone layer switch: show the inspector, or go back to the task.
-  OpenMobileInspector
-  CloseMobileInspector
-  CloseTask
   BodyEditRequested
   BodyDraftChanged(String)
   BodyModeChanged(BodyMode)
@@ -520,7 +519,6 @@ pub(all) enum Msg {
 pub(all) enum FilterField {
   Project
   Repo
-  Status
   Priority
 }
 
@@ -544,8 +542,11 @@ fn initial_with(store : DraftStore) -> Model {
     detail_pending: false,
     deleted: [],
     filters: empty_filters(),
-    more_filters: false,
-    collapsed: Map([]),
+    graph_filter: default_graph_filter(),
+    hovered: None,
+    camera: initial_camera(),
+    camera_glide: false,
+    camera_due: Some(FitAll),
     // The new-task draft is read when the composer route opens, not here: the
     // original restores it on mount so a filter change can shape the defaults
     // first.
@@ -561,27 +562,16 @@ fn initial_with(store : DraftStore) -> Model {
     detail_error: None,
     notice: "",
     notice_seq: 0,
-    // Main's defaults: a 312 px queue and 300 px inspector, each restored from
-    // the width the person last dragged it to.
-    left_open: true,
-    right_open: true,
-    // Panel widths are stored through the same `DraftStore` the drafts use, so
-    // there is one storage boundary and a blocked `localStorage` behaves the
-    // same for both.
-    left_width: parse_width(
-      store.load_text(PANEL_LEFT_KEY).unwrap_or(""),
-      312,
-      LEFT_MIN,
-      LEFT_MAX,
+    // The width goes through the same `DraftStore` the drafts use, so a blocked
+    // `localStorage` behaves the same for both.
+    drawer_width: parse_width(
+      store.load_text(DRAWER_WIDTH_KEY).unwrap_or(""),
+      DRAWER_WIDTH,
+      DRAWER_MIN,
+      DRAWER_MAX,
     ),
-    right_width: parse_width(
-      store.load_text(PANEL_RIGHT_KEY).unwrap_or(""),
-      300,
-      RIGHT_MIN,
-      RIGHT_MAX,
-    ),
-    dragging: None,
-    mobile_inspector_for: None,
+    drawer_dragging: false,
+    drawer_maximized: false,
     last_event: 0L,
     comment: "",
     comment_busy: false,
@@ -624,26 +614,6 @@ fn initial() -> Model {
 }
 
 ///|
-/// The panel width clamp main uses for each side.
-pub const LEFT_MIN : Int32 = 250
-
-///|
-pub const LEFT_MAX : Int32 = 460
-
-///|
-pub const RIGHT_MIN : Int32 = 250
-
-///|
-pub const RIGHT_MAX : Int32 = 420
-
-///|
-/// The storage keys main uses for the dragged panel widths.
-pub const PANEL_LEFT_KEY : String = "gilir:panel:left"
-
-///|
-pub const PANEL_RIGHT_KEY : String = "gilir:panel:right"
-
-///|
 /// How long an action notice stays on screen (main's `notify` timer).
 pub const NOTICE_MS : Int32 = 4000
 
@@ -681,7 +651,7 @@ pub fn Model::new_task_scope(self : Model) -> NewTaskScope {
   {
     project: filter_id(self.filters.project),
     repo: filter_id(self.filters.repo),
-    status: filter_status(self.filters.status),
+    status: filter_status(self.graph_filter.statuses),
     priority: filter_priority(self.filters.priority),
   }
 }
@@ -701,10 +671,13 @@ fn filter_id(value : String) -> Int64? {
 }
 
 ///|
-/// A status filter as the typed status it names, if any. The composer only uses
-/// it when it is a creatable one, which `new_task_defaults` checks.
-fn filter_status(value : String) -> TaskStatus? {
-  @domain.TaskStatus::parse(value)
+/// The status the canvas is narrowed to, when it shows only one. The composer
+/// uses it only when it is a creatable one, which `new_task_defaults` checks.
+fn filter_status(statuses : Array[String]) -> TaskStatus? {
+  match statuses {
+    [only] => @domain.TaskStatus::parse(only)
+    _ => None
+  }
 }
 
 ///|
@@ -713,14 +686,6 @@ fn filter_priority(value : String) -> Priority? {
     return None
   }
   Priority::parse(value)
-}
-
-///|
-/// True when the phone layout shows the center pane rather than the queue
-/// sidebar. Mirrors main's `mobileLayer`: every screen except the queue is a
-/// center pane, and the inspector overlay replaces it while it is showing.
-pub fn Model::mobile_center_open(self : Model) -> Bool {
-  self.route != Queue
 }
 
 ///|
@@ -778,39 +743,6 @@ fn clamp_width(value : Int32, min : Int32, max : Int32) -> Int32 {
   } else {
     value
   }
-}
-
-///|
-/// Persist a released width. A storage failure is swallowed in the FFI, the same
-/// way main's `writeStoredValue` ignores a blocked `localStorage`.
-fn store_width_cmd(store : DraftStore, key : String, width : Int32) -> @cmd.Cmd {
-  @cmd.custom_cmd(fn(_scheduler) { store.save_text(key, width.to_string()) })
-}
-
-///|
-/// Watch a pointer drag on `selector`; the final width arrives as `ResizeEnded`.
-/// JS moves the panel live, so dragging never re-renders the dashboard.
-fn start_panel_drag_cmd(
-  emit : @cmd.Emit[Msg],
-  side : PanelSide,
-  selector : String,
-  direction : Double,
-  start_x : Double,
-  start_width : Int32,
-  min : Int32,
-  max : Int32,
-) -> @cmd.Cmd {
-  @cmd.custom_cmd(fn(scheduler) {
-    start_panel_drag(
-      selector,
-      direction,
-      start_x,
-      start_width.to_double(),
-      min.to_double(),
-      max.to_double(),
-      fn(width) { scheduler.add(emit(ResizeEnded(side, width))) },
-    )
-  })
 }
 
 ///|
@@ -900,20 +832,27 @@ fn apply_route(
       ..empty_body_editor(),
       generation: model.body_editor.generation + 1,
     },
-    // Returning to a task (A -> B -> A, or Back from the queue) must not reopen
-    // an inspector overlay left open on an earlier visit.
-    mobile_inspector_for: None,
+    hovered: None,
+    // Maximized covers the graph, so it lasts only until the drawer closes.
+    drawer_maximized: model.drawer_maximized && route.has_drawer(),
+  }
+  // The drawer may slide over the card that opened it.
+  let base = match route {
+    TaskPage(key) => base.with_camera_move(Reveal(key))
+    _ => base
   }
   let (base, detail) = request_detail(base, emit)
   // Each routed form focuses its own first field once Rabbita has mounted it:
   // main autofocuses the add-repository path input and the composer's title.
   if route == NewTask {
-    let _ = focus_new_task_title()
-    (base, detail)
+    (
+      base,
+      @rabbita.batch([detail, manage_focus_cmd("[data-new-task-title]")]),
+    )
   } else if route == AddRepo {
     (base, @rabbita.batch([detail, focus_add_repo_path_cmd()]))
   } else {
-    (base, detail)
+    (base, @rabbita.batch([detail, drawer_focus_cmd(model.route, route)]))
   }
 }
 
@@ -1893,55 +1832,23 @@ fn save_new_task_draft(store : DraftStore, form : NewTaskForm) -> Unit {
 }
 
 ///|
-/// Apply main's filter hygiene and, when the query changed, reset the rows and
-/// reload. main's `TaskList` owns the collapse overrides and unmounts when a
-/// new query empties the list, so a query change drops them; a same-query
-/// refresh keeps them.
-fn with_filters(model : Model, next : QueueFilters, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) {
-  let filters = sanitize_filters(
-    next,
-    model.projects,
-    model.repos,
-    model.projects_loaded,
-    model.repos_loaded,
-  )
-  if filters == model.filters {
-    return ({ ..model, filters }, @rabbita.none)
-  }
-  // A new query clears the rows so the panel never shows another filter's
-  // results while the request is in flight. It also drops every collapse
-  // override, so Done starts collapsed again and other groups reopen.
-  let base = {
-    ..model,
-    filters,
-    collapsed: Map([]),
-    tasks: [],
-    tasks_query: filters,
-    tasks_loading: true,
-    tasks_pending: true,
-    tasks_error: None,
-  }
-  (base, cmd_tasks(filters, emit))
-}
-
-///|
-fn with_filter_field(
-  model : Model,
-  field : FilterField,
-  value : String,
-  emit : @cmd.Emit[Msg],
-) -> (Model, @cmd.Cmd) {
-  let next = match field {
-    Project => { ..model.filters, project: value, repo: "" }
-    Repo => { ..model.filters, repo: value }
-    Status => { ..model.filters, status: value }
-    Priority => { ..model.filters, priority: value }
-  }
-  with_filters(model, next, emit)
-}
-
-///|
+/// Apply a message, then issue the camera move it left waiting once the canvas
+/// has cards to aim at. Doing it here means every path to a loaded canvas (the
+/// first load, a filter's reply, a route change) needs no camera code.
 fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) {
+  let (next, cmd) = step(model, msg, emit)
+  match next.camera_due {
+    Some(motion) if next.graph_ready() =>
+      (
+        { ..next, camera_due: None, },
+        @rabbita.batch([cmd, camera_cmd(emit, motion)]),
+      )
+    _ => (next, cmd)
+  }
+}
+
+///|
+fn step(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) {
   match msg {
     Refresh => {
       // One refresh path: lists plus the open detail, whichever triggered it.
@@ -2119,10 +2026,15 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
       let pruned = next.prune_manage_rows()
       // First run: the form only mounts once the empty list has arrived, so
       // focus the path input now (main passes `autofocus` to the queue form).
+      // The composer's fields wait for the first repositories the same way.
       let focus = if model.route == Queue &&
         model.repos_load != Ready &&
         repos.length() == 0 {
         focus_add_repo_path_cmd()
+      } else if model.route == NewTask &&
+        model.composer.awaiting_repos &&
+        repos.length() > 0 {
+        manage_focus_cmd("[data-new-task-title]")
       } else {
         @rabbita.none
       }
@@ -2136,13 +2048,77 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
       )
     }
     SetFilter(field, value) => with_filter_field(model, field, value, emit)
-    ClearFilters => with_filters(model, empty_filters(), emit)
-    ToggleMoreFilters => ({ ..model, more_filters: !model.more_filters }, @rabbita.none)
-    ToggleGroup(status) => {
-      let collapsed = model.collapsed.copy()
-      let next = !group_collapsed(model.collapsed, status, model.filters.status)
-      collapsed.set(status, next)
-      ({ ..model, collapsed }, @rabbita.none)
+    ClearFilters => {
+      let (base, cmd) = with_filters(model, empty_filters(), emit)
+      (base.with_graph_filter(default_graph_filter()), cmd)
+    }
+    SearchChanged(search) =>
+      (
+        model.with_graph_filter({ ..model.graph_filter, search, }),
+        @rabbita.none,
+      )
+    ToggleStatus(status) =>
+      (model.with_graph_filter(model.graph_filter.toggle(status)), @rabbita.none)
+    SoloStatus(status) =>
+      (model.with_graph_filter(model.graph_filter.solo(status)), @rabbita.none)
+    CardEntered(id) => ({ ..model, hovered: Some(id), }, @rabbita.none)
+    CardLeft(id) =>
+      // Moving between cards reports the entry and the exit in either order.
+      if model.hovered == Some(id) {
+        ({ ..model, hovered: None, }, @rabbita.none)
+      } else {
+        (model, @rabbita.none)
+      }
+    CameraRequested(motion) => (model.with_camera_move(motion), @rabbita.none)
+    CameraMeasured(motion, width, height) =>
+      (
+        {
+          ..model,
+          camera: model.camera.apply(
+            motion,
+            model.graph_layout(),
+            model.clear_view(width, height),
+          ),
+          camera_glide: true,
+        },
+        @rabbita.none,
+      )
+    CameraMoved(camera) =>
+      ({ ..model, camera, camera_glide: false, }, @rabbita.none)
+    FocusTask(id) => {
+      // The card may be anywhere, so the camera goes to it rather than only
+      // uncovering it as a click on a visible card does.
+      let (base, cmd) = if model.selected_key() == Some(id) {
+        (model, @rabbita.none)
+      } else {
+        visit(model, TaskPage(id), emit)
+      }
+      (base.with_camera_move(CenterOn(id)), cmd)
+    }
+    CloseDrawer => close_drawer(model, emit)
+    EscapePressed =>
+      if model.editor_open() {
+        (model, @rabbita.none)
+      } else {
+        close_drawer(model, emit)
+      }
+    ToggleMaximize =>
+      (
+        { ..model, drawer_maximized: !model.drawer_maximized, },
+        @rabbita.none,
+      )
+    ResizeStarted(client_x) =>
+      (
+        { ..model, drawer_dragging: true, },
+        start_drawer_drag_cmd(emit, client_x),
+      )
+    ResizeEnded(width) => {
+      let width = clamp_width(width, DRAWER_MIN, DRAWER_MAX)
+      model.store.save_text(DRAWER_WIDTH_KEY, width.to_string())
+      (
+        { ..model, drawer_width: width, drawer_dragging: false, },
+        @rabbita.none,
+      )
     }
     TasksRetry =>
       // main's `refreshTasks` only refetches: a retry with the same query keeps
@@ -2378,19 +2354,9 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
         NewTask => "/tasks/new"
       }
       match nav_target(model.route, path) {
-        Some(target) => {
-          let (base, detail) = apply_route(model, parse_route(target), emit)
-          (base, @rabbita.batch([detail, history_cmd(emit, target)]))
-        }
+        Some(target) => visit(model, parse_route(target), emit)
         None => (model, @rabbita.none)
       }
-    }
-    CloseTask => {
-      // main's `goToQueue`: the pane closes at once (dropping its drafts and
-      // bumping the body-editor generation, so a late save cannot apply) and the
-      // queue's path is pushed.
-      let (base, detail) = apply_route(model, Queue, emit)
-      (base, @rabbita.batch([detail, history_cmd(emit, "/")]))
     }
     FormChanged(field) =>
       // An edit before the repositories arrive must not overwrite the stored
@@ -2917,58 +2883,6 @@ fn update(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) 
       let (refreshed, refresh) = update(notified, Refresh, emit)
       (refreshed, @rabbita.batch([notice, refresh]))
     }
-    ToggleLeftPanel =>
-      ({ ..model, left_open: !model.left_open, }, @rabbita.none)
-    ToggleRightPanel =>
-      // Closing the inspector also dismisses any mobile overlay keyed to it, so
-      // a narrow viewport does not jump straight back into the closed panel.
-      if model.right_open {
-        (
-          { ..model, right_open: false, mobile_inspector_for: None, },
-          @rabbita.none,
-        )
-      } else {
-        ({ ..model, right_open: true, }, @rabbita.none)
-      }
-    ResizeStarted(side, client_x) => {
-      let (width, min, max, selector, direction) = match side {
-        QueueSide => (model.left_width, LEFT_MIN, LEFT_MAX, ".queue-panel", 1.0)
-        InspectorSide =>
-          (model.right_width, RIGHT_MIN, RIGHT_MAX, ".inspector-panel", -1.0)
-      }
-      (
-        { ..model, dragging: Some(side), },
-        start_panel_drag_cmd(
-          emit, side, selector, direction, client_x, width, min, max,
-        ),
-      )
-    }
-    ResizeEnded(side, width) => {
-      let (clamped, key) = match side {
-        QueueSide => (clamp_width(width, LEFT_MIN, LEFT_MAX), PANEL_LEFT_KEY)
-        InspectorSide =>
-          (clamp_width(width, RIGHT_MIN, RIGHT_MAX), PANEL_RIGHT_KEY)
-      }
-      let next = match side {
-        QueueSide => { ..model, left_width: clamped, dragging: None, }
-        InspectorSide => { ..model, right_width: clamped, dragging: None, }
-      }
-      (next, store_width_cmd(model.store, key, clamped))
-    }
-    OpenMobileInspector =>
-      // Opening the overlay also opens the panel itself: a person may have
-      // collapsed the inspector on desktop before narrowing to a phone, and the
-      // Inspector button must still reveal it.
-      (
-        {
-          ..model,
-          right_open: true,
-          mobile_inspector_for: model.selected_key(),
-        },
-        @rabbita.none,
-      )
-    CloseMobileInspector =>
-      ({ ..model, mobile_inspector_for: None, }, @rabbita.none)
     Failed(message) =>
       (
         {
@@ -3542,6 +3456,8 @@ fn subscriptions(model : Model, emit : @cmd.Emit[Msg]) -> @sub.Sub {
   }
   @sub.batch([
     start_events(emit),
+    // After the editors' own Escape handlers, which claim the key first.
+    start_graph_gestures(emit),
     start_history(emit),
     start_body_clicks(emit),
     start_body_keys(emit),

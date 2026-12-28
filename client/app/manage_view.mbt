@@ -633,7 +633,7 @@ fn project_row(
 
 ///|
 /// The Projects & Repos page, main's `ProjectsReposView`: subtitle counts, the
-/// Repositories card first, then the Projects card, and the mobile back bar.
+/// Repositories card first, then the Projects card.
 pub fn projects_view(model : Model, emit : @cmd.Emit[Msg]) -> Html {
   let repo_count = model.repos.length()
   let project_count = model.projects.length()
@@ -652,9 +652,6 @@ pub fn projects_view(model : Model, emit : @cmd.Emit[Msg]) -> Html {
       "Projects and repositories",
     ),
     [
-      div(class="mobile-back-bar", [
-        route_link("btn btn-ghost btn-sm", "/", emit, [text("← Back to queue")]),
-      ]),
       header(class="center-header", [
         div(class="center-header-inner", [
           div(class="center-head-main", [

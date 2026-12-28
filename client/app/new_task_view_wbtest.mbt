@@ -7,9 +7,7 @@ fn render_composer(model : Model) -> String {
 test "the composer renders main's fields, hints and actions" {
   let (model, _) = update(composer_model(), SetView(NewTask), no_emit())
   let html = render_composer(model)
-  // The mobile back bar and the header cancel action.
-  assert_true(html.contains("mobile-back-bar"))
-  assert_true(html.contains("← Queue"))
+  assert_true(html.contains("aria-label=\"Close composer\""))
   assert_true(html.contains("New task"))
   assert_true(html.contains("Queue work for you or an agent"))
   // The body mode is a segmented tablist, not a lone bordered button.
@@ -209,24 +207,7 @@ test "the title and body are disabled while a create is in flight" {
 }
 
 ///|
-test "the composer is a center pane on mobile" {
-  let (model, _) = update(composer_model(), SetView(NewTask), no_emit())
-  assert_true(model.mobile_center_open())
-  // The stylesheet hides the center pane below 860px unless the workbench says
-  // which one is open.
-  let html = main_view(model, no_emit()).render_to_string()
-  assert_true(html.contains("workbench mobile-center-open"))
-  // Only the queue keeps the sidebar on a phone, as main's `mobileLayer` says.
-  let (queue, _) = update(model, SetView(Queue), no_emit())
-  assert_false(queue.mobile_center_open())
-  let (projects, _) = update(queue, SetView(Projects), no_emit())
-  assert_true(projects.mobile_center_open())
-  let html = main_view(projects, no_emit()).render_to_string()
-  assert_true(html.contains("workbench mobile-center-open"))
-}
-
-///|
-test "the mobile back bar and Cancel return to the queue, not the old task" {
+test "Cancel returns to the graph, not the old task" {
   let emit = no_emit()
   // Open a task, then the composer, then cancel.
   let (model, _) = update(memory_model(), UrlChanged("/tasks/GILIR-1"), emit)
@@ -238,8 +219,7 @@ test "the mobile back bar and Cancel return to the queue, not the old task" {
   let (model, _) = update(model, UrlChanged("/tasks/new"), emit)
   let (model, _) = update(model, UrlChanged("/"), emit)
   // Main's `goToQueue` clears the selection, so the previous task does not come
-  // back behind the queue.
+  // back over the graph.
   assert_eq(model.selected(), None)
   assert_true(model.detail is None)
-  assert_false(model.mobile_center_open())
 }

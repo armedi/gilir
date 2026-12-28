@@ -201,7 +201,7 @@ test "closing a task resets the pane's drafts for the next open" {
   let model = show(memory_model(), body_detail(body_task(1, "body", 10L)))
   let (model, _) = update(model, CommentChanged("draft"), emit)
   let generations = model.body_editor.generation
-  let (model, _) = update(model, CloseTask, emit)
+  let (model, _) = update(model, CloseDrawer, emit)
   assert_true(model.detail is None)
   assert_eq(model.comment, "")
   assert_true(model.body_editor.task is None)
@@ -214,7 +214,7 @@ test "reopening a closed task restores its stored drafts" {
   let emit = no_emit()
   let model = show(memory_model(), body_detail(body_task(1, "body", 10L)))
   let (model, _) = update(model, CommentChanged("remembered"), emit)
-  let (model, _) = update(model, CloseTask, emit)
+  let (model, _) = update(model, CloseDrawer, emit)
   let model = go_to(model, @domain.TaskId::new(1).unwrap())
   let model = show(model, body_detail(body_task(1, "body", 10L)))
   assert_eq(model.comment, "remembered")

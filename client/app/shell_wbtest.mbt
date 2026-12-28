@@ -1,6 +1,6 @@
 ///|
-/// The header and shell behave like main's: notices, banners, panels and the
-/// mobile layer. Each test drives the
+/// The header and shell behave like main's: notices, banners and
+/// widths. Each test drives the
 /// pure `update` and reads the rendered HTML, so it asserts observable output.
 fn shell_render(model : Model) -> String {
   main_view(model, no_emit()).render_to_string()
@@ -169,208 +169,46 @@ test "list refresh failures show their own banners" {
 }
 
 ///|
-/// The left toggle reflects and flips the queue panel; the inspector toggle
-/// only exists on a task page and flips the inspector.
-test "panel toggles show, hide and reflect their panels" {
-  let queue = shell_render(initial())
-  let toggle = shell_tag(queue, "Hide queue panel")
-  assert_true(toggle.contains("panel-icon-btn desktop-panel-toggle active"))
-  assert_true(toggle.contains("aria-pressed=\"true\""))
-  assert_true(queue.contains("class=\"queue-panel\""))
-
-  let hidden = shell_render(apply(initial(), ToggleLeftPanel))
-  assert_false(hidden.contains("class=\"queue-panel\""))
-  assert_false(hidden.contains("aria-label=\"Resize queue panel\""))
+/// The drawer renders its width and a role=separator resizer; dragging adds the
+/// `dragging` class until release, and a released width is clamped and stored.
+test "the drawer keeps, clamps and stores its width" {
+  let model = shell_at(initial_with(DraftStore::memory()), "/tasks/GILIR-1")
+  let html = shell_render(model)
   assert_true(
-    shell_tag(hidden, "Show queue panel").contains("aria-pressed=\"false\""),
+    shell_tag(html, "class=\"drawer\"").contains("style=\"width:560px\""),
   )
-
-  // No task page, no inspector toggle.
-  assert_false(queue.contains("inspector-panel"))
-  assert_false(queue.contains("Hide inspector panel"))
-
-  let task = shell_at(initial(), "/tasks/GILIR-1")
-  let task_html = shell_render(task)
-  assert_true(
-    shell_tag(task_html, "Hide inspector panel").contains(
-      "aria-pressed=\"true\"",
-    ),
-  )
-  assert_true(task_html.contains("class=\"inspector-panel\""))
-
-  let closed = shell_render(apply(task, ToggleRightPanel))
-  assert_false(closed.contains("class=\"inspector-panel\""))
-  assert_true(
-    shell_tag(closed, "Show inspector panel").contains("aria-pressed=\"false\""),
-  )
-}
-
-///|
-/// The panels render main's default widths and a role=separator resizer on each
-/// side; dragging adds the `dragging` class until release.
-test "panels render their widths and resizer separators" {
-  let queue = shell_render(initial())
-  assert_true(
-    shell_tag(queue, "class=\"queue-panel\"").contains("style=\"width:312px\""),
-  )
-  let resizer = shell_tag(queue, "Resize queue panel")
+  let resizer = shell_tag(html, "Resize drawer")
   assert_true(resizer.contains("role=\"separator\""))
   assert_true(resizer.contains("aria-orientation=\"vertical\""))
 
-  let task_html = shell_render(shell_at(initial(), "/tasks/GILIR-1"))
-  assert_true(
-    shell_tag(task_html, "class=\"inspector-panel\"").contains(
-      "style=\"width:300px\"",
-    ),
-  )
-  assert_true(
-    shell_tag(task_html, "Resize inspector panel").contains(
-      "role=\"separator\"",
-    ),
-  )
-
-  let dragging = apply(initial(), ResizeStarted(QueueSide, 10.0))
-  assert_true(dragging.dragging == Some(QueueSide))
-  assert_true(
-    shell_tag(shell_render(dragging), "Resize queue panel").contains("dragging"),
-  )
-  let released = apply(dragging, ResizeEnded(QueueSide, 400))
-  assert_eq(released.left_width, 400)
-  assert_true(released.dragging is None)
-}
-
-///|
-/// A released width is clamped to each side's range.
-test "released panel widths clamp to their ranges" {
-  assert_eq(apply(initial(), ResizeEnded(QueueSide, 999)).left_width, 460)
-  assert_eq(apply(initial(), ResizeEnded(QueueSide, 1)).left_width, 250)
-  assert_eq(apply(initial(), ResizeEnded(InspectorSide, 999)).right_width, 420)
-  assert_eq(apply(initial(), ResizeEnded(InspectorSide, 1)).right_width, 250)
+  let dragging = apply(model, ResizeStarted(10.0))
+  assert_true(shell_tag(shell_render(dragging), "Resize drawer").contains("dragging"))
+  let released = apply(dragging, ResizeEnded(700))
+  assert_eq(released.drawer_width, 700)
+  assert_false(released.drawer_dragging)
+  assert_eq(released.store.load_text(DRAWER_WIDTH_KEY), Some("700"))
+  assert_eq(initial_with(released.store).drawer_width, 700)
+  assert_eq(apply(model, ResizeEnded(9999)).drawer_width, DRAWER_MAX)
+  assert_eq(apply(model, ResizeEnded(1)).drawer_width, DRAWER_MIN)
 }
 
 ///|
 /// A stored width is used only when it is a number inside the range.
 test "stored widths parse like main's readStoredNumber" {
-  assert_eq(parse_width("300", 312, LEFT_MIN, LEFT_MAX), 300)
-  assert_eq(parse_width(" 300 ", 312, LEFT_MIN, LEFT_MAX), 300)
-  assert_eq(parse_width("300.6", 312, LEFT_MIN, LEFT_MAX), 301)
-  assert_eq(parse_width("460", 312, LEFT_MIN, LEFT_MAX), 460)
-  assert_eq(parse_width("249", 312, LEFT_MIN, LEFT_MAX), 312)
-  assert_eq(parse_width("461", 312, LEFT_MIN, LEFT_MAX), 312)
-  assert_eq(parse_width("abc", 312, LEFT_MIN, LEFT_MAX), 312)
-  assert_eq(parse_width("", 312, LEFT_MIN, LEFT_MAX), 312)
-}
-
-// ---------------------------------------------------------------------------
-// Mobile
-// ---------------------------------------------------------------------------
-
-///|
-/// The workbench class follows the route and the inspector overlay, and returning
-/// to a task resets the overlay main would have left open.
-test "the mobile layer follows the route and resets on navigation" {
-  assert_true(
-    shell_tag(shell_render(initial()), "workbench").contains(
-      "class=\"workbench\"",
-    ),
-  )
-
-  let task = shell_at(initial(), "/tasks/GILIR-1")
-  assert_true(shell_render(task).contains("workbench mobile-center-open"))
-
-  let opened = apply(task, OpenMobileInspector)
-  assert_true(shell_render(opened).contains("workbench mobile-inspector-open"))
-
-  let closed = apply(opened, CloseMobileInspector)
-  assert_true(shell_render(closed).contains("workbench mobile-center-open"))
-
-  // A -> B -> A does not reopen the overlay.
-  let other = at(opened, "/tasks/GILIR-2")
-  assert_true(other.mobile_inspector_for is None)
-  let back = at(other, "/tasks/GILIR-1")
-  assert_true(shell_render(back).contains("workbench mobile-center-open"))
-
-  // The queue is its own layer; the composer, projects and a 404 show the center.
-  assert_true(
-    shell_tag(shell_render(initial()), "workbench").contains(
-      "class=\"workbench\"",
-    ),
-  )
-  for path in ["/tasks/new", "/projects", "/nope"] {
-    assert_true(
-      shell_render(shell_at(initial(), path)).contains(
-        "workbench mobile-center-open",
-      ),
-    )
-  }
-}
-
-///|
-/// Every phone view has a back bar: the task stream, the inspector, the composer
-/// and the management screen.
-test "every phone view has its back bar" {
-  let task_html = shell_render(shell_at(initial(), "/tasks/GILIR-1"))
-  assert_true(task_html.contains("mobile-back-bar"))
-  assert_true(task_html.contains(">← Queue<"))
-  assert_true(task_html.contains(">Inspector<"))
-  assert_true(task_html.contains(">← Back to task<"))
-
-  let composer = shell_render(shell_at(initial(), "/tasks/new"))
-  assert_true(composer.contains("mobile-back-bar"))
-
-  let projects = shell_render(shell_at(initial(), "/projects"))
-  assert_true(projects.contains(">← Back to queue<"))
-}
-
-///|
-/// A phone cannot land on a hidden inspector: if the desktop inspector is
-/// collapsed, or the task vanished, the layer falls back to the center instead
-/// of hiding every panel.
-test "the mobile inspector layer falls back when the panel cannot render" {
-  let task = shell_at(initial(), "/tasks/GILIR-1")
-  let opened = apply(task, OpenMobileInspector)
-  assert_true(shell_render(opened).contains("workbench mobile-inspector-open"))
-
-  // Collapsing the desktop inspector while the overlay is open must not blank
-  // the workbench.
-  let collapsed = apply(opened, ToggleRightPanel)
-  assert_true(shell_render(collapsed).contains("workbench mobile-center-open"))
-
-  // A task that becomes missing drops the overlay too.
-  let gone = apply(
-    opened,
-    DetailFailed(opened.detail_seq, {
-      code: "not_found",
-      message: "gone",
-      status: 404,
-    }),
-  )
-  assert_true(shell_render(gone).contains("workbench mobile-center-open"))
+  assert_eq(parse_width("300", 312, 250, 460), 300)
+  assert_eq(parse_width(" 300 ", 312, 250, 460), 300)
+  assert_eq(parse_width("300.6", 312, 250, 460), 301)
+  assert_eq(parse_width("460", 312, 250, 460), 460)
+  assert_eq(parse_width("249", 312, 250, 460), 312)
+  assert_eq(parse_width("461", 312, 250, 460), 312)
+  assert_eq(parse_width("abc", 312, 250, 460), 312)
+  assert_eq(parse_width("", 312, 250, 460), 312)
 }
 
 ///|
 /// Stored widths reject non-finite numbers the way main's `Number.isFinite` does.
 test "stored widths reject non-finite values" {
-  assert_eq(parse_width("NaN", 312, LEFT_MIN, LEFT_MAX), 312)
-  assert_eq(parse_width("Infinity", 312, LEFT_MIN, LEFT_MAX), 312)
-  assert_eq(parse_width("inf", 312, LEFT_MIN, LEFT_MAX), 312)
-}
-
-///|
-/// The Inspector button still reveals the panel after it was collapsed on
-/// desktop, and closing via the header toggle drops the mobile overlay so a
-/// narrow viewport does not jump back into it.
-test "the mobile inspector button reopens a collapsed panel" {
-  let task = shell_at(initial(), "/tasks/GILIR-1")
-  let collapsed = apply(task, ToggleRightPanel)
-  assert_false(collapsed.right_open)
-  let opened = apply(collapsed, OpenMobileInspector)
-  assert_true(opened.right_open)
-  assert_true(shell_render(opened).contains("workbench mobile-inspector-open"))
-
-  // Closing with the header toggle clears the overlay too.
-  let closed = apply(opened, ToggleRightPanel)
-  assert_false(closed.right_open)
-  assert_true(closed.mobile_inspector_for is None)
-  assert_true(shell_render(closed).contains("workbench mobile-center-open"))
+  assert_eq(parse_width("NaN", 312, 250, 460), 312)
+  assert_eq(parse_width("Infinity", 312, 250, 460), 312)
+  assert_eq(parse_width("inf", 312, 250, 460), 312)
 }

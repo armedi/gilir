@@ -1,52 +1,36 @@
 ///|
-/// The queue sidebar's filter, sort and group rules, ported from main's
-/// `Filters.jsx`, `TaskList.jsx`, `utils.js` and `tone.js`.
+/// The task list's scope, decoding and sort rules, ported from main's
+/// `Filters.jsx`, `utils.js` and `tone.js`.
 ///
 /// The port keeps its typed `@domain.Task` for the detail pane, but the queue
 /// rows are decoded leniently: main renders an unknown status or priority in a
 /// neutral tone instead of dropping the row, and that is only possible when the
 /// raw strings survive decoding.
 ///|
-/// The four queue filters. An empty string means "no filter", matching main's
-/// `EMPTY_FILTERS`.
+/// The filters the server applies. An empty string means "no filter". Statuses
+/// and search are the canvas's own `GraphFilter`, applied to the reply.
 #derive(Eq, @debug.Debug)
 pub(all) struct QueueFilters {
   project : String
   repo : String
-  status : String
   priority : String
 }
 
 ///|
 pub fn empty_filters() -> QueueFilters {
-  { project: "", repo: "", status: "", priority: "" }
+  { project: "", repo: "", priority: "" }
 }
 
 ///|
 pub fn QueueFilters::has_filters(self : QueueFilters) -> Bool {
   self.project.length() > 0 ||
   self.repo.length() > 0 ||
-  self.status.length() > 0 ||
   self.priority.length() > 0
 }
 
 ///|
-/// How many of the "More filters" controls are set. main counts only the repo
-/// and priority, because project and status have their own selects.
-pub fn QueueFilters::extra_count(self : QueueFilters) -> Int32 {
-  let mut count = 0
-  if self.repo.length() > 0 {
-    count = count + 1
-  }
-  if self.priority.length() > 0 {
-    count = count + 1
-  }
-  count
-}
-
-///|
 /// The `task.list` arguments for these filters. Ids are sent as numbers and an
-/// unset value is omitted, so the server sees the filter main would send.
+/// unset value is omitted.
 pub fn QueueFilters::args(self : QueueFilters) -> Json {
   let args : Map[String, Json] = Map([])
   if self.project.length() > 0 {
@@ -61,13 +45,10 @@ pub fn QueueFilters::args(self : QueueFilters) -> Json {
       args.set("repo_id", Json::number(id.to_double()))
     }
   }
-  if self.status.length() > 0 {
-    args.set("statuses", Json::array([Json::string(self.status)]))
-  }
   if self.priority.length() > 0 {
     args.set("priority", Json::string(self.priority))
   }
-  // The dashboard always wants the full list: every status group and no cap.
+  // Every status and no cap: the pills count and filter the whole scope.
   args.set("include_all", Json::boolean(true))
   args.set("limit", Json::number(0.0))
   Json::object(args)
@@ -414,61 +395,6 @@ pub fn repos_in_id_order(repos : Array[Repo]) -> Array[Repo] {
     }
   })
   copy
-}
-
-///|
-pub fn queue_groups() -> Array[(String, String)] {
-  [
-    ("in-review", "In review"),
-    ("in-progress", "In progress"),
-    ("blocked", "Blocked"),
-    ("todo", "Todo"),
-    ("backlog", "Backlog"),
-    ("done", "Done"),
-  ]
-}
-
-///|
-/// One group section: its status, its label and its sorted rows.
-pub(all) struct QueueGroup {
-  status : String
-  label : String
-  tasks : Array[QueueTask]
-}
-
-///|
-/// Bucket rows into urgency-ordered status sections, dropping empty
-/// ones. A row whose status is unknown belongs to no group, matching
-/// main's `groupTasks`.
-pub fn group_queue_tasks(tasks : Array[QueueTask]) -> Array[QueueGroup] {
-  let groups : Array[QueueGroup] = []
-  for (status, label) in queue_groups() {
-    let members : Array[QueueTask] = []
-    for task in tasks {
-      if task.status == status {
-        members.push(task)
-      }
-    }
-    if members.length() > 0 {
-      groups.push({ status, label, tasks: sort_queue_tasks(members) })
-    }
-  }
-  groups
-}
-
-///|
-/// Whether a group is collapsed. An explicit override wins; otherwise only
-/// Done starts collapsed, and filtering to Done expands it, matching main's
-/// `isCollapsed`.
-pub fn group_collapsed(
-  overrides : Map[String, Bool],
-  status : String,
-  status_filter : String,
-) -> Bool {
-  match overrides.get(status) {
-    Some(value) => value
-    None => status == "done" && status_filter != "done"
-  }
 }
 
 ///|

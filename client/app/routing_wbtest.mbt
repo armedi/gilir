@@ -142,10 +142,12 @@ test "a tombstoned task short-circuits to the not-found state" {
   assert_eq(model.tasks.length(), 1)
   let model = model.forget_task("GILIR-4")
   assert_eq(model.tasks.length(), 0)
-  // A deep link to the tombstone never queries and says it is gone.
+  // A deep link to the tombstone never queries and says it is gone: the command
+  // holds no request, only the focus moving into the drawer.
   let (model, cmd) = update(model, UrlChanged("/tasks/GILIR-4"), no_emit())
   assert_eq(model.missing, Some("GILIR-4"))
-  assert_eq(@debug.to_string(cmd), "[]")
+  assert_false(model.detail_pending)
+  assert_eq(@debug.to_string(cmd), "[[], ...]")
   // A payload captured before the delete cannot replay the row.
   let (model, _) = update(model, TasksLoaded(query, [task]), no_emit())
   assert_eq(model.tasks.length(), 0)
