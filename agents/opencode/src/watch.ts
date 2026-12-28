@@ -4,7 +4,7 @@ import type { Plugin } from "@opencode/plugin"
 import { followFeed, relevance, type Scope } from "./feed.ts"
 
 /** What an orchestrator asked for, stored under `watch/<session-id>`. */
-interface Registration extends Scope {
+export interface Registration extends Scope {
   readonly url: string
   readonly prompt: string
 }
@@ -57,61 +57,16 @@ const shared: { turn: Promise<unknown>; poke: () => void } = ((globalThis as any
   poke: () => {},
 })
 
-/** Add the tools an orchestrator registers with. */
-export async function addWatchTools(ctx: Plugin.Context): Promise<void> {
-  await ctx.tool.transform((editor) => {
-    editor.namespace({ name: "gilir", description: "Event watcher for gilir:run orchestrators" })
-    editor.add({
-      name: "watch",
-      description:
-        "For the gilir:run skill only. Wake this session with `prompt` when one of its workers stops or asks something, " +
-        "or when a task in scope changes in Gilir. Replaces this session's earlier registration.",
-      input: {
-        type: "object",
-        properties: {
-          url: { type: "string", description: "Gilir's origin, for example http://127.0.0.1:44547" },
-          prompt: { type: "string", minLength: 1, description: "The pass prompt" },
-          repos: { type: "array", items: { type: "integer" }, description: "Repository IDs; omit for all" },
-          projects: { type: "array", items: { type: "integer" }, description: "Project IDs; omit for all" },
-          tasks: {
-            type: "array",
-            items: { type: "string", pattern: "^GILIR-[0-9]+$" },
-            description: "Task IDs; omit for all",
-          },
-        },
-        required: ["url", "prompt"],
-        additionalProperties: false,
-      },
-      options: { namespace: "gilir", codemode: true },
-      execute: async (input, context) => {
-        const { url, prompt, repos = [], projects = [], tasks = [] } = input as Partial<Scope> & Registration
-        const origin = url.replace(/\/+$/, "")
-        if (!/^https?:$/.test(URL.parse(origin)?.protocol ?? "")) throw new Error(`Not an http(s) URL: ${url}`)
-        await ctx.storage.set(WATCH + context.sessionID, { url: origin, prompt, repos, projects, tasks })
-        shared.poke()
-        const reachable = await fetch(`${origin}/api/v1/health`, { signal: AbortSignal.timeout(3000) }).then(
-          (response) => response.ok,
-          () => false,
-        )
-        return {
-          content: reachable
-            ? `Watching ${origin}.`
-            : `Watching workers. Gilir does not answer at ${origin}; the watcher keeps trying.`,
-        }
-      },
-    })
-    editor.add({
-      name: "unwatch",
-      description: "For the gilir:run skill only. Remove this session's gilir watch registration.",
-      input: { type: "object", properties: {}, additionalProperties: false },
-      options: { namespace: "gilir", codemode: true },
-      execute: async (_input, context) => {
-        await ctx.storage.remove(WATCH + context.sessionID)
-        shared.poke()
-        return { content: "Stopped watching." }
-      },
-    })
-  })
+/** Register an orchestrator, replacing its earlier registration. */
+export async function register(ctx: Plugin.Context, sessionID: string, registration: Registration): Promise<void> {
+  await ctx.storage.set(WATCH + sessionID, JSON.parse(JSON.stringify(registration)))
+  shared.poke()
+}
+
+/** Remove a registration, and with it the wakes that are still held. */
+export async function unregister(ctx: Plugin.Context, sessionID: string): Promise<void> {
+  await ctx.storage.remove(WATCH + sessionID)
+  shared.poke()
 }
 
 /** Watch for every registered orchestrator once it is this copy's turn. Returns the cleanup. */
@@ -212,8 +167,7 @@ async function onEvent(ctx: Plugin.Context, watchers: Map<string, Watcher>, even
   const sessionID = event.type === "form.created" ? event.data.form.sessionID : event.data.sessionID
   if (event.type === "session.deleted") {
     if (watchers.has(sessionID)) {
-      await ctx.storage.remove(WATCH + sessionID)
-      return shared.poke()
+      return unregister(ctx, sessionID)
     }
     for (const watcher of watchers.values()) {
       const task = watcher.forget(sessionID)
@@ -291,8 +245,7 @@ async function watch(ctx: Plugin.Context, sessionID: string, registration: Regis
         save()
       } catch (error) {
         if ((error as { _tag?: string })._tag === "SessionNotFoundError") {
-          await ctx.storage.remove(WATCH + sessionID)
-          return shared.poke()
+          return unregister(ctx, sessionID)
         }
         await pause(RETRY_MS, signal)
       } finally {

@@ -4,7 +4,7 @@
 opencode plugin add 'github:armedi/gilir#main::path:agents/opencode'
 ```
 
-It needs the `gilir` binary and `jq` on the `PATH` of the OpenCode server.
+It needs the `gilir` binary on the `PATH` of the OpenCode server.
 
 | Skill | Loads |
 | --- | --- |
@@ -38,7 +38,7 @@ does when a session or project is opened. An hourly
 automation covers what the watcher misses, for example while Gilir is unreachable.
 `@gilir:run stop` removes both.
 
-Workers are top-level sessions started by `skills/scripts/run.sh`. They run on
+Workers are top-level sessions started by `tools.gilir.start_worker`. They run on
 OpenCode's default model unless you name another one, not on the model of the
 session that runs `gilir:run`.
 

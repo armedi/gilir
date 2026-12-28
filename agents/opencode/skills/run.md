@@ -16,31 +16,29 @@ State the scope, concurrency and mode in one line and start.
 
 1. **Scope.** Match `git rev-parse --show-toplevel` against the paths in `gilir repo list --json`; in a linked worktree, match the first path of `git worktree list` instead. Named projects, repositories or "all" replace it. No match: ask which repository to use.
 2. **Checkout.** Per repository in scope, the **active checkout** is where work lands: the current directory's checkout, or the registered path for other repositories. Its current branch is the target.
-3. **Pass prompt.** It outlives your context, so write into it: "Load the `gilir:run` skill with the skill tool unless its instructions are in your context, then run one pass", the scope, the checkouts and their target branches, the concurrency, the mode and cutoff, and the user's standing instructions verbatim, including any worker model.
-4. **Watcher.** Events start the passes. Register this session with the plugin, which wakes it with the pass prompt and the reasons when a worker goes idle, fails, is interrupted or deleted, when a worker or one of its subagents asks a question or for permission, and when someone else changes a task in scope:
+3. **Pass prompt.** It outlives your context, so write into it: "Load the `gilir:run` skill with the skill tool unless its instructions are in your context, then run one pass", the scope, the checkouts and their target branches, the concurrency, the mode and cutoff, and the user's standing instructions verbatim.
+4. **Watcher.** Events start the passes. Register for them, with `url` from `echo "${GILIR_URL:-http://127.0.0.1:44547}"`:
 
    ```js
-   await tools.gilir.watch({ url: "<url>", repos: [<repo_id>], prompt: "<pass prompt>" })
+   await tools.gilir.watch({ url, prompt: "<pass prompt>", repos: [<repo_id>] })   // or projects, tasks: whatever bounds the scope
    ```
-
-   `url` is what `echo "${GILIR_URL:-http://127.0.0.1:44547}"` prints. Narrow with `repos`, `projects` and `tasks` (`"GILIR-<n>"`) to match the scope; leave out what does not restrict it. The registration survives restarts, and registering again replaces it. Reasons that arrive during a pass are held and become one follow-up pass.
-5. **Fallback.** `tools.automation.create` with name `gilir:run ($OPENCODE_SESSION_ID)`, trigger `{ type: "every", every: "1 hour" }` and action `{ type: "prompt", prompt, to: { session: "$OPENCODE_SESSION_ID" } }`, with the same pass prompt. It covers events the watcher missed. Delete one that already has the name first. With a cutoff, also set `expires` to two hours after it, so that one pass still runs after the cutoff and tears down.
+5. **Fallback**, for events the watcher missed. Delete any automation named `gilir:run ($OPENCODE_SESSION_ID)`, then `tools.automation.create` with that name, trigger `{ type: "every", every: "1 hour" }` and action `{ type: "prompt", prompt: "<pass prompt>", to: { session: "$OPENCODE_SESSION_ID" } }`. With a cutoff, set `expires` to two hours after it, so that a pass still runs to tear down.
 6. Run the first pass now.
 
 ## Pass
 
-A pass is stateless: rebuild everything from Gilir and OpenCode, never from memory. The reasons under "Woken by" are hints about where to look first, not a replacement for the steps. Each step below is safe to repeat after an interruption.
+A pass is stateless: rebuild everything from Gilir and OpenCode, never from memory. "Woken by" in the prompt says where to look first; every pass still runs all three steps. Each step below is safe to repeat after an interruption.
 
 ```sh
 gilir list --status in-progress,in-review --limit 0 --json   # narrow with --repo / --project
 gilir show <id> --json
 ```
 
-Yours are the tasks whose latest `task.status_changed` with reason `claimed` carries your actor. Leave the others alone; they belong to someone else and take no slot.
+Yours are the tasks whose latest `task.status_changed` with reason `claimed` carries your actor. The others belong to someone else and take no slot.
 
 ### 1. Move your tasks forward
 
-Look at the latest session in `sessions`:
+For each of your tasks, look at the latest session in `sessions`:
 
 ```sh
 opencode api session.active                                                # busy sessions, by ID
@@ -54,7 +52,7 @@ Take the first case that matches:
 
 - **Question or permission pending** in the worktree, from the session or one of its subagents: answer it from the brief, the repository's docs and the standing instructions (`session.form.reply`, `session.permission.reply`), then record question and answer with `gilir comment`. When these sources are silent, pick the narrower, reversible option. When the answer is critical, ambiguous or irreversible, `gilir block <id> --message` with the exact decision you need.
 - **Running:** the session, or another session located in the worktree, is active. Leave it alone.
-- **Crashed or vanished:** the session is not found, its last assistant message carries an error, or it stopped mid-work. Start a fresh session in the same worktree with `scripts/run.sh` (Start a worker, step 3) and the brief plus what is already there, then `gilir session add`, report it, and comment `gilir:run: retry <n>/2`. Those comments since the last claim are the count: after 2, `gilir block` with the error.
+- **Crashed or vanished:** the session is not found, its last assistant message carries an error, or it stopped mid-work. Comment `gilir:run: retry <n>/2` and continue from Start a worker, step 3, in the same worktree. Those comments since the last claim are the count: after 2, `gilir block` with the error.
 - **No session recorded:** an earlier pass was interrupted while starting it. Continue from Start a worker, step 2.
 - **Idle and finished:** Review.
 
@@ -70,9 +68,9 @@ Prefer a task whose files are disjoint from what is running, then Start a worker
 
 ### 3. Drain
 
-When none of your tasks is `in-progress` or `in-review` and nothing is ready in scope: in drain mode, run Teardown. When watching, end the turn until the next pass; once the cutoff has passed, run Teardown.
-
-Otherwise end the turn with one line, plus the lines for workers you started in this pass. Never sleep or poll for a worker: its next event starts the next pass.
+- **Work left:** one of your tasks is `in-progress` or `in-review`, or something is ready in scope. End the turn with one line; the next event starts the next pass.
+- **Nothing left, watching, before the cutoff:** the same.
+- **Nothing left otherwise:** Teardown.
 
 ## Start a worker
 
@@ -85,25 +83,15 @@ Otherwise end the turn with one line, plus the lines for workers you started in 
    ```
 
    Its HEAD must equal the active checkout's. Its branch is `git -C <worktree> branch --show-current`.
-3. **Session.** Run `scripts/run.sh` from this skill's base directory, with the brief in a quoted heredoc. It prints the session ID:
+3. **Session.** Returns the session ID:
 
-   ```sh
-   sh "<skill base directory>/scripts/run.sh" --worktree '<worktree>' --title 'GILIR-<n> <title>' \
-     --task GILIR-<n> --orchestrator "$OPENCODE_SESSION_ID" <<'GILIR_BRIEF'
-   <brief>
-   GILIR_BRIEF
+   ```js
+   await tools.gilir.start_worker({ task: "GILIR-<n>", title, worktree, brief })
    ```
 
-   - Never use `tools.opencode.session.create` for a worker. Without `model` it takes yours instead of OpenCode's default, and the watcher does not recognize the session.
-   - **`--model <provider/model#variant>`:** only when the invocation or the standing instructions name a worker model. Resolve a name such as "sonnet" to an exact reference with `tools.opencode.models`. Otherwise leave it out, and the worker runs on OpenCode's default model.
-   - Keep the title in single quotes, with any `'` in it written as `'\''`; the shell would run backticks inside double quotes.
-   - When it fails, no session is left behind. Fix what stderr says and run it again.
+   Add `model` only when the user named a worker model, as the exact reference from `tools.opencode.models`. Start workers only this way: `tools.opencode.session.create` would put them on your own model and out of the watcher's sight.
 4. `gilir session add <id> <sid> --worktree <worktree>`, with `--url` when you know the session's web address.
-5. Report each worker you started in this pass, fresh retries included, but not the ones that were already running:
-
-   ```
-   GILIR-<n>: session <session-id>, worktree <worktree-path>
-   ```
+5. Tell the user, once per session started: `GILIR-<n>: session <sid>, worktree <worktree>`.
 
 The brief is all the worker gets, so make it self-contained: the task's title and body, the comments that still matter (review feedback first), standing instructions that apply, and the state of a reused worktree. End it with the contract: implement this in the current worktree, run the relevant tests until they pass, commit everything on the current branch, then stop and summarize what changed and how it was verified. Merging, pushing and task tracking are handled elsewhere.
 
@@ -137,6 +125,6 @@ A task blocked in step 2 comes back as `todo` once the user unblocks it. After c
 
 ## Teardown
 
-1. `await tools.gilir.unwatch()`. It also drops wakes that are still held.
-2. Delete the automation named `gilir:run ($OPENCODE_SESSION_ID)` (`tools.automation.list`, `tools.automation.delete`), and one named `gilir-run ($OPENCODE_SESSION_ID)` if an earlier version of this skill left it.
+1. `await tools.gilir.unwatch()`.
+2. Delete the automation named `gilir:run ($OPENCODE_SESSION_ID)`.
 3. Report: landed tasks with their commits, blocked tasks with what each needs from the user, decisions you made for them, workers still running, and tasks in scope you skipped because someone else holds them or a blocker is not done.
