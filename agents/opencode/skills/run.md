@@ -1,14 +1,8 @@
----
-name: gilir-run
-description: Works through ready Gilir tasks with OpenCode sessions, from claim to merge; pass optional instructions or 'stop'.
-disable-model-invocation: true
----
-
 # Gilir Run
 
 You are the **orchestrator**: you claim tasks, start a worker for each, review what comes back and land it. Workers write the code. They are Gilir-unaware, so every `gilir` command is yours.
 
-Run `gilir skill` before any other `gilir` command. `tools.*` names below are Code Mode calls; `opencode api <operation>` runs in the shell. Pass `--actor "agent:$OPENCODE_SESSION_ID"` on every `gilir` write, also where the commands below leave it out: each shell call is a new process, so an earlier `export` is gone, and a write without the flag is recorded as `user`.
+Run `gilir --help` before any other `gilir` command. If it fails or lists no `claim`, stop and ask the user to install or update Gilir. `tools.*` names below are Code Mode calls; `opencode api <operation>` runs in the shell. Your `gilir` writes are recorded under your actor, `agent:$OPENCODE_SESSION_ID`, without a flag, when the shell is `sh`, `bash`, `zsh`, `dash`, `ash` or `ksh`. In any other shell, add `--actor "agent:<your session ID>"` to every write, or later passes will not find your claims.
 
 ## Arguments
 
@@ -22,7 +16,7 @@ State the scope, concurrency and mode in one line and start.
 
 1. **Scope.** Match `git rev-parse --show-toplevel` against the paths in `gilir repo list --json`; in a linked worktree, match the first path of `git worktree list` instead. Named projects, repositories or "all" replace it. No match: ask which repository to use.
 2. **Checkout.** Per repository in scope, the **active checkout** is where work lands: the current directory's checkout, or the registered path for other repositories. Its current branch is the target.
-3. **Automation.** `tools.automation.create` with name `gilir-run ($OPENCODE_SESSION_ID)`, trigger `{ type: "every", every: "4 minutes" }` and action `{ type: "prompt", prompt, to: { session: "$OPENCODE_SESSION_ID" } }`. Reuse one that already has the name. The prompt outlives your context, so write into it: "Run one gilir-run pass", the scope, the checkouts and their target branches, the concurrency, the mode and cutoff, and the user's standing instructions verbatim. With a cutoff, also set `expires` a little after it.
+3. **Automation.** `tools.automation.create` with name `gilir:run ($OPENCODE_SESSION_ID)`, trigger `{ type: "every", every: "4 minutes" }` and action `{ type: "prompt", prompt, to: { session: "$OPENCODE_SESSION_ID" } }`. Reuse one that already has the name. The prompt outlives your context, so write into it: "Load the `gilir:run` skill with the skill tool unless its instructions are in your context, then run one pass", the scope, the checkouts and their target branches, the concurrency, the mode and cutoff, and the user's standing instructions verbatim. With a cutoff, also set `expires` a little after it.
 4. Run the first pass now.
 
 ## Pass
@@ -52,7 +46,7 @@ Take the first case that matches:
 
 - **Question or permission pending** in the worktree, from the session or one of its subagents: answer it from the brief, the repository's docs and the standing instructions (`session.form.reply`, `session.permission.reply`), then record question and answer with `gilir comment`. When these sources are silent, pick the narrower, reversible option. When the answer is critical, ambiguous or irreversible, `gilir block <id> --message` with the exact decision you need.
 - **Running:** the session, or another session located in the worktree, is active. Leave it alone.
-- **Crashed or vanished:** the session is not found, its last assistant message carries an error, or it stopped mid-work. Start a fresh session in the same worktree with the brief plus what is already there, then `gilir session add` and comment `gilir-run: retry <n>/2`. Those comments since the last claim are the count: after 2, `gilir block` with the error.
+- **Crashed or vanished:** the session is not found, its last assistant message carries an error, or it stopped mid-work. Start a fresh session in the same worktree with the brief plus what is already there, then `gilir session add` and comment `gilir:run: retry <n>/2`. Those comments since the last claim are the count: after 2, `gilir block` with the error.
 - **No session recorded:** an earlier pass was interrupted while starting it. Continue from Start a worker, step 2.
 - **Idle and finished:** Review.
 
@@ -74,7 +68,7 @@ Otherwise end the turn with one line; the automation starts the next pass.
 
 ## Start a worker
 
-1. `gilir claim <id> --actor "agent:$OPENCODE_SESSION_ID" --json`. Later passes find the task by that actor. The reply is the brief: title, body, comments, `repo_path`, and `worktree` and `sessions` from earlier tries.
+1. `gilir claim <id> --json`. Later passes find the task by that actor. The reply is the brief: title, body, comments, `repo_path`, and `worktree` and `sessions` from earlier tries.
 2. **Worktree.** Reuse the recorded `worktree` when there is one; if its directory is gone, `gilir block`. Otherwise create it from the active checkout's HEAD. `from` matters, because the default may start from another branch:
 
    ```sh
@@ -118,5 +112,5 @@ A task blocked in step 2 comes back as `todo` once the user unblocks it. After c
 
 ## Teardown
 
-1. Delete the automation named `gilir-run ($OPENCODE_SESSION_ID)` (`tools.automation.list`, `tools.automation.delete`).
+1. Delete the automation named `gilir:run ($OPENCODE_SESSION_ID)` (`tools.automation.list`, `tools.automation.delete`), and one named `gilir-run ($OPENCODE_SESSION_ID)` if an earlier version of this skill left it.
 2. Report: landed tasks with their commits, blocked tasks with what each needs from the user, decisions you made for them, workers still running, and tasks in scope you skipped because someone else holds them or a blocker is not done.

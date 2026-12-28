@@ -63,6 +63,34 @@ fn group_summaries() -> Map[String, String] {
 }
 
 ///|
+/// Where `-h` stands for `--help`: first, or right after a group or command
+/// name. `limit` is the number of positionals before `--`.
+fn short_help_index(positionals : Array[String], limit : Int32) -> Int32? {
+  let is_help = fn(index : Int32) { index < limit && positionals[index] == "-h" }
+  if is_help(0) {
+    return Some(0)
+  }
+  if limit < 2 {
+    return None
+  }
+  let first = canonical_command_name(positionals[0])
+  let commands = command_by_path()
+  if group_names().contains(first) {
+    if is_help(1) {
+      return Some(1)
+    }
+    if is_help(2) && commands.contains(first + " " + positionals[1]) {
+      return Some(2)
+    }
+    return None
+  }
+  if is_help(1) && commands.contains(first) {
+    return Some(1)
+  }
+  None
+}
+
+///|
 /// The help page for a command path. An unknown first token falls back to the
 /// general help; a group with an unknown sub-command shows the group help.
 pub fn help_for(positionals : Array[String]) -> String {
@@ -88,17 +116,17 @@ pub fn help_for(positionals : Array[String]) -> String {
 }
 
 ///|
-/// The top-level help: every command grouped by area, plus the global options
-/// and the trailer about IDs and `--`.
+/// The top-level help: every command grouped by area, the global options and
+/// the workflow guide.
 pub fn general_help() -> String {
   let builder = StringBuilder()
   builder.write_string(
     "gilir tracks projects, repositories, and tasks for coding agents.\n",
   )
   builder.write_string(
-    "Agents: run `gilir skill` first; it prints the workflows and invariants\n",
+    "Before using a command for the first time, run `gilir <command> --help`: its\n",
   )
-  builder.write_string("this help omits.\n\n")
+  builder.write_string("rules are there, not here.\n\n")
   builder.write_string(
     "Usage:\n  gilir [--actor <actor>] [--json] <command> [arguments]\n\n",
   )
@@ -145,15 +173,10 @@ pub fn general_help() -> String {
     "  --actor <actor>  Audit identity (default: GILIR_ACTOR or \"user\")\n",
   )
   builder.write_string("  --json           Machine-readable JSON output\n")
-  builder.write_string("  --help           Show help\n")
+  builder.write_string("  --help, -h       Show help\n")
   builder.write_string("  --version, -v    Print the version\n")
-  builder.write_string(
-    "\nProject, repository, and comment IDs are positive integers. Task IDs\n",
-  )
-  builder.write_string(
-    "carry the GILIR- prefix, for example GILIR-42. Use -- to pass values that\n",
-  )
-  builder.write_string("begin with --.\n")
+  builder.write_string("\nUse -- to pass values that begin with --, or a first value of -h.\n\n")
+  builder.write_string(workflow_guide())
   builder.to_string()
 }
 
@@ -177,15 +200,25 @@ fn group_help(group : String) -> String {
     }
     builder.write_string("  " + pad_right(usage, 32) + "  " + spec.summary + "\n")
   }
-  builder.write_string("\nGlobal options: --actor <actor>, --json, --help\n")
+  if group == "service" {
+    builder.write_string(
+      "\nThese act on the machine hosting the service, never on a remote GILIR_URL.\n\n",
+    )
+    builder.write_string(hooks_guide())
+  }
+  builder.write_string("\nGlobal options: --actor <actor>, --json, --help, -h\n")
   builder.to_string()
 }
 
 ///|
-/// One command's page: usage, summary, its own options, then the global ones.
+/// One command's page: usage, summary, notes, its own options, then the global
+/// ones.
 pub fn Spec::help_text(self : Spec) -> String {
   let builder = StringBuilder()
   builder.write_string("Usage:\n  " + self.usage + "\n\n" + self.summary + "\n")
+  if self.notes.length() > 0 {
+    builder.write_string("\n" + self.notes + "\n")
+  }
   if self.flags.length() + self.bool_flags.length() > 0 {
     builder.write_string("\nOptions:\n")
     for flag in self.flags {
@@ -215,7 +248,7 @@ pub fn Spec::help_text(self : Spec) -> String {
     "  --actor <actor>  Audit identity (default: GILIR_ACTOR or \"user\")\n",
   )
   builder.write_string("  --json           Machine-readable JSON output\n")
-  builder.write_string("  --help           Show help\n")
+  builder.write_string("  --help, -h       Show help\n")
   builder.to_string()
 }
 

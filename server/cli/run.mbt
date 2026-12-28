@@ -40,15 +40,33 @@ pub async fn run(
   // leading token keeps the later help and validation checks on the same path
   // as `gilir version`.
   let mut positionals = args.positionals
+  let mut before_separator = args.before_separator
   if args.version {
     let with_version = ["version"]
     for positional in positionals {
       with_version.push(positional)
     }
     positionals = with_version
+    before_separator = before_separator + 1
   }
 
-  if args.help {
+  // `-h` is `--help`, but only before the command or right after a command or
+  // group name, so a value such as `gilir comment GILIR-1 -h` still reaches the
+  // command as written. After `--` it is always a value.
+  let mut help = args.help
+  match short_help_index(positionals, before_separator) {
+    Some(index) => {
+      help = true
+      let without = positionals[:index].to_owned()
+      for positional in positionals[index + 1:] {
+        without.push(positional)
+      }
+      positionals = without
+    }
+    None => ()
+  }
+
+  if help {
     let text = help_for(positionals)
     if args.json {
       return {
@@ -74,19 +92,6 @@ pub async fn run(
   }
 
   match spec.kind {
-    Skill => {
-      let manual = @skill_text.skill_markdown()
-      if args.json {
-        return {
-          code: 0,
-          stdout: json_text(@json.Json::object({
-            "skill": @json.Json::string(manual),
-          })),
-          stderr: "",
-        }
-      }
-      return { code: 0, stdout: text_block(manual), stderr: "" }
-    }
     Version => {
       if args.json {
         return {
