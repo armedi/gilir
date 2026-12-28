@@ -84,6 +84,18 @@ test "reopening the composer while it is open keeps the typed form" {
 }
 
 ///|
+test "the first repositories focus the title of a directly loaded composer" {
+  let emit = no_emit()
+  let repos = [composer_alpha_repo()]
+  let (model, _) = update(memory_model(), SetView(NewTask), emit)
+  let (model, first) = update(model, ReposLoaded(repos), emit)
+  assert_false(@debug.to_string(first) == "[[], []]")
+  // A later poll must not pull focus back out of another field.
+  let (_, poll) = update(model, ReposLoaded(repos), emit)
+  assert_eq(@debug.to_string(poll), "[[], []]")
+}
+
+///|
 test "repositories arriving after the composer opens restore the draft once" {
   let emit = no_emit()
   // The composer opens against an empty repo list, as on a direct load.

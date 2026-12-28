@@ -81,6 +81,7 @@ fn drawer_shell(
     class=if model.drawer_maximized { "drawer is-maximized" } else { "drawer" },
     attrs=@html.Attrs::build()
       .attribute("aria-label", label)
+      .attribute("tabindex", "-1")
       .style("width", model.drawer_width.to_string() + "px"),
     [
       div(

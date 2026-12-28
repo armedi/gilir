@@ -1225,6 +1225,18 @@ p {
   animation: drawer-in 220ms var(--ease-out);
 }
 
+/* Focus lands on the drawer itself only to put the next Tab inside it. */
+.drawer:focus {
+  outline: none;
+}
+
+/* Controls under a drawer that covers them leave the tab order, once it has
+   slid in. */
+.graph-stage:has(> .drawer.is-maximized) > .graph-canvas {
+  visibility: hidden;
+  transition: visibility 0s 220ms;
+}
+
 @keyframes drawer-in {
   from {
     transform: translateX(32px);
@@ -2835,6 +2847,12 @@ p {
     width: 100% !important;
     max-width: none;
     border-left: 0;
+  }
+
+  .graph-workspace:has(.drawer) > :not(.graph-stage),
+  .graph-stage:has(> .drawer) > .graph-canvas {
+    visibility: hidden;
+    transition: visibility 0s 220ms;
   }
 
   .drawer-resizer,

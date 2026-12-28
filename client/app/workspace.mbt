@@ -101,6 +101,23 @@ fn visit(
 }
 
 ///|
+/// Where keyboard focus goes when the route changes: into a task's drawer as it
+/// opens, and back to that task's card once the drawer has closed. The composer
+/// focuses its own title.
+fn drawer_focus_cmd(from : Route, to : Route) -> @cmd.Cmd {
+  let (selector, only_if_lost) = match (from, to) {
+    (_, TaskPage(_)) => (".drawer", false)
+    // A click elsewhere may already have moved focus on purpose.
+    (TaskPage(key), Queue) => ("[data-task-card=\"\{key}\"]", true)
+    _ => return @rabbita.none
+  }
+  @cmd.custom_cmd(
+    fn(_scheduler) { hand_focus(selector, only_if_lost~) },
+    kind=@cmd.after_render,
+  )
+}
+
+///|
 /// Close the drawer. Its drafts are stored and its body-editor generation moves
 /// on, so a late save cannot apply.
 fn close_drawer(model : Model, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) {

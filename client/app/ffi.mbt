@@ -205,6 +205,25 @@ extern "js" fn js_focus_selector(selector : String) -> Unit =
   #|}
 
 ///|
+/// Hand keyboard focus between the graph and the drawer once Rabbita has
+/// rendered. `only_if_lost` leaves focus alone when some element still has it.
+extern "js" fn js_hand_focus(selector : String, only_if_lost : Bool) -> Unit =
+  #|(selector, onlyIfLost) => {
+  #|  if (typeof document === 'undefined' || typeof requestAnimationFrame === 'undefined') return
+  #|  requestAnimationFrame(() => {
+  #|    const active = document.activeElement
+  #|    if (onlyIfLost && active && active !== document.body) return
+  #|    const element = document.querySelector(selector)
+  #|    if (element) element.focus({ preventScroll: true })
+  #|  })
+  #|}
+
+///|
+pub fn hand_focus(selector : String, only_if_lost~ : Bool) -> Unit {
+  js_hand_focus(selector, only_if_lost)
+}
+
+///|
 /// Restore keyboard focus to the same task checkbox after a re-render, so Space
 /// keeps working on repeated presses. Runs synchronously so it can sit in
 /// Rabbita's own post-render effect, which is already scheduled.
@@ -308,6 +327,7 @@ extern "js" fn js_bind_graph_gestures(
   #|  let wheelTimer = 0
   #|  let moved = false
   #|  let origin = null
+  #|  let onControl = false
   #|  const pointers = new Map()
   #|  const begin = (element) => {
   #|    canvas = element
@@ -345,7 +365,10 @@ extern "js" fn js_bind_graph_gestures(
   #|    const on = event.target.closest && event.target.closest('.graph-canvas')
   #|    if (!on || event.button !== 0 || pointers.size > 1) return
   #|    if (pointers.size === 0) {
-  #|      if (event.target.closest('[data-task-card], [data-graph-fixed]')) return
+  #|      // Links and buttons keep their own presses. A finger on one is still
+  #|      // tracked, because a second finger turns it into a pinch.
+  #|      onControl = event.target.closest('a, button') !== null
+  #|      if (onControl && event.pointerType !== 'touch') return
   #|      moved = false
   #|      origin = { x: event.clientX, y: event.clientY }
   #|      canvas = on
@@ -356,12 +379,16 @@ extern "js" fn js_bind_graph_gestures(
   #|    if (!pointers.has(event.pointerId)) return
   #|    if (!moved) {
   #|      const distance = Math.hypot(event.clientX - origin.x, event.clientY - origin.y)
-  #|      if (pointers.size === 1 && distance < DRAG_THRESHOLD) return
+  #|      if (pointers.size === 1 && (onControl || distance < DRAG_THRESHOLD)) return
   #|      moved = true
-  #|      if (!camera) begin(canvas)
-  #|      canvas.setAttribute('data-panning', '')
-  #|      try { canvas.setPointerCapture(event.pointerId) } catch (_) {}
+  #|      // An empty canvas has nothing to pan.
+  #|      if (canvas.querySelector('[data-task-card]')) {
+  #|        if (!camera) begin(canvas)
+  #|        canvas.setAttribute('data-panning', '')
+  #|        try { canvas.setPointerCapture(event.pointerId) } catch (_) {}
+  #|      }
   #|    }
+  #|    if (!camera) return
   #|    const before = grip()
   #|    pointers.set(event.pointerId, { x: event.clientX, y: event.clientY })
   #|    const after = grip()
@@ -371,8 +398,9 @@ extern "js" fn js_bind_graph_gestures(
   #|  const release = (event) => {
   #|    if (!pointers.delete(event.pointerId) || pointers.size > 0) return
   #|    canvas.removeAttribute('data-panning')
-  #|    if (moved) finish()
-  #|    else if (event.type === 'pointerup') onBackground()
+  #|    if (moved) {
+  #|      if (camera) finish()
+  #|    } else if (!onControl && event.type === 'pointerup') onBackground()
   #|  }
   #|  document.addEventListener('pointerup', release)
   #|  document.addEventListener('pointercancel', release)

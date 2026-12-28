@@ -496,11 +496,7 @@ fn canvas_notice(
   }
   let notice = fn(title : String, detail : String, action : Html) {
     Some(
-      div(
-        class="graph-notice",
-        attrs=@html.Attrs::build().attribute("data-graph-fixed", ""),
-        [h2(title), p(detail), action],
-      ),
+      div(class="graph-notice", [h2(title), p(detail), action]),
     )
   }
   if model.tasks_loading || model.repos_load == Pending {

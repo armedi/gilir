@@ -852,7 +852,7 @@ fn apply_route(
   } else if route == AddRepo {
     (base, @rabbita.batch([detail, focus_add_repo_path_cmd()]))
   } else {
-    (base, detail)
+    (base, @rabbita.batch([detail, drawer_focus_cmd(model.route, route)]))
   }
 }
 
@@ -2026,10 +2026,15 @@ fn step(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) {
       let pruned = next.prune_manage_rows()
       // First run: the form only mounts once the empty list has arrived, so
       // focus the path input now (main passes `autofocus` to the queue form).
+      // The composer's fields wait for the first repositories the same way.
       let focus = if model.route == Queue &&
         model.repos_load != Ready &&
         repos.length() == 0 {
         focus_add_repo_path_cmd()
+      } else if model.route == NewTask &&
+        model.composer.awaiting_repos &&
+        repos.length() > 0 {
+        manage_focus_cmd("[data-new-task-title]")
       } else {
         @rabbita.none
       }
