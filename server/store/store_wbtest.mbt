@@ -185,6 +185,19 @@ async test "a task with removed comments can still be deleted" {
   store.remove_comment("user", task.id, comment.id)
   // The comment row must not leave a restrictive foreign key behind.
   store.delete_task("user", task.id)
+  // Nobody can look the task up any more, so its event has to say where it was.
+  let events = store.event_envelopes(0L, 100)
+  guard events[events.length() - 1] is Object({ "data": data, .. }) else {
+    fail("the last event has no data")
+  }
+  assert_eq(
+    data,
+    @json.Json::object({
+      "task_id": @json.Json::string(task.id.to_string()),
+      "project_id": @json.Json::number(project.id.to_double()),
+      "repo_id": @json.Json::number(repo.id.to_double()),
+    }),
+  )
 }
 
 ///|

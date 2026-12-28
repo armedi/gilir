@@ -20,6 +20,27 @@ that mention `gilir`, so writes are recorded under the session that made them.
 Commands you type yourself keep the default actor. This works in POSIX shells; in
 any other, agents have to pass `--actor`.
 
+## How `gilir:run` is woken
+
+The session that runs `gilir:run` subscribes with `tools.gilir.subscribe`. The
+plugin then prompts it to run a pass when:
+
+- a worker it started goes idle, fails, is interrupted or is deleted;
+- a worker or one of its subagents asks a question or for permission;
+- someone else changes a task in its scope. The plugin reads this from Gilir's
+  event feed, so it works with `gilir serve` and `gilir service` alike and needs no
+  hook files.
+
+Events that arrive together, or during a pass, become one follow-up pass.
+Subscriptions are kept in the plugin's storage and survive a restart: delivery
+resumes, from where the feed was left, once OpenCode loads the plugin again, which
+it does when a session or project is opened. An hourly automation covers missed
+events, for example while Gilir is unreachable. `@gilir:run stop` removes both.
+
+Workers are top-level sessions started by `tools.gilir.start_worker`. They run on
+OpenCode's default model unless you name another one, not on the model of the
+session that runs `gilir:run`.
+
 ## Development
 
 ```sh
