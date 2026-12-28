@@ -58,7 +58,7 @@ Take the first case that matches:
 
 ### 2. Fill free slots
 
-Slots are the concurrency minus your `in-progress` tasks. For each free one, take from the top of:
+With a cutoff, compare it with `date` first: once it has passed, start nothing new and go to Drain. Slots are the concurrency minus your `in-progress` tasks. For each free one, take from the top of:
 
 ```sh
 gilir list --ready --repo <repo_id> --json   # add --project <project_id> when the scope names a project
@@ -68,8 +68,8 @@ Prefer a task whose files are disjoint from what is running, then Start a worker
 
 ### 3. Drain
 
-- **Work left:** one of your tasks is `in-progress` or `in-review`, or something is ready in scope. End the turn with one line; the next event starts the next pass.
-- **Nothing left, watching, before the cutoff:** the same.
+- **Work left:** one of your tasks is `in-progress` or `in-review`, or something is ready in scope and no cutoff has passed. End the turn with one line; the next event starts the next pass.
+- **Nothing left, watching, and no cutoff has passed:** the same.
 - **Nothing left otherwise:** Teardown.
 
 ## Start a worker

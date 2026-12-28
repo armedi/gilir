@@ -9,6 +9,8 @@ export interface Scope {
 
 export interface GilirEvent {
   readonly id: number
+  /** Epoch milliseconds. */
+  readonly timestamp: number
   readonly actor: string
   readonly type: string
   readonly data: Record<string, any>
@@ -33,11 +35,13 @@ const HISTORY_GAP_MS = 1000
  *
  * Without a cursor it reads the history once, only to learn where the feed ends:
  * the server does not say where a fresh stream starts, and a connection lost
- * before its first event could not be resumed.
+ * before its first event could not be resumed. Events from `since` on are not
+ * history, even when they arrive with it.
  */
 export async function followFeed(input: {
   readonly url: string
   readonly cursor: number | undefined
+  readonly since: number
   readonly signal: AbortSignal
   readonly onEvent: (event: GilirEvent) => Promise<void>
   readonly onCursor: (cursor: number) => void
@@ -76,9 +80,10 @@ export async function followFeed(input: {
           if (!data) continue
           const event = JSON.parse(data.slice(6)) as GilirEvent
           seen = event.id
-          if (cursor === undefined) continue
-          // Handling an event can take a while, and must not count as silence.
+          if (cursor === undefined && event.timestamp < input.since) continue
+          // Handling an event can take a while, and must not count as silence or as the end of the history.
           clearTimeout(silence)
+          clearTimeout(history)
           await input.onEvent(event)
           if (signal.aborted) return
           input.onCursor((cursor = seen))
@@ -111,9 +116,13 @@ export async function relevance(
   const change = event.type === "task.status_changed" ? `${data.old} -> ${data.new}` : event.type
   const summary = `${id}: ${change} by ${event.actor.replace(/\s+/g, " ").slice(0, 80)}`
 
-  // A deleted task cannot be looked up, and may have been a blocker of one in scope.
-  if (event.type === "task.deleted") return summary
-  const task: Task | undefined = data.task ?? (await rpc(url, "task.show", { id }, signal))?.task
+  // A deleted task cannot be looked up, but its event says where it was. It blocked nothing: Gilir refuses to delete a blocker.
+  const task: Task | undefined =
+    event.type === "task.deleted"
+      ? data.repo_id === undefined
+        ? undefined
+        : { id, repo_id: data.repo_id, project_id: data.project_id }
+      : (data.task ?? (await rpc(url, "task.show", { id }, signal))?.task)
   if (!task || inScope(scope, task)) return summary
   if (data.old?.repo_id !== undefined && inScope(scope, { ...task, repo_id: data.old.repo_id })) return summary
   // Finishing a task elsewhere can make one in scope ready.

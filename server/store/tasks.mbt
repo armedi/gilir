@@ -234,7 +234,7 @@ pub fn Store::delete_task(
     )
     let _ = self.append_event(
       actor,
-      TaskDeleted(task_id=id),
+      TaskDeleted(task~),
       Some(id),
       Some(task.project_id),
       Store::now(),

@@ -5,12 +5,17 @@ import { followFeed, relevance, type Scope } from "./feed.ts"
 
 /** What an orchestrator asked for, stored under `subscription/<session-id>`. */
 export interface Subscription extends Scope {
+  /** Stays the same until the orchestrator unsubscribes. What was stored for another run is void. */
+  readonly run: string
   readonly url: string
+  /** When this run began to follow `url`, in epoch milliseconds. */
+  readonly since: number
   readonly prompt: string
 }
 
 /** How far a subscriber has been served, stored under `state/<session-id>`. */
 interface State {
+  run: string
   /** The Gilir that `cursor` belongs to. */
   url: string
   cursor?: number
@@ -20,8 +25,18 @@ interface State {
   workers: Record<string, string>
 }
 
+/** What a session event means to an orchestrator. */
+interface News {
+  readonly worker?: string
+  readonly task?: string
+  readonly reason?: string
+  /** A deleted session, which may have been a worker. */
+  readonly deleted?: string
+}
+
 /** An orchestrator that is being served. */
 interface Subscriber {
+  readonly run: string
   readonly subscription: string
   readonly wake: (reason: string) => void
   readonly remember: (worker: string, task: string) => void
@@ -31,6 +46,9 @@ interface Subscriber {
 
 const SUBSCRIPTION = "subscription/"
 const STATE = "state/"
+/** News seen by a process without the lease, stored under `news/<session-id>/<time>`. */
+const NEWS = "news/"
+let reported = 0
 const LEASE = "lease"
 const BEAT_MS = 20_000
 const LEASE_MS = 60_000
@@ -60,7 +78,17 @@ const shared: { turn: Promise<unknown>; poke: () => void } = ((globalThis as any
 })
 
 /** Subscribe an orchestrator, replacing its earlier subscription. */
-export async function subscribe(ctx: Plugin.Context, sessionID: string, subscription: Subscription): Promise<void> {
+export async function subscribe(
+  ctx: Plugin.Context,
+  sessionID: string,
+  request: Omit<Subscription, "run" | "since">,
+): Promise<void> {
+  const earlier = (await ctx.storage.get(SUBSCRIPTION + sessionID)) as unknown as Subscription | undefined
+  const subscription: Subscription = {
+    ...request,
+    run: earlier?.run ?? randomUUID(),
+    since: earlier?.url === request.url ? earlier.since : Date.now(),
+  }
   await ctx.storage.set(SUBSCRIPTION + sessionID, JSON.parse(JSON.stringify(subscription)))
   shared.poke()
 }
@@ -68,6 +96,10 @@ export async function subscribe(ctx: Plugin.Context, sessionID: string, subscrip
 /** End a subscription, and with it the wakes that are still held. */
 export async function unsubscribe(ctx: Plugin.Context, sessionID: string): Promise<void> {
   await ctx.storage.remove(SUBSCRIPTION + sessionID)
+  // Nobody may be serving it. A process that is can still save its state, but a later run ignores that.
+  await ctx.storage.remove(STATE + sessionID)
+  const news = `${NEWS}${sessionID}/`
+  for (const key of (await scan(ctx, news)).keys()) await ctx.storage.remove(news + key)
   shared.poke()
 }
 
@@ -106,7 +138,7 @@ async function lead(ctx: Plugin.Context, outer: AbortSignal): Promise<void> {
 
   const events = (async () => {
     for await (const event of sessionEvents(ctx, signal)) {
-      if (subscribers.size) await onEvent(ctx, subscribers, event).catch(() => {})
+      await onEvent(ctx, subscribers, event).catch(() => {})
     }
   })()
     .catch(() => {})
@@ -116,6 +148,8 @@ async function lead(ctx: Plugin.Context, outer: AbortSignal): Promise<void> {
   try {
     while (!signal.aborted) {
       poked = Promise.withResolvers<void>()
+      // Read before the subscriptions: news without a subscription of its run is then stale, not early.
+      const news = await scan<News & { run: string }>(ctx, NEWS)
       const subscriptions = await scan<Subscription>(ctx, SUBSCRIPTION)
       const lease = subscriptions.size ? await takeLease(ctx, owner) : "none"
       for (const [sessionID, subscriber] of subscribers) {
@@ -129,6 +163,11 @@ async function lead(ctx: Plugin.Context, outer: AbortSignal): Promise<void> {
           const subscriber = await serve(ctx, sessionID, subscription)
           subscribers.set(sessionID, subscriber)
           if (lease === "recovered") subscriber.wake("OpenCode did not shut down cleanly; events may have been missed")
+        }
+        for (const [key, item] of news) {
+          const subscriber = subscribers.get(key.slice(0, key.indexOf("/")))
+          if (subscriber?.run === item.run) apply(subscriber, item)
+          await ctx.storage.remove(NEWS + key)
         }
       }
       if (!subscriptions.size) await releaseLease(ctx, owner)
@@ -168,47 +207,74 @@ type SessionEvent = ReturnType<typeof sessionEvents> extends AsyncIterable<infer
 async function onEvent(ctx: Plugin.Context, subscribers: Map<string, Subscriber>, event: SessionEvent): Promise<void> {
   const sessionID = event.type === "form.created" ? event.data.form.sessionID : event.data.sessionID
   if (event.type === "session.deleted") {
-    if (subscribers.has(sessionID)) return unsubscribe(ctx, sessionID)
-    for (const subscriber of subscribers.values()) {
-      const task = subscriber.forget(sessionID)
-      if (task) subscriber.wake(`${task}: worker ${sessionID} was deleted`)
-    }
+    const subscriptions = await scan<Subscription>(ctx, SUBSCRIPTION)
+    if (subscriptions.has(sessionID)) return unsubscribe(ctx, sessionID)
+    for (const orchestrator of subscriptions.keys()) await report(ctx, subscribers, orchestrator, { deleted: sessionID })
     return
   }
 
   const session = event.type === "session.created" ? event.data : await ctx.session.get({ sessionID })
   const tag = session.metadata?.gilirRun as { orchestrator?: unknown; task?: unknown } | undefined
-  const subscriber = subscribers.get(String(tag?.orchestrator))
-  if (!subscriber) return
+  if (!tag) return
   // Subagents inherit the tag. Their questions count, but only the worker itself can finish.
-  const task = String(tag?.task)
+  const task = String(tag.task)
   const isWorker = !session.parentID
-  if (isWorker) subscriber.remember(sessionID, task)
+  const reason = reasonFor(event, sessionID, isWorker)
+  await report(ctx, subscribers, String(tag.orchestrator), {
+    ...(isWorker ? { worker: sessionID, task } : {}),
+    ...(reason ? { reason: `${task}: ${reason}` } : {}),
+  })
+}
 
+function reasonFor(event: SessionEvent, sessionID: string, isWorker: boolean): string | undefined {
   switch (event.type) {
     case "form.created":
-      return subscriber.wake(`${task}: session ${sessionID} asks a question`)
+      return `session ${sessionID} asks a question`
     case "permission.asked":
-      return subscriber.wake(`${task}: session ${sessionID} asks for permission`)
+      return `session ${sessionID} asks for permission`
     case "session.execution.succeeded":
-      if (isWorker) subscriber.wake(`${task}: worker ${sessionID} is idle`)
-      return
+      return isWorker ? `worker ${sessionID} is idle` : undefined
     case "session.execution.failed":
-      if (isWorker) subscriber.wake(`${task}: worker ${sessionID} failed`)
-      return
+      return isWorker ? `worker ${sessionID} failed` : undefined
     case "session.execution.interrupted":
       // A superseded execution goes straight on with new input.
-      if (isWorker && event.data.reason !== "superseded") subscriber.wake(`${task}: worker ${sessionID} was interrupted`)
-      return
+      return isWorker && event.data.reason !== "superseded" ? `worker ${sessionID} was interrupted` : undefined
   }
+}
+
+/** Hand news to the subscriber, or leave it in storage for the process that holds the lease. */
+async function report(
+  ctx: Plugin.Context,
+  subscribers: Map<string, Subscriber>,
+  orchestrator: string,
+  news: News,
+): Promise<void> {
+  if (!news.worker && !news.deleted && !news.reason) return
+  const subscriber = subscribers.get(orchestrator)
+  if (subscriber) return apply(subscriber, news)
+  const subscription = (await ctx.storage.get(SUBSCRIPTION + orchestrator)) as unknown as Subscription | undefined
+  if (!subscription) return
+  // Keys sort by time, so that news is applied in the order it happened.
+  const key = `${NEWS}${orchestrator}/${Date.now()}-${String(reported++).padStart(9, "0")}-${randomUUID()}`
+  await ctx.storage.set(key, { run: subscription.run, ...news })
+}
+
+function apply(subscriber: Subscriber, news: News): void {
+  if (news.worker && news.task) subscriber.remember(news.worker, news.task)
+  if (news.reason) subscriber.wake(news.reason)
+  if (!news.deleted) return
+  const task = subscriber.forget(news.deleted)
+  if (task) subscriber.wake(`${task}: worker ${news.deleted} was deleted`)
 }
 
 async function serve(ctx: Plugin.Context, sessionID: string, subscription: Subscription): Promise<Subscriber> {
   const stop = new AbortController()
   const { signal } = stop
-  const { url } = subscription
-  const stored = (await ctx.storage.get(STATE + sessionID)) as unknown as State | undefined
+  const { url, run } = subscription
+  const saved = (await ctx.storage.get(STATE + sessionID)) as unknown as State | undefined
+  const stored = saved?.run === run ? saved : undefined
   const state: State = {
+    run,
     url,
     cursor: stored?.url === url ? stored.cursor : undefined,
     pending: stored?.pending ?? [],
@@ -269,6 +335,7 @@ async function serve(ctx: Plugin.Context, sessionID: string, subscription: Subsc
   const feed = followFeed({
     url,
     cursor: state.cursor,
+    since: subscription.since,
     signal,
     onCursor: (cursor) => {
       state.cursor = cursor
@@ -283,6 +350,7 @@ async function serve(ctx: Plugin.Context, sessionID: string, subscription: Subsc
   })
 
   return {
+    run,
     subscription: JSON.stringify(subscription),
     wake,
     remember: (worker, task) => {
