@@ -946,8 +946,7 @@ p {
   cursor: grabbing !important;
 }
 
-.graph-canvas[data-panning] .graph-world,
-.graph-canvas[data-wheeling] .graph-world {
+.graph-canvas[data-panning] .graph-world {
   pointer-events: none;
 }
 
