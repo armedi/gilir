@@ -17,6 +17,14 @@ test "zooming keeps the point under the pointer and stays in range" {
   assert_true(near((220.0 - next.y) / next.scale, 200.0))
   assert_eq(camera.zoom_about(0.0, 0.0, 100.0).scale, MAX_SCALE)
   assert_eq(camera.zoom_about(0.0, 0.0, 0.0001).scale, MIN_SCALE)
+  let layout = camera_layout()
+  let view : Viewport = { width: 600.0, height: 400.0 }
+  let half : Camera = { x: 40.0, y: 50.0, scale: 0.5 }
+  let reset = half.apply(ZoomTo(1.0), layout, view)
+  assert_true(near(reset.scale, 1.0))
+  assert_true(near((300.0 - reset.x) / reset.scale, (300.0 - 40.0) / 0.5))
+  assert_true(near((200.0 - reset.y) / reset.scale, (200.0 - 50.0) / 0.5))
+  assert_eq(half.apply(ZoomTo(99.0), layout, view).scale, MAX_SCALE)
 }
 
 ///|

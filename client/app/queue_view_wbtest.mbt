@@ -143,16 +143,33 @@ test "status pills show exact counts and toggle without a request" {
 }
 
 ///|
-test "Reset appears for any change of view and restores the default" {
+test "Reset filters reserves its slot next to zoom and activates on any change of view" {
   let model = served_model(
     [queue_task(1, "todo", "medium", 1L)],
     [alpha_repo()],
     [alpha_project()],
   )
-  assert_false(queue_html(model).contains(">Reset</button>"))
+  let clean_html = queue_html(model)
+  // Always mounted inside `.toolbar-camera` before the zoom controls so
+  // toggling a status never shifts the toolbar.
+  assert_true(
+    clean_html.find("toolbar-camera").unwrap() <
+    clean_html.find("toolbar-reset").unwrap(),
+  )
+  assert_true(
+    clean_html.find("toolbar-reset").unwrap() <
+    clean_html.find("aria-label=\"Zoom out\"").unwrap(),
+  )
+  let idle_reset = tag_for(clean_html, "toolbar-reset")
+  assert_true(idle_reset.contains("is-idle"))
+  assert_true(idle_reset.contains("disabled"))
+  assert_true(idle_reset.contains("aria-hidden=\"true\""))
   for msg in [ToggleStatus("done"), SearchChanged("first"), SetFilter(Priority, "low")] {
     let (changed, _) = update(model, msg, no_emit())
-    assert_true(queue_html(changed).contains(">Reset</button>"))
+    let active_reset = tag_for(queue_html(changed), "toolbar-reset")
+    assert_false(active_reset.contains("is-idle"))
+    assert_false(active_reset.contains("disabled"))
+    assert_false(active_reset.contains("aria-hidden"))
     let (reset, _) = update(changed, ClearFilters, no_emit())
     assert_false(reset.view_changed())
   }
@@ -459,11 +476,19 @@ test "hovering a card lights its lineage and dims the rest" {
   assert_false(queue_html(model).contains("is-dim"))
   let (hovered, _) = update(model, CardEntered("GILIR-2"), no_emit())
   let html = queue_html(hovered)
+  assert_true(tag_for(html, "class=\"graph-world\"").contains("data-lineage=\"hover\""))
   assert_true(tag_for(html, "data-task-card=\"GILIR-1\"").contains("is-lit"))
   assert_true(tag_for(html, "data-task-card=\"GILIR-3\"").contains("is-dim"))
   // Leaving a card the pointer has already swapped for another changes nothing.
   let (still, _) = update(hovered, CardLeft("GILIR-1"), no_emit())
   assert_eq(still.hovered, Some("GILIR-2"))
+  // Ending a pan or wheel gesture clears transient hover so it cannot linger.
+  let (panned, _) = update(
+    hovered,
+    CameraMoved({ x: 20.0, y: 10.0, scale: 1.0 }),
+    no_emit(),
+  )
+  assert_eq(panned.hovered, None)
   let (left, _) = update(hovered, CardLeft("GILIR-2"), no_emit())
   assert_false(queue_html(left).contains("is-dim"))
 }

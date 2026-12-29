@@ -300,10 +300,12 @@ pub fn measure_graph(done : (Double, Double) -> Unit) -> Unit {
 }
 
 ///|
-/// Pan, zoom, background clicks and Escape. A gesture starts from the camera on
-/// screen, paints every step directly and reports only where it ended, so the
-/// dashboard renders once per gesture. A press that moves less than a few pixels
-/// is a click; anything longer is a pan and never closes the drawer.
+/// Pan, zoom, background clicks, hand mode, Escape and camera shortcuts. A
+/// gesture starts from the camera on screen, paints every step directly and
+/// reports only where it ended, so the dashboard renders once per gesture.
+/// Plain wheel / two-finger trackpad scroll pans in 2D; pinch and Ctrl/Cmd+wheel
+/// zoom about the pointer. Dragging from a card pans once past the drag
+/// threshold and suppresses the trailing click.
 extern "js" fn js_bind_graph_gestures(
   zoom : (
     Double,
@@ -319,16 +321,33 @@ extern "js" fn js_bind_graph_gestures(
   on_background : () -> Unit,
   on_escape : () -> Unit,
   on_card_focus : (String) -> Unit,
+  on_shortcut : (String) -> Unit,
 ) -> Unit =
-  #|(zoom, grid, onCamera, onBackground, onEscape, onCardFocus) => {
+  #|(zoom, grid, onCamera, onBackground, onEscape, onCardFocus, onShortcut) => {
   #|  const DRAG_THRESHOLD = 4
+  #|  const CARD_DRAG_THRESHOLD = 6
+  #|  // A finger wobbles further than a mouse during a tap.
+  #|  const TOUCH_CARD_DRAG_THRESHOLD = 12
   #|  let canvas = null
   #|  let camera = null
   #|  let wheelTimer = 0
+  #|  let suppressTimer = 0
+  #|  let suppressClick = false
+  #|  let handMode = false
   #|  let moved = false
   #|  let origin = null
   #|  let onControl = false
+  #|  let startedOnCard = false
+  #|  let startedInHand = false
   #|  const pointers = new Map()
+  #|  const setHand = (active) => {
+  #|    if (handMode === active) return
+  #|    handMode = active
+  #|    const el = document.querySelector('.graph-canvas')
+  #|    if (!el) return
+  #|    if (active) el.setAttribute('data-hand', '')
+  #|    else el.removeAttribute('data-hand')
+  #|  }
   #|  const begin = (element) => {
   #|    canvas = element
   #|    // The computed transform is where a running glide is now, not its end.
@@ -356,19 +375,44 @@ extern "js" fn js_bind_graph_gestures(
   #|    camera = null
   #|    onCamera(x, y, scale)
   #|  }
+  #|  const endWheel = () => {
+  #|    clearTimeout(wheelTimer)
+  #|    const on = document.querySelector('.graph-canvas[data-wheeling]')
+  #|    if (on) on.removeAttribute('data-wheeling')
+  #|    if (!camera || pointers.size > 0) return
+  #|    finish()
+  #|    // Hover was held back while wheeling: report the card now under the pointer.
+  #|    const card = on && on.querySelector('[data-task-card]:hover')
+  #|    if (card) card.dispatchEvent(new MouseEvent('mouseenter'))
+  #|  }
+  #|  // Cards passing under a still pointer must not re-render the graph on every
+  #|  // step. They stay hit-testable, so a click right after a scroll still lands.
+  #|  const holdHover = (event) => {
+  #|    if (event.target.closest && event.target.closest('.graph-canvas[data-wheeling]')) event.stopPropagation()
+  #|  }
+  #|  document.addEventListener('mouseenter', holdHover, true)
+  #|  document.addEventListener('mouseleave', holdHover, true)
   #|  // The middle of the pressed pointers and how far apart they are.
   #|  const grip = () => {
   #|    const [a, b = a] = [...pointers.values()]
   #|    return { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2, spread: Math.hypot(a.x - b.x, a.y - b.y) }
   #|  }
   #|  document.addEventListener('pointerdown', (event) => {
+  #|    // A new press never inherits the previous gesture's click suppression.
+  #|    suppressClick = false
   #|    const on = event.target.closest && event.target.closest('.graph-canvas')
-  #|    if (!on || event.button !== 0 || pointers.size > 1) return
+  #|    if (!on || (event.button !== 0 && event.button !== 1) || pointers.size > 1) return
   #|    if (pointers.size === 0) {
-  #|      // Links and buttons keep their own presses. A finger on one is still
-  #|      // tracked, because a second finger turns it into a pinch.
-  #|      onControl = event.target.closest('a, button') !== null
-  #|      if (onControl && event.pointerType !== 'touch') return
+  #|      const card = event.target.closest('[data-task-card]')
+  #|      // Non-card links and buttons (e.g. empty-state CTAs) keep their presses.
+  #|      // A finger on one is still tracked so a second finger can pinch.
+  #|      const onNonCardControl = !card && event.target.closest('a, button') !== null
+  #|      if (event.button === 1 && (card || onNonCardControl)) return
+  #|      if (onNonCardControl && !handMode && event.pointerType !== 'touch') return
+  #|      if (event.button === 1 || handMode) event.preventDefault()
+  #|      onControl = onNonCardControl
+  #|      startedOnCard = card !== null
+  #|      startedInHand = handMode
   #|      moved = false
   #|      origin = { x: event.clientX, y: event.clientY }
   #|      canvas = on
@@ -377,12 +421,21 @@ extern "js" fn js_bind_graph_gestures(
   #|  })
   #|  document.addEventListener('pointermove', (event) => {
   #|    if (!pointers.has(event.pointerId)) return
+  #|    // A native context menu can swallow the release.
+  #|    if (event.buttons === 0) {
+  #|      release(event)
+  #|      return
+  #|    }
   #|    if (!moved) {
   #|      const distance = Math.hypot(event.clientX - origin.x, event.clientY - origin.y)
-  #|      if (pointers.size === 1 && (onControl || distance < DRAG_THRESHOLD)) return
+  #|      const cardThreshold = event.pointerType === 'touch' ? TOUCH_CARD_DRAG_THRESHOLD : CARD_DRAG_THRESHOLD
+  #|      const threshold = startedInHand ? 0 : startedOnCard ? cardThreshold : DRAG_THRESHOLD
+  #|      if (pointers.size === 1 && (onControl || distance < threshold)) return
   #|      moved = true
   #|      // An empty canvas has nothing to pan.
   #|      if (canvas.querySelector('[data-task-card]')) {
+  #|        clearTimeout(wheelTimer)
+  #|        canvas.removeAttribute('data-wheeling')
   #|        if (!camera) begin(canvas)
   #|        canvas.setAttribute('data-panning', '')
   #|        try { canvas.setPointerCapture(event.pointerId) } catch (_) {}
@@ -397,38 +450,116 @@ extern "js" fn js_bind_graph_gestures(
   #|  })
   #|  const release = (event) => {
   #|    if (!pointers.delete(event.pointerId) || pointers.size > 0) return
-  #|    canvas.removeAttribute('data-panning')
+  #|    const wasMoved = moved
+  #|    const wasCard = startedOnCard
+  #|    const wasHand = startedInHand
+  #|    if (canvas) canvas.removeAttribute('data-panning')
+  #|    // A pan that began on a card leaves the pointer over the same <a>; swallow
+  #|    // the trailing click so releasing never opens the drawer. Touch browsers can
+  #|    // send it some time after the release.
+  #|    if ((wasMoved || wasHand) && (wasCard || wasHand)) {
+  #|      suppressClick = true
+  #|      clearTimeout(suppressTimer)
+  #|      suppressTimer = setTimeout(() => { suppressClick = false }, 400)
+  #|    }
   #|    // A press without movement can still outlast the wheel timer, which then
-  #|    // leaves its zoom for this release to report.
+  #|    // leaves its zoom/pan for this release to report.
   #|    if (camera) finish()
-  #|    if (!moved && !onControl && event.type === 'pointerup') onBackground()
+  #|    if (!wasMoved && !wasCard && !onControl && !wasHand && event.type === 'pointerup' && event.button === 0) {
+  #|      onBackground()
+  #|    }
   #|  }
   #|  document.addEventListener('pointerup', release)
   #|  document.addEventListener('pointercancel', release)
+  #|  document.addEventListener('click', (event) => {
+  #|    // A keyboard click has no pointer behind it, so its detail is 0.
+  #|    if (!suppressClick || event.detail === 0) return
+  #|    suppressClick = false
+  #|    clearTimeout(suppressTimer)
+  #|    event.preventDefault()
+  #|    event.stopPropagation()
+  #|  }, true)
   #|  document.addEventListener('wheel', (event) => {
   #|    const on = event.target.closest && event.target.closest('.graph-canvas')
   #|    if (!on) return
   #|    event.preventDefault()
   #|    if (!on.querySelector('[data-task-card]')) return
   #|    if (!camera) begin(on)
+  #|    on.setAttribute('data-wheeling', '')
   #|    const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? 400 : 1
-  #|    // A trackpad pinch arrives as small Ctrl-wheel steps.
-  #|    const rate = event.ctrlKey ? 0.01 : 0.0015
-  #|    const delta = Math.max(-240, Math.min(240, event.deltaY * unit))
-  #|    zoomAt(event.clientX, event.clientY, Math.exp(-delta * rate))
+  #|    if (event.ctrlKey || event.metaKey) {
+  #|      // Trackpad pinch arrives as small Ctrl-wheel steps; coarse mouse wheels use a gentler rate.
+  #|      const pinch = event.ctrlKey && event.deltaMode === 0 && Math.abs(event.deltaY) < 40
+  #|      const rate = pinch ? 0.01 : 0.0025
+  #|      const delta = Math.max(-240, Math.min(240, event.deltaY * unit))
+  #|      zoomAt(event.clientX, event.clientY, Math.exp(-delta * rate))
+  #|    } else {
+  #|      let dx = event.deltaX * unit
+  #|      let dy = event.deltaY * unit
+  #|      if (event.shiftKey) {
+  #|        if (dx === 0) dx = dy
+  #|        dy = 0
+  #|      }
+  #|      paint(camera.x - dx, camera.y - dy, camera.scale)
+  #|    }
   #|    clearTimeout(wheelTimer)
-  #|    wheelTimer = setTimeout(() => { if (camera && pointers.size === 0) finish() }, 140)
+  #|    wheelTimer = setTimeout(endWheel, 140)
   #|  }, { passive: false })
+  #|  // A shortcut moves the model's camera, so a scroll still settling is reported
+  #|  // first. During a drag the pointer owns the camera and shortcuts wait.
+  #|  const shortcut = (name) => {
+  #|    if (camera && moved && pointers.size > 0) return
+  #|    if (camera) {
+  #|      clearTimeout(wheelTimer)
+  #|      const on = document.querySelector('.graph-canvas[data-wheeling]')
+  #|      if (on) on.removeAttribute('data-wheeling')
+  #|      finish()
+  #|    }
+  #|    onShortcut(name)
+  #|  }
   #|  document.addEventListener('keydown', (event) => {
-  #|    if (event.key !== 'Escape' || event.defaultPrevented) return
-  #|    if (event.isComposing || event.keyCode === 229) return
-  #|    // Escape first leaves a text field or select; the next one is ours.
-  #|    if (event.target.closest && event.target.closest('input, textarea, select, [contenteditable]')) {
-  #|      event.target.blur()
+  #|    if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return
+  #|    const editable = event.target.closest && event.target.closest('input, textarea, select, [contenteditable]')
+  #|    if (event.key === 'Escape') {
+  #|      // Escape first leaves a text field or select; the next one is ours.
+  #|      if (editable) {
+  #|        event.target.blur()
+  #|        return
+  #|      }
+  #|      onEscape()
   #|      return
   #|    }
-  #|    onEscape()
+  #|    if (editable) return
+  #|    const graph = document.querySelector('.graph-canvas')
+  #|    // A maximized drawer, or any drawer in a narrow window, hides the canvas.
+  #|    if (!graph || !graph.querySelector('[data-task-card]') || getComputedStyle(graph).visibility === 'hidden') return
+  #|    if (event.code === 'Space' && !event.ctrlKey && !event.metaKey && !event.altKey) {
+  #|      if (event.target.closest && event.target.closest('.drawer')) return
+  #|      // Space presses a focused control, but does nothing on a card's link.
+  #|      if (event.target.matches && event.target.matches(':focus-visible') && event.target.closest('a:not([data-task-card]), button')) return
+  #|      event.preventDefault()
+  #|      setHand(true)
+  #|      return
+  #|    }
+  #|    if (event.ctrlKey || event.metaKey || event.altKey) return
+  #|    if (event.key === '+' || event.key === '=') {
+  #|      event.preventDefault()
+  #|      shortcut('zoom-in')
+  #|    } else if (event.key === '-' || event.key === '_') {
+  #|      event.preventDefault()
+  #|      shortcut('zoom-out')
+  #|    } else if (event.key === '0') {
+  #|      event.preventDefault()
+  #|      shortcut('zoom-reset')
+  #|    } else if (event.shiftKey && (event.code === 'Digit1' || event.key === '!')) {
+  #|      event.preventDefault()
+  #|      shortcut('fit')
+  #|    }
   #|  })
+  #|  document.addEventListener('keyup', (event) => {
+  #|    if (event.code === 'Space') setHand(false)
+  #|  })
+  #|  window.addEventListener('blur', () => setHand(false))
   #|  document.addEventListener('focusin', (event) => {
   #|    const card = event.target.closest && event.target.closest('[data-task-card]')
   #|    if (card && card.matches(':focus-visible')) onCardFocus(card.getAttribute('data-task-card'))
@@ -441,6 +572,7 @@ pub fn bind_graph_gestures(
   on_background : () -> Unit,
   on_escape : () -> Unit,
   on_card_focus : (String) -> Unit,
+  on_shortcut : (CameraMove) -> Unit,
 ) -> Unit {
   js_bind_graph_gestures(
     fn(x, y, scale, px, py, factor, paint) {
@@ -452,6 +584,15 @@ pub fn bind_graph_gestures(
     on_background,
     on_escape,
     on_card_focus,
+    fn(name) {
+      match name {
+        "zoom-in" => on_shortcut(ZoomBy(ZOOM_STEP))
+        "zoom-out" => on_shortcut(ZoomBy(1.0 / ZOOM_STEP))
+        "zoom-reset" => on_shortcut(ZoomTo(1.0))
+        "fit" => on_shortcut(FitAll)
+        _ => ()
+      }
+    },
   )
 }
 

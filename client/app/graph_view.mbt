@@ -192,19 +192,6 @@ fn status_controls(model : Model, emit : @cmd.Emit[Msg]) -> Array[Html] {
       ),
     )
   }
-  controls.push(
-    if model.view_changed() {
-      button(
-        class="btn btn-ghost btn-sm toolbar-reset",
-        type_="button",
-        title="Reset filters, search and statuses",
-        on_click=emit(ClearFilters),
-        "Reset",
-      )
-    } else {
-      text("")
-    },
-  )
   controls
 }
 
@@ -245,24 +232,59 @@ fn status_pill(
 
 ///|
 fn camera_controls(model : Model, emit : @cmd.Emit[Msg]) -> Array[Html] {
-  let control = fn(name : String, motion : CameraMove, content : String) {
+  let dirty = model.view_changed()
+  let reset_attrs = @html.Attrs::build()
+  if !dirty {
+    reset_attrs
+    .attribute("aria-hidden", "true")
+    .attribute("tabindex", "-1") |> ignore
+  }
+  let control = fn(
+    name : String,
+    shortcut : String,
+    motion : CameraMove,
+    content : String,
+  ) {
     button(
       class="btn btn-ghost btn-sm",
       type_="button",
+      title=name + " (" + shortcut + ")",
       attrs=@html.Attrs::build().attribute("aria-label", name),
       on_click=emit(CameraRequested(motion)),
       content,
     )
   }
   [
-    control("Zoom out", ZoomBy(1.0 / ZOOM_STEP), "−"),
+    button(
+      class=if dirty {
+        "btn btn-ghost btn-sm toolbar-reset"
+      } else {
+        "btn btn-ghost btn-sm toolbar-reset is-idle"
+      },
+      type_="button",
+      disabled=!dirty,
+      title="Reset filters, search and statuses",
+      attrs=reset_attrs,
+      on_click=emit(ClearFilters),
+      "Reset filters",
+    ),
+    span(
+      class=if dirty {
+        "header-divider toolbar-reset-divider"
+      } else {
+        "header-divider toolbar-reset-divider is-idle"
+      },
+      attrs=@html.Attrs::build().attribute("aria-hidden", "true"),
+      "",
+    ),
+    control("Zoom out", "-", ZoomBy(1.0 / ZOOM_STEP), "−"),
     span(
       class="zoom-level",
       attrs=@html.Attrs::build().attribute("aria-label", "Zoom level"),
       (model.camera.scale * 100.0).round().to_int().to_string() + "%",
     ),
-    control("Zoom in", ZoomBy(ZOOM_STEP), "+"),
-    control("Fit all tasks", FitAll, "Fit"),
+    control("Zoom in", "+", ZoomBy(ZOOM_STEP), "+"),
+    control("Fit all tasks", "Shift+1", FitAll, "Fit"),
   ]
 }
 
@@ -357,20 +379,24 @@ fn graph_world(
       emit,
     )
   }
-  div(
-    class="graph-world",
-    attrs=@html.Attrs::build().style(
-      "transform",
-      "translate(" +
-      px(camera.x) +
-      ", " +
-      px(camera.y) +
-      ") scale(" +
-      camera.scale.to_string() +
-      ")",
-    ),
-    children,
+  let world_attrs = @html.Attrs::build().style(
+    "transform",
+    "translate(" +
+    px(camera.x) +
+    ", " +
+    px(camera.y) +
+    ") scale(" +
+    camera.scale.to_string() +
+    ")",
   )
+  match (hovered, lineage) {
+    (Some(_), Some(_)) =>
+      world_attrs.attribute("data-lineage", "hover") |> ignore
+    (None, Some(_)) =>
+      world_attrs.attribute("data-lineage", "selected") |> ignore
+    _ => ()
+  }
+  div(class="graph-world", attrs=world_attrs, children)
 }
 
 ///|

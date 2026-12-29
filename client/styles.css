@@ -762,7 +762,6 @@ p {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  justify-content: space-between;
   gap: 6px 16px;
   border-bottom: 1px solid var(--border);
   background: var(--surface-muted);
@@ -784,7 +783,31 @@ p {
 }
 
 .toolbar-camera {
+  margin-left: auto;
   gap: 2px;
+}
+
+.toolbar-reset,
+.toolbar-reset-divider {
+  transition:
+    opacity 140ms var(--ease-out),
+    visibility 0s linear 0s,
+    background-color 150ms var(--ease-out),
+    color 150ms var(--ease-out);
+}
+
+.toolbar-reset.is-idle,
+.toolbar-reset-divider.is-idle {
+  visibility: hidden;
+  opacity: 0;
+  pointer-events: none;
+  transition:
+    opacity 140ms var(--ease-out),
+    visibility 0s linear 140ms;
+}
+
+.toolbar-reset-divider {
+  margin: 0 6px;
 }
 
 .toolbar-field {
@@ -913,8 +936,33 @@ p {
   user-select: none;
 }
 
-.graph-canvas[data-panning] {
-  cursor: grabbing;
+.graph-canvas[data-hand],
+.graph-canvas[data-hand] .graph-card {
+  cursor: grab;
+}
+
+.graph-canvas[data-panning],
+.graph-canvas[data-panning] * {
+  cursor: grabbing !important;
+}
+
+.graph-canvas[data-panning] .graph-world {
+  pointer-events: none;
+}
+
+.graph-canvas[data-panning] .graph-world[data-lineage="hover"] .is-dim,
+.graph-canvas[data-wheeling] .graph-world[data-lineage="hover"] .is-dim {
+  opacity: 1;
+}
+
+.graph-canvas[data-panning] .graph-world[data-lineage="hover"] .graph-card.status-backlog.is-dim,
+.graph-canvas[data-wheeling] .graph-world[data-lineage="hover"] .graph-card.status-backlog.is-dim {
+  opacity: 0.72;
+}
+
+.graph-canvas[data-panning] .graph-world[data-lineage="hover"] .graph-edge.is-lit,
+.graph-canvas[data-wheeling] .graph-world[data-lineage="hover"] .graph-edge.is-lit {
+  color: var(--border-strong);
 }
 
 .graph-canvas.is-gliding {
