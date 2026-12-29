@@ -41,3 +41,35 @@ jobs:
           ./scripts/e2e-service.sh
           ./scripts/e2e-selfupdate.sh
           ./scripts/e2e-install.sh
+
+  opencode:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: agents/opencode
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      # Keep package.json unstamped in git; the release workflow stamps the tag.
+      - name: Assert package is unstamped
+        run: test "$(npm pkg get version)" = '"0.0.0-dev"'
+      - name: Install
+        run: bun install --frozen-lockfile
+      - name: Typecheck
+        run: bun run typecheck
+      - name: Test
+        run: bun test
+      - name: Verify package contents
+        run: |
+          cp ../../LICENSE LICENSE
+          files="$(npm pack --dry-run --json | node -e 'const [pkg] = JSON.parse(require("node:fs").readFileSync(0, "utf8")); console.log(pkg.files.map((f) => f.path).join("\n"))')"
+          printf '%s\n' "$files"
+          for required in package.json README.md LICENSE src/index.ts skills/gilir.md skills/write.md skills/run.md; do
+            printf '%s\n' "$files" | grep -qx "$required" || {
+              echo "missing from npm tarball: $required" >&2
+              exit 1
+            }
+          done

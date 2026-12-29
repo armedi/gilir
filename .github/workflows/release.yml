@@ -5,7 +5,7 @@ on:
     tags: ["v*"]
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
@@ -52,9 +52,36 @@ jobs:
           name: gilir-${{ matrix.os }}-${{ matrix.arch }}
           path: gilir-${{ matrix.os }}-${{ matrix.arch }}
 
-  publish:
-    needs: build
+  test-opencode:
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: agents/opencode
+    steps:
+      - uses: actions/checkout@v4
+      # Both publish jobs need this one, so a tag npm cannot take fails before
+      # either channel goes live.
+      - name: Reject build metadata
+        run: |
+          case "$GITHUB_REF_NAME" in
+            *+*)
+              echo "npm does not publish build metadata: $GITHUB_REF_NAME" >&2
+              exit 1
+              ;;
+          esac
+      - uses: oven-sh/setup-bun@v2
+      - name: Install
+        run: bun install --frozen-lockfile
+      - name: Typecheck
+        run: bun run typecheck
+      - name: Test
+        run: bun test
+
+  publish:
+    needs: [build, test-opencode]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -72,3 +99,33 @@ jobs:
         with:
           files: dist/*
           generate_release_notes: true
+          # Same rule as the npm dist-tag below: a hyphen means a prerelease,
+          # which must not become `releases/latest`.
+          prerelease: ${{ contains(github.ref_name, '-') }}
+
+  publish-npm:
+    needs: [publish, test-opencode]
+    runs-on: ubuntu-latest
+    environment: npm
+    permissions:
+      contents: read
+      id-token: write
+    defaults:
+      run:
+        working-directory: agents/opencode
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Stamp and publish opencode-gilir
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          npm --version
+          npm pkg set "version=${version}"
+          cp ../../LICENSE LICENSE
+          tag_args=()
+          case "$version" in
+            *-*) tag_args=(--tag next) ;;
+          esac
+          npm publish --provenance --access public "${tag_args[@]}"

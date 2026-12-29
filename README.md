@@ -92,8 +92,11 @@ There is no npm launcher or Windows build.
 ### OpenCode plugin
 
 ```sh
-opencode plugin add 'github:armedi/gilir#main::path:agents/opencode'
+opencode plugin add opencode-gilir
 ```
+
+Upgrade it later with `opencode plugin update`, or install
+`opencode-gilir@latest` to have OpenCode update it automatically.
 
 The plugin gives OpenCode three skills and records each agent's `gilir` writes
 under its session ID. Mention a skill in a prompt to use it:
