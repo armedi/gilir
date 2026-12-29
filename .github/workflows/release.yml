@@ -59,6 +59,16 @@ jobs:
         working-directory: agents/opencode
     steps:
       - uses: actions/checkout@v4
+      # Both publish jobs need this one, so a tag npm cannot take fails before
+      # either channel goes live.
+      - name: Reject build metadata
+        run: |
+          case "$GITHUB_REF_NAME" in
+            *+*)
+              echo "npm does not publish build metadata: $GITHUB_REF_NAME" >&2
+              exit 1
+              ;;
+          esac
       - uses: oven-sh/setup-bun@v2
       - name: Install
         run: bun install --frozen-lockfile
@@ -89,6 +99,9 @@ jobs:
         with:
           files: dist/*
           generate_release_notes: true
+          # Same rule as the npm dist-tag below: a hyphen means a prerelease,
+          # which must not become `releases/latest`.
+          prerelease: ${{ contains(github.ref_name, '-') }}
 
   publish-npm:
     needs: [publish, test-opencode]
@@ -108,12 +121,6 @@ jobs:
       - name: Stamp and publish opencode-gilir
         run: |
           version="${GITHUB_REF_NAME#v}"
-          case "$version" in
-            *+*)
-              echo "npm does not publish build metadata: $version" >&2
-              exit 1
-              ;;
-          esac
           npm --version
           npm pkg set "version=${version}"
           cp ../../LICENSE LICENSE
