@@ -1,10 +1,12 @@
 # Gilir for OpenCode
 
 ```sh
-opencode plugin add 'github:armedi/gilir#main::path:agents/opencode'
+opencode plugin add opencode-gilir
 ```
 
-It needs the `gilir` binary on the `PATH` of the OpenCode server.
+Run `opencode plugin update` to upgrade it later, or install
+`opencode-gilir@latest` to follow releases automatically. It needs the `gilir`
+binary on the `PATH` of the OpenCode server.
 
 | Skill | Loads |
 | --- | --- |

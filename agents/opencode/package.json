@@ -1,7 +1,9 @@
 {
   "name": "opencode-gilir",
-  "version": "0.7.1",
+  "version": "0.0.0-dev",
   "description": "OpenCode plugin for Gilir: skills to write tasks and work through the queue.",
+  "license": "MIT",
+  "homepage": "https://github.com/armedi/gilir/tree/main/agents/opencode",
   "type": "module",
   "exports": {
     ".": "./src/index.ts"
