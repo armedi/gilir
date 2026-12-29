@@ -1,6 +1,6 @@
 {
   "name": "opencode-gilir",
-  "version": "0.1.0",
+  "version": "0.7.1",
   "description": "OpenCode plugin for Gilir: skills to write tasks and work through the queue.",
   "type": "module",
   "exports": {
