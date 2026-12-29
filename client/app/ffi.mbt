@@ -472,7 +472,8 @@ extern "js" fn js_bind_graph_gestures(
   #|  document.addEventListener('pointerup', release)
   #|  document.addEventListener('pointercancel', release)
   #|  document.addEventListener('click', (event) => {
-  #|    if (!suppressClick) return
+  #|    // A keyboard click has no pointer behind it, so its detail is 0.
+  #|    if (!suppressClick || event.detail === 0) return
   #|    suppressClick = false
   #|    clearTimeout(suppressTimer)
   #|    event.preventDefault()
