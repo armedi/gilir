@@ -30,6 +30,7 @@ pub(all) enum CameraMove {
   /// Put one card in the middle.
   CenterOn(String)
   ZoomBy(Double)
+  ZoomTo(Double)
 }
 
 ///|
@@ -173,6 +174,12 @@ pub fn Camera::apply(
       }
     ZoomBy(factor) =>
       self.zoom_about(view.width / 2.0, view.height / 2.0, factor)
+    ZoomTo(target) =>
+      self.zoom_about(
+        view.width / 2.0,
+        view.height / 2.0,
+        clamp_scale(target) / self.scale,
+      )
   }
 }
 

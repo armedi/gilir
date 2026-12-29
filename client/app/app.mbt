@@ -2084,7 +2084,7 @@ fn step(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) {
         @rabbita.none,
       )
     CameraMoved(camera) =>
-      ({ ..model, camera, camera_glide: false, }, @rabbita.none)
+      ({ ..model, camera, camera_glide: false, hovered: None, }, @rabbita.none)
     FocusTask(id) => {
       // The card may be anywhere, so the camera goes to it rather than only
       // uncovering it as a click on a visible card does.

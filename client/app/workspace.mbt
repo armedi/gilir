@@ -157,6 +157,7 @@ fn start_graph_gestures(emit : @cmd.Emit[Msg]) -> @sub.Sub {
         fn() { scheduler.add(emit(CloseDrawer)) },
         fn() { scheduler.add(emit(EscapePressed)) },
         fn(id) { scheduler.add(emit(CameraRequested(Reveal(id)))) },
+        fn(motion) { scheduler.add(emit(CameraRequested(motion))) },
       )
       Some({ unload: fn(_scheduler) { () }, update_tagger: fn(_error) { () }, })
     }),
