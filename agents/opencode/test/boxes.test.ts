@@ -108,7 +108,7 @@ async function gitSshScript(root: string, from: string, to: string): Promise<str
   return path
 }
 
-function fakeAgent37(options: { capacity?: (body: any, count: number) => boolean; disk?: number; missingTemplate?: boolean } = {}) {
+function fakeAgent37(options: { capacity?: (body: any, count: number) => boolean; capacityError?: string; disk?: number; missingTemplate?: boolean } = {}) {
   const instances = new Map<string, any>()
   const createRequests: any[] = []
   const createBodies: any[] = []
@@ -145,7 +145,7 @@ function fakeAgent37(options: { capacity?: (body: any, count: number) => boolean
           idempotency: req.headers.get("Idempotency-Key"),
         })
         if (options.capacity?.(body, createBodies.length)) {
-          return Response.json({ error: { code: "no_capacity", message: SECRET } }, { status: 503 })
+          return Response.json({ error: { code: options.capacityError ?? "no_capacity", message: SECRET } }, { status: 503 })
         }
         const id = `vm${++next}`
         const instance = {
@@ -358,6 +358,7 @@ function fakeBoxOpenCode() {
     prompts,
     replies,
     lastAuth: () => lastAuth,
+    streamCount: () => streams.size,
     finish(sessionID: string, outcome: "succeeded" | "failed" | "interrupted", options: { text?: string; error?: any } = {}) {
       const info = sessions.get(sessionID)!
       active.delete(sessionID)
@@ -372,12 +373,12 @@ function fakeBoxOpenCode() {
       if (options.error !== undefined) message.error = options.error
       messages.set(sessionID, [...(messages.get(sessionID) ?? []), message])
     },
-    crash(sessionID: string) {
+    crash(sessionID: string, keepOutcome = false) {
       const info = sessions.get(sessionID)!
       active.delete(sessionID)
       info.time.busy = tick()
       delete info.time.idle
-      info.outcome = undefined
+      if (!keepOutcome) info.outcome = undefined
     },
     emit(type: string) {
       const bytes = new TextEncoder().encode(`data: ${JSON.stringify({ type })}\n\n`)
@@ -491,7 +492,7 @@ function fakeContext(
   }
 }
 
-async function setup(options: { capacity?: (body: any, count: number) => boolean; disk?: number; missingTemplate?: boolean } = {}) {
+async function setup(options: { capacity?: (body: any, count: number) => boolean; capacityError?: string; disk?: number; missingTemplate?: boolean } = {}) {
   const r = await repo()
   const store = memoryStorage()
   const context = fakeContext(store, { checkout: r.main })
@@ -657,6 +658,32 @@ test("a crashed box server is stopped and a prompt continues the same session", 
   expect(f.box.sessions.has(session)).toBe(true)
 })
 
+test("a crashed resumed box keeps the old outcome but reports stopped, not finished", async () => {
+  const f = await setup()
+  const session = await startBoxWorker(f.context.ctx, "ses_o", f.worker, f.boxOptions)
+  f.box.finish(session, "succeeded", { text: "first run" })
+  expect((await f.backend(session).status()).state).toBe("finished")
+  // A new execution starts and crashes while OpenCode still retains the old outcome.
+  f.box.crash(session, true)
+  expect((await f.backend(session).status()).state).toBe("stopped")
+})
+
+test("a failed login only prompts to continue after a new credential is pushed", async () => {
+  const f = await setup()
+  const session = await startBoxWorker(f.context.ctx, "ses_o", f.worker, { ...f.boxOptions, credentialCheckMs: 3_600_000 })
+  f.box.finish(session, "failed", { error: { type: "AuthError", message: "401 Unauthorized" } })
+  await Bun.sleep(100)
+  expect(f.box.prompts).toHaveLength(1)
+  expect(f.box.credentials).toHaveLength(1)
+
+  f.context.openaiLogin.access = "access_token_after_failure"
+  await until(() => f.box.credentials.length === 2)
+  await until(() => f.box.prompts.length === 2)
+  expect(f.box.prompts[1].text).toContain("login was refreshed")
+  await Bun.sleep(100)
+  expect(f.box.prompts).toHaveLength(2)
+})
+
 test("a token replaced mid-run is pushed as a new credential without deleting the old one", async () => {
   const f = await setup()
   const session = await startBoxWorker(f.context.ctx, "ses_o", f.worker, { ...f.boxOptions, credentialCheckMs: 0 })
@@ -746,6 +773,23 @@ test("without capacity the next larger shape is tried, and no shape fails withou
   expect(await listBoxRecords(g.context.ctx)).toEqual([])
 })
 
+test("logged-in --local stays local, and balance or memory-limit failures do not fall back", async () => {
+  const f = await setup()
+  const localSession = await startWorker(f.context.ctx, "ses_o", { ...f.worker, local: true }, f.boxOptions)
+  expect(localSession).toBe("ses_local_1")
+  expect(f.agent.createBodies).toEqual([])
+  expect(f.context.created).toHaveLength(1)
+  expect(await listBoxRecords(f.context.ctx)).toEqual([])
+
+  for (const code of ["insufficient_balance", "workspace_memory_limit"]) {
+    const g = await setup({ capacity: () => true, capacityError: code })
+    const error = await startBoxWorker(g.context.ctx, "ses_o", g.worker, g.boxOptions).catch((error) => error)
+    expect(error).toBeInstanceOf(Agent37Error)
+    expect(error.code).toBe(code)
+    expect(g.context.created).toEqual([])
+  }
+})
+
 test("a missing template and a missing login are clear, and no login makes no Agent37 call", async () => {
   const f = await setup({ missingTemplate: true })
   await expect(startBoxWorker(f.context.ctx, "ses_o", f.worker, f.boxOptions)).rejects.toThrow(
@@ -795,10 +839,27 @@ test("the sweeper deletes unknown boxes of this installation and done+collected 
   }
   await create("unknown1", { gilir: "box", installation, task: "GILIR-9" })
   await create("other1", { gilir: "box", installation: "someone-else", task: "GILIR-9" })
+  await create("vmold", { gilir: "box", installation, task: "GILIR-8" })
+  await f.store.set("agent37/box/vmold", {
+    instance: "vmold",
+    task: "GILIR-8",
+    orchestrator: "ses_o",
+    session: "",
+    title: "interrupted provision",
+    worktree: f.worktree,
+    branch: "gilir-1",
+    home: f.home,
+    checkout: f.main,
+    password: "old",
+    phase: "provisioning",
+    createdAt: 1,
+    told: [],
+  })
   await f.store.set("subscription/ses_o", { url: f.gilir.url, prompt: "pass", run: "r1", repos: [], projects: [], tasks: [], since: 0 })
 
   const unknownSweep = await sweepBoxes(f.context.ctx, f.boxOptions)
-  expect(unknownSweep.deleted).toEqual(["unknown1"])
+  expect(unknownSweep.deleted).toEqual(["unknown1", "vmold"])
+  expect(await f.store.get("agent37/box/vmold")).toBeUndefined()
   expect(f.agent.instances.has("unknown1")).toBe(false)
   expect(f.agent.instances.has("other1")).toBe(true)
 
@@ -897,14 +958,17 @@ test("sweeping on plugin start deletes an unknown VM without a login and makes n
   expect(f.agent.requests).toEqual([])
 })
 
-test("git-ignored .env files are copied to the box without committing them", async () => {
+test("only repository-ignored .env files without secrets are copied, and they stay ignored on the box", async () => {
   const r = await repo()
-  await writeFile(join(r.main, ".gitignore"), ".env*\n")
+  await writeFile(join(r.main, ".gitignore"), ".env\n.env.local\n.env.key\n")
   await git(r.main, ["add", ".gitignore"])
   await git(r.main, ["commit", "-m", "ignore env"])
   await writeFile(join(r.main, ".env"), "SECRET=one\n")
+  await writeFile(join(r.main, ".env.key"), "OPENAI_REFRESH=sk_test_box_secret\n")
   await mkdir(join(r.main, "nested"), { recursive: true })
   await writeFile(join(r.main, "nested/.env.local"), "OTHER=two\n")
+  await writeFile(join(r.main, ".env.info"), "INFO=three\n")
+  await writeFile(join(r.main, ".git/info/exclude"), ".env.info\n")
   await git(r.worktree, ["reset", "--hard", "main"])
   const commands: Array<{ command: string; input?: Buffer }> = []
   const archivePath = join(r.root, "env.tar.gz")
@@ -913,19 +977,38 @@ test("git-ignored .env files are copied to the box without committing them", asy
     worktree: r.worktree,
     checkoutOnBox: r.main,
     worktreeOnBox: join(r.root, "box-main"),
+    secrets: [SECRET],
     remote: async (command, _timeout, input) => {
       commands.push({ command, input })
       if (input) await writeFile(archivePath, input)
       return ""
     },
   })
-  expect(commands).toHaveLength(2)
-  const tar = await execFile("tar", ["-tzf", archivePath], { encoding: "utf8" })
-  expect(tar.stdout).toContain(".env\n")
-  expect(tar.stdout).toContain("nested/.env.local\n")
-  // Verify the archive extracts at the mapped worktree location too.
+  expect(commands.filter((item) => item.input).length).toBe(2)
+  const list = (await execFile("tar", ["-tzf", archivePath], { encoding: "utf8" })).stdout
+  expect(list).toContain(".env\n")
+  expect(list).toContain("nested/.env.local\n")
+  expect(list).not.toContain(".env.info")
+  expect(list).not.toContain(".env.key")
+  expect(commands.some((item) => item.command.includes(".git/info/exclude") && item.command.includes("/.env"))).toBe(true)
   await mkdir(join(r.root, "extract"), { recursive: true })
   await execFile("tar", ["-xzf", archivePath, "-C", join(r.root, "extract")])
   expect(await Bun.file(join(r.root, "extract/nested/.env.local")).text()).toBe("OTHER=two\n")
   expect(await localGit(r.main, ["status", "--porcelain"])).not.toContain(".env")
+})
+
+test("an SSE event wakes a box watcher before its poll interval", async () => {
+  const f = await setup()
+  const session = await startBoxWorker(f.context.ctx, "ses_o", f.worker, {
+    ...f.boxOptions,
+    watchMs: 5000,
+    credentialCheckMs: 3_600_000,
+  })
+  await until(() => f.box.streamCount() > 0)
+  f.box.finish(session, "succeeded", { text: "event driven" })
+  f.box.emit("session.execution.succeeded")
+  await until(async () => {
+    const record = (await listBoxRecords(f.context.ctx))[0]
+    return !!record?.told.some((key) => key.startsWith(session) && key.endsWith(String(f.box.sessions.get(session).time.idle)))
+  }, 1500)
 })

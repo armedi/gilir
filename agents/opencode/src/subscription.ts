@@ -23,10 +23,13 @@ interface State {
   pending: string[]
   /** Task by worker session. A deleted session can no longer be asked for its metadata. */
   workers: Record<string, string>
+  /** Stable IDs of remote facts already applied, so a crash-safe resend is not reported twice. */
+  delivered?: string[]
 }
 
 /** What a session event means to an orchestrator. */
 interface News {
+  readonly id?: string
   readonly worker?: string
   readonly task?: string
   readonly reason?: string
@@ -41,6 +44,7 @@ interface Subscriber {
   readonly wake: (reason: string) => void
   readonly remember: (worker: string, task: string) => void
   readonly forget: (worker: string) => string | undefined
+  readonly seen: (id: string) => boolean
   readonly stop: () => Promise<void>
 }
 
@@ -274,6 +278,7 @@ async function report(
 }
 
 function apply(subscriber: Subscriber, news: News): void {
+  if (news.id && subscriber.seen(news.id)) return
   if (news.worker && news.task) subscriber.remember(news.worker, news.task)
   if (news.reason) subscriber.wake(news.reason)
   if (!news.deleted) return
@@ -293,6 +298,7 @@ async function serve(ctx: Plugin.Context, sessionID: string, subscription: Subsc
     cursor: stored?.url === url ? stored.cursor : undefined,
     pending: stored?.pending ?? [],
     workers: stored?.workers ?? {},
+    delivered: stored?.delivered ?? [],
   }
 
   let saving = Promise.resolve()
@@ -378,6 +384,14 @@ async function serve(ctx: Plugin.Context, sessionID: string, subscription: Subsc
       delete state.workers[worker]
       save()
       return task
+    },
+    seen: (id) => {
+      const delivered = state.delivered ??= []
+      if (delivered.includes(id)) return true
+      delivered.push(id)
+      if (delivered.length > 500) delivered.splice(0, delivered.length - 500)
+      save()
+      return false
     },
     stop: async () => {
       stop.abort()

@@ -13,6 +13,8 @@ export interface Worker {
   readonly model?: string
   /** The active checkout whose ignored .env files are copied to the box. */
   readonly checkout?: string
+  /** OpenCode project ID of the worktree, when known. */
+  readonly projectID?: string
   /** Keep this worker local even when logged in to Agent37. */
   readonly local?: boolean
 }

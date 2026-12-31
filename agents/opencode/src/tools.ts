@@ -84,6 +84,7 @@ export async function addTools(ctx: Plugin.Context): Promise<void> {
           brief: { type: "string", pattern: "\\S", description: "The prompt; all the worker gets to know" },
           model: { type: "string", description: "provider/model#variant; omit for OpenCode's default model" },
           checkout: { type: "string", pattern: "^/", description: "The active checkout whose ignored .env files go to a box" },
+          projectID: { type: "string", minLength: 1, description: "OpenCode project ID of the worktree" },
           local: { type: "boolean", description: "Run this worker locally even when logged in to Agent37" },
         },
         required: ["task", "title", "worktree", "brief"],
@@ -102,6 +103,7 @@ export async function addTools(ctx: Plugin.Context): Promise<void> {
           "checkout must be an absolute path",
         )
         check(worker.local === undefined || typeof worker.local === "boolean", "local must be a boolean")
+        check(worker.projectID === undefined || isText(worker.projectID), "projectID must be non-empty text")
         return { content: await startWorker(ctx, context.sessionID, worker) }
       },
     })

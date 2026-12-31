@@ -99,7 +99,8 @@ block the task with the limit named.
 
 The local worktree is still created as the place where work lands. On the box,
 `HOME` and the worktree keep the same absolute paths, git-ignored `.env*` files
-from the active checkout are copied over, and the repository is transferred
+from the active checkout are copied over (files containing the Agent37 key or
+OpenAI refresh token are never sent), and the repository is transferred
 over SSH with recent history only. `opencode serve` runs on loopback through a
 fresh per-box password, reached over `ssh -L`, with a restart loop and
 auto-sleep disabled. Only the OpenAI login is sent to a box, with a placeholder
@@ -229,8 +230,9 @@ The `gilir:run` skill works on each worker only through these `tools.gilir.*` to
 
 - `start_worker` starts a worker session in an existing worktree and returns its
   session ID. With an Agent37 login it starts a box unless `local: true`.
-  Optional `checkout` names the active checkout whose ignored `.env*` files are
-  copied to the box.
+  Optional `checkout` names the active checkout whose repository-ignored `.env*`
+  files are copied to the box, and `projectID` names the worktree's OpenCode
+  project when it is not the orchestrator's current one.
 - `worker_status` takes `session` and returns the worker's `state` (`running`,
   `asking`, `finished`, `failed`, `interrupted`, `stopped` or `missing`), pending
   questions and permissions with their IDs and content (including those of

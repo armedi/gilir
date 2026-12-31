@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process"
-import { lstat, mkdtemp, rm } from "node:fs/promises"
+import { lstat, mkdtemp, readFile, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
-import { basename, dirname, join, resolve } from "node:path"
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path"
 import { promisify } from "node:util"
 import type { Remote } from "./ssh.ts"
 
@@ -226,14 +226,31 @@ export async function isAncestor(cwd: string, ancestor: string, descendant: stri
   }
 }
 
+async function ignoredByRepositoryGitignore(cwd: string, path: string): Promise<boolean> {
+  try {
+    const output = await localGit(cwd, ["check-ignore", "-v", "--no-index", "--", path])
+    const source = output.split("\t")[0]?.split(":")[0]
+    if (!source || basename(source) !== ".gitignore") return false
+    const absolute = resolve(cwd, source)
+    const inside = relative(cwd, absolute)
+    return inside !== "" && !inside.startsWith("..") && !isAbsolute(inside)
+  } catch {
+    return false
+  }
+}
+
 export async function changedFilesFromInput(worktree: string, checkout?: string): Promise<string[]> {
   const cwd = checkout ?? worktree
   const raw = await localGit(cwd, ["ls-files", "-z", "--others", "--ignored", "--exclude-standard"])
   const paths: string[] = []
-  for (const relative of raw.split("\0").filter(Boolean)) {
-    if (!/^\.env/.test(basename(relative))) continue
-    const info = await lstat(join(cwd, relative)).catch(() => undefined)
-    if (info?.isFile()) paths.push(relative)
+  for (const path of raw.split("\0").filter(Boolean)) {
+    if (!/^\.env/.test(basename(path))) continue
+    const info = await lstat(join(cwd, path)).catch(() => undefined)
+    if (!info?.isFile()) continue
+    // Files ignored only by .git/info/exclude or global rules would become
+    // committable in the freshly initialized box repository.
+    if (!(await ignoredByRepositoryGitignore(cwd, path))) continue
+    paths.push(path)
   }
   return paths
 }
@@ -244,6 +261,8 @@ export interface CopyEnvInput {
   readonly worktree: string
   readonly checkoutOnBox?: string
   readonly worktreeOnBox?: string
+  /** Values that must never be sent to a box, such as the Agent37 key and OpenAI refresh token. */
+  readonly secrets?: readonly string[]
 }
 
 /**
@@ -253,7 +272,16 @@ export interface CopyEnvInput {
  */
 export async function copyEnvFiles(input: CopyEnvInput): Promise<number> {
   const source = input.checkout
-  const files = await changedFilesFromInput(input.worktree, source)
+  const discovered = await changedFilesFromInput(input.worktree, source)
+  const files: string[] = []
+  const secrets = (input.secrets ?? []).filter(Boolean)
+  for (const file of discovered) {
+    if (secrets.length) {
+      const contents = await readFile(join(source, file), "utf8").catch(() => "")
+      if (secrets.some((secret) => contents.includes(secret))) continue
+    }
+    files.push(file)
+  }
   if (!files.length) return 0
   const flags = process.platform === "darwin" ? ["--no-xattrs"] : []
   const { stdout: archive } = await execFileBuffer(
@@ -274,5 +302,12 @@ export async function copyEnvFiles(input: CopyEnvInput): Promise<number> {
     const parents = [...new Set(files.map((file) => dirname(join(destination, file))))]
     await input.remote(`mkdir -p ${parents.map(shQuote).join(" ")} && tar -xzf - -C ${quoted}`, 120_000, archive)
   }
+  const worktree = input.worktreeOnBox ?? input.worktree
+  const exclude = `${worktree}/.git/info/exclude`
+  const patterns = files.map((file) => `/${file.replaceAll("\\", "/")}`)
+  await input.remote(
+    `mkdir -p ${shQuote(dirname(exclude))} && printf '%s\n' ${patterns.map(shQuote).join(" ")} >> ${shQuote(exclude)}`,
+    30_000,
+  )
   return files.length
 }

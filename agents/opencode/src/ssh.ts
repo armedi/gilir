@@ -102,7 +102,7 @@ export function ssh(
         server.once("error", reject).listen(socket, resolve)
       })
       const args = ["-F", "/dev/null", "-i", identity, ...options.flatMap((o) => ["-o", o]), `root@${sshHost(id)}`, command]
-      await new Promise<string | void>((resolve, reject) => {
+      return await new Promise<string | void>((resolve, reject) => {
         const child = execFile("ssh", args, {
           env: { PATH: process.env.PATH, HOME: process.env.HOME, GILIR_KEY_SOCKET: socket },
           signal,

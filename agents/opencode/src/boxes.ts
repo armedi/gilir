@@ -36,6 +36,8 @@ import type { Worker } from "./worker.ts"
 
 const BOX_PREFIX = "agent37/box/"
 const INSTALLATION = "agent37/installation"
+const WATCH_LEASE = "agent37/watch-lease"
+const LEASE_MS = 60_000
 const EVENT_TYPES = new Set([
   "session.execution.succeeded",
   "session.execution.failed",
@@ -43,7 +45,7 @@ const EVENT_TYPES = new Set([
   "form.created",
   "permission.asked",
 ])
-const authFailurePattern = /auth|login|credential|token|401|unauthor/i
+const authFailurePattern = /auth|login|credential|401|unauthor|invalid_grant|oauth/i
 
 export interface BoxRecord {
   instance: string
@@ -69,6 +71,9 @@ export interface BoxRecord {
   credentialHash?: string
   credentialCheckedAt?: number
   reloginFor?: string
+  pendingReloginFor?: string
+  /** Facts committed with `told` but not yet handed to the subscription. */
+  outbox?: Array<{ id: string; reason: string }>
 }
 
 export interface BoxOptions {
@@ -198,6 +203,30 @@ async function removeRecord(ctx: Plugin.Context, instance: string): Promise<void
   await ctx.storage.remove(BOX_PREFIX + instance)
 }
 
+function factId(instance: string, key: string): string {
+  return createHash("sha256").update(`${instance}\0${key}`).digest("hex").slice(0, 32)
+}
+
+async function flushOutbox(manager: BoxManager, instance: string): Promise<void> {
+  const record = await readRecord(manager.ctx, instance)
+  if (!record?.outbox?.length) return
+  const pending = [...record.outbox]
+  for (const item of pending) {
+    await reportWorkerNews(manager.ctx, record.orchestrator, {
+      id: item.id,
+      ...(record.session ? { worker: record.session } : {}),
+      task: record.task,
+      reason: item.reason,
+    })
+  }
+  const flushed = new Set(pending.map((item) => item.id))
+  await patchRecord(manager.ctx, instance, (fresh) => {
+    const rest = (fresh.outbox ?? []).filter((item) => !flushed.has(item.id))
+    if (rest.length) fresh.outbox = rest
+    else delete fresh.outbox
+  })
+}
+
 async function subscriptionUrl(ctx: Plugin.Context, orchestrator: string, options: BoxOptions): Promise<string | undefined> {
   const raw = await ctx.storage.get(`subscription/${orchestrator}`)
   return isRecord(raw) && typeof raw.url === "string" ? raw.url : undefined
@@ -278,7 +307,43 @@ class BoxManager {
   private readonly pending = new Map<string, Promise<BoxClient>>()
   private readonly connections = new Map<string, { client: BoxClient; tunnel: Tunnel }>()
   private readonly watches = new Map<string, { stop: AbortController; done: Promise<void> }>()
+  private readonly provisioning = new Set<string>()
+  private closing = false
   private identityPromise?: Promise<{ path: string; publicKey: string }>
+
+  markProvisioning(instance: string): void {
+    this.provisioning.add(instance)
+  }
+
+  unmarkProvisioning(instance: string): void {
+    this.provisioning.delete(instance)
+  }
+
+  isProvisioning(instance: string): boolean {
+    return this.provisioning.has(instance)
+  }
+
+  private readonly leaseOwner = randomUUID()
+
+  async renewLease(): Promise<boolean> {
+    if (this.closing) return false
+    const now = Date.now()
+    const lease = await this.ctx.storage.get(WATCH_LEASE)
+    if (isRecord(lease) && lease.owner !== this.leaseOwner) {
+      if (typeof lease.at === "number" && now - lease.at < LEASE_MS) return false
+    }
+    await this.ctx.storage.set(WATCH_LEASE, { owner: this.leaseOwner, at: now })
+    return true
+  }
+
+  private async releaseLease(): Promise<void> {
+    try {
+      const lease = await this.ctx.storage.get(WATCH_LEASE)
+      if (isRecord(lease) && lease.owner === this.leaseOwner) await this.ctx.storage.remove(WATCH_LEASE)
+    } catch {
+      // Storage unavailable during shutdown is harmless; the lease expires.
+    }
+  }
 
   constructor(
     readonly ctx: Plugin.Context,
@@ -366,6 +431,7 @@ class BoxManager {
   }
 
   private async watch(initial: BoxRecord, signal: AbortSignal): Promise<void> {
+    if (!(await this.renewLease().catch(() => false))) return
     let pokes = 0
     let wake: (() => void) | undefined
     const poke = () => {
@@ -387,6 +453,7 @@ class BoxManager {
     const events = (async () => {
       while (!signal.aborted) {
         try {
+          if (!(await this.renewLease())) return
           const current = await readRecord(this.ctx, initial.instance)
           if (!current || current.phase === "closing") return
           const client = await this.client(current)
@@ -402,6 +469,7 @@ class BoxManager {
 
     try {
       while (!signal.aborted) {
+        if (!(await this.renewLease().catch(() => false))) break
         const current = await readRecord(this.ctx, initial.instance)
         if (!current || current.phase === "closing") break
         try {
@@ -417,6 +485,7 @@ class BoxManager {
   }
 
   async close(): Promise<void> {
+    this.closing = true
     for (const watch of this.watches.values()) watch.stop.abort()
     const watches = [...this.watches.values()]
     this.watches.clear()
@@ -424,6 +493,7 @@ class BoxManager {
     this.connections.clear()
     this.pending.clear()
     await Promise.all(watches.map((watch) => watch.done))
+    await this.releaseLease()
   }
 }
 
@@ -476,6 +546,16 @@ async function setupHome(remote: Remote, home: string, mountPath?: string): Prom
     )
   } else {
     await remote(`mkdir -p ${shQuote(home)}`, 60_000)
+  }
+  if (home.replace(/\/+$/, "") !== "/root") {
+    // The template keeps global config and skills under /root; bring them to
+    // the worker's HOME, which has the same path as on this machine.
+    await remote(
+      `for dir in .config .agents; do ` +
+        `if [ -d "/root/$dir" ] && [ ! -e ${shQuote(home)}"/$dir" ]; then cp -a "/root/$dir" ${shQuote(home)}"/"; fi; ` +
+        `done`,
+      60_000,
+    )
   }
 }
 
@@ -540,6 +620,7 @@ export async function startBoxWorker(
   const commonDir = await gitCommonDir(worker.worktree)
   const model = worker.model ? parseModelRef(worker.model) : undefined
   const login = await openaiLogin(ctx)
+  const initialCredentialHash = accessHash(login.access)
   const identity = await manager.identity()
   await auth.api.registerKey(identity.publicKey, "opencode-gilir")
 
@@ -586,6 +667,7 @@ export async function startBoxWorker(
     chooseShape(minimum, { templateDisk, soldOut })
     throw new Error("Agent37 did not create a box")
   }
+  manager.markProvisioning(instance.id)
 
   const record: BoxRecord = {
     instance: instance.id,
@@ -600,7 +682,11 @@ export async function startBoxWorker(
     password,
     phase: "provisioning",
     createdAt: nowOf(options),
-    ...(isText((ctx as any).location?.project?.id) ? { projectID: String((ctx as any).location.project.id) } : {}),
+    ...(isText(worker.projectID)
+      ? { projectID: worker.projectID }
+      : isText((ctx as any).location?.project?.id)
+        ? { projectID: String((ctx as any).location.project.id) }
+        : {}),
     ...(url ? { url } : {}),
     ...(instance.mount_path ? { mountPath: instance.mount_path } : {}),
     told: [],
@@ -635,6 +721,7 @@ export async function startBoxWorker(
       worktree: worker.worktree,
       checkoutOnBox: checkout,
       worktreeOnBox: worker.worktree,
+      secrets: [auth.key, login.refresh],
     })
 
     const serverCommand =
@@ -649,19 +736,17 @@ export async function startBoxWorker(
     }
 
     const client = await waitForLocation(manager, record)
-    const login = await openaiLogin(ctx)
-    const hash = accessHash(login.access)
     await pushCredential(client, login)
     const session = await client.createSession({
       title: `${worker.task} ${worker.title}`,
-      ...(worker.model ? { model: parseModelRef(worker.model) } : {}),
+      ...(model ? { model } : {}),
       location: { directory: worker.worktree },
       metadata: { gilirRun: { orchestrator, task: worker.task } },
       permissions: [{ action: "*", resource: "*", effect: "allow" }],
     })
     if (!isText(session.id)) throw new Error("Box OpenCode did not return a session ID")
     record.session = session.id
-    record.credentialHash = hash
+    record.credentialHash = initialCredentialHash
     record.credentialCheckedAt = nowOf(options)
     record.phase = "running"
     await writeRecord(ctx, record)
@@ -670,6 +755,7 @@ export async function startBoxWorker(
     } catch (error) {
       throw new Error(redact((error as Error).message, [worker.brief, password, auth.key]))
     }
+    manager.unmarkProvisioning(instance.id)
     manager.ensureWatch(record)
     return session.id
   } catch (error) {
@@ -681,6 +767,8 @@ export async function startBoxWorker(
       await removeRecord(ctx, instance.id)
     } catch (cleanup) {
       cleanupError = cleanup
+    } finally {
+      manager.unmarkProvisioning(instance.id)
     }
     if (cleanupError) {
       throw new Error(
@@ -812,12 +900,14 @@ async function observeBox(client: BoxClient, record: BoxRecord, options: BoxOpti
   const busy = typeof info.time?.busy === "number" ? info.time.busy : undefined
   const idle = typeof info.time?.idle === "number" ? info.time.idle : undefined
   const outcome = typeof info.outcome === "string" ? info.outcome : undefined
-  const terminal = terminalState(outcome)
   const currentError =
     messages.error !== undefined &&
     (busy === undefined || messages.errorAt === undefined || messages.errorAt >= busy)
   const stopped = busy !== undefined && (idle === undefined || busy > idle) && !activeInWorktree
   const unfinished = busy !== undefined && !(idle !== undefined && idle >= busy) && !activeInWorktree
+  // OpenCode keeps the previous execution's outcome while a resumed run is
+  // busy. That old outcome must not make the crashed continuation look done.
+  const terminal = !unfinished && !activeInWorktree ? terminalState(outcome) : undefined
 
   let state: WorkerState = "finished"
   let error: string | null = null
@@ -860,7 +950,7 @@ export async function boxStatus(
   const client = await manager.client(record)
   const first = await observeBox(client, record, options)
   if (first.status.state !== "stopped") return first.status
-  await pause(options.sleep, options.stoppedRecheckMs ?? 2000)
+  await pause(options.sleep, options.stoppedRecheckMs ?? options.stoppedMs ?? 9000)
   const second = await observeBox(client, record, options)
   if (second.status.state !== "stopped") return second.status
   if (second.busy !== first.busy) return { ...second.status, state: "running" }
@@ -871,6 +961,7 @@ export async function boxStatus(
 async function look(manager: BoxManager, record: BoxRecord): Promise<void> {
   const ctx = manager.ctx
   const options = manager.options
+  await flushOutbox(manager, record.instance).catch(() => {})
   const client = await manager.client(record)
   const observation = await observeBox(client, record, options)
   const now = nowOf(options)
@@ -910,7 +1001,8 @@ async function look(manager: BoxManager, record: BoxRecord): Promise<void> {
   if (
     observation.outcome !== undefined &&
     observation.idle !== undefined &&
-    !(observation.busy !== undefined && observation.busy > observation.idle)
+    !(observation.busy !== undefined && observation.busy > observation.idle) &&
+    !observation.active
   ) {
     const reason =
       observation.outcome === "failed"
@@ -924,8 +1016,9 @@ async function look(manager: BoxManager, record: BoxRecord): Promise<void> {
   let credentialHash = current.credentialHash
   let credentialCheckedAt = current.credentialCheckedAt
   let reloginFor = current.reloginFor
-  let promptAfterLogin = false
+  let pendingReloginFor = current.pendingReloginFor
   const failureKey = `${record.session}${observation.idle ?? observation.busy ?? ""}`
+  if (pendingReloginFor !== undefined && pendingReloginFor !== failureKey) pendingReloginFor = undefined
   const failedOverLogin =
     (observation.outcome === "failed" || observation.status.state === "failed") &&
     observation.error !== undefined &&
@@ -938,19 +1031,30 @@ async function look(manager: BoxManager, record: BoxRecord): Promise<void> {
       if (hash !== credentialHash) {
         await pushCredential(client, login)
         credentialHash = hash
+        // Only a credential that actually changed can make a failed login recover.
+        if (failedOverLogin) pendingReloginFor = failureKey
       }
       credentialCheckedAt = now
-      if (failedOverLogin && reloginFor !== failureKey) {
-        reloginFor = failureKey
-        promptAfterLogin = true
-      }
     } catch {
       // A missing login is reported when a worker starts; keep watching the session.
     }
   }
+  const promptAfterLogin =
+    pendingReloginFor !== undefined && pendingReloginFor === failureKey && reloginFor !== failureKey
 
   await patchRecord(ctx, record.instance, (fresh) => {
     fresh.told = [...new Set([...(fresh.told ?? []), ...facts.map((fact) => fact.key)])]
+    if (facts.length) {
+      const outbox = fresh.outbox ?? []
+      const ids = new Set(outbox.map((item) => item.id))
+      for (const fact of facts) {
+        const id = factId(record.instance, fact.key)
+        if (ids.has(id)) continue
+        ids.add(id)
+        outbox.push({ id, reason: fact.reason })
+      }
+      fresh.outbox = outbox
+    }
     if (stalledBusy === undefined) delete fresh.stalledBusy
     else fresh.stalledBusy = stalledBusy
     if (stalledSince === undefined) delete fresh.stalledSince
@@ -958,20 +1062,20 @@ async function look(manager: BoxManager, record: BoxRecord): Promise<void> {
     if (credentialHash !== undefined) fresh.credentialHash = credentialHash
     if (credentialCheckedAt !== undefined) fresh.credentialCheckedAt = credentialCheckedAt
     if (reloginFor !== undefined) fresh.reloginFor = reloginFor
+    if (pendingReloginFor !== undefined) fresh.pendingReloginFor = pendingReloginFor
+    else delete fresh.pendingReloginFor
   })
 
-  for (const fact of facts) {
-    await reportWorkerNews(ctx, record.orchestrator, {
-      worker: record.session,
-      task: record.task,
-      reason: fact.reason,
-    })
-  }
+  if (facts.length) await flushOutbox(manager, record.instance)
   if (promptAfterLogin) {
     try {
       await client.prompt(record.session, "Your OpenAI login was refreshed. Continue the task from where you stopped.")
+      await patchRecord(ctx, record.instance, (fresh) => {
+        fresh.reloginFor = failureKey
+        delete fresh.pendingReloginFor
+      })
     } catch {
-      // The next look retries the outcome and credential check.
+      // Keep pendingReloginFor so the next look retries the prompt.
     }
   }
 }
@@ -1115,8 +1219,12 @@ async function checkLocalWorktree(ctx: Plugin.Context, record: BoxRecord): Promi
 async function removeLocalWorktree(ctx: Plugin.Context, record: BoxRecord): Promise<void> {
   const projectID = record.projectID ?? (ctx as any).location?.project?.id
   if ((ctx as any).worktree?.remove && projectID) {
-    await (ctx as any).worktree.remove({ projectID, directory: record.worktree, force: false })
-    return
+    try {
+      await (ctx as any).worktree.remove({ projectID, directory: record.worktree, force: false })
+      return
+    } catch {
+      // Fall back to git when the recorded project ID is for another repository.
+    }
   }
   const output = await localGit(record.worktree, ["worktree", "list", "--porcelain"])
   const first = output.split(/\r?\n/).find((line) => line.startsWith("worktree "))
@@ -1135,8 +1243,9 @@ export async function boxClose(
   const current = (await readRecord(ctx, record.instance)) ?? record
 
   if (current.phase === "closing") {
+    // The VM is deleted only after its collected state was verified; finish local cleanup.
     await auth.api.deleteInstance(current.instance)
-    await removeLocalWorktree(ctx, current).catch(() => {})
+    await removeLocalWorktree(ctx, current)
     await removeRecord(ctx, current.instance)
     manager.stopWatch(current.instance)
     manager.resetConnection(current.instance)
@@ -1163,11 +1272,13 @@ export async function boxClose(
   }
   await checkLocalWorktree(ctx, current)
 
+  // Delete only while the collected checks hold; a failed delete leaves the
+  // record open so a retry checks the box again before trying.
+  await auth.api.deleteInstance(current.instance)
   await patchRecord(ctx, current.instance, (fresh) => {
     fresh.phase = "closing"
   })
   await removeLocalWorktree(ctx, current)
-  await auth.api.deleteInstance(current.instance)
   await removeRecord(ctx, current.instance)
   manager.stopWatch(current.instance)
   manager.resetConnection(current.instance)
@@ -1204,16 +1315,27 @@ async function runSweep(
 ): Promise<SweepSummary> {
   const summary: SweepSummary = { deleted: [], kept: [], reported: [] }
   const installation = await ensureInstallation(ctx)
+  // List VMs before records so a VM created between the two is not called unknown.
+  const instances = await auth.api.instances()
   const records = await listBoxRecords(ctx)
   const byInstance = new Map(records.map((record) => [record.instance, record]))
-  const instances = await auth.api.instances()
   for (const vm of instances) {
     if (vm.metadata?.installation !== installation) continue
+    if (manager.isProvisioning(vm.id)) continue
     const record = byInstance.get(vm.id)
     if (!record) {
       await auth.api.deleteInstance(vm.id)
       manager.stopWatch(vm.id)
       manager.resetConnection(vm.id)
+      summary.deleted.push(vm.id)
+      continue
+    }
+    if (record.phase === "provisioning" && !record.session) {
+      // A crash during provisioning leaves a known VM with no worker session.
+      await auth.api.deleteInstance(vm.id)
+      manager.stopWatch(vm.id)
+      manager.resetConnection(vm.id)
+      await removeRecord(ctx, vm.id)
       summary.deleted.push(vm.id)
       continue
     }
@@ -1282,7 +1404,7 @@ export function serveBoxes(ctx: Plugin.Context, options: BoxOptions = {}): () =>
     while (!stop.signal.aborted) {
       try {
         const auth = await manager.auth()
-        if (auth) {
+        if (auth && (await manager.renewLease())) {
           const now = nowOf(options)
           if (now - lastSweep >= (options.sweepMs ?? 60_000)) {
             lastSweep = now
@@ -1305,7 +1427,7 @@ export function serveBoxes(ctx: Plugin.Context, options: BoxOptions = {}): () =>
   })().catch(() => {})
   return async () => {
     stop.abort()
-    await manager.close()
     await loop
+    await manager.close()
   }
 }
