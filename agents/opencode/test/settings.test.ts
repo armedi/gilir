@@ -102,11 +102,14 @@ test("repository settings parse task repo, setup, minimums and env files", async
     env_files: [{ path: ".env", content: "A=1\n" }],
   })
   expect(await readRepoSettings("GILIR-1", { gilir: runner.run })).toEqual({
-    setup: "make dev",
-    cpu: 2,
-    memory: 4.5,
-    disk: 30,
-    envFiles: [{ path: ".env", content: "A=1\n" }],
+    kind: "ok",
+    settings: {
+      setup: "make dev",
+      cpu: 2,
+      memory: 4.5,
+      disk: 30,
+      envFiles: [{ path: ".env", content: "A=1\n" }],
+    },
   })
   expect(runner.calls).toEqual([
     ["show", "GILIR-1", "--json"],
@@ -115,10 +118,14 @@ test("repository settings parse task repo, setup, minimums and env files", async
 })
 
 test("env contents are redacted from setup output and errors", () => {
-  const files = [{ path: ".env", content: "API_KEY=super_secret_value\nPORT=3000\n" }]
-  const redacted = redactEnvContents("API_KEY=super_secret_value\nsuper_secret_value\nPORT=3000\n", files)
+  const files = [{ path: ".env", content: "API_KEY=super_secret_value # production\nPORT=3000\nSHORT=x\n" }]
+  const redacted = redactEnvContents(
+    "API_KEY=super_secret_value # production\nsuper_secret_value\nPORT=3000\nvalue=x\n",
+    files,
+  )
   expect(redacted).not.toContain("super_secret_value")
   expect(redacted).not.toContain("PORT=3000")
+  expect(redacted).not.toContain("value=x")
   expect(redacted).toContain("[redacted]")
   const brief = briefWithSetupFailure(
     "Do the task.",
@@ -187,6 +194,43 @@ test("a settings env path that Git does not ignore fails the local start naming 
   expect(error.message).not.toContain("nope")
   expect(created).toEqual([])
   await expect(Bun.file(join(worktree, ".env")).exists()).resolves.toBe(false)
+})
+
+test("a settings lookup failure other than an older gilir fails the start", async () => {
+  const { worktree } = await repo()
+  const failing: GilirRunner = async () => ({ code: 1, stdout: "", stderr: "connection refused" })
+  const { ctx, created } = fakeContext()
+  const error = await startWorker(
+    ctx,
+    "ses_o",
+    { task: "GILIR-1", title: "Task", worktree, brief: "Do it.", local: true },
+    { gilir: failing },
+  ).catch((error) => error)
+  expect(error.message).toContain("connection refused")
+  expect(created).toEqual([])
+})
+
+test("a settings env path that is a symlink fails the local start without overwriting its target", async () => {
+  const { main, worktree } = await repo()
+  await writeFile(join(main, ".gitignore"), ".env\n")
+  await writeFile(join(main, "tracked.txt"), "safe\n")
+  await git(main, ["add", ".gitignore", "tracked.txt"])
+  await git(main, ["commit", "-m", "ignore env"])
+  await git(worktree, ["reset", "--hard", "main"])
+  const { symlink } = await import("node:fs/promises")
+  await symlink(join(worktree, "tracked.txt"), join(worktree, ".env"))
+  const runner = settingsRunner({ env_files: [{ path: ".env", content: "SECRET=leak\n" }] })
+  const { ctx, created } = fakeContext()
+  const error = await startWorker(
+    ctx,
+    "ses_o",
+    { task: "GILIR-1", title: "Task", worktree, brief: "Do it.", local: true },
+    { gilir: runner.run },
+  ).catch((error) => error)
+  expect(error.message).toContain(".env")
+  expect(error.message).toMatch(/symlink/)
+  expect(await readFile(join(worktree, "tracked.txt"), "utf8")).toBe("safe\n")
+  expect(created).toEqual([])
 })
 
 test("a setup command that exceeds its time limit fails without blocking the worker", async () => {

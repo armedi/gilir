@@ -1042,28 +1042,71 @@ test("an SSE event wakes a box watcher before its poll interval", async () => {
 
 test("repository settings env files win over copied files, and setup failure output is redacted in the brief", async () => {
   const secret = "TOP_SECRET_SETTING_VALUE_123"
+  const copiedSecret = "COPIED_ENV_SECRET_456"
   const f = await setup({
     settings: {
-      setup: "cat .env; echo setup-failed-tail >&2; exit 4",
-      env_files: [{ path: ".env", content: `SECRET=${secret}\n` }],
+      setup: ". ./.env; echo value-$SECRET; cat .env.other; echo setup-failed-tail >&2; exit 4",
+      env_files: [{ path: ".env", content: `SECRET=${secret} # production\n` }],
     },
   })
-  await writeFile(join(f.main, ".gitignore"), ".env\n")
+  await writeFile(join(f.main, ".gitignore"), ".env*\n")
   await git(f.main, ["add", ".gitignore"])
   await git(f.main, ["commit", "-m", "ignore env"])
   await writeFile(join(f.main, ".env"), "FROM_CHECKOUT=old\n")
+  await writeFile(join(f.main, ".env.other"), `COPIED=${copiedSecret}\n`)
   await git(f.worktree, ["reset", "--hard", "main"])
 
   const session = await startBoxWorker(f.context.ctx, "ses_o", f.worker, f.boxOptions)
   expect(session).toBe("ses_box_1")
-  expect(await Bun.file(join(f.boxWorktree, ".env")).text()).toBe(`SECRET=${secret}\n`)
+  expect(await Bun.file(join(f.boxWorktree, ".env")).text()).toBe(`SECRET=${secret} # production\n`)
   const prompt = f.box.prompts[0].text
   expect(prompt).toContain("Repository setup command failed (exit 4)")
   expect(prompt).toContain("setup-failed-tail")
   expect(prompt).toContain("[redacted]")
   expect(prompt).not.toContain(secret)
+  expect(prompt).not.toContain(copiedSecret)
   expect(f.commands.join("\n")).not.toContain(secret)
-  expect(JSON.stringify([...f.store.values])).not.toContain(secret)
+  expect(f.commands.join("\n")).not.toContain(copiedSecret)
+  const stored = JSON.stringify([...f.store.values])
+  expect(stored).not.toContain(secret)
+  expect(stored).not.toContain(copiedSecret)
+  await closeBoxes(f.context.ctx)
+})
+
+test("settings env files containing box credentials are not sent to the box", async () => {
+  const f = await setup({
+    settings: { env_files: [{ path: ".env", content: `AGENT37_KEY=${SECRET}\n` }] },
+  })
+  await writeFile(join(f.main, ".gitignore"), ".env\n")
+  await git(f.main, ["add", ".gitignore"])
+  await git(f.main, ["commit", "-m", "ignore env"])
+  await git(f.worktree, ["reset", "--hard", "main"])
+  await startBoxWorker(f.context.ctx, "ses_o", f.worker, f.boxOptions)
+  expect(await Bun.file(join(f.boxWorktree, ".env")).exists()).toBe(false)
+  expect(f.commands.join("\n")).not.toContain(SECRET)
+  await closeBoxes(f.context.ctx)
+})
+
+test("a box setup command that exceeds its time limit still starts the worker with a timeout brief", async () => {
+  const f = await setup({
+    settings: { setup: "echo before-timeout; while :; do :; done" },
+    setupTimeoutMs: 100,
+  })
+  const session = await startBoxWorker(f.context.ctx, "ses_o", f.worker, f.boxOptions)
+  expect(session).toBe("ses_box_1")
+  const prompt = f.box.prompts[0].text
+  expect(prompt).toContain("timed out")
+  expect(prompt).toContain("before-timeout")
+  await closeBoxes(f.context.ctx)
+}, 10_000)
+
+test("a worker session error that reports out of memory suggests raising the repository memory setting", async () => {
+  const f = await setup()
+  const session = await startBoxWorker(f.context.ctx, "ses_o", f.worker, f.boxOptions)
+  f.box.finish(session, "failed", { error: { type: "ProviderError", message: "JavaScript heap out of memory" } })
+  const status = await f.backend(session).status()
+  expect(status.error).toContain("out of memory")
+  expect(status.error).toContain("memory setting")
   await closeBoxes(f.context.ctx)
 })
 

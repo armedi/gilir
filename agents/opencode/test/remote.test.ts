@@ -122,6 +122,9 @@ case "$1 $2" in
   "repo list")
     cat "$state"
     ;;
+  "repo settings")
+    printf '{"repo_id":%s,"env_files":[]}\n' "$3"
+    ;;
   "repo add")
     path="$3"
     tmp="$state.tmp"
@@ -129,6 +132,9 @@ case "$1 $2" in
     jq --argjson id "$id" --arg path "$path" '. + [{"id":$id,"path":$path,"project_ids":[1]}]' "$state" > "$tmp"
     mv "$tmp" "$state"
     jq --argjson id "$id" '.[] | select(.id == $id)' "$state"
+    ;;
+  "show "*)
+    printf '{"task":{"repo_id":1}}\n'
     ;;
   *)
     echo "fake gilir: $*" >&2

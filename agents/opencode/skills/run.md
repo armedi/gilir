@@ -67,7 +67,8 @@ With a cutoff, check `date` first; once passed, skip to Drain. Free slots are co
 
    Its HEAD must equal the active checkout's. Keep `project.id` for the worktree's project.
 3. **Session.** Start workers only with `tools.gilir.start_worker`. Pass `model` only when the user named one, as the exact reference from `tools.opencode.models`. Pass `checkout` as the active checkout (its ignored `.env*` files go to a box) and `projectID` as the worktree's project ID; pass `local: true` only when this run uses `--local`. If `start_worker` refuses because the worktree's branch does not contain the task's recorded commit, `gilir block <id> --message` with that reason and move on.
-   - If starting fails because Agent37 reports no capacity, a box out of memory or no balance: do not fall back to local. Comment the reason on the task, move it back with `gilir update <id> --status todo`, report it, and let a later pass try again. A box out of memory error names the repository's memory setting to raise (`gilir repo settings <id> --memory <gb>`).
+   - If starting fails because Agent37 reports no capacity, a workspace memory limit or no balance: do not fall back to local. Comment the reason on the task, move it back with `gilir update <id> --status todo`, report it, and let a later pass try again.
+   - If a box runs out of memory, report the error's suggestion to raise the repository's memory setting (`gilir repo settings <id> --memory <gb>`).
    - If starting fails because no VM shape meets the repository's minimum size, `gilir block <id> --message` with the error naming the limit.
    - A rejected Agent37 key or missing template ends the run: do not claim more tasks; report the error clearly.
 4. `gilir session add <id> <sid> --worktree <worktree>` (pass `--url` if known).

@@ -38,9 +38,9 @@ const errors = {
   no_balance: "Insufficient Agent37 balance.",
   instance_limit_reached: "Workspace instance limit reached.",
   workspace_memory_limit:
-    "The box ran out of memory. Raise the repository's memory setting with `gilir repo settings <repo-id> --memory <gb>`.",
+    "Workspace memory limit reached. If the box ran out of memory, raise the repository's memory setting with `gilir repo settings <repo-id> --memory <gb>`; otherwise free workspace memory or lower the repository's minimum.",
   memory_limit_reached:
-    "The box ran out of memory. Raise the repository's memory setting with `gilir repo settings <repo-id> --memory <gb>`.",
+    "Workspace memory limit reached. If the box ran out of memory, raise the repository's memory setting with `gilir repo settings <repo-id> --memory <gb>`; otherwise free workspace memory or lower the repository's minimum.",
   try_again: "Temporarily unavailable. Try again later.",
   no_capacity: "No capacity in this region. Try again later.",
   ssh_key_exists: "SSH key already registered.",

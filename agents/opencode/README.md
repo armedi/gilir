@@ -86,7 +86,7 @@ then loads OpenCode to check them. The OpenCode login store,
 ## Box workers
 
 Boxes are used only when Agent37 is logged in. The plugin never falls back to
-local silently: no capacity, a box out of memory or balance leaves the task
+local silently: no capacity, workspace memory limit or balance leaves the task
 in `todo` with the reason reported, while a rejected key or missing template
 stops the run with a clear error. `--local` keeps one run on this machine.
 
@@ -108,9 +108,9 @@ Each box is the cheapest shape meeting the repository's minimums (defaults:
 shapes are 2/4, 2/8, 4/8, 4/16, 4/32, 8/32 and 8/64 with up to 100 GB disk
 (2/4 tops out at 60 GB). A sold-out shape falls through to the next larger
 fitting one, never a smaller one; the disk never shrinks below the template's.
-Shapes above the largest block the task with the limit named. When Agent37
-reports that a box ran out of memory, the error suggests raising the
-repository's memory setting.
+Shapes above the largest block the task with the limit named. When a box
+runs out of memory, the error says so and suggests raising the repository's
+memory setting.
 
 The local worktree is still created as the place where work lands. On the box,
 `HOME` and the worktree keep the same absolute paths, git-ignored `.env*` files
