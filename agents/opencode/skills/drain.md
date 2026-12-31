@@ -66,7 +66,7 @@ A launch task (one named by a launch prompt) is open until it is `done`, `blocke
    Its HEAD must equal the active checkout's.
 3. **Session.** Start workers only with `tools.gilir.start_worker`, passing the active checkout as `checkout`, `project.id` as `projectID`, and `local: true` only under `--local`. Pass `model` only when the user named one, as the exact reference from `tools.opencode.models`.
 
-   If it fails, remove a worktree and branch you created in step 2, since nothing records them yet. Never switch a box worker to local. Then by cause:
+   If it fails, remove a worktree you created in step 2 and its branch, since nothing records them yet. Never switch a box worker to local. Then by cause:
    - **No capacity, workspace limit or no balance:** comment the reason, `gilir update <id> --status todo`, and fill no more slots this pass.
    - **Rejected Agent37 key or missing template:** `gilir update <id> --status todo` and go straight to Teardown, whatever is still open; report the error.
    - **Missing base commit or no VM shape large enough:** `gilir block <id> --message` with the error.

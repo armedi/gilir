@@ -82,6 +82,13 @@ export async function addTools(ctx: Plugin.Context): Promise<void> {
           title: { type: "string", minLength: 1, description: "The task's title" },
           worktree: { type: "string", pattern: "^/", description: "Absolute path of the worktree" },
           brief: { type: "string", pattern: "\\S", description: "The prompt; all the worker gets to know" },
+          branch: {
+            type: "string",
+            minLength: 1,
+            description:
+              "Name for the worktree's new branch: short, says what the task does, follows the repository's branch naming. " +
+              "Required for a new worktree, which has no branch yet; ignored when it is already on one",
+          },
           model: { type: "string", description: "provider/model#variant; omit for OpenCode's default model" },
           checkout: { type: "string", pattern: "^/", description: "The active checkout whose ignored .env files go to a box" },
           projectID: { type: "string", minLength: 1, description: "OpenCode project ID of the worktree" },
@@ -97,6 +104,7 @@ export async function addTools(ctx: Plugin.Context): Promise<void> {
         check(isText(worker.title), "title is required")
         check(isText(worker.worktree) && isAbsolute(worker.worktree), "worktree must be an absolute path")
         check(isText(worker.brief), "brief is required")
+        check(worker.branch === undefined || isText(worker.branch), "branch must be non-empty text")
         check(worker.model === undefined || isText(worker.model), "model must be provider/model#variant")
         check(
           worker.checkout === undefined || (isText(worker.checkout) && isAbsolute(worker.checkout)),

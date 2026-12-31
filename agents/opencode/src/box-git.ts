@@ -53,7 +53,8 @@ export async function remoteOutput(remote: Remote, command: string, timeoutMs = 
 }
 
 export async function gitBranch(worktree: string): Promise<string> {
-  const branch = (await localGit(worktree, ["symbolic-ref", "--quiet", "--short", "HEAD"])).trim()
+  // Unlike symbolic-ref, this succeeds with empty output on a detached HEAD.
+  const branch = (await localGit(worktree, ["branch", "--show-current"])).trim()
   if (!branch) throw new Error(`Worktree ${worktree} is on a detached HEAD; a box worker needs a branch`)
   return branch
 }

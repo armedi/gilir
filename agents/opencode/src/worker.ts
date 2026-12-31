@@ -1,4 +1,5 @@
 import { stat } from "node:fs/promises"
+import { resolve } from "node:path"
 import { setTimeout as sleep } from "node:timers/promises"
 import type { Plugin } from "@opencode/plugin"
 import { startBoxWorker, type BoxOptions } from "./boxes.ts"
@@ -18,6 +19,8 @@ export interface Worker {
   readonly title: string
   readonly worktree: string
   readonly brief: string
+  /** Name for the branch to create when the worktree is on a detached HEAD. */
+  readonly branch?: string
   /** `provider/model` or `provider/model#variant`. */
   readonly model?: string
   /** The active checkout whose ignored .env files are copied to the box. */
@@ -61,6 +64,18 @@ async function isAncestor(git: GitRunner, cwd: string, ancestor: string, descend
   }
 }
 
+/** OpenCode creates worktrees on a detached HEAD, but work is collected and landed by branch. */
+async function ensureBranch(worktree: string, branch: string | undefined, git: GitRunner = defaultGit): Promise<void> {
+  if ((await git(worktree, ["branch", "--show-current"])).trim()) return
+  // A reused worktree can be detached because a rebase stopped halfway; its branch returns when that ends.
+  for (const state of ["rebase-merge", "rebase-apply"]) {
+    const path = (await git(worktree, ["rev-parse", "--git-path", state])).trim()
+    if (await stat(resolve(worktree, path)).catch(() => undefined)) return
+  }
+  if (!branch) throw new Error(`Worktree ${worktree} has no branch yet; pass \`branch\` with a name based on the task`)
+  await git(worktree, ["switch", "-c", branch])
+}
+
 /** Start a worker in an Agent37 box when logged in, otherwise locally. */
 export async function startWorker(
   ctx: Plugin.Context,
@@ -71,6 +86,7 @@ export async function startWorker(
   const directory = await stat(worker.worktree).catch(() => undefined)
   if (!directory?.isDirectory()) throw new Error(`Worktree ${worker.worktree} does not exist`)
   await checkTaskBase(worker.task, worker.worktree)
+  await ensureBranch(worker.worktree, worker.branch)
   if (!worker.local) {
     const connection = await ctx.integration?.connection?.active?.("agent37")
     if (connection) return startBoxWorker(ctx, orchestrator, worker, options)

@@ -60,6 +60,8 @@ const BOX_PREFIX = "agent37/box/"
 const INSTALLATION = "agent37/installation"
 const WATCH_LEASE = "agent37/watch-lease"
 const LEASE_MS = 60_000
+/** Longer than any box start, including the 10 minute setup limit. */
+const START_GRACE_MS = 30 * 60_000
 const EVENT_TYPES = new Set([
   "session.execution.succeeded",
   "session.execution.failed",
@@ -696,7 +698,7 @@ export async function startBoxWorker(
           type: "vm",
           ...(region ? { region } : {}),
           name: `gilir-box-${worker.task.toLowerCase()}-${idempotency.slice(0, 8)}`,
-          metadata: { gilir: "box", installation, task: worker.task },
+          metadata: { gilir: "box", installation, task: worker.task, started: String(nowOf(options)) },
           resources: { cpu: candidate.cpu, memory: candidate.memory, disk: candidate.disk },
           auto_sleep: false,
         },
@@ -1648,6 +1650,9 @@ async function runSweep(
     if (vm.metadata?.installation !== installation) continue
     if (manager.isProvisioning(vm.id)) continue
     const record = byInstance.get(vm.id)
+    // Each open directory has its own manager, so another one can still be starting this box.
+    const starting = nowOf(options) - Number(vm.metadata.started) < START_GRACE_MS
+    if (starting && !record?.session) continue
     if (!record) {
       await auth.api.deleteInstance(vm.id)
       manager.stopWatch(vm.id)

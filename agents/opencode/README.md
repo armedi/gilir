@@ -128,7 +128,8 @@ uncommitted changes or is on another branch. `close_worker` deletes the box only
 last commit has been collected and refuses uncommitted or uncollected work.
 Box records live in the plugin's storage. The plugin tags each VM with the task
 and this installation's ID, sends an `Idempotency-Key` on create, and sweeps on
-start and regularly: unknown VMs of this installation are deleted, done and
+start and regularly: unknown VMs of this installation are deleted (after 30
+minutes, since another open directory may still be starting them), done and
 collected boxes are deleted, boxes with uncollected work are reported and kept,
 and other installations' VMs are left alone.
 
@@ -257,7 +258,8 @@ the tool call passes `local: true` (the `--local` flag).
 The `gilir:drain` skill works on each worker only through these `tools.gilir.*` tools:
 
 - `start_worker` starts a worker session in an existing worktree and returns its
-  session ID. With an Agent37 login it starts a box unless `local: true`.
+  session ID. A worktree on a detached HEAD, as OpenCode creates them, needs
+  `branch`: a name the agent bases on the task, which the tool creates first. With an Agent37 login it starts a box unless `local: true`.
   Optional `checkout` names the active checkout whose repository-ignored `.env*`
   files are copied to the box, and `projectID` names the worktree's OpenCode
   project when it is not the orchestrator's current one.
