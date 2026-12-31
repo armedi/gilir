@@ -1,6 +1,7 @@
 import { stat } from "node:fs/promises"
 import { setTimeout as sleep } from "node:timers/promises"
 import type { Plugin } from "@opencode/plugin"
+import { startBoxWorker, type BoxOptions } from "./boxes.ts"
 import { defaultGit, type GitRunner } from "./launch.ts"
 
 export interface Worker {
@@ -10,6 +11,12 @@ export interface Worker {
   readonly brief: string
   /** `provider/model` or `provider/model#variant`. */
   readonly model?: string
+  /** The active checkout whose ignored .env files are copied to the box. */
+  readonly checkout?: string
+  /** OpenCode project ID of the worktree, when known. */
+  readonly projectID?: string
+  /** Keep this worker local even when logged in to Agent37. */
+  readonly local?: boolean
 }
 
 /** Refuse a worker whose branch lacks the commit the task was written against. */
@@ -45,13 +52,26 @@ async function isAncestor(git: GitRunner, cwd: string, ancestor: string, descend
   }
 }
 
-/** Start a top-level session in the worktree and return its ID. Nothing is left behind on failure. */
-export async function startWorker(ctx: Plugin.Context, orchestrator: string, worker: Worker): Promise<string> {
-  const { task, title, worktree, brief, model } = worker
-  const directory = await stat(worktree).catch(() => undefined)
-  if (!directory?.isDirectory()) throw new Error(`Worktree ${worktree} does not exist`)
-  await checkTaskBase(task, worktree)
+/** Start a worker in an Agent37 box when logged in, otherwise locally. */
+export async function startWorker(
+  ctx: Plugin.Context,
+  orchestrator: string,
+  worker: Worker,
+  options: BoxOptions = {},
+): Promise<string> {
+  const directory = await stat(worker.worktree).catch(() => undefined)
+  if (!directory?.isDirectory()) throw new Error(`Worktree ${worker.worktree} does not exist`)
+  await checkTaskBase(worker.task, worker.worktree)
+  if (!worker.local) {
+    const connection = await ctx.integration?.connection?.active?.("agent37")
+    if (connection) return startBoxWorker(ctx, orchestrator, worker, options)
+  }
+  return startLocalWorker(ctx, orchestrator, worker)
+}
 
+/** Start a top-level local session in the worktree and return its ID. */
+export async function startLocalWorker(ctx: Plugin.Context, orchestrator: string, worker: Worker): Promise<string> {
+  const { task, title, worktree, brief, model } = worker
   const { id: sessionID } = await ctx.session.create({
     title: `${task} ${title}`,
     location: { directory: worktree },

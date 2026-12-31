@@ -73,7 +73,8 @@ export async function addTools(ctx: Plugin.Context): Promise<void> {
       name: "start_worker",
       description:
         "For the gilir:run skill only. Start a worker as an independent session in an existing worktree and return its " +
-        "session ID. This session is woken when the worker stops or asks something, if it is subscribed.",
+        "session ID. It runs in an Agent37 box when logged in, unless `local` is true. This session is woken when the " +
+        "worker stops or asks something, if it is subscribed.",
       input: {
         type: "object",
         properties: {
@@ -82,6 +83,9 @@ export async function addTools(ctx: Plugin.Context): Promise<void> {
           worktree: { type: "string", pattern: "^/", description: "Absolute path of the worktree" },
           brief: { type: "string", pattern: "\\S", description: "The prompt; all the worker gets to know" },
           model: { type: "string", description: "provider/model#variant; omit for OpenCode's default model" },
+          checkout: { type: "string", pattern: "^/", description: "The active checkout whose ignored .env files go to a box" },
+          projectID: { type: "string", minLength: 1, description: "OpenCode project ID of the worktree" },
+          local: { type: "boolean", description: "Run this worker locally even when logged in to Agent37" },
         },
         required: ["task", "title", "worktree", "brief"],
         additionalProperties: false,
@@ -94,6 +98,12 @@ export async function addTools(ctx: Plugin.Context): Promise<void> {
         check(isText(worker.worktree) && isAbsolute(worker.worktree), "worktree must be an absolute path")
         check(isText(worker.brief), "brief is required")
         check(worker.model === undefined || isText(worker.model), "model must be provider/model#variant")
+        check(
+          worker.checkout === undefined || (isText(worker.checkout) && isAbsolute(worker.checkout)),
+          "checkout must be an absolute path",
+        )
+        check(worker.local === undefined || typeof worker.local === "boolean", "local must be a boolean")
+        check(worker.projectID === undefined || isText(worker.projectID), "projectID must be non-empty text")
         return { content: await startWorker(ctx, context.sessionID, worker) }
       },
     })
@@ -225,25 +235,36 @@ export async function addTools(ctx: Plugin.Context): Promise<void> {
       name: "collect_worker",
       description:
         "For the gilir:run skill only. Make one worker's result available in the local worktree (already there for a " +
-        "local worker) and return JSON with its worktree, HEAD and whether the worktree is clean.",
+        "local worker) and return JSON with its worktree, HEAD and whether the worktree is clean. For a box worker, " +
+        "`target` pushes a local commit to the box and prompts the worker to merge or rebase onto it and test there.",
       input: {
         type: "object",
-        properties: { session: SESSION },
+        properties: {
+          session: SESSION,
+          target: { type: "string", minLength: 1, description: "For a box worker: local commit to push and integrate" },
+        },
         required: ["session"],
         additionalProperties: false,
       },
       options: OPTIONS,
       execute: async (input) => {
-        const { session } = input as { session?: unknown }
+        const { session, target } = input as { session?: unknown; target?: unknown }
         check(isText(session), "session is required")
-        return { content: JSON.stringify(await workerBackend(ctx, session as string).collect(), null, 2) }
+        check(target === undefined || isText(target), "target must be a commit")
+        return {
+          content: JSON.stringify(
+            await workerBackend(ctx, session as string).collect(target === undefined ? undefined : { target: target as string }),
+            null,
+            2,
+          ),
+        }
       },
     })
     editor.add({
       name: "close_worker",
       description:
-        "For the gilir:run skill only. Remove one worker's worktree without force. Refuses with a clear reason " +
-        "when it has uncommitted or unmerged work.",
+        "For the gilir:run skill only. Remove one worker's worktree without force, and delete a box once its last " +
+        "commit has been collected. Refuses with a clear reason when it has uncommitted or uncollected/unmerged work.",
       input: {
         type: "object",
         properties: { session: SESSION },

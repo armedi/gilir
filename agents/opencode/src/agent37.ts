@@ -5,6 +5,8 @@ export interface CreateInstance {
   name: string
   metadata: Record<string, string>
   resources: { cpu: number; memory: number; disk: number }
+  /** Agent37 turns this off by default; boxes state it explicitly so a long job cannot be checkpointed. */
+  auto_sleep?: boolean
 }
 
 export interface Instance {
@@ -20,6 +22,8 @@ export interface Template {
   status: string
   revision: number
   status_reason?: string
+  /** Root disk in GB, when Agent37 reports it. */
+  disk?: number
 }
 
 export interface SSHKey {
@@ -31,7 +35,10 @@ export interface SSHKey {
 const errors = {
   invalid_api_key: "Invalid API key. Log in again with opencode auth login.",
   insufficient_balance: "Insufficient Agent37 balance.",
+  no_balance: "Insufficient Agent37 balance.",
   instance_limit_reached: "Workspace instance limit reached.",
+  workspace_memory_limit: "Workspace memory limit reached.",
+  memory_limit_reached: "Workspace memory limit reached.",
   try_again: "Temporarily unavailable. Try again later.",
   no_capacity: "No capacity in this region. Try again later.",
   ssh_key_exists: "SSH key already registered.",
@@ -78,14 +85,31 @@ function sshKey(value: unknown): SSHKey {
   return { id: value.id, fingerprint: value.fingerprint }
 }
 
+function templateDisk(value: Record<string, unknown>): number | undefined {
+  const direct = [value.disk, value.min_disk, value.disk_gb, value.diskGB]
+  for (const candidate of direct) if (typeof candidate === "number" && candidate > 0) return candidate
+  for (const nested of [value.resources, value.spec, value.snapshot, value.template]) {
+    if (record(nested) && typeof nested.disk === "number" && nested.disk > 0) return nested.disk
+  }
+  const revisions = Array.isArray(value.revisions) ? value.revisions : []
+  for (const revision of revisions) {
+    if (record(revision) && typeof revision.size_bytes === "number" && revision.size_bytes > 0) {
+      return Math.ceil(revision.size_bytes / (1024 * 1024 * 1024))
+    }
+  }
+  return undefined
+}
+
 function template(value: unknown): Template {
   if (!record(value) || typeof value.status !== "string" || typeof value.revision !== "number") {
     throw new Agent37Error("invalid_response")
   }
+  const disk = templateDisk(value)
   return {
     status: value.status,
     revision: value.revision,
     status_reason: typeof value.status_reason === "string" ? value.status_reason : undefined,
+    ...(disk === undefined ? {} : { disk }),
   }
 }
 
