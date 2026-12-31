@@ -276,6 +276,8 @@ test "summaries resolve names, details and unresolved direct blockers" {
     { task_id: TaskId::new(10L).unwrap(), depends_on: TaskId::new(9L).unwrap() },
     { task_id: TaskId::new(10L).unwrap(), depends_on: TaskId::new(12L).unwrap() },
     { task_id: TaskId::new(10L).unwrap(), depends_on: TaskId::new(13L).unwrap() },
+    // Duplicate rows collapse into one dependency.
+    { task_id: TaskId::new(10L).unwrap(), depends_on: TaskId::new(14L).unwrap() },
   ]
   let page = list_page(tasks, projects, repos, dependencies, list_query(include_all=true))
   let target = page.tasks.filter(fn(task) { task.id.value == 10L })[0]
@@ -288,6 +290,11 @@ test "summaries resolve names, details and unresolved direct blockers" {
   // lexical string order.
   assert_eq(target.blocked_by.map(fn(id) { id.to_string() }), [
     "GILIR-9", "GILIR-11", "GILIR-12", "GILIR-13",
+  ])
+  // All direct dependencies are kept, including the completed blocker, in the
+  // same ascending numeric order with duplicates removed.
+  assert_eq(target.depends_on.map(fn(id) { id.to_string() }), [
+    "GILIR-9", "GILIR-11", "GILIR-12", "GILIR-13", "GILIR-14",
   ])
   // Detail is trimmed/collapsed and capped at 200 characters including `…`.
   assert_false(target.status_detail.contains("\n"))

@@ -71,8 +71,14 @@ gilir service stop
   them instead of repeating them.
 - `task.claim` is the only way to start work atomically; keep its readiness check
   and its write in one transaction.
-- The schema has no migrations. Changing it means bumping `SCHEMA_VERSION`, which
-  makes existing databases refused.
+- Schema changes are additive and migrate in place in one transaction:
+  version 2 upgrades to 3, and any other version is refused without writing.
+  Changing or removing an existing table is not additive; a new version needs
+  its own explicit step. A migrated database has the same schema as a fresh one.
+- Repository settings (env files, setup command and minimum CPU/memory/disk)
+  belong to the repository. Env file contents are returned only by
+  `repo.settings`; lists, task output, events, activity and hook payloads never
+  include them. Gilir stores settings but never applies them.
 - Use `moon ide doc` to verify stdlib and package APIs instead of guessing.
 - Add focused tests for behavior changes. Domain tests are white-box; store
   tests run native against a fresh SQLite file.

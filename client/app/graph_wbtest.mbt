@@ -8,11 +8,13 @@ fn graph_task(
   title? : String = "Work",
   updated? : Int64 = 1L,
 ) -> QueueTask {
+  let blockers = blocked_by.map(fn(blocker) { "GILIR-" + blocker.to_string() })
   {
     ..queue_task(id, status, "medium", updated),
     title,
     project_id: Some(project),
-    blocked_by: blocked_by.map(fn(blocker) { "GILIR-" + blocker.to_string() }),
+    depends_on: blockers,
+    blocked_by: blockers,
   }
 }
 
@@ -228,6 +230,7 @@ test "an edge path is a horizontal curve per gap and a line per lane" {
   let direct : GraphEdge = {
     blocker: "a",
     dependent: "b",
+    satisfied: false,
     points: [(0, 0), (60, 40)],
   }
   assert_eq(direct.path(), "M0 0 C30 0 30 40 60 40")
@@ -236,6 +239,77 @@ test "an edge path is a horizontal curve per gap and a line per lane" {
     passing.path(),
     "M0 0 C30 0 30 40 60 40 L300 40 C330 40 330 0 360 0",
   )
+}
+
+///|
+test "done tasks keep edges to active and done dependents only when visible" {
+  let tasks = [
+    graph_task(1, "done"),
+    { ..graph_task(2, "todo"), depends_on: ["GILIR-1"] },
+    { ..graph_task(3, "done"), depends_on: ["GILIR-1"] },
+    { ..graph_task(4, "done"), depends_on: ["GILIR-2"] },
+  ]
+  // With Done off, the done tasks are not auto-pulled onto the active task.
+  let filter = default_graph_filter()
+  assert_eq(visible_ids(filter, tasks), ["GILIR-2"])
+  let shown = filter.toggle("done")
+  assert_eq(visible_ids(shown, tasks), [
+    "GILIR-1", "GILIR-2", "GILIR-3", "GILIR-4",
+  ])
+  let layout = laid_out(shown.visible(tasks))
+  assert_eq(layout.edges.length(), 3)
+  let edge_for = fn(blocker : String, dependent : String) -> GraphEdge {
+    layout.edges.filter(fn(edge) {
+      edge.blocker == blocker && edge.dependent == dependent
+    })[0]
+  }
+  assert_true(edge_for("GILIR-1", "GILIR-2").satisfied)
+  assert_true(edge_for("GILIR-1", "GILIR-3").satisfied)
+  // A still-active blocker keeps its edge into a done task active.
+  assert_false(edge_for("GILIR-2", "GILIR-4").satisfied)
+}
+
+///|
+test "soloing done keeps done-to-done edges and layout" {
+  let tasks = [
+    graph_task(1, "done"),
+    { ..graph_task(2, "done"), depends_on: ["GILIR-1"] },
+    { ..graph_task(3, "todo"), depends_on: ["GILIR-2"] },
+  ]
+  let solo = default_graph_filter().solo("done")
+  let ids = visible_ids(solo, tasks)
+  ids.sort()
+  assert_eq(ids, ["GILIR-1", "GILIR-2"])
+  let layout = laid_out(solo.visible(tasks))
+  assert_eq(layout.edges.length(), 1)
+  let edge = layout.edges[0]
+  assert_eq(edge.blocker, "GILIR-1")
+  assert_eq(edge.dependent, "GILIR-2")
+  assert_true(edge.satisfied)
+  assert_eq(position(layout, 1).0, column_x(0))
+  assert_eq(position(layout, 2).0, column_x(1))
+}
+
+///|
+test "lineage traverses through done tasks" {
+  let layout = laid_out([
+    graph_task(1, "done"),
+    { ..graph_task(2, "done"), depends_on: ["GILIR-1"] },
+    { ..graph_task(3, "todo"), depends_on: ["GILIR-2"] },
+    { ..graph_task(4, "todo"), depends_on: ["GILIR-3"] },
+  ])
+  let line = layout.lineage("GILIR-4").unwrap()
+  for id in ["GILIR-1", "GILIR-2", "GILIR-3", "GILIR-4"] {
+    assert_true(line.has_task(id))
+  }
+  let lit = layout.edges.filter(fn(edge) { line.has_edge(edge) })
+  assert_eq(lit.length(), 3)
+  assert_eq(lit.filter(fn(edge) { edge.satisfied }).length(), 2)
+  assert_eq(lit.filter(fn(edge) { !edge.satisfied }).length(), 1)
+  let middle = layout.lineage("GILIR-2").unwrap()
+  assert_true(middle.has_task("GILIR-1"))
+  assert_true(middle.has_task("GILIR-3"))
+  assert_true(middle.has_task("GILIR-4"))
 }
 
 // ---------------------------------------------------------------------------

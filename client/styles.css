@@ -965,6 +965,13 @@ p {
   color: var(--border-strong);
 }
 
+.graph-canvas[data-panning] .graph-world[data-lineage="hover"] .graph-edge.is-satisfied.is-dim,
+.graph-canvas[data-wheeling] .graph-world[data-lineage="hover"] .graph-edge.is-satisfied.is-dim,
+.graph-canvas[data-panning] .graph-world[data-lineage="hover"] .graph-edge.is-satisfied.is-lit,
+.graph-canvas[data-wheeling] .graph-world[data-lineage="hover"] .graph-edge.is-satisfied.is-lit {
+  opacity: 0.55;
+}
+
 .graph-canvas.is-gliding {
   transition:
     background-position 320ms var(--ease-out),
@@ -1022,6 +1029,22 @@ p {
   fill: none;
   stroke: currentColor;
   stroke-width: 1.75;
+}
+
+.graph-edge.is-satisfied {
+  opacity: 0.55;
+}
+
+.graph-edge.is-satisfied .graph-edge-line {
+  stroke-dasharray: 4 3;
+}
+
+.graph-edge.is-satisfied.is-dim {
+  opacity: 0.25;
+}
+
+.graph-edge.is-satisfied.is-lit {
+  opacity: 1;
 }
 
 .graph-edge-head {
@@ -2781,6 +2804,54 @@ p {
   margin: 0 20px 12px;
 }
 
+.repo-settings-panel {
+  margin: 0 20px 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  padding: 14px;
+}
+
+.repo-settings-form .field {
+  margin: 0;
+}
+
+.repo-settings-minimums {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.repo-settings-files {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.repo-settings-files-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.repo-env-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 2fr) auto;
+  align-items: end;
+  gap: 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 10px;
+}
+
+.repo-settings-panel .manage-error {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 0 10px;
+}
+
 .project-metrics {
   display: inline-flex;
   align-items: center;
@@ -2950,6 +3021,15 @@ p {
 
   .repo-row {
     padding-inline: 16px;
+  }
+
+  .repo-settings-panel {
+    margin-inline: 16px;
+  }
+
+  .repo-settings-minimums,
+  .repo-env-row {
+    grid-template-columns: 1fr;
   }
 
   .manage-row-actions,

@@ -28,6 +28,16 @@ fn flag_descriptions() -> Map[String, String] {
     ("port", "HTTP port to bind (default: 44547)"),
     ("db", "SQLite database path (default: the Gilir data directory)"),
     ("check", "Only report whether a newer release exists"),
+    ("setup", "Setup command for a fresh checkout (stored, never run by Gilir)"),
+    ("clear-setup", "Clear the setup command"),
+    ("cpu", "Minimum CPU cores (positive number)"),
+    ("clear-cpu", "Clear the minimum CPU"),
+    ("memory", "Minimum memory in GB (positive number)"),
+    ("clear-memory", "Clear the minimum memory"),
+    ("disk", "Minimum disk in GB (positive number)"),
+    ("clear-disk", "Clear the minimum disk"),
+    ("env", "Add an env file from a local file as <repo-path>=<local-file>"),
+    ("remove-env", "Remove an env file by its repo-relative path"),
   ])
 }
 
@@ -49,6 +59,12 @@ fn flag_placeholders() -> Map[String, String] {
     ("host", "host"),
     ("port", "port"),
     ("db", "path"),
+    ("setup", "command"),
+    ("cpu", "cores"),
+    ("memory", "gb"),
+    ("disk", "gb"),
+    ("env", "path=file"),
+    ("remove-env", "path"),
   ])
 }
 
@@ -56,7 +72,7 @@ fn flag_placeholders() -> Map[String, String] {
 fn group_summaries() -> Map[String, String] {
   Map([
     ("project", "Manage projects."),
-    ("repo", "Manage repositories and their project links."),
+    ("repo", "Manage repositories, their project links and their settings."),
     ("session", "Record agent sessions on tasks."),
     ("service", "Manage the background service."),
   ])

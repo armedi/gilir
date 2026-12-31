@@ -4,6 +4,9 @@
 using @domain {
   type Project,
   type Repo,
+  type RepoSettings,
+  type RepoSettingsPatch,
+  type EnvFile,
   type Task,
   type TaskId,
   type TaskStatus,
@@ -15,6 +18,7 @@ using @domain {
   type Session,
   project_json,
   repo_json,
+  repo_settings_json,
   task_json,
   task_list_page_json,
   comment_json,
@@ -90,6 +94,8 @@ pub(all) enum Command {
   RepoLink(repo_id~ : Int64, project_id~ : Int64)
   RepoUnlink(repo_id~ : Int64, project_id~ : Int64)
   RepoRemove(id~ : Int64)
+  RepoGetSettings(repo_id~ : Int64)
+  RepoUpdateSettings(repo_id~ : Int64, patch~ : RepoSettingsPatch)
   TaskList(
     project_id~ : Int64?,
     repo_id~ : Int64?,
@@ -154,6 +160,8 @@ pub fn Command::name(self : Command) -> String {
     RepoLink(..) => "repo.link"
     RepoUnlink(..) => "repo.unlink"
     RepoRemove(..) => "repo.remove"
+    RepoGetSettings(..) => "repo.settings"
+    RepoUpdateSettings(..) => "repo.settings.update"
     TaskList(..) => "task.list"
     TaskCreate(..) => "task.create"
     TaskShow(..) => "task.show"
@@ -185,6 +193,7 @@ pub(all) enum CommandResult {
   Project(Project)
   Repos(Array[Repo])
   Repo(Repo)
+  Settings(RepoSettings)
   TaskSummaries(TaskListPage)
   Task(Task)
   Detail(TaskDetail)
@@ -369,6 +378,19 @@ pub fn Command::from_wire(
         project_id=reader.id("project_id"),
       )
     "repo.remove" => RepoRemove(id=reader.id("id"))
+    "repo.settings" => RepoGetSettings(repo_id=reader.id("repo_id"))
+    "repo.settings.update" => {
+      let repo_id = reader.id("repo_id")
+      let patch : RepoSettingsPatch = {
+        setup: reader.text_change("setup"),
+        cpu: reader.number_change("cpu"),
+        memory: reader.number_change("memory"),
+        disk: reader.number_change("disk"),
+        env_files: reader.env_files("env_files"),
+        remove_env_files: reader.path_list("remove_env_files"),
+      }
+      RepoUpdateSettings(repo_id~, patch~)
+    }
     "task.list" => {
       let project_id = reader.opt_id("project_id")
       let repo_id = reader.opt_positive_int("repo_id")
@@ -502,7 +524,14 @@ pub fn Command::from_wire(
     _ => raise Invalid("unknown command \{quote(command)}")
   }
   reader.finish()
-  decoded
+  match decoded {
+    RepoUpdateSettings(repo_id~, patch~) =>
+      match @domain.normalize_repo_settings_patch(patch) {
+        Ok(normalized) => RepoUpdateSettings(repo_id~, patch=normalized)
+        Err(message) => raise Invalid(message)
+      }
+    _ => decoded
+  }
 }
 
 ///|
@@ -513,6 +542,7 @@ pub fn CommandResult::to_json(self : CommandResult) -> @json.Json {
     Project(project) => project_json(project)
     Repos(items) => @json.Json::array(items.map(fn(repo) { repo_json(repo) }))
     Repo(repo) => repo_json(repo)
+    Settings(settings) => repo_settings_json(settings)
     TaskSummaries(page) => task_list_page_json(page)
     Task(task) => task_json(task)
     Detail(detail) => task_detail_json(detail)
@@ -621,6 +651,28 @@ pub fn repo_from_json(value : @json.Json) -> Repo raise AppError {
     id: required_int64(fields, "id"),
     path: required_string(fields, "path"),
     project_ids,
+  }
+}
+
+///|
+pub fn repo_settings_from_json(value : @json.Json) -> RepoSettings raise AppError {
+  let fields = json_object(value)
+  let env_files : Array[EnvFile] = []
+  for item in json_items(fields, "env_files") {
+    let env_fields = json_object(item)
+    let file : EnvFile = {
+      path: required_string(env_fields, "path"),
+      content: required_string(env_fields, "content"),
+    }
+    env_files.push(file)
+  }
+  {
+    repo_id: required_int64(fields, "repo_id"),
+    setup: optional_string(fields, "setup").unwrap_or(""),
+    cpu: optional_double(fields, "cpu"),
+    memory: optional_double(fields, "memory"),
+    disk: optional_double(fields, "disk"),
+    env_files,
   }
 }
 
@@ -823,6 +875,17 @@ pub fn optional_int(fields : Map[String, @json.Json], key : String) -> Int32? {
   match fields.get(key) {
     Some(value) => exact_int(value)
     None => None
+  }
+}
+
+///|
+pub fn optional_double(
+  fields : Map[String, @json.Json],
+  key : String,
+) -> Double? {
+  match fields.get(key) {
+    Some(@json.Json::Number(value, ..)) => Some(value)
+    _ => None
   }
 }
 
