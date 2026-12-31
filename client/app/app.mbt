@@ -8,6 +8,7 @@ using @domain {
   type TaskDetail,
   type Project,
   type Repo,
+  type RepoSettings,
   type Activity,
   type Comment,
   type Priority,
@@ -304,6 +305,11 @@ pub struct Model {
   /// Per-row transient state, keyed by id. A missing key is the idle state.
   repo_rows : Map[Int64, RepoRowState]
   project_rows : Map[Int64, ProjectRowState]
+  /// The one active repository-settings editor, if any. Kept apart from
+  /// `repo_rows` so list reloads never settle or discard an open editor.
+  settings_editor : RepoSettingsEditor?
+  /// Bumped for every settings request so stale replies are ignored.
+  settings_seq : Int32
 }
 
 ///|
@@ -505,6 +511,7 @@ pub(all) enum Msg {
   NewProject(NewProjectMsg)
   RepoRow(Int64, RepoRowMsg)
   ProjectRow(Int64, ProjectRowMsg)
+  RepoSettings(RepoSettingsMsg)
   /// The Projects card's metrics button: scope the queue to one project.
   ViewProjectTasks(Int64)
   ProjectFilterChanged(Int64?)
@@ -605,6 +612,8 @@ fn initial_with(store : DraftStore) -> Model {
     },
     repo_rows: Map([]),
     project_rows: Map([]),
+    settings_editor: None,
+    settings_seq: 0,
   }
 }
 
@@ -1970,6 +1979,7 @@ fn step(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) {
           ..next,
           project_rows: pruned.project_rows,
           repo_rows: pruned.repo_rows,
+          settings_editor: pruned.settings_editor,
         },
         @rabbita.batch([cmd, focus]),
       )
@@ -2043,6 +2053,7 @@ fn step(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) {
           ..next,
           repo_rows: pruned.repo_rows,
           project_rows: pruned.project_rows,
+          settings_editor: pruned.settings_editor,
         },
         @rabbita.batch([cmd, focus]),
       )
@@ -2160,6 +2171,7 @@ fn step(model : Model, msg : Msg, emit : @cmd.Emit[Msg]) -> (Model, @cmd.Cmd) {
     NewProject(msg) => update_new_project(model, msg, emit)
     RepoRow(id, msg) => update_repo_row(model, id, msg, emit)
     ProjectRow(id, msg) => update_project_row(model, id, msg, emit)
+    RepoSettings(msg) => update_repo_settings(model, msg, emit)
     ViewProjectTasks(id) => {
       // main's metrics button scopes the queue to that project and goes there:
       // the queue's project filter is the scope, so one filter serves both the

@@ -85,9 +85,25 @@ optional worktree. Nothing reads it back to decide anything.
 
 ## Storage
 
-`PRAGMA user_version` holds the schema version, currently 2. There are no
-migrations: `Store::open` refuses any other version, or a non-empty file without
-one, before writing to it.
+`PRAGMA user_version` holds the schema version, currently 3. Additive changes
+migrate in place in one transaction: a genuine version 2 database gets the new
+`repo_settings` and `repo_env_files` tables and is stamped version 3, leaving
+all existing tables and records untouched. A migrated database has the same
+schema as a fresh one, and a failed upgrade rolls back to a working version 2.
+Any other version, a forged stamp or a non-empty file without a version is
+refused before writing.
+
+## Repository settings
+
+Settings belong to a repository, not a project, so every project linked to it
+reads the same setup command, minimum CPU/memory/disk and whole env files. Env
+file paths are relative to the repository root and may not leave it. Gilir
+stores these values and never runs the setup command or writes the files.
+
+Only `repo.settings` returns env file contents. `repo.settings.update` returns
+an acknowledgement, and the `repo.settings_changed` event names only changed
+fields and env paths. Lists, task output, activity, SSE events and hook
+payloads never contain the contents.
 
 ## Invariants
 

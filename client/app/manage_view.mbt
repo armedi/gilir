@@ -205,11 +205,300 @@ pub fn new_project_form(model : Model, emit : @cmd.Emit[Msg]) -> Html {
 }
 
 ///|
+/// The inline repository-settings editor. It is rendered inside the repository
+/// row only while that row's Settings button is open; edits are applied through
+/// `update_repo_settings` and saved as one `repo.settings.update` patch.
+fn repo_settings_panel(
+  repo : Repo,
+  editor : RepoSettingsEditor,
+  emit : @cmd.Emit[Msg],
+) -> Html {
+  let busy = editor.loading || editor.saving
+  let name = match basename(repo.path) {
+    "" => repo.path
+    value => value
+  }
+  div(
+    class="repo-settings-panel",
+    attrs=@html.Attrs::build().attribute(
+      "data-repo-settings-panel",
+      repo.id.to_string(),
+    ),
+    [
+      if editor.loading && !editor.loaded {
+        p(
+          class="manage-status",
+          attrs=@html.Attrs::build().attribute("role", "status"),
+          "Loading settings…",
+        )
+      } else {
+        text("")
+      },
+      if editor.error.length() > 0 {
+        div(
+          class="field-error manage-error",
+          attrs=@html.Attrs::build().attribute("role", "alert"),
+          [
+            span(editor.error),
+            if !editor.loading {
+              button(
+                class="btn btn-ghost btn-sm",
+                attrs=@html.Attrs::build().attribute("type", "button"),
+                on_click=emit(RepoSettings(Open(editor.repo_id))),
+                "Retry",
+              )
+            } else {
+              text("")
+            },
+          ],
+        )
+      } else {
+        text("")
+      },
+      if editor.loaded {
+        form(
+          class="stack repo-settings-form",
+          on_submit=emit(RepoSettings(Save)),
+          attrs=@html.Attrs::build().attribute(
+            "aria-label",
+            "Settings for repository " + name,
+          ),
+          [
+            div(class="field", [
+              label(
+                class="field-label",
+                attrs=@html.Attrs::build().attribute(
+                  "for",
+                  "repo-setting-setup-" + repo.id.to_string(),
+                ),
+                "Setup command",
+              ),
+              textarea(
+                class="composer-textarea",
+                id="repo-setting-setup-" + repo.id.to_string(),
+                rows=2,
+                placeholder="bun install",
+                value=editor.setup,
+                disabled=busy,
+                on_input=@cmd.Emit(fn(value) {
+                  emit(RepoSettings(SetupChanged(value)))
+                }),
+                attrs=@html.Attrs::build()
+                  .attribute("data-repo-setting-setup", "")
+                  .attribute("autocomplete", "off"),
+                "",
+              ),
+              p(
+                class="field-hint",
+                "Stored for a fresh checkout. Gilir never runs it.",
+              ),
+            ]),
+            div(class="field", [
+              span(class="field-label", "Minimum resources"),
+              div(class="repo-settings-minimums", [
+                div(class="field", [
+                  label(
+                    class="field-label",
+                    attrs=@html.Attrs::build().attribute(
+                      "for",
+                      "repo-setting-cpu-" + repo.id.to_string(),
+                    ),
+                    "CPU (cores)",
+                  ),
+                  input(
+                    class="input",
+                    id="repo-setting-cpu-" + repo.id.to_string(),
+                    value=editor.cpu,
+                    placeholder="Any",
+                    on_input=@cmd.Emit(fn(value) {
+                      emit(RepoSettings(MinimumChanged(Cpu, value)))
+                    }),
+                    attrs=@html.Attrs::build()
+                      .attribute("type", "text")
+                      .attribute("data-repo-setting-cpu", "")
+                      .attribute("inputmode", "decimal")
+                      .disabled(busy),
+                  ),
+                ]),
+                div(class="field", [
+                  label(
+                    class="field-label",
+                    attrs=@html.Attrs::build().attribute(
+                      "for",
+                      "repo-setting-memory-" + repo.id.to_string(),
+                    ),
+                    "Memory (GB)",
+                  ),
+                  input(
+                    class="input",
+                    id="repo-setting-memory-" + repo.id.to_string(),
+                    value=editor.memory,
+                    placeholder="Any",
+                    on_input=@cmd.Emit(fn(value) {
+                      emit(RepoSettings(MinimumChanged(Memory, value)))
+                    }),
+                    attrs=@html.Attrs::build()
+                      .attribute("type", "text")
+                      .attribute("data-repo-setting-memory", "")
+                      .attribute("inputmode", "decimal")
+                      .disabled(busy),
+                  ),
+                ]),
+                div(class="field", [
+                  label(
+                    class="field-label",
+                    attrs=@html.Attrs::build().attribute(
+                      "for",
+                      "repo-setting-disk-" + repo.id.to_string(),
+                    ),
+                    "Disk (GB)",
+                  ),
+                  input(
+                    class="input",
+                    id="repo-setting-disk-" + repo.id.to_string(),
+                    value=editor.disk,
+                    placeholder="Any",
+                    on_input=@cmd.Emit(fn(value) {
+                      emit(RepoSettings(MinimumChanged(Disk, value)))
+                    }),
+                    attrs=@html.Attrs::build()
+                      .attribute("type", "text")
+                      .attribute("data-repo-setting-disk", "")
+                      .attribute("inputmode", "decimal")
+                      .disabled(busy),
+                  ),
+                ]),
+              ]),
+              p(
+                class="field-hint",
+                "Optional minimums in cores and GB. Gilir stores them and knows nothing about providers.",
+              ),
+            ]),
+            div(class="repo-settings-files", [
+              div(class="repo-settings-files-head", [
+                span(class="field-label", "Env files"),
+                button(
+                  class="btn btn-secondary btn-sm",
+                  disabled=busy,
+                  attrs=@html.Attrs::build()
+                    .attribute("type", "button")
+                    .attribute("data-repo-setting-add-env", ""),
+                  on_click=emit(RepoSettings(FileAdded)),
+                  "Add env file",
+                ),
+              ]),
+              p(
+                class="field-hint",
+                "Whole files with paths relative to the repository root. Contents are returned only here, never in lists, tasks, events or hooks.",
+              ),
+              ..editor.env_files.mapi(fn(index, draft) {
+                let index_text = index.to_string()
+                div(
+                  class="repo-env-row",
+                  attrs=@html.Attrs::build().attribute(
+                    "data-env-index",
+                    index_text,
+                  ),
+                  [
+                    div(class="field", [
+                      label(
+                        class="field-label",
+                        attrs=@html.Attrs::build().attribute(
+                          "for",
+                          "repo-env-path-" + index_text,
+                        ),
+                        "Path",
+                      ),
+                      input(
+                        class="input input-mono",
+                        id="repo-env-path-" + index_text,
+                        value=draft.path,
+                        placeholder=".env",
+                            on_input=@cmd.Emit(fn(value) {
+                          emit(RepoSettings(FilePathChanged(index, value)))
+                        }),
+                        attrs=@html.Attrs::build()
+                          .attribute("type", "text")
+                          .attribute("data-env-path", index_text)
+                          .attribute("autocomplete", "off")
+                      .disabled(busy),
+                      ),
+                    ]),
+                    div(class="field", [
+                      label(
+                        class="field-label",
+                        attrs=@html.Attrs::build().attribute(
+                          "for",
+                          "repo-env-content-" + index_text,
+                        ),
+                        "Content",
+                      ),
+                      textarea(
+                        class="composer-textarea",
+                        id="repo-env-content-" + index_text,
+                        rows=4,
+                        value=draft.content,
+                        disabled=busy,
+                        on_input=@cmd.Emit(fn(value) {
+                          emit(RepoSettings(FileContentChanged(index, value)))
+                        }),
+                        attrs=@html.Attrs::build()
+                          .attribute("data-env-content", index_text),
+                        "",
+                      ),
+                    ]),
+                    button(
+                      class="btn btn-ghost btn-sm",
+                      disabled=busy,
+                      attrs=@html.Attrs::build()
+                        .attribute("type", "button")
+                        .attribute("data-env-remove", index_text)
+                        .attribute(
+                          "aria-label",
+                          "Remove env file " + draft.path,
+                        ),
+                      on_click=emit(RepoSettings(FileRemoved(index))),
+                      "Remove",
+                    ),
+                  ],
+                )
+              }),
+            ]),
+            div(class="form-actions", [
+              button(
+                class="btn btn-secondary",
+                disabled=busy,
+                attrs=@html.Attrs::build().attribute("type", "button"),
+                on_click=emit(RepoSettings(Close)),
+                "Close",
+              ),
+              button(
+                class="btn btn-primary",
+                disabled=busy,
+                attrs=@html.Attrs::build().attribute("type", "submit"),
+                if editor.saving { "Saving…" } else { "Save settings" },
+              ),
+            ]),
+          ],
+        )
+      } else {
+        text("")
+      },
+    ],
+  )
+}
+
+///|
 /// One repository row: name, path, project chips with × unlink, the
 /// "Link to project…" select, and Remove behind an inline confirm.
 fn repo_row(model : Model, repo : Repo, emit : @cmd.Emit[Msg]) -> Html {
   let state = model.repo_row(repo.id)
   let busy = state.busy is Some(_)
+  let settings_editor = match model.settings_editor {
+    Some(editor) if editor.repo_id == repo.id => Some(editor)
+    _ => None
+  }
+  let settings_open = settings_editor is Some(_)
   let name = match basename(repo.path) {
     "" => repo.path
     value => value
@@ -348,6 +637,31 @@ fn repo_row(model : Model, repo : Repo, emit : @cmd.Emit[Msg]) -> Html {
           },
         ]),
         div(class="manage-row-actions", [
+          button(
+            class="btn btn-ghost btn-sm",
+            attrs=@html.Attrs::build()
+              .attribute("type", "button")
+              .attribute("data-repo-settings", repo.id.to_string())
+              .attribute(
+                "aria-expanded",
+                if settings_open { "true" } else { "false" },
+              )
+              .attribute(
+                "aria-label",
+                (if settings_open { "Close settings for " } else { "Settings for " }) +
+                name,
+              ),
+            on_click=emit(
+              RepoSettings(
+                if settings_open {
+                  Close
+                } else {
+                  Open(repo.id)
+                },
+              ),
+            ),
+            if settings_open { "Close settings" } else { "Settings" },
+          ),
           if state.confirming {
             div(
               class="confirm-inline",
@@ -399,6 +713,11 @@ fn repo_row(model : Model, repo : Repo, emit : @cmd.Emit[Msg]) -> Html {
           },
         ]),
       ]),
+      if settings_editor is Some(editor) {
+        repo_settings_panel(repo, editor, emit)
+      } else {
+        text("")
+      },
       if state.error.length() > 0 {
         p(
           class="field-error manage-error",

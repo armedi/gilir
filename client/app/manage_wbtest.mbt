@@ -968,3 +968,346 @@ test "management forms handle plain input and prevent default submit" {
     "rename:submit",
   ])
 }
+
+///|
+fn settings_sample() -> RepoSettings {
+  {
+    repo_id: 1L,
+    setup: "make dev",
+    cpu: Some(2.0),
+    memory: Some(4.5),
+    disk: None,
+    env_files: [
+      { path: ".env", content: "A=1\n" },
+      { path: "apps/api/.env", content: "PORT=3000\n" },
+    ],
+  }
+}
+
+///|
+fn settings_loaded_model() -> Model {
+  let model = manage_loaded(
+    manage_model(),
+    [manage_repo(1L, "/srv/alpha", [1L])],
+    [manage_project(1L, "alpha")],
+  )
+  let (model, _) = update(model, UrlChanged("/projects"), no_emit())
+  let (model, _) = update(model, RepoSettings(Open(1L)), no_emit())
+  let seq = match model.settings_editor {
+    Some(editor) => editor.seq
+    None => panic()
+  }
+  let (model, _) = update(
+    model,
+    RepoSettings(Loaded(1L, seq, settings_sample())),
+    no_emit(),
+  )
+  model
+}
+
+///|
+fn settings_editor_of(model : Model) -> RepoSettingsEditor raise {
+  match model.settings_editor {
+    Some(editor) => editor
+    None => fail("expected an open settings editor")
+  }
+}
+
+///|
+fn args_field(args : @json.Json, key : String) -> @json.Json raise {
+  match args {
+    @json.Json::Object(fields) =>
+      match fields.get(key) {
+        Some(value) => value
+        None => fail("missing field " + key)
+      }
+    _ => fail("args must be an object")
+  }
+}
+
+///|
+test "repo settings opens on demand, loads, renders and closes" {
+  let model = manage_loaded(
+    manage_model(),
+    [manage_repo(1L, "/srv/alpha", [1L])],
+    [manage_project(1L, "alpha")],
+  )
+  let (model, _) = update(model, UrlChanged("/projects"), no_emit())
+  let (opening, _) = update(model, RepoSettings(Open(1L)), no_emit())
+  let editor = settings_editor_of(opening)
+  assert_true(editor.loading)
+  assert_false(editor.loaded)
+  assert_true(manage_render(opening).contains("Loading settings…"))
+
+  let (loaded, _) = update(
+    opening,
+    RepoSettings(Loaded(1L, editor.seq, settings_sample())),
+    no_emit(),
+  )
+  let editor = settings_editor_of(loaded)
+  assert_false(editor.loading)
+  assert_true(editor.loaded)
+  assert_eq(editor.setup, "make dev")
+  assert_eq(editor.cpu, "2")
+  assert_eq(editor.memory, "4.5")
+  assert_eq(editor.disk, "")
+  assert_eq(editor.env_files.length(), 2)
+  assert_eq(editor.loaded_env_paths, [".env", "apps/api/.env"])
+  let html = manage_render(loaded)
+  assert_true(html.contains("data-repo-settings-panel=\"1\""))
+  assert_true(html.contains("Settings for repository alpha"))
+  assert_true(html.contains("Setup command"))
+  assert_true(html.contains("CPU (cores)"))
+  assert_true(html.contains("Memory (GB)"))
+  assert_true(html.contains("Disk (GB)"))
+  assert_true(html.contains("make dev"))
+  assert_true(html.contains("PORT=3000"))
+  assert_true(html.contains("Add env file"))
+  assert_true(html.contains("Save settings"))
+
+  // Closing drops the editor; a stale reply cannot reopen it.
+  let (closed, _) = update(loaded, RepoSettings(Close), no_emit())
+  assert_eq(closed.settings_editor, None)
+  let (still_closed, _) = update(
+    closed,
+    RepoSettings(Loaded(1L, editor.seq, settings_sample())),
+    no_emit(),
+  )
+  assert_eq(still_closed.settings_editor, None)
+
+  // A load failure shows the error and Retry instead of the form.
+  let (failed, _) = update(
+    opening,
+    RepoSettings(LoadFailed(1L, editor.seq, "Cannot reach the Gilir API.")),
+    no_emit(),
+  )
+  let html = manage_render(failed)
+  assert_true(html.contains("Cannot reach the Gilir API."))
+  assert_true(html.contains(">Retry<"))
+  assert_false(html.contains("Save settings"))
+}
+
+///|
+test "repo settings editor edits every field and builds set, replace and clear patches" {
+  let model = settings_loaded_model()
+  let (edited, _) = update(
+    model,
+    RepoSettings(SetupChanged("make test")),
+    no_emit(),
+  )
+  let (edited, _) = update(
+    edited,
+    RepoSettings(MinimumChanged(Cpu, "1.5")),
+    no_emit(),
+  )
+  let (edited, _) = update(
+    edited,
+    RepoSettings(MinimumChanged(Memory, "")),
+    no_emit(),
+  )
+  let (edited, _) = update(
+    edited,
+    RepoSettings(MinimumChanged(Disk, "20")),
+    no_emit(),
+  )
+  let (edited, _) = update(
+    edited,
+    RepoSettings(FileContentChanged(0, "A=2\n")),
+    no_emit(),
+  )
+  let (edited, _) = update(edited, RepoSettings(FileAdded), no_emit())
+  let (edited, _) = update(
+    edited,
+    RepoSettings(FilePathChanged(2, "apps/web/.env")),
+    no_emit(),
+  )
+  let (edited, _) = update(
+    edited,
+    RepoSettings(FileContentChanged(2, "WEB=1\n")),
+    no_emit(),
+  )
+  let editor = settings_editor_of(edited)
+  assert_eq(editor.setup, "make test")
+  assert_eq(editor.env_files.length(), 3)
+  assert_eq(editor.env_files[2].path, "apps/web/.env")
+  let args = match build_repo_settings_args(editor) {
+    Ok(value) => value
+    Err(message) => fail("valid settings rejected: " + message)
+  }
+  assert_eq(args_field(args, "setup"), @json.Json::string("make test"))
+  assert_eq(args_field(args, "cpu"), @json.Json::number(1.5))
+  assert_eq(args_field(args, "memory"), @json.null)
+  assert_eq(args_field(args, "disk"), @json.Json::number(20.0))
+  let files = match args_field(args, "env_files") {
+    @json.Json::Array(items) => items
+    _ => fail("env_files must be an array")
+  }
+  assert_eq(files.length(), 3)
+  assert_true(files[0].stringify().contains("A=2"))
+  assert_true(files[2].stringify().contains("apps/web/.env"))
+  assert_false(args.stringify().contains("remove_env_files"))
+
+  // Renaming a saved path sends the new upsert and removes the old path.
+  let (renamed, _) = update(
+    model,
+    RepoSettings(FilePathChanged(0, "./.env.local")),
+    no_emit(),
+  )
+  let args = match build_repo_settings_args(settings_editor_of(renamed)) {
+    Ok(value) => value
+    Err(message) => fail("valid rename rejected: " + message)
+  }
+  assert_true(args_field(args, "env_files").stringify().contains(".env.local"))
+  assert_eq(
+    args_field(args, "remove_env_files").stringify(),
+    @json.Json::array([@json.Json::string(".env")]).stringify(),
+  )
+
+  // Clearing every field sends explicit nulls and removes all saved env files.
+  let (cleared, _) = update(model, RepoSettings(SetupChanged("")), no_emit())
+  let (cleared, _) = update(
+    cleared,
+    RepoSettings(MinimumChanged(Cpu, "")),
+    no_emit(),
+  )
+  let (cleared, _) = update(
+    cleared,
+    RepoSettings(MinimumChanged(Memory, "")),
+    no_emit(),
+  )
+  let (cleared, _) = update(
+    cleared,
+    RepoSettings(MinimumChanged(Disk, "")),
+    no_emit(),
+  )
+  let (cleared, _) = update(cleared, RepoSettings(FileRemoved(0)), no_emit())
+  let (cleared, _) = update(cleared, RepoSettings(FileRemoved(0)), no_emit())
+  let args = match build_repo_settings_args(settings_editor_of(cleared)) {
+    Ok(value) => value
+    Err(message) => fail("valid clear rejected: " + message)
+  }
+  assert_eq(args_field(args, "setup"), @json.null)
+  assert_eq(args_field(args, "cpu"), @json.null)
+  assert_eq(args_field(args, "memory"), @json.null)
+  assert_eq(args_field(args, "disk"), @json.null)
+  assert_false(args.stringify().contains("\"env_files\""))
+  assert_eq(
+    args_field(args, "remove_env_files").stringify(),
+    @json.Json::array([
+      @json.Json::string(".env"),
+      @json.Json::string("apps/api/.env"),
+    ]).stringify(),
+  )
+}
+
+///|
+test "repo settings rejects invalid paths and minimums before saving" {
+  let model = settings_loaded_model()
+  for path in ["../outside.env", "/etc/passwd", "a/../../x", "C:/env", "."] {
+    let (edited, _) = update(
+      model,
+      RepoSettings(FilePathChanged(0, path)),
+      no_emit(),
+    )
+    match build_repo_settings_args(settings_editor_of(edited)) {
+      Err(message) =>
+        assert_true(message.contains("relative to the repository root"))
+      Ok(_) => fail("expected path to be rejected: " + path)
+    }
+  }
+  let (duplicated, _) = update(
+    model,
+    RepoSettings(FilePathChanged(1, "./.env")),
+    no_emit(),
+  )
+  match build_repo_settings_args(settings_editor_of(duplicated)) {
+    Err(message) => assert_true(message.contains("Duplicate env file path"))
+    Ok(_) => fail("expected duplicate path to be rejected")
+  }
+  for (field, value) in [(Cpu, "0"), (Memory, "-2"), (Disk, "abc")] {
+    let (edited, _) = update(
+      model,
+      RepoSettings(MinimumChanged(field, value)),
+      no_emit(),
+    )
+    assert_true(build_repo_settings_args(settings_editor_of(edited)) is Err(_))
+  }
+  // A rejected Save leaves the editor idle with the error, not busy.
+  let (bad, _) = update(
+    model,
+    RepoSettings(MinimumChanged(Cpu, "0")),
+    no_emit(),
+  )
+  let (bad, _) = update(bad, RepoSettings(Save), no_emit())
+  let editor = settings_editor_of(bad)
+  assert_false(editor.saving)
+  assert_true(editor.error.contains("CPU must be a positive number"))
+}
+
+///|
+test "repo settings save keeps its state across list refreshes and refreshes after save" {
+  let model = settings_loaded_model()
+  let (saving, _) = update(
+    model,
+    RepoSettings(SetupChanged("make test")),
+    no_emit(),
+  )
+  let seq = settings_editor_of(saving).seq
+  let (saving, _) = update(saving, RepoSettings(Save), no_emit())
+  let editor = settings_editor_of(saving)
+  assert_true(editor.saving)
+  assert_eq(editor.error, "")
+  // A list refresh settles repo rows, never the settings editor.
+  let (refreshed, _) = update(
+    saving,
+    ReposLoaded([manage_repo(1L, "/srv/alpha", [1L])]),
+    no_emit(),
+  )
+  let editor = settings_editor_of(refreshed)
+  assert_true(editor.saving)
+  assert_eq(editor.setup, "make test")
+
+  // Save acknowledgement refreshes through repo.settings, so contents still
+  // come only from the read command.
+  let (reloading, _) = update(
+    refreshed,
+    RepoSettings(Saved(1L, seq)),
+    no_emit(),
+  )
+  let editor = settings_editor_of(reloading)
+  assert_false(editor.saving)
+  assert_true(editor.loading)
+  assert_true(editor.seq != seq)
+  let (reloaded, _) = update(
+    reloading,
+    RepoSettings(Loaded(1L, editor.seq, settings_sample())),
+    no_emit(),
+  )
+  let editor = settings_editor_of(reloaded)
+  assert_false(editor.loading)
+  assert_eq(editor.setup, "make dev")
+
+  // A failed save keeps the draft and reports the error.
+  let (saving, _) = update(model, RepoSettings(Save), no_emit())
+  let seq = settings_editor_of(saving).seq
+  let (failed, _) = update(
+    saving,
+    RepoSettings(SaveFailed(1L, seq, "invalid env file path")),
+    no_emit(),
+  )
+  let editor = settings_editor_of(failed)
+  assert_false(editor.saving)
+  assert_eq(editor.error, "invalid env file path")
+  assert_true(manage_render(failed).contains("invalid env file path"))
+}
+
+///|
+test "removing the repository closes its settings editor" {
+  let model = settings_loaded_model()
+  let (gone, _) = update(
+    model,
+    ReposLoaded([manage_repo(2L, "/srv/beta", [1L])]),
+    no_emit(),
+  )
+  assert_eq(gone.settings_editor, None)
+}

@@ -857,3 +857,194 @@ test "task ids above Int32 decode from the wire" {
     _ => fail("wrong command")
   }
 }
+
+///|
+test "repo.settings decodes and round-trips a repository settings read" {
+  let args = @json.parse("{\"repo_id\":7}") catch { _ => fail("bad json") }
+  match Command::from_wire("repo.settings", args) {
+    RepoGetSettings(repo_id~) => assert_eq(repo_id, 7L)
+    _ => fail("wrong command")
+  }
+  assert_eq(command_error("repo.settings", "{\"repo_id\":0}"), "repo_id must be a positive ID")
+  assert_eq(command_error("repo.settings", "{\"repo_id\":1,\"x\":1}"), "unknown field \"x\"")
+
+  let settings : @domain.RepoSettings = {
+    repo_id: 7L,
+    setup: "bun install",
+    cpu: Some(2.0),
+    memory: Some(8.5),
+    disk: None,
+    env_files: [
+      { path: ".env", content: "A=1\n" },
+      { path: "apps/api/.env", content: "" },
+    ],
+  }
+  let json = repo_settings_json(settings)
+  assert_eq(repo_settings_from_json(json), settings)
+  assert_true(
+    CommandResult::Settings(settings).to_json().stringify().contains("A=1"),
+  )
+  let empty : @domain.RepoSettings = {
+    repo_id: 7L,
+    setup: "",
+    cpu: None,
+    memory: None,
+    disk: None,
+    env_files: [],
+  }
+  assert_eq(
+    repo_settings_from_json(repo_settings_json(empty)),
+    empty,
+  )
+}
+
+///|
+test "repo.settings.update decodes keep, clear, set and env arrays" {
+  let args = @json.parse(
+    "{\"repo_id\":7,\"setup\":null,\"cpu\":1.5,\"memory\":null,\"env_files\":[{\"path\":\"./.env\",\"content\":\"A=1\\n\"}],\"remove_env_files\":[\"apps/api/.env\"]}",
+  ) catch {
+    _ => fail("bad json")
+  }
+  let command = Command::from_wire("repo.settings.update", args) catch {
+    _ => fail("decode")
+  }
+  match command {
+    RepoUpdateSettings(repo_id~, patch~) => {
+      assert_eq(repo_id, 7L)
+      assert_eq(patch.setup, @domain.Clear)
+      assert_eq(patch.cpu, @domain.SetTo(1.5))
+      assert_eq(patch.memory, @domain.Clear)
+      assert_eq(patch.disk, @domain.Keep)
+      assert_eq(patch.env_files.length(), 1)
+      assert_eq(patch.env_files[0].path, ".env")
+      assert_eq(patch.env_files[0].content, "A=1\n")
+      assert_eq(patch.remove_env_files, ["apps/api/.env"])
+    }
+    _ => fail("wrong command")
+  }
+  // Missing fields are keeps; empty content is still present content.
+  let sparse = @json.parse(
+    "{\"repo_id\":7,\"env_files\":[{\"path\":\".env\",\"content\":\"\"}]}",
+  ) catch {
+    _ => fail("bad json")
+  }
+  match Command::from_wire("repo.settings.update", sparse) {
+    RepoUpdateSettings(patch~, ..) => {
+      assert_eq(patch.setup, @domain.Keep)
+      assert_eq(patch.cpu, @domain.Keep)
+      assert_eq(patch.memory, @domain.Keep)
+      assert_eq(patch.disk, @domain.Keep)
+      assert_eq(patch.env_files[0].content, "")
+    }
+    _ => fail("wrong command")
+  }
+  // Every scalar field distinguishes keep, clear and set, and env files replace
+  // whole contents for a destination.
+  let all_states = @json.parse(
+    "{\"repo_id\":7,\"setup\":\"make\",\"cpu\":null,\"memory\":2.5,\"disk\":null,\"env_files\":[{\"path\":\".env\",\"content\":\"NEW=1\\n\"}],\"remove_env_files\":[\"apps/api/.env\"]}",
+  ) catch {
+    _ => fail("bad json")
+  }
+  match Command::from_wire("repo.settings.update", all_states) {
+    RepoUpdateSettings(patch~, ..) => {
+      assert_eq(patch.setup, @domain.SetTo("make"))
+      assert_eq(patch.cpu, @domain.Clear)
+      assert_eq(patch.memory, @domain.SetTo(2.5))
+      assert_eq(patch.disk, @domain.Clear)
+      assert_eq(patch.env_files[0].content, "NEW=1\n")
+      assert_eq(patch.remove_env_files, ["apps/api/.env"])
+    }
+    _ => fail("wrong command")
+  }
+  assert_eq(
+    command_error(
+      "repo.settings.update",
+      "{\"repo_id\":7,\"env_files\":[{\"path\":\".env\",\"content\":\"x\"}],\"remove_env_files\":[\"./.env\"]}",
+    )
+    .contains("both set and removed"),
+    true,
+  )
+  // An update result is only an acknowledgement, never the contents.
+  let ack = CommandResult::Ok.to_json().stringify()
+  assert_eq(ack, "{\"ok\":true}")
+  assert_eq(
+    Command::from_wire("repo.settings.update", @json.parse("{\"repo_id\":7}"))
+    is RepoUpdateSettings(repo_id=7, patch={
+      setup: @domain.Keep,
+      cpu: @domain.Keep,
+      memory: @domain.Keep,
+      disk: @domain.Keep,
+      env_files: [],
+      remove_env_files: [],
+    }),
+    true,
+  )
+}
+
+///|
+test "repo.settings.update rejects bad paths, numbers and malformed arrays" {
+  for args in [
+    "{\"repo_id\":7,\"env_files\":[{\"path\":\"/etc/passwd\",\"content\":\"x\"}]}",
+    "{\"repo_id\":7,\"env_files\":[{\"path\":\"../up\",\"content\":\"x\"}]}",
+    "{\"repo_id\":7,\"env_files\":[{\"path\":\"a/../../up\",\"content\":\"x\"}]}",
+    "{\"repo_id\":7,\"remove_env_files\":[\"/abs\"]}",
+    "{\"repo_id\":7,\"remove_env_files\":[\"../up\"]}",
+  ] {
+    let message = command_error("repo.settings.update", args)
+    assert_true(
+      message.contains("env file path must be relative to the repository root"),
+      msg=message,
+    )
+  }
+  for args in [
+    "{\"repo_id\":7,\"cpu\":0}",
+    "{\"repo_id\":7,\"memory\":-1}",
+    "{\"repo_id\":7,\"disk\":-0.5}",
+  ] {
+    assert_true(
+      command_error("repo.settings.update", args).contains("must be a positive number"),
+    )
+  }
+  assert_true(
+    command_error(
+      "repo.settings.update",
+      "{\"repo_id\":7,\"cpu\":\"two\"}",
+    )
+    .contains("cpu must be a number"),
+  )
+  assert_true(
+    command_error(
+      "repo.settings.update",
+      "{\"repo_id\":7,\"env_files\":null}",
+    )
+    .contains("env_files must be an array"),
+  )
+  assert_true(
+    command_error(
+      "repo.settings.update",
+      "{\"repo_id\":7,\"env_files\":[{\"path\":\".env\",\"content\":\"x\",\"extra\":1}]}",
+    )
+    .contains("unknown field \"extra\" in env file"),
+  )
+  assert_true(
+    command_error(
+      "repo.settings.update",
+      "{\"repo_id\":7,\"env_files\":[{\"path\":\".env\"}]}",
+    )
+    .contains("env file content is required"),
+  )
+  assert_true(
+    command_error(
+      "repo.settings.update",
+      "{\"repo_id\":7,\"env_files\":[{\"path\":\".env\",\"content\":\"x\"},{\"path\":\"./.env\",\"content\":\"y\"}]}",
+    )
+    .contains("duplicate env file path"),
+  )
+  assert_true(
+    command_error(
+      "repo.settings.update",
+      "{\"repo_id\":7,\"env_files\":[{\"path\":\".env\",\"content\":\"x\"}],\"remove_env_files\":[\".env\"]}",
+    )
+    .contains("both set and removed"),
+  )
+}

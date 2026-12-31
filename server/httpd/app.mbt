@@ -57,6 +57,12 @@ pub async fn App::execute(
       self.store.remove_repo(actor, id)
       @protocol.Ok
     }
+    @protocol.RepoGetSettings(repo_id~) =>
+      @protocol.Settings(self.store.repo_settings(repo_id))
+    @protocol.RepoUpdateSettings(repo_id~, patch~) => {
+      self.store.update_repo_settings(actor, repo_id, patch)
+      @protocol.Ok
+    }
     @protocol.TaskList(
       project_id~,
       repo_id~,
