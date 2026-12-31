@@ -29,23 +29,15 @@ Fetch active tasks in scope with `gilir list --status in-progress,in-review --li
 
 ### 1. Move your tasks forward
 
-For each of your tasks, check the latest session in `sessions`:
-
-```sh
-opencode api session.active                                                # busy sessions, by ID
-opencode api session.get --param sessionID=<sid>                           # location.directory, or not found
-opencode api form.list --param 'location[directory]=<worktree>'
-opencode api permission.request.list --param 'location[directory]=<worktree>'
-opencode api session.message.list --param sessionID=<sid> --param limit=5 --param order=desc
-```
+For each of your tasks, check the latest session in `sessions` with `tools.gilir.worker_status` (`session`). It returns the `state`, pending questions and permissions with their IDs and content, the last assistant text, any error and the worktree.
 
 Take the first case that matches:
 
-- **Question or permission pending** in the worktree, from the session or a subagent: answer from the brief, repo docs and standing instructions (`session.form.reply`, `session.permission.reply`), then record Q&A with `gilir comment`. If those are silent, pick the narrower, reversible option. If critical, ambiguous or irreversible: `tools.opencode.session.interrupt`, cancel any pending form (`session.form.cancel` — an open form would catch the next worker), and `gilir block <id> --message` with the exact decision needed.
-- **Running:** the session, or another session located in the worktree, is active. Leave it alone.
-- **Crashed or vanished:** session not found, last assistant message carries an error, or stopped mid-work. Comment `gilir:run: retry <n>/2` and continue from Start a worker, step 3, in the same worktree. Count those comments since the last claim: after 2, `gilir block` with the error.
+- **`asking`** (a question or permission is pending in the worktree, from the session or a subagent): answer it with `tools.gilir.message_worker` (`answer` or `permission`, using the IDs and content from the status) from the brief, repo docs and standing instructions, then record Q&A with `gilir comment`. If those are silent, pick the narrower, reversible option. If critical, ambiguous or irreversible: `tools.gilir.message_worker` with `interrupt`, cancel any pending question with `cancel` (an open question would catch the next worker), and `gilir block <id> --message` with the exact decision needed.
+- **`running`:** the worker or another session in its worktree is active. Leave it alone.
+- **`stopped`, `failed`, `interrupted`, `missing`:** crashed or vanished. Comment `gilir:run: retry <n>/2` and continue from Start a worker, step 3, in the same worktree. Count those comments since the last claim: after 2, `gilir block` with the error (or the state).
 - **No session recorded:** continue from Start a worker, step 2.
-- **Idle and finished:** Land.
+- **`finished`:** Land.
 
 ### 2. Fill free slots
 
@@ -67,7 +59,7 @@ With a cutoff, check `date` first; once passed, skip to Drain. Free slots are co
    ```
 
    Its HEAD must equal the active checkout's.
-3. **Session.** Start workers only with `tools.gilir.start_worker` (`tools.opencode.session.create` puts them on your model and drops their wake events). Pass `model` only when the user named one, as the exact reference from `tools.opencode.models`.
+3. **Session.** Start workers only with `tools.gilir.start_worker`. Pass `model` only when the user named one, as the exact reference from `tools.opencode.models`.
 4. `gilir session add <id> <sid> --worktree <worktree>` (pass `--url` if known).
 5. Report the task ID, session ID and worktree path.
 
@@ -81,12 +73,12 @@ Work lands on the active checkout's current branch: the way the standing instruc
    - `git merge-tree --write-tree <target> <branch>` prints the same tree as `git rev-parse '<target>^{tree}'`: it has landed; continue at step 5.
    - Waiting elsewhere (e.g. an open pull request): leave it `in-review` and move on. Once merged, `git pull --ff-only` in the active checkout and re-check.
 2. Check that the active checkout is on the target branch and clean. Otherwise `gilir block <id> --message` naming the branch or uncommitted files; leave them untouched.
-3. Check that the worktree is clean and `git merge-tree --write-tree <head-sha> <branch>` (`head-sha` = active checkout's HEAD) exits 0. On uncommitted work or a conflict, prompt the worker (`tools.opencode.session.prompt`) to commit, rebase onto `<head-sha>`, resolve, and re-run the tests.
+3. Use `tools.gilir.collect_worker` (`session`) for the worktree, its HEAD and whether it is clean. Check that it is clean and `git merge-tree --write-tree <head-sha> <branch>` (`head-sha` = active checkout's HEAD) exits 0. On uncommitted work or a conflict, prompt the worker with `tools.gilir.message_worker` (`prompt`) to commit, rebase onto `<head-sha>`, resolve, and re-run the tests.
 
    If `git merge-base --is-ancestor <head-sha> <branch>` fails, run `git merge <head-sha>` in the worktree and run the relevant tests; if they fail, prompt the worker with the failure.
 4. Comment `gilir:run: landing <sha>` with the branch's HEAD, then land it (local merge in the active checkout: `git merge --no-ff <branch> -m "<title>"`). If waiting elsewhere (e.g. an open pull request), `gilir update <id> --status in-review` and move on; otherwise continue once on the target.
 5. `gilir update <id> --status done`, then `gilir comment <id>` with the landed commit SHA and the worker's summary.
-6. `tools.opencode.worktree_remove({ directory: <worktree> })` (without `force`), then `git branch -d <branch>`. If either refuses, leave it and mention it in the report.
+6. `tools.gilir.close_worker` (`session`) removes the worktree without force, then `git branch -d <branch>`. If either refuses, leave it and mention it in the report.
 
 ## Teardown
 

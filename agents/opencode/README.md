@@ -43,6 +43,33 @@ Workers are top-level sessions started by `tools.gilir.start_worker`. They run o
 OpenCode's default model unless you name another one, not on the model of the
 session that runs `gilir:run`.
 
+## Worker tools
+
+The `gilir:run` skill works on each worker only through these `tools.gilir.*` tools:
+
+- `start_worker` starts a worker session in an existing worktree and returns its
+  session ID. Its input is unchanged.
+- `worker_status` takes `session` and returns the worker's `state` (`running`,
+  `asking`, `finished`, `failed`, `interrupted`, `stopped` or `missing`), pending
+  questions and permissions with their IDs and content (including those of
+  subagents in the worktree), the last assistant text, any error and the
+  worktree. `stopped` covers a server crash where the session is inactive,
+  unfinished and has no outcome; it is reported once two checks some seconds
+  apart agree.
+- `message_worker` takes `session` and exactly one of: `prompt` (text),
+  `answer` (`{ form, values }`), `permission` (`{ request, decision, message? }`
+  where `decision` is `once`, `always` or `reject`), `cancel` (a pending
+  question ID), or `interrupt: true`.
+- `collect_worker` takes `session`, makes the worker's result available in the
+  local worktree (already there for a local worker), and returns its worktree,
+  HEAD and whether the worktree is clean.
+- `close_worker` takes `session` and removes the worktree without force. It
+  refuses with a clear reason when there is uncommitted or unmerged work.
+
+`worker_status` and `message_worker` need `opencode` on the `PATH` of the
+OpenCode server for the queries and replies OpenCode's plugin API does not expose.
+`collect_worker` and `close_worker` need `git`.
+
 ## Development
 
 ```sh
