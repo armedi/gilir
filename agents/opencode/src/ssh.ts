@@ -108,7 +108,7 @@ export function ssh(
           signal,
           timeout: timeoutMs,
           killSignal: "SIGKILL",
-          maxBuffer: 8 * 1024 * 1024,
+          maxBuffer: Number.MAX_SAFE_INTEGER,
         }, (error, stdout, stderr) => {
           if (!error) return resolve(String(stdout))
           const detail = error.killed ? "timed out" : stderr.replaceAll(key, "[redacted]").trim().slice(-1000)

@@ -1,7 +1,7 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto"
-import { readFile } from "node:fs/promises"
+import { mkdir, readFile, rename, writeFile } from "node:fs/promises"
 import { homedir } from "node:os"
-import { join } from "node:path"
+import { dirname, join } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
 import type { Plugin } from "@opencode/plugin"
 import { agent37, Agent37Error, type Agent37, type Instance, type Template } from "./agent37.ts"
@@ -46,6 +46,13 @@ import {
 } from "./reposettings.ts"
 import { reportWorkerNews } from "./subscription.ts"
 import { settings, templateRecordKey } from "./template.ts"
+import {
+  annotateExports,
+  exportSessionTree,
+  localOrchestratorClient,
+  outputReferences,
+  type TranscriptOutcome,
+} from "./transcript.ts"
 import type { Worker } from "./worker.ts"
 
 const BOX_PREFIX = "agent37/box/"
@@ -60,6 +67,8 @@ const EVENT_TYPES = new Set([
   "permission.asked",
 ])
 const authFailurePattern = /auth|login|credential|401|unauthor|invalid_grant|oauth/i
+const COPY_LOCKS = Symbol.for("opencode-gilir.copy-locks")
+const sharedCopyLocks: Map<string, Promise<void>> = ((globalThis as any)[COPY_LOCKS] ??= new Map())
 
 export interface BoxRecord {
   instance: string
@@ -88,6 +97,16 @@ export interface BoxRecord {
   pendingReloginFor?: string
   /** Facts committed with `told` but not yet handed to the subscription. */
   outbox?: Array<{ id: string; reason: string }>
+  /** Whether the last copy of the worker's transcript into local OpenCode succeeded. */
+  transcript?: TranscriptCopy
+}
+
+interface TranscriptCopy {
+  state: "copying" | "failed" | "copied"
+  error?: string
+  outcome?: TranscriptOutcome
+  retries?: number
+  observation?: string
 }
 
 export interface BoxOptions extends WorkerSettingsOptions {
@@ -112,6 +131,7 @@ export interface BoxOptions extends WorkerSettingsOptions {
   sweepMs?: number
   scanMs?: number
   locationTimeoutMs?: number
+  localOpenCode?: { baseURL?: string; password?: string }
 }
 
 export interface SweepSummary {
@@ -324,6 +344,20 @@ class BoxManager {
   private readonly provisioning = new Set<string>()
   private closing = false
   private identityPromise?: Promise<{ path: string; publicKey: string }>
+
+  async withCopyLock<T>(instance: string, work: () => Promise<T>): Promise<T> {
+    const locks = sharedCopyLocks
+    const previous = locks.get(instance) ?? Promise.resolve()
+    const run = previous.catch(() => {}).then(work)
+    const tail = run.then(
+      () => {},
+      () => {},
+    )
+    locks.set(instance, tail)
+    return run.finally(() => {
+      if (locks.get(instance) === tail) locks.delete(instance)
+    })
+  }
 
   markProvisioning(instance: string): void {
     this.provisioning.add(instance)
@@ -798,6 +832,16 @@ export async function startBoxWorker(
     manager.ensureWatch(record)
     return session.id
   } catch (error) {
+    if (record.session) {
+      try {
+        await copyBoxTranscript(manager, record.instance, options, { force: true, fallback: "given-up" })
+      } catch (copyError) {
+        manager.unmarkProvisioning(instance.id)
+        throw new Error(
+          `${(error as Error).message}. Could not preserve box ${instance.id}'s transcript; kept the box: ${(copyError as Error).message}`,
+        )
+      }
+    }
     let cleanupError: unknown
     try {
       await auth.api.deleteInstance(instance.id)
@@ -906,6 +950,7 @@ interface Observation {
   unfinished: boolean
   active: boolean
   messages: { text?: string; error?: string; errorAt?: number }
+  signature?: string
 }
 
 async function observeBox(client: BoxClient, record: BoxRecord, options: BoxOptions): Promise<Observation> {
@@ -949,6 +994,7 @@ async function observeBox(client: BoxClient, record: BoxRecord, options: BoxOpti
   const busy = typeof info.time?.busy === "number" ? info.time.busy : undefined
   const idle = typeof info.time?.idle === "number" ? info.time.idle : undefined
   const outcome = typeof info.outcome === "string" ? info.outcome : undefined
+  const signature = `${typeof info.time?.updated === "number" ? info.time.updated : ""}:${idle ?? ""}:${outcome ?? ""}`
   const currentError =
     messages.error !== undefined &&
     (busy === undefined || messages.errorAt === undefined || messages.errorAt >= busy)
@@ -987,6 +1033,217 @@ async function observeBox(client: BoxClient, record: BoxRecord, options: BoxOpti
     unfinished,
     active: activeInWorktree,
     messages,
+    signature,
+  }
+}
+
+function endingOutcome(status: string | undefined, fallback: TranscriptOutcome): TranscriptOutcome {
+  if (status === "done") return "landed"
+  if (status === "blocked") return "blocked"
+  return fallback
+}
+
+interface TaskDetailInfo {
+  status?: string
+  retries: number
+}
+
+/** Read the task's final facts and the retry comments since its latest claim. */
+async function taskDetail(
+  ctx: Plugin.Context,
+  record: BoxRecord,
+  options: BoxOptions,
+): Promise<TaskDetailInfo> {
+  let url = record.url
+  if (!url) {
+    const raw = await ctx.storage.get(`subscription/${record.orchestrator}`)
+    if (isRecord(raw) && typeof raw.url === "string") url = raw.url
+  }
+  url = (url ?? options.gilirUrl ?? envOf(options).GILIR_URL ?? "http://127.0.0.1:44547").replace(/\/+$/, "")
+  let response: Response
+  try {
+    response = await (options.fetch ?? fetch)(`${url}/api/v1/rpc`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ command: "task.show", args: { id: record.task } }),
+      signal: AbortSignal.timeout(3_000),
+    })
+  } catch (error) {
+    throw new Error(`Could not read task ${record.task}: ${(error as Error)?.message ?? error}`)
+  }
+  if (!response.ok) throw new Error(`Could not read task ${record.task}: Gilir answered ${response.status}`)
+  const body = (await response.json().catch(() => undefined)) as any
+  const detail = isRecord(body?.result) ? body.result : body
+  if (!isRecord(detail) || !isRecord(detail.task) || typeof detail.task.status !== "string") {
+    throw new Error(`Could not read task ${record.task}: unexpected task.show response`)
+  }
+  const comments = Array.isArray(detail.comments) ? detail.comments.filter(isRecord) : []
+  const activity = Array.isArray(detail.activity) ? detail.activity.filter(isRecord) : []
+  let claimedAt = -Infinity
+  for (const item of activity) {
+    if (
+      item.type === "task.status_changed" &&
+      isRecord(item.data) &&
+      item.data.reason === "claimed" &&
+      typeof item.timestamp === "number"
+    ) {
+      claimedAt = Math.max(claimedAt, item.timestamp)
+    }
+  }
+  const retries = comments.filter((comment) => {
+    if (typeof comment.message !== "string" || !/^gilir:\s*run:\s*retry\s+\d+\s*\/\s*\d+/i.test(comment.message.trim())) {
+      return false
+    }
+    const at = typeof comment.created_at === "number" ? comment.created_at : claimedAt
+    return at >= claimedAt
+  }).length
+  return { status: detail.task.status, retries }
+}
+
+async function copyBoxOutputFiles(
+  remote: Remote,
+  record: BoxRecord,
+  references: readonly string[],
+  options: BoxOptions,
+): Promise<void> {
+  if (!references.length) return
+  const env = envOf(options)
+  const home = env.HOME || homedir()
+  const localRoot = join(env.XDG_DATA_HOME || join(home, ".local/share"), "opencode")
+  const boxRoots = [
+    ...new Set([
+      ...(env.XDG_DATA_HOME ? [join(env.XDG_DATA_HOME, "opencode")] : []),
+      join(record.home, ".local/share/opencode"),
+    ]),
+  ]
+  for (const reference of references) {
+    let payload: string | undefined
+    for (const root of boxRoots) {
+      const source = join(root, reference)
+      let output: string | void
+      try {
+        output = await remote(
+          `if [ -f ${shQuote(source)} ]; then printf '__GILIR_PRESENT__'; base64 < ${shQuote(source)}; else printf '__GILIR_MISSING__'; fi`,
+          60_000,
+        )
+      } catch (error) {
+        const message = String((error as Error)?.message ?? error)
+        if (/no such file|missing|not found/i.test(message)) continue
+        throw error
+      }
+      const text = String(output ?? "")
+      if (text.startsWith("__GILIR_PRESENT__")) {
+        payload = text.slice("__GILIR_PRESENT__".length)
+        break
+      }
+    }
+    if (payload === undefined) continue
+    const destination = join(localRoot, reference)
+    await mkdir(dirname(destination), { recursive: true, mode: 0o700 })
+    const temporary = `${destination}.${randomUUID()}.tmp`
+    await writeFile(temporary, Buffer.from(payload.replace(/\s+/g, ""), "base64"), { mode: 0o600 })
+    await rename(temporary, destination)
+  }
+}
+
+/** Copy a box worker's transcript and subagents into the local OpenCode. */
+async function copyBoxTranscript(
+  manager: BoxManager,
+  recordOrInstance: string | BoxRecord,
+  options: BoxOptions,
+  input: { force?: boolean; observation?: string; fallback: TranscriptOutcome },
+): Promise<void> {
+  const instance = typeof recordOrInstance === "string" ? recordOrInstance : recordOrInstance.instance
+  return manager.withCopyLock(instance, async () => {
+    const ctx = manager.ctx
+    const record = await readRecord(ctx, instance)
+    if (!record) throw new Error(`Box record ${instance} no longer exists`)
+    if (!record.session) throw new Error(`Box ${instance} has no worker session to copy`)
+    try {
+      const detail = await taskDetail(ctx, record, options)
+      const outcome = endingOutcome(detail.status, input.fallback)
+      const retries = detail.retries
+      const existing = record.transcript
+      const sameObservation = input.observation === undefined ? true : existing?.observation === input.observation
+      if (
+        !input.force &&
+        existing &&
+        existing.state !== "copying" &&
+        sameObservation &&
+        existing.outcome === outcome &&
+        existing.retries === retries
+      ) {
+        return
+      }
+      await patchRecord(ctx, instance, (fresh) => {
+        fresh.transcript = { state: "copying" }
+      })
+      const auth = await requireAuth(ctx, options)
+      const local = await localOrchestratorClient({
+        env: envOf(options),
+        ...(options.fetch ? { fetch: options.fetch } : {}),
+        ...(options.localOpenCode?.baseURL ? { baseURL: options.localOpenCode.baseURL } : {}),
+        ...(options.localOpenCode?.password !== undefined ? { password: options.localOpenCode.password } : {}),
+      })
+      const client = await manager.client(record)
+      const remote = await manager.remote(record, auth.key)
+      const exported = await exportSessionTree(client, record.session)
+      const references = outputReferences(exported)
+      await copyBoxOutputFiles(remote, record, references, options)
+      annotateExports(exported, {
+        orchestrator: record.orchestrator,
+        task: record.task,
+        outcome,
+        retries,
+      })
+      // Record the ID before replacing it, so the old copy's delete event is not mistaken for a live worker deletion.
+      await ctx.storage.set(`transcript/${record.session}`, { task: record.task, at: nowOf(options) })
+      if (existing) await local.removeSession(record.session)
+      for (const item of exported) {
+        await local.importSession({
+          info: item.info,
+          messages: item.messages,
+          location: { directory: record.worktree },
+        })
+      }
+      await patchRecord(ctx, instance, (fresh) => {
+        fresh.transcript = {
+          state: "copied",
+          outcome,
+          retries,
+          ...(input.observation === undefined ? {} : { observation: input.observation }),
+        }
+      })
+    } catch (error) {
+      const message = redact(String((error as Error)?.message ?? error), [record.password])
+      await patchRecord(ctx, instance, (fresh) => {
+        fresh.transcript = {
+          state: "failed",
+          error: message,
+          ...(input.observation === undefined ? {} : { observation: input.observation }),
+        }
+      }).catch(() => {})
+      throw new Error(`Could not copy transcript of box ${instance} session ${record.session}: ${message}`)
+    }
+  })
+}
+
+async function preserveAfterObservation(
+  manager: BoxManager,
+  record: BoxRecord,
+  options: BoxOptions,
+  observation: Observation,
+  confirmedStopped = false,
+): Promise<void> {
+  const state = observation.status.state
+  if (state !== "failed" && state !== "interrupted" && !(state === "stopped" && confirmedStopped)) return
+  try {
+    await copyBoxTranscript(manager, record.instance, options, {
+      observation: observation.signature,
+      fallback: "given-up",
+    })
+  } catch {
+    // Status and watch stay usable; the failed copy is recorded and close will refuse.
   }
 }
 
@@ -998,12 +1255,24 @@ export async function boxStatus(
   const manager = managerFor(ctx, options)
   const client = await manager.client(record)
   const first = await observeBox(client, record, options)
-  if (first.status.state !== "stopped") return first.status
+  if (first.status.state !== "stopped") {
+    await preserveAfterObservation(manager, record, options, first)
+    return first.status
+  }
   await pause(options.sleep, options.stoppedRecheckMs ?? options.stoppedMs ?? 9000)
   const second = await observeBox(client, record, options)
-  if (second.status.state !== "stopped") return second.status
-  if (second.busy !== first.busy) return { ...second.status, state: "running" }
-  if (second.idle !== first.idle) return { ...second.status, state: "finished" }
+  if (second.status.state !== "stopped") {
+    await preserveAfterObservation(manager, record, options, second)
+    return second.status
+  }
+  if (second.busy !== first.busy) {
+    await preserveAfterObservation(manager, record, options, { ...second, status: { ...second.status, state: "running" } })
+    return { ...second.status, state: "running" }
+  }
+  if (second.idle !== first.idle) {
+    return { ...second.status, state: "finished" }
+  }
+  await preserveAfterObservation(manager, record, options, second, true)
   return second.status
 }
 
@@ -1034,6 +1303,7 @@ async function look(manager: BoxManager, record: BoxRecord): Promise<void> {
 
   let stalledBusy = current.stalledBusy
   let stalledSince = current.stalledSince
+  let confirmedStopped = false
   if (!observation.unfinished) {
     stalledBusy = undefined
     stalledSince = undefined
@@ -1041,10 +1311,14 @@ async function look(manager: BoxManager, record: BoxRecord): Promise<void> {
     stalledBusy = observation.busy
     stalledSince = now
   } else if (stalledSince !== undefined && now - stalledSince >= (options.stoppedMs ?? 9000)) {
+    confirmedStopped = true
     addFact(
       `${record.session}${observation.busy}stopped`,
       `${record.task}: worker ${record.session} stopped mid-work`,
     )
+  }
+  if (observation.status.state === "failed" || observation.status.state === "interrupted" || confirmedStopped) {
+    await preserveAfterObservation(manager, record, options, observation, confirmedStopped)
   }
 
   if (
@@ -1221,6 +1495,11 @@ export async function boxCollect(
     fresh.collectedClean = collected.clean
     fresh.phase = collected.clean ? "collected" : "running"
   })
+  try {
+    await copyBoxTranscript(manager, current.instance, options, { force: true, fallback: "landed" })
+  } catch {
+    // The collected Git result stays available; the recorded failure makes close refuse until a later copy succeeds.
+  }
   return { worktree: current.worktree, head: collected.head, clean: collected.clean }
 }
 
@@ -1320,6 +1599,14 @@ export async function boxClose(
     )
   }
   await checkLocalWorktree(ctx, current)
+  const latest = (await readRecord(ctx, current.instance)) ?? current
+  if (latest.transcript?.state === "failed") {
+    throw new Error(
+      `Refusing to close box ${latest.instance}: transcript copy failed (${latest.transcript.error ?? "unknown error"}). ` +
+        `Collect the worker again to retry the copy.`,
+    )
+  }
+  await copyBoxTranscript(manager, latest.instance, options, { force: true, fallback: "landed" })
 
   // Delete only while the collected checks hold; a failed delete leaves the
   // record open so a retry checks the box again before trying.
@@ -1335,22 +1622,8 @@ export async function boxClose(
 }
 
 async function taskStatus(ctx: Plugin.Context, record: BoxRecord, options: BoxOptions): Promise<string | undefined> {
-  let url = record.url
-  if (!url) {
-    const raw = await ctx.storage.get(`subscription/${record.orchestrator}`)
-    if (isRecord(raw) && typeof raw.url === "string") url = raw.url
-  }
-  url ??= options.gilirUrl ?? process.env.GILIR_URL ?? "http://127.0.0.1:44547"
   try {
-    const response = await (options.fetch ?? fetch)(`${url}/api/v1/rpc`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ command: "task.show", args: { id: record.task } }),
-      signal: AbortSignal.timeout(3_000),
-    })
-    if (!response.ok) return undefined
-    const body = (await response.json()) as any
-    return typeof body?.result?.task?.status === "string" ? body.result.task.status : undefined
+    return (await taskDetail(ctx, record, options)).status
   } catch {
     return undefined
   }
@@ -1389,6 +1662,9 @@ async function runSweep(
       continue
     }
     const status = await taskStatus(ctx, record, options)
+    if (status === "blocked" && record.session) {
+      await copyBoxTranscript(manager, record.instance, options, { fallback: "blocked" }).catch(() => {})
+    }
     if (status !== "done") continue
     let boxStatusResult: { head: string; clean: boolean; files: string[] }
     try {
@@ -1404,6 +1680,16 @@ async function runSweep(
     }
     const collected = !!record.collectedHead && record.collectedHead === boxStatusResult.head && boxStatusResult.clean
     if (collected) {
+      try {
+        await copyBoxTranscript(manager, record.instance, options, { force: true, fallback: "landed" })
+      } catch (error) {
+        summary.kept.push({
+          instance: vm.id,
+          task: record.task,
+          reason: `${record.task}: box ${vm.id} transcript copy failed; kept (${(error as Error).message})`,
+        })
+        continue
+      }
       await auth.api.deleteInstance(vm.id)
       await removeRecord(ctx, vm.id)
       manager.stopWatch(vm.id)

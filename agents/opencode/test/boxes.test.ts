@@ -1,5 +1,6 @@
 import { afterEach, expect, test } from "bun:test"
 import { execFile as execFileCb, spawn } from "node:child_process"
+import { existsSync } from "node:fs"
 import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -79,7 +80,7 @@ function fakeRemote(worktree: string, boxWorktree: string, commands: string[]) {
   return async (command: string, _timeout: number, input?: Buffer): Promise<string> => {
     commands.push(command)
     if (command === "true" || command.includes("mount --bind") || command.includes("nohup")) return ""
-    if (!command.includes("git") && !command.includes("tar") && !command.includes("GILIR_SETUP_")) return ""
+    if (!command.includes("git") && !command.includes("tar") && !command.includes("GILIR_SETUP_") && !command.includes("__GILIR_PRESENT__")) return ""
     const translated = command.replaceAll(worktree, boxWorktree)
     return await new Promise<string>((resolve, reject) => {
       const child = spawn("sh", ["-c", translated], { env: process.env })
@@ -201,6 +202,7 @@ function fakeBoxOpenCode() {
   const prompts: Array<{ sessionID: string; text: string }> = []
   const replies = { form: [] as any[], cancel: [] as any[], permission: [] as any[], interrupt: [] as any[] }
   const streams = new Set<ReadableStreamDefaultController<Uint8Array>>()
+  const exportFailures = new Set<string>()
   let next = 0
   let clock = 100
   const tick = () => ++clock
@@ -251,13 +253,15 @@ function fakeBoxOpenCode() {
         const body = await req.json() as any
         const id = `ses_box_${++next}`
         const busy = tick()
+        const parent = body.parentID ? sessions.get(body.parentID) : undefined
         const info = {
           id,
+          ...(body.parentID ? { parentID: body.parentID } : {}),
           projectID: "proj_box",
           title: body.title,
           model: body.model,
-          location: body.location,
-          metadata: body.metadata,
+          location: parent?.location ?? body.location,
+          metadata: body.metadata ?? parent?.metadata,
           permissions: body.permissions,
           time: { created: busy, updated: busy, busy, idle: busy - 1 },
         }
@@ -267,7 +271,26 @@ function fakeBoxOpenCode() {
         return json({ data: info })
       }
       if (path === "/api/session" && req.method === "GET") {
-        return json({ data: [...sessions.values()], cursor: {} })
+        const parentID = url.searchParams.get("parentID")
+        const directory = url.searchParams.get("directory")
+        let list = [...sessions.values()]
+        if (parentID !== null) list = list.filter((session) => session.parentID === parentID)
+        if (directory !== null) list = list.filter((session) => session.location?.directory === directory)
+        const limitText = url.searchParams.get("limit")
+        const limit = limitText === null ? 50 : Math.max(1, Number(limitText) || 50)
+        const cursor = url.searchParams.get("cursor")
+        const offset = cursor === null ? 0 : Number(cursor) || 0
+        const page = list.slice(offset, offset + limit)
+        const nextOffset = offset + page.length
+        return json({ data: page, cursor: nextOffset < list.length ? { next: String(nextOffset) } : {} })
+      }
+      const exportMatch = /^\/api\/experimental\/session\/([^/]+)\/export$/.exec(path)
+      if (exportMatch && req.method === "GET") {
+        const exportID = decodeURIComponent(exportMatch[1])
+        if (exportFailures.has(exportID)) return json({ error: { message: "export failed" } }, 500)
+        const info = sessions.get(exportID)
+        if (!info) return json({ error: { type: "SessionNotFoundError", message: "not found" } }, 404)
+        return json({ data: { info, messages: messages.get(exportID) ?? [] } })
       }
       if (path === "/api/session/active" && req.method === "GET") {
         return json({ data: Object.fromEntries([...active].map((id) => [id, { type: "running" }])) })
@@ -358,8 +381,27 @@ function fakeBoxOpenCode() {
     credentials,
     prompts,
     replies,
+    exportFailures,
     lastAuth: () => lastAuth,
     streamCount: () => streams.size,
+    addChild(parentID: string, id?: string, overrides: Record<string, any> = {}) {
+      const parent = sessions.get(parentID)
+      if (!parent) throw new Error(`No parent session ${parentID}`)
+      const childID = id ?? `ses_box_${++next}`
+      const now = tick()
+      sessions.set(childID, {
+        id: childID,
+        parentID,
+        projectID: parent.projectID,
+        title: `Subagent ${childID}`,
+        location: parent.location,
+        metadata: parent.metadata,
+        time: { created: now, updated: now, idle: now },
+        ...overrides,
+      })
+      messages.set(childID, [])
+      return childID
+    },
     finish(sessionID: string, outcome: "succeeded" | "failed" | "interrupted", options: { text?: string; error?: any } = {}) {
       const info = sessions.get(sessionID)!
       active.delete(sessionID)
@@ -394,8 +436,119 @@ function fakeBoxOpenCode() {
   }
 }
 
+function fakeOrchestrator(password = "orchpass") {
+  const sessions = new Map<string, any>()
+  const messages = new Map<string, any[]>()
+  const imports: any[] = []
+  const deletes: string[] = []
+  const calls: string[] = []
+  let failImports = false
+  const json = (value: unknown, status = 200) => Response.json(value, { status })
+  const projectFor = (directory: string | undefined): string => {
+    if (!directory) return "proj_default"
+    try {
+      const proc = Bun.spawnSync(["git", "-C", directory, "rev-parse", "--path-format=absolute", "--git-common-dir"], {
+        stdout: "pipe",
+        stderr: "ignore",
+      })
+      if (proc.exitCode === 0) {
+        const common = proc.stdout.toString().trim()
+        if (common) return `proj_${Buffer.from(common).toString("base64url")}`
+      }
+    } catch {
+      // Fall through to the default project.
+    }
+    return "proj_default"
+  }
+  const removeTree = (id: string) => {
+    const children = [...sessions.values()].filter((session) => session.parentID === id).map((session) => session.id)
+    for (const child of children) removeTree(child)
+    sessions.delete(id)
+    messages.delete(id)
+  }
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(req) {
+      const url = new URL(req.url)
+      const path = url.pathname
+      calls.push(`${req.method} ${path}`)
+      const auth = req.headers.get("Authorization") ?? ""
+      const expected = "Basic " + Buffer.from(`opencode:${password}`).toString("base64")
+      if (auth !== expected) return json({ error: { message: "unauthorized" } }, 401)
+      if (path === "/api/experimental/session/import" && req.method === "POST") {
+        if (failImports) return json({ error: { message: "import failed" } }, 500)
+        const body = await req.json() as any
+        imports.push(body)
+        const info = body?.info
+        if (!info || typeof info.id !== "string") return json({ error: { message: "invalid session" } }, 400)
+        if (sessions.has(info.id)) return json({ error: { type: "ConflictError", message: "session exists" } }, 409)
+        if (info.parentID && !sessions.has(info.parentID)) {
+          return json({ error: { type: "SessionNotFoundError", message: "parent missing" } }, 404)
+        }
+        const directory = body?.location?.directory
+        if (typeof directory !== "string" || !existsSync(directory)) {
+          return json({ error: { type: "LocationNotFoundError", message: "location missing" } }, 404)
+        }
+        const saved = {
+          ...info,
+          projectID: projectFor(directory),
+          location: { directory },
+          time: info.time ?? { created: Date.now(), updated: Date.now() },
+        }
+        sessions.set(saved.id, saved)
+        messages.set(saved.id, Array.isArray(body.messages) ? body.messages : [])
+        return json({ data: saved })
+      }
+      const sessionMatch = /^\/api\/session\/([^/]+)$/.exec(path)
+      if (sessionMatch && req.method === "DELETE") {
+        const id = decodeURIComponent(sessionMatch[1])
+        deletes.push(id)
+        if (!sessions.has(id)) return json({ error: { type: "SessionNotFoundError", message: "not found" } }, 404)
+        removeTree(id)
+        return new Response(null, { status: 204 })
+      }
+      if (sessionMatch && req.method === "GET") {
+        const id = decodeURIComponent(sessionMatch[1])
+        const info = sessions.get(id)
+        if (!info) return json({ error: { type: "SessionNotFoundError", message: "not found" } }, 404)
+        return json({ data: info })
+      }
+      return json({ error: { message: `unknown ${req.method} ${path}` } }, 404)
+    },
+  })
+  cleanups.push(() => server.stop(true))
+  return {
+    url: `http://127.0.0.1:${server.port}`,
+    password,
+    sessions,
+    messages,
+    imports,
+    deletes,
+    calls,
+    setFailImports(value: boolean) {
+      failImports = value
+    },
+    createLocal(id: string, directory: string, overrides: Record<string, any> = {}) {
+      const info = {
+        id,
+        projectID: projectFor(directory),
+        title: `Local ${id}`,
+        location: { directory },
+        metadata: { gilirRun: { orchestrator: "ses_o", task: "GILIR-LOCAL" } },
+        time: { created: 1, updated: 1 },
+        ...overrides,
+      }
+      sessions.set(id, info)
+      messages.set(id, [])
+      return info
+    },
+  }
+}
+
 function fakeGilir() {
   const statuses = new Map<string, string>()
+  const details = new Map<string, { comments?: any[]; activity?: any[] }>()
   const server = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
@@ -404,8 +557,10 @@ function fakeGilir() {
       if (url.pathname === "/api/v1/rpc" && req.method === "POST") {
         const body = await req.json() as any
         if (body.command === "task.show") {
-          const status = statuses.get(String(body.args?.id)) ?? "in-progress"
-          return Response.json({ result: { task: { id: String(body.args?.id), status } } })
+          const id = String(body.args?.id)
+          const status = statuses.get(id) ?? "in-progress"
+          const extra = details.get(id) ?? {}
+          return Response.json({ result: { task: { id, status }, ...extra } })
         }
         return Response.json({ result: {} })
       }
@@ -417,6 +572,11 @@ function fakeGilir() {
   return {
     url: `http://127.0.0.1:${server.port}`,
     statuses,
+    details,
+    setTask(id: string, status: string, detail: { comments?: any[]; activity?: any[] } = {}) {
+      statuses.set(id, status)
+      details.set(id, detail)
+    },
   }
 }
 
@@ -524,6 +684,13 @@ async function setup(options: {
   const box = fakeBoxOpenCode()
   const gilir = fakeGilir()
   const settingsRunner = fakeGilirRunner(options.settings)
+  const orch = fakeOrchestrator()
+  const stateHome = join(r.root, "state")
+  await mkdir(join(stateHome, "opencode"), { recursive: true })
+  await writeFile(
+    join(stateHome, "opencode", "service.json"),
+    JSON.stringify({ url: orch.url, password: orch.password }),
+  )
   const script = await gitSshScript(r.root, r.worktree, r.boxWorktree)
   const commands: string[] = []
   const remote = fakeRemote(r.worktree, r.boxWorktree, commands)
@@ -538,8 +705,9 @@ async function setup(options: {
     }),
     ssh: () => remote,
     gitSshCommand: () => `'${script}'`,
-    env: { ...process.env, HOME: r.home },
+    env: { ...process.env, HOME: r.home, XDG_STATE_HOME: stateHome, XDG_DATA_HOME: join(r.root, "data") },
     gilir: options.gilir ?? settingsRunner.run,
+    gilirUrl: gilir.url,
     ...(options.setupTimeoutMs === undefined ? {} : { setupTimeoutMs: options.setupTimeoutMs }),
     pollMs: 0,
     watchMs: 20,
@@ -559,7 +727,7 @@ async function setup(options: {
   const backend = (session: string, overrides: Partial<BoxOptions> = {}) =>
     workerBackend(context.ctx, session, { ...boxOptions, ...overrides })
   cleanups.push(() => closeBoxes(context.ctx))
-  return { ...r, store, context, agent, box, gilir, settingsRunner, commands, boxOptions, worker, backend }
+  return { ...r, store, context, agent, box, gilir, settingsRunner, orch, stateHome, commands, boxOptions, worker, backend }
 }
 
 test("a box worker goes from create to delete with the expected shape, credential and git transfer", async () => {
@@ -1153,4 +1321,181 @@ test("an older gilir uses default box settings and mentions it in the brief", as
   await startBoxWorker(f.context.ctx, "ses_o", f.worker, f.boxOptions)
   expect(f.agent.createBodies[0].resources).toEqual({ cpu: 4, memory: 8, disk: 20 })
   expect(f.box.prompts[0].text).toContain("older gilir")
+})
+
+
+test("collect copies the worker session and nested subagents with final metadata", async () => {
+  const f = await setup()
+  const session = await startBoxWorker(f.context.ctx, "ses_o", f.worker, f.boxOptions)
+  const child = f.box.addChild(session, "ses_child_1")
+  const grandchild = f.box.addChild(child, "ses_grand_1")
+  f.box.sessions.get(session).title = "GILIR-1 Test box task"
+  f.box.sessions.get(session).metadata = {
+    gilirRun: { orchestrator: "ses_o", task: "GILIR-1" },
+    extra: { kept: true },
+  }
+  f.box.messages.get(session)!.push({
+    id: "msg_root_1",
+    type: "assistant",
+    time: { created: 101 },
+    content: [{ type: "text", text: "root answer" }],
+  })
+  f.box.messages.get(child)!.push({
+    id: "msg_child_1",
+    type: "assistant",
+    time: { created: 102 },
+    content: [{ type: "text", text: "child answer" }],
+  })
+  f.gilir.setTask("GILIR-1", "done", {
+    activity: [
+      { type: "task.status_changed", timestamp: 50, data: { new: "in-progress", reason: "claimed" } },
+      { type: "task.status_changed", timestamp: 200, data: { new: "in-progress", reason: "claimed" } },
+    ],
+    comments: [
+      { id: 1, message: "gilir:run: retry 1/2", created_at: 100 },
+      { id: 2, message: "gilir:run: retry 1/2", created_at: 210 },
+      { id: 3, message: "gilir:run: retry 2/2", created_at: 220 },
+      { id: 4, message: "ordinary comment", created_at: 230 },
+    ],
+  })
+
+  await f.backend(session).collect()
+
+  expect(f.orch.imports.map((item) => item.info.id)).toEqual([session, child, grandchild])
+  expect(f.orch.imports.map((item) => item.info.parentID)).toEqual([undefined, session, child])
+  for (const item of f.orch.imports) {
+    expect(item.location).toEqual({ directory: f.worktree })
+  }
+  const root = f.orch.imports[0].info
+  expect(root.title).toBe("GILIR-1 Test box task")
+  expect(root.metadata.extra).toEqual({ kept: true })
+  expect(root.metadata.gilirRun).toMatchObject({
+    orchestrator: "ses_o",
+    task: "GILIR-1",
+    outcome: "landed",
+    retries: 2,
+  })
+  expect(f.orch.messages.get(session)?.map((message: any) => message.id)).toEqual(["msg_root_1"])
+  expect(f.orch.messages.get(child)?.map((message: any) => message.id)).toEqual(["msg_child_1"])
+  expect(f.orch.sessions.has(grandchild)).toBe(true)
+})
+
+test("a second copy replaces the old local copy after the box session moved on", async () => {
+  const f = await setup()
+  const session = await startBoxWorker(f.context.ctx, "ses_o", f.worker, f.boxOptions)
+  const firstChild = f.box.addChild(session, "ses_first_child")
+  f.box.messages.get(session)!.push({
+    id: "msg_first",
+    type: "assistant",
+    time: { created: 110 },
+    content: [{ type: "text", text: "first" }],
+  })
+  await f.backend(session).collect()
+  expect(f.orch.sessions.has(session)).toBe(true)
+  expect(f.orch.sessions.has(firstChild)).toBe(true)
+
+  f.box.sessions.get(session).time.updated = 500
+  f.box.messages.get(session)!.push({
+    id: "msg_second",
+    type: "assistant",
+    time: { created: 510 },
+    content: [{ type: "text", text: "second" }],
+  })
+  f.box.sessions.delete(firstChild)
+  f.box.messages.delete(firstChild)
+  const secondChild = f.box.addChild(session, "ses_second_child")
+  f.gilir.setTask("GILIR-1", "done")
+
+  await f.backend(session).collect()
+
+  expect(f.orch.deletes).toEqual([session])
+  expect(f.orch.sessions.has(firstChild)).toBe(false)
+  expect(f.orch.sessions.has(secondChild)).toBe(true)
+  expect(f.orch.messages.get(session)?.map((message: any) => message.id)).toEqual(["msg_first", "msg_second"])
+  expect(f.orch.imports.filter((item) => item.info.id === session)).toHaveLength(2)
+})
+
+test("a failed worker's transcript is copied with its error and blocked outcome", async () => {
+  const f = await setup()
+  const session = await startBoxWorker(f.context.ctx, "ses_o", f.worker, f.boxOptions)
+  f.box.finish(session, "failed", {
+    text: "Trying",
+    error: { type: "ProviderError", message: "provider exploded" },
+  })
+  f.gilir.setTask("GILIR-1", "blocked", { comments: [] })
+
+  const status = await f.backend(session).status()
+  expect(status.state).toBe("failed")
+  expect(f.orch.sessions.get(session)?.metadata.gilirRun).toMatchObject({
+    task: "GILIR-1",
+    outcome: "blocked",
+    retries: 0,
+  })
+  expect(f.orch.messages.get(session)?.some((message: any) => message.error?.message === "provider exploded")).toBe(true)
+})
+
+test("a copy survives missing output files and copies the output files that remain", async () => {
+  const f = await setup()
+  const session = await startBoxWorker(f.context.ctx, "ses_o", f.worker, f.boxOptions)
+  const present = "shell/a1b2c3/sh_Out1.out"
+  const missing = "tool-output/tool_Missing1"
+  const source = join(f.home, ".local/share/opencode", present)
+  await mkdir(join(f.home, ".local/share/opencode/shell/a1b2c3"), { recursive: true })
+  await writeFile(source, "the rest of the output\n")
+  f.box.messages.get(session)!.push({
+    id: "msg_output",
+    type: "tool",
+    time: { created: 120 },
+    content: [
+      {
+        type: "text",
+        text: `Output saved to ~/.local/share/opencode/${present} and /tmp/x/opencode/${missing}`,
+      },
+    ],
+  })
+  f.gilir.setTask("GILIR-1", "done")
+
+  await f.backend(session).collect()
+
+  const destination = join(f.root, "data", "opencode", present)
+  expect(await Bun.file(destination).text()).toBe("the rest of the output\n")
+  expect(existsSync(join(f.root, "data", "opencode", missing))).toBe(false)
+  expect(f.orch.sessions.has(session)).toBe(true)
+})
+
+test("close refuses to delete a box when the transcript copy failed and succeeds after a new copy", async () => {
+  const f = await setup()
+  const session = await startBoxWorker(f.context.ctx, "ses_o", f.worker, f.boxOptions)
+  await writeFile(join(f.boxWorktree, "work.txt"), "work\n")
+  await git(f.boxWorktree, ["add", "work.txt"])
+  await git(f.boxWorktree, ["commit", "-m", "work"])
+  f.gilir.setTask("GILIR-1", "done")
+  f.orch.setFailImports(true)
+
+  await f.backend(session).collect()
+  await git(f.main, ["merge", "--no-ff", "gilir-1", "-m", "land"])
+  await expect(f.backend(session).close()).rejects.toThrow(/transcript copy failed/)
+  expect(f.agent.deleted).toEqual([])
+  expect((await listBoxRecords(f.context.ctx)).length).toBe(1)
+
+  f.orch.setFailImports(false)
+  await f.backend(session).collect()
+  await f.backend(session).close()
+  expect(f.agent.deleted).toEqual(["vm1"])
+  expect(f.orch.sessions.has(session)).toBe(true)
+})
+
+test("a copied box session belongs to the same project as a session that ran in the local worktree", async () => {
+  const f = await setup()
+  const local = f.orch.createLocal("ses_local_here", f.worktree)
+  const other = f.orch.createLocal("ses_other_here", f.main)
+  expect(other.projectID).toBe(local.projectID)
+  const session = await startBoxWorker(f.context.ctx, "ses_o", f.worker, f.boxOptions)
+  f.gilir.setTask("GILIR-1", "done")
+
+  await f.backend(session).collect()
+
+  const copied = f.orch.sessions.get(session)
+  expect(copied.location.directory).toBe(f.worktree)
+  expect(copied.projectID).toBe(local.projectID)
 })
