@@ -77,7 +77,9 @@ pub fn normalize_env_path(path : String) -> String? {
   if trimmed.length() == 0 {
     return None
   }
-  if trimmed.has_suffix("/") || trimmed.has_suffix("/.") {
+  if trimmed.has_suffix("/") ||
+    trimmed.has_suffix("/.") ||
+    trimmed.has_suffix("/..") {
     return None
   }
   for ch in trimmed {
@@ -85,14 +87,18 @@ pub fn normalize_env_path(path : String) -> String? {
       return None
     }
   }
-  if trimmed.get_char(0).unwrap() == '/' {
+  let first = match trimmed.get_char(0) {
+    Some(ch) => ch
+    None => return None
+  }
+  if first == '/' {
     return None
   }
   // Reject a Windows drive prefix such as `C:/env` even on POSIX.
-  if trimmed.length() >= 2 && trimmed.get_char(1).unwrap() == ':' {
-    let first = trimmed.get_char(0).unwrap()
-    if (first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z') {
-      return None
+  if (first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z') {
+    match trimmed.get_char(1) {
+      Some(':') => return None
+      _ => ()
     }
   }
   let parts : Array[String] = []

@@ -37,6 +37,11 @@ test "env file paths normalize and reject leaving the repository" {
     ("   ", None),
     ("dir/", None),
     ("dir/.", None),
+    ("dir/..", None),
+    ("a/b/..", None),
+    ("a/b/./..", None),
+    ("🚀.env", Some("🚀.env")),
+    ("😀/api/.env", Some("😀/api/.env")),
     ("nul\u{00}byte.env", None),
     ("a/../../..", None),
   ] {

@@ -240,7 +240,7 @@ fn repo_settings_panel(
           attrs=@html.Attrs::build().attribute("role", "alert"),
           [
             span(editor.error),
-            if !editor.loading {
+            if !editor.loaded && !editor.loading {
               button(
                 class="btn btn-ghost btn-sm",
                 attrs=@html.Attrs::build().attribute("type", "button"),

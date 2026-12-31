@@ -172,6 +172,8 @@ let v2_fixture_rows : Array[String] = [
   "INSERT INTO repos (id, path) VALUES (3, '/srv/legacy')",
   "INSERT INTO project_repos (project_id, repo_id) VALUES (7, 3)",
   "INSERT INTO tasks (seq, project_id, repo_id, title, body, status, status_detail, status_since, priority, worktree, created_at, updated_at) VALUES (11, 7, 3, 'Legacy task', 'kept body', 'todo', '', 1000, 'high', NULL, 1000, 1000)",
+  "INSERT INTO tasks (seq, project_id, repo_id, title, body, status, status_detail, status_since, priority, worktree, created_at, updated_at) VALUES (12, 7, 3, 'Dependent task', '', 'todo', '', 1000, 'medium', NULL, 1000, 1000)",
+  "INSERT INTO task_dependencies (task_id, depends_on_id, project_id, created_at) VALUES (12, 11, 7, 1000)",
   "INSERT INTO sessions (task_id, id, url, worktree, created_at) VALUES (11, 's-legacy', '', NULL, 1000)",
   "INSERT INTO comments (id, task_id, actor, message, created_at, edited_at, removed_at) VALUES (5, 11, 'alice', 'kept comment', 1000, NULL, NULL)",
   "INSERT INTO hook_cursors (hook, last_id, updated_at) VALUES ('legacy-hook', 9, 1000)",
@@ -294,6 +296,9 @@ async test "version 2 databases migrate in place keeping every record" {
   assert_eq(detail.comments[0].message, "kept comment")
   assert_eq(detail.sessions.length(), 1)
   assert_eq(detail.sessions[0].id, "s-legacy")
+  let dependent = store.show(@domain.TaskId::new(12L).unwrap())
+  assert_eq(dependent.blockers, [task.id])
+  assert_eq(dependent.task.title, "Dependent task")
   let activity = store.activity_after(0L, 100)
   assert_eq(activity.length(), 1)
   assert_eq(activity[0].id, 9L)
@@ -362,6 +367,10 @@ async test "a failed version 2 upgrade rolls back and leaves version 2 intact" {
     1L,
   )
   assert_eq(raw_int(path, "SELECT count(*) FROM events WHERE id = 9"), 1L)
+  assert_eq(
+    raw_int(path, "SELECT count(*) FROM task_dependencies WHERE task_id = 12 AND depends_on_id = 11"),
+    1L,
+  )
   assert_eq(
     raw_text(path, "SELECT value FROM store_meta WHERE key = 'database_id'"),
     "v2-fixed-identity",

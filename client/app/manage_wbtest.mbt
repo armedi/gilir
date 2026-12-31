@@ -1271,7 +1271,7 @@ test "repo settings save keeps its state across list refreshes and refreshes aft
   // come only from the read command.
   let (reloading, _) = update(
     refreshed,
-    RepoSettings(Saved(1L, seq)),
+    RepoSettings(Saved(1L, seq, [".env", "apps/api/.env"])),
     no_emit(),
   )
   let editor = settings_editor_of(reloading)
@@ -1287,7 +1287,8 @@ test "repo settings save keeps its state across list refreshes and refreshes aft
   assert_false(editor.loading)
   assert_eq(editor.setup, "make dev")
 
-  // A failed save keeps the draft and reports the error.
+  // A failed save keeps the draft and reports the error, without offering the
+  // reload Retry that would discard the unsaved draft.
   let (saving, _) = update(model, RepoSettings(Save), no_emit())
   let seq = settings_editor_of(saving).seq
   let (failed, _) = update(
@@ -1298,7 +1299,49 @@ test "repo settings save keeps its state across list refreshes and refreshes aft
   let editor = settings_editor_of(failed)
   assert_false(editor.saving)
   assert_eq(editor.error, "invalid env file path")
-  assert_true(manage_render(failed).contains("invalid env file path"))
+  let html = manage_render(failed)
+  assert_true(html.contains("invalid env file path"))
+  assert_false(html.contains(">Retry<"))
+}
+
+///|
+test "a failed post-save refresh keeps the saved env path set" {
+  let model = settings_loaded_model()
+  let (edited, _) = update(
+    model,
+    RepoSettings(FileAdded),
+    no_emit(),
+  )
+  let (edited, _) = update(
+    edited,
+    RepoSettings(FilePathChanged(2, "new.env")),
+    no_emit(),
+  )
+  let (saving, _) = update(edited, RepoSettings(Save), no_emit())
+  let seq = settings_editor_of(saving).seq
+  let (reloading, _) = update(
+    saving,
+    RepoSettings(Saved(1L, seq, [".env", "apps/api/.env", "new.env"])),
+    no_emit(),
+  )
+  let refresh_seq = settings_editor_of(reloading).seq
+  let (failed, _) = update(
+    reloading,
+    RepoSettings(LoadFailed(1L, refresh_seq, "network down")),
+    no_emit(),
+  )
+  let (removed, _) = update(
+    failed,
+    RepoSettings(FileRemoved(2)),
+    no_emit(),
+  )
+  let args = match build_repo_settings_args(settings_editor_of(removed)) {
+    Ok(value) => value
+    Err(message) => fail("valid removal rejected: " + message)
+  }
+  assert_true(
+    args_field(args, "remove_env_files").stringify().contains("new.env"),
+  )
 }
 
 ///|

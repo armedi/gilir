@@ -138,7 +138,7 @@ pub(all) enum RepoSettingsMsg {
   FileContentChanged(Int, String)
   FileRemoved(Int)
   Save
-  Saved(Int64, Int32)
+  Saved(Int64, Int32, Array[String])
   SaveFailed(Int64, Int32, String)
   Close
 }
@@ -1435,6 +1435,13 @@ pub fn update_repo_settings(
             Ok(args) => {
               let repo_id = editor.repo_id
               let seq = editor.seq
+              let saved_paths : Array[String] = []
+              for draft in editor.env_files {
+                match @domain.normalize_env_path(draft.path) {
+                  Some(path) => saved_paths.push(path)
+                  None => ()
+                }
+              }
               (
                 {
                   ..model,
@@ -1446,7 +1453,8 @@ pub fn update_repo_settings(
                 },
                 rpc_cmd("repo.settings.update", args, fn(result) {
                   match result {
-                    Ok(_) => emit(RepoSettings(Saved(repo_id, seq)))
+                    Ok(_) =>
+                      emit(RepoSettings(Saved(repo_id, seq, saved_paths)))
                     Err(error) =>
                       emit(
                         RepoSettings(
@@ -1460,7 +1468,7 @@ pub fn update_repo_settings(
           }
         _ => (model, @rabbita.none)
       }
-    Saved(repo_id, seq) =>
+    Saved(repo_id, seq, saved_paths) =>
       match model.settings_editor {
         Some(editor) if editor.repo_id == repo_id &&
           editor.seq == seq &&
@@ -1472,6 +1480,7 @@ pub fn update_repo_settings(
             saving: false,
             loading: true,
             error: "",
+            loaded_env_paths: saved_paths,
           }
           (
             {
