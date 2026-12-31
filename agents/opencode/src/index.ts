@@ -2,6 +2,7 @@ import { readFile } from "node:fs/promises"
 import { fileURLToPath } from "node:url"
 import { Plugin, Skill } from "@opencode/plugin"
 import { withActor } from "./actor.ts"
+import { addAgent37 } from "./login.ts"
 import { addTools } from "./tools.ts"
 import { serveSubscriptions } from "./subscription.ts"
 
@@ -23,6 +24,12 @@ const SKILLS = [
     id: "gilir:run",
     file: "run.md",
     description: "Work through ready Gilir tasks, from claim to merge; pass instructions or 'stop'.",
+    autoinvoke: false,
+  },
+  {
+    id: "gilir:template",
+    file: "template.md",
+    description: "Build or refresh the Agent37 VM template for Gilir.",
     autoinvoke: false,
   },
 ]
@@ -49,6 +56,7 @@ export default Plugin.define({
       event.command = withActor(event.command, event.shell)
     })
 
+    await addAgent37(ctx)
     await addTools(ctx)
     return serveSubscriptions(ctx)
   },

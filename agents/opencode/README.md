@@ -13,6 +13,7 @@ binary on the `PATH` of the OpenCode server.
 | `gilir` | By itself, when a request mentions gilir or a `GILIR-<n>` task |
 | `gilir:write` | When you mention it: `@gilir:write turn this into tasks` |
 | `gilir:run` | When you mention it: `@gilir:run`, `@gilir:run only payments, 3 workers`, `@gilir:run stop` |
+| `gilir:template` | When you mention it: `@gilir:template` builds or refreshes an Agent37 VM template |
 
 A `gilir` skill installed as a file, for example with `npx skills add`, takes
 precedence over the plugin's. Remove it to use the plugin's version.
@@ -21,6 +22,62 @@ The plugin also sets `GILIR_ACTOR` to `agent:<session-id>` in agent shell comman
 that mention `gilir`, so writes are recorded under the session that made them.
 Commands you type yourself keep the default actor. This works in POSIX shells; in
 any other, agents have to pass `--actor`.
+
+## Build an Agent37 template
+
+Agent37 is optional. `gilir:run` still uses local worktrees. A template saves
+the tool installation and OpenCode setup for future task VMs (boxes).
+
+1. Run `opencode auth login`, select **Agent37** and enter your API key.
+   The plugin reads only the active OpenCode login. Keep the key out of
+   environment variables, plugin options and chat.
+2. Review your global OpenCode config and skills before uploading them.
+   **Keys written inline in config end up in the template and every box
+   created from it.** Treat the template as private.
+3. Ask OpenCode for `@gilir:template`. It calls `tools.gilir.build_template({})`
+   and reports the ready revision and build VM cleanup. Run it again after
+   changing your setup or upgrading OpenCode to publish a new revision.
+
+The defaults are `gilir-box` and Agent37's default region. To change them,
+edit the existing plugin entry in `~/.config/opencode/opencode.json(c)`:
+
+```jsonc
+{
+  "plugins": [
+    {
+      "package": "opencode-gilir",
+      "options": {
+        "agent37": {
+          "template": "gilir-box",
+          "region": "<your Agent37 region>" // optional; omit for the default
+        }
+      }
+    }
+  ]
+}
+```
+
+The build VM, template and boxes live in that region. **Rebuild after changing
+region.** Budget for the build VM (2 CPUs, 4 GB RAM, 20 GB disk) and check
+Agent37's storage rates. Every box needs at least **20 GB** because a snapshot's
+disk cannot shrink. The plugin tries to delete the build VM even on failure;
+if cleanup fails, check Agent37 for the reported VM to stop ongoing charges.
+
+The OpenCode server needs `opencode`, Node.js 20+, `ssh`, `ssh-keygen` and
+`tar` on its `PATH`. The plugin registers one workspace-wide public SSH key
+per installation and keeps the private key under the OpenCode data directory
+in `gilir/agent37/`. Only the local Agent37 tunnel process receives the API
+key in its environment.
+
+The template starts from `agent37-ubuntu` with Docker and Compose. It adds Git,
+the SSH client, jq, Node.js, Bun and the local OpenCode version. It copies
+the global `opencode.json` / `opencode.jsonc` (or `OPENCODE_CONFIG`), global
+instructions, agents, commands, skills, tools and plugins, plus `~/.agents/skills`.
+It honors `XDG_CONFIG_HOME` and leaves project settings alone. It removes
+`opencode-gilir` from the copied plugin list so boxes cannot start builds,
+installs the remaining configured package plugins with `opencode plugin add`,
+then loads OpenCode to check them. The OpenCode login store,
+`.env*` files, symlinks and `node_modules` are excluded.
 
 ## How `gilir:run` is woken
 
