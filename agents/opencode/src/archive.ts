@@ -1,0 +1,75 @@
+import { execFile } from "node:child_process"
+import { copyFile, lstat, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { basename, dirname, join, resolve } from "node:path"
+import { fileURLToPath } from "node:url"
+import { promisify } from "node:util"
+import { parse, type ParseError } from "jsonc-parser"
+
+const exec = promisify(execFile)
+const pluginRoot = fileURLToPath(new URL("../", import.meta.url))
+
+function isGilir(entry: unknown, directory: string): boolean {
+  if (Array.isArray(entry)) return isGilir(entry[0], directory)
+  if (entry && typeof entry === "object" && "package" in entry) return isGilir(entry.package, directory)
+  if (typeof entry !== "string") return false
+  const path = entry.startsWith("file://") ? fileURLToPath(entry) : entry
+  return /(^|[/:])opencode-gilir(?:@|\/|$)/.test(path) ||
+    resolve(directory, path) === resolve(pluginRoot) || resolve(directory, path) === join(pluginRoot, "src/index.ts")
+}
+
+function excluded(name: string): boolean {
+  return /^(\.env|\.git$|node_modules$|opencode-gilir\b|(?:auth|credentials?|login)(?:[.-]|$))/i.test(name)
+}
+
+async function stage(source: string, target: string, config = false): Promise<void> {
+  if (excluded(basename(source))) return
+  const info = await lstat(source).catch((error) => {
+    if (error.code !== "ENOENT") throw error
+  })
+  if (info?.isDirectory()) {
+    for (const name of await readdir(source)) await stage(join(source, name), join(target, name))
+  } else if (info?.isFile()) {
+    await mkdir(dirname(target), { recursive: true })
+    if (!config) return copyFile(source, target)
+    const errors: ParseError[] = []
+    const data = parse(await readFile(source, "utf8"), errors, { allowTrailingComma: true })
+    if (errors.length || !data || typeof data !== "object" || Array.isArray(data)) {
+      throw new Error(`Invalid OpenCode configuration: ${source}`)
+    }
+    for (const field of ["plugins", "plugin"]) {
+      if (!(field in data)) continue
+      if (!Array.isArray(data[field])) throw new Error(`Expected a ${field} array in ${source}`)
+      data[field] = data[field].filter((entry: unknown) => !isGilir(entry, dirname(source)))
+    }
+    await writeFile(target, JSON.stringify(data))
+  }
+  // Never follow symlinks into the login store or other private directories.
+}
+
+/** A small allowlist, rooted at the VM user's home. Never archive the OpenCode data directory. */
+export async function setupArchive(home: string, configDir: string, configFile?: string): Promise<Buffer> {
+  const staging = await mkdtemp(join(tmpdir(), "gilir-setup-"))
+  try {
+    const config = join(staging, ".config/opencode")
+    if (configFile) {
+      await stage(configFile, join(config, "opencode.json"), true)
+    } else {
+      for (const name of ["opencode.json", "opencode.jsonc"]) {
+        await stage(join(configDir, name), join(config, name), true)
+      }
+    }
+    for (const name of ["AGENTS.md", "agents", "commands", "skills", "plugins", "tools"]) {
+      await stage(join(configDir, name), join(config, name))
+    }
+    await stage(join(home, ".agents/skills"), join(staging, ".agents/skills"))
+    const flags = process.platform === "darwin" ? ["--no-xattrs"] : []
+    const { stdout } = await exec("tar", [...flags, "-czf", "-", "-C", staging, "."], {
+      encoding: "buffer", timeout: 60_000, maxBuffer: 64 * 1024 * 1024,
+      env: { PATH: process.env.PATH, COPYFILE_DISABLE: "1" },
+    })
+    return stdout
+  } finally {
+    await rm(staging, { recursive: true, force: true })
+  }
+}
