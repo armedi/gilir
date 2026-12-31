@@ -198,7 +198,20 @@ export interface CollectBoxInput extends SshGitOptions {
   readonly remote: Remote
 }
 
-/** Fetch the box branch into the full repository and move the local worktree to it. */
+/** Refuse to move a local worktree that is on another branch or holds uncommitted changes. */
+export async function assertCollectable(worktree: string, branch: string): Promise<void> {
+  const current = await gitBranch(worktree)
+  if (current !== branch) {
+    throw new Error(`Refusing to collect into ${worktree}: it is on ${current}, not ${branch}`)
+  }
+  const { clean, files } = await gitStatus(worktree)
+  if (!clean) {
+    const shown = files.slice(0, 5).join(", ") + (files.length > 5 ? `, and ${files.length - 5} more` : "")
+    throw new Error(`Refusing to collect into ${worktree}: it has uncommitted changes (${shown})`)
+  }
+}
+
+/** Fetch the box branch into the full repository and move the clean local worktree to it. */
 export async function collectBoxRepo(input: CollectBoxInput): Promise<{ head: string; clean: boolean; files: string[] }> {
   const status = await boxGitStatus(input.remote, input.boxWorktree)
   await localGit(
@@ -207,6 +220,7 @@ export async function collectBoxRepo(input: CollectBoxInput): Promise<{ head: st
     { env: gitSshEnv(input), redact: [input.key], timeoutMs: 180_000 },
   )
   const fetched = (await localGit(input.worktree, ["rev-parse", "FETCH_HEAD"])).trim()
+  await assertCollectable(input.worktree, input.branch)
   // The box may have rebased, so moving the local branch is not always a fast-forward.
   await localGit(input.worktree, ["reset", "--hard", fetched], { timeoutMs: 60_000 })
   return { head: fetched, clean: status.clean, files: status.files }

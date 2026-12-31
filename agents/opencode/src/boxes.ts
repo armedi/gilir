@@ -14,6 +14,7 @@ import type {
   WorkerStatus,
 } from "./backend.ts"
 import {
+  assertCollectable,
   boxGitStatus,
   changedFilesFromInput,
   collectBoxRepo,
@@ -1454,6 +1455,8 @@ export async function boxCollect(
   const manager = managerFor(ctx, options)
   const auth = await requireAuth(ctx, options)
   const current = (await readRecord(ctx, record.instance)) ?? record
+  // Check before a target is pushed, so a refusal never leaves the worker prompted.
+  await assertCollectable(current.worktree, current.branch)
   const remote = await manager.remote(current, auth.key)
   const ssh = await manager.gitSsh(current.instance)
   const host = sshHost(current.instance)

@@ -371,7 +371,9 @@ test("finish pr pushes the branch and opens one pull request with the host tool"
   ])
   const refs = await git(bare, ["show-ref", "--verify", "refs/heads/gilir/pr"])
   expect(refs.trim()).not.toBe("")
-  const repeated = await finishLaunch(
+  // A second launch adds a commit; finishing again publishes it to the same pull request.
+  const later = await commitFile(integration.worktree, "later.txt", "later\n", "later")
+  const repeated =await finishLaunch(
     { worktree: integration.worktree, branch: integration.branch, mode: "pr", body: "One pull request" },
     {
       git: gitRunner,
@@ -383,7 +385,7 @@ test("finish pr pushes the branch and opens one pull request with the host tool"
   )
   expect(repeated.outcome).toBe("pull-request")
   expect(repeated.pullRequestUrl).toBe("https://github.com/owner/repo/pull/42")
-  expect(pushes).toHaveLength(1)
+  expect((await git(bare, ["rev-parse", "refs/heads/gilir/pr"])).trim()).toBe(later)
   expect(programs).toHaveLength(1)
 })
 

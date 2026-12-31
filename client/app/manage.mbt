@@ -89,9 +89,7 @@ pub fn idle_repo_row() -> RepoRowState {
 }
 
 ///|
-/// One env file row in the dashboard editor. `loaded_env_paths` on the editor
-/// remembers the server's original paths so a removed or renamed file can be
-/// sent in `remove_env_files`.
+/// One env file row in the dashboard editor.
 #derive(Eq, @debug.Debug)
 pub(all) struct RepoEnvDraft {
   path : String
@@ -100,7 +98,9 @@ pub(all) struct RepoEnvDraft {
 
 ///|
 /// The single active repository-settings editor. Kept independent of
-/// repository rows so a list poll cannot clear an in-progress save.
+/// repository rows so a list poll cannot clear an in-progress save. The
+/// `loaded_*` fields hold the last known server settings, which a save is
+/// compared with.
 #derive(Eq, @debug.Debug)
 pub(all) struct RepoSettingsEditor {
   repo_id : Int64
@@ -114,7 +114,11 @@ pub(all) struct RepoSettingsEditor {
   memory : String
   disk : String
   env_files : Array[RepoEnvDraft]
-  loaded_env_paths : Array[String]
+  loaded_setup : String
+  loaded_cpu : String
+  loaded_memory : String
+  loaded_disk : String
+  loaded_env_files : Array[RepoEnvDraft]
 }
 
 ///|
@@ -138,7 +142,7 @@ pub(all) enum RepoSettingsMsg {
   FileContentChanged(Int, String)
   FileRemoved(Int)
   Save
-  Saved(Int64, Int32, Array[String])
+  Saved(Int64, Int32)
   SaveFailed(Int64, Int32, String)
   Close
 }
@@ -1080,7 +1084,11 @@ pub fn empty_repo_settings_editor(
     memory: "",
     disk: "",
     env_files: [],
-    loaded_env_paths: [],
+    loaded_setup: "",
+    loaded_cpu: "",
+    loaded_memory: "",
+    loaded_disk: "",
+    loaded_env_files: [],
   }
 }
 
@@ -1099,13 +1107,11 @@ pub fn editor_from_settings(
   editor : RepoSettingsEditor,
   settings : RepoSettings,
 ) -> RepoSettingsEditor {
-  let paths : Array[String] = []
   let drafts : Array[RepoEnvDraft] = []
   for file in settings.env_files {
-    paths.push(file.path)
     drafts.push({ path: file.path, content: file.content })
   }
-  {
+  let editor = {
     ..editor,
     loading: false,
     loaded: true,
@@ -1115,7 +1121,29 @@ pub fn editor_from_settings(
     memory: format_minimum(settings.memory),
     disk: format_minimum(settings.disk),
     env_files: drafts,
-    loaded_env_paths: paths,
+  }
+  editor.with_loaded_fields()
+}
+
+///|
+/// Make the current fields the ones that the next save is compared with.
+fn RepoSettingsEditor::with_loaded_fields(
+  self : RepoSettingsEditor,
+) -> RepoSettingsEditor {
+  let files : Array[RepoEnvDraft] = []
+  for draft in self.env_files {
+    match @domain.normalize_env_path(draft.path) {
+      Some(path) => files.push({ path, content: draft.content })
+      None => ()
+    }
+  }
+  {
+    ..self,
+    loaded_setup: self.setup,
+    loaded_cpu: self.cpu,
+    loaded_memory: self.memory,
+    loaded_disk: self.disk,
+    loaded_env_files: files,
   }
 }
 
@@ -1138,9 +1166,10 @@ fn parse_minimum_input(
 }
 
 ///|
-/// Build the `repo.settings.update` args for the editor. Blank scalar inputs
-/// become explicit nulls so clearing works; env files are sent whole, and any
-/// original path no longer present is named in `remove_env_files`.
+/// Build the `repo.settings.update` args for the editor. Only fields and env
+/// files that differ from the loaded settings are sent, so a stale form cannot
+/// overwrite someone else's change to the rest. Cleared scalars become explicit
+/// nulls, and any loaded path no longer present is named in `remove_env_files`.
 pub fn build_repo_settings_args(
   editor : RepoSettingsEditor,
 ) -> Result[@json.Json, String] {
@@ -1172,40 +1201,47 @@ pub fn build_repo_settings_args(
     }
     seen[path] = true
     normalized_paths.push(path)
-    files.push(
-      @json.Json::object({
-        "path": @json.Json::string(path),
-        "content": @json.Json::string(draft.content),
-      }),
-    )
+    if !editor.loaded_env_files.contains({ path, content: draft.content }) {
+      files.push(
+        @json.Json::object({
+          "path": @json.Json::string(path),
+          "content": @json.Json::string(draft.content),
+        }),
+      )
+    }
   }
   let fields : Map[String, @json.Json] = Map([
     ("repo_id", @json.Json::number(editor.repo_id.to_double())),
   ])
-  fields["setup"] = if @domain.is_blank(editor.setup) {
-    @json.null
-  } else {
-    @json.Json::string(editor.setup)
+  if editor.setup != editor.loaded_setup {
+    fields["setup"] = if @domain.is_blank(editor.setup) {
+      @json.null
+    } else {
+      @json.Json::string(editor.setup)
+    }
   }
-  fields["cpu"] = match cpu {
-    None => @json.null
-    Some(value) => @json.Json::number(value)
+  let set_minimum = fn(name : String, value : Double?) {
+    fields[name] = match value {
+      None => @json.null
+      Some(number) => @json.Json::number(number)
+    }
   }
-  fields["memory"] = match memory {
-    None => @json.null
-    Some(value) => @json.Json::number(value)
+  if editor.cpu != editor.loaded_cpu {
+    set_minimum("cpu", cpu)
   }
-  fields["disk"] = match disk {
-    None => @json.null
-    Some(value) => @json.Json::number(value)
+  if editor.memory != editor.loaded_memory {
+    set_minimum("memory", memory)
+  }
+  if editor.disk != editor.loaded_disk {
+    set_minimum("disk", disk)
   }
   if files.length() > 0 {
     fields["env_files"] = @json.Json::array(files)
   }
   let removed : Array[@json.Json] = []
-  for path in editor.loaded_env_paths {
-    if !normalized_paths.contains(path) {
-      removed.push(@json.Json::string(path))
+  for file in editor.loaded_env_files {
+    if !normalized_paths.contains(file.path) {
+      removed.push(@json.Json::string(file.path))
     }
   }
   if removed.length() > 0 {
@@ -1435,13 +1471,6 @@ pub fn update_repo_settings(
             Ok(args) => {
               let repo_id = editor.repo_id
               let seq = editor.seq
-              let saved_paths : Array[String] = []
-              for draft in editor.env_files {
-                match @domain.normalize_env_path(draft.path) {
-                  Some(path) => saved_paths.push(path)
-                  None => ()
-                }
-              }
               (
                 {
                   ..model,
@@ -1453,8 +1482,7 @@ pub fn update_repo_settings(
                 },
                 rpc_cmd("repo.settings.update", args, fn(result) {
                   match result {
-                    Ok(_) =>
-                      emit(RepoSettings(Saved(repo_id, seq, saved_paths)))
+                    Ok(_) => emit(RepoSettings(Saved(repo_id, seq)))
                     Err(error) =>
                       emit(
                         RepoSettings(
@@ -1468,19 +1496,18 @@ pub fn update_repo_settings(
           }
         _ => (model, @rabbita.none)
       }
-    Saved(repo_id, seq, saved_paths) =>
+    Saved(repo_id, seq) =>
       match model.settings_editor {
         Some(editor) if editor.repo_id == repo_id &&
           editor.seq == seq &&
           editor.saving => {
           let next_seq = model.settings_seq + 1
           let refreshing = {
-            ..editor,
+            ..editor.with_loaded_fields(),
             seq: next_seq,
             saving: false,
             loading: true,
             error: "",
-            loaded_env_paths: saved_paths,
           }
           (
             {

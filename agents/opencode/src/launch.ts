@@ -479,14 +479,6 @@ export async function finishLaunch(input: FinishInput, options: LaunchOptions = 
   const release = await acquireLock(git, worktree, branch, options)
   try {
     const latest = (await loadRecord(git, worktree, branch)) ?? record
-    if (isText(latest.pullRequestUrl)) {
-      return {
-        outcome: "pull-request",
-        ...base,
-        pullRequestUrl: latest.pullRequestUrl,
-        message: `Pull request for ${branch} is already open against ${baseBranch}: ${latest.pullRequestUrl}`,
-      }
-    }
     return await finishPullRequest(git, input, latest, options)
   } finally {
     await release()
@@ -616,6 +608,15 @@ async function finishPullRequest(
     await git(worktree, ["push", "-u", remote, record.branch])
   } catch (error) {
     return kept(`Kept integration branch ${record.branch}: push to ${remote} failed: ${messageOf(error)}`)
+  }
+  // A later launch can join a branch whose pull request is already open; the push above updated it.
+  if (isText(record.pullRequestUrl)) {
+    return {
+      outcome: "pull-request",
+      ...base,
+      pullRequestUrl: record.pullRequestUrl,
+      message: `Pushed ${record.branch} to ${remote}; its ${tool.kind} is already open against ${record.baseBranch}: ${record.pullRequestUrl}`,
+    }
   }
 
   const title = isText(input.title) ? input.title.trim() : isText(record.title) ? record.title.trim() : record.branch

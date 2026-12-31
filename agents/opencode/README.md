@@ -124,7 +124,8 @@ token never leaves this machine. A new credential replaces the active one
 when the access token changes.
 
 `collect_worker` fetches the box branch and moves the local worktree to it,
-including after the box rebased. `close_worker` deletes the box only after its
+including after the box rebased. It refuses when the local worktree has
+uncommitted changes or is on another branch. `close_worker` deletes the box only after its
 last commit has been collected and refuses uncommitted or uncollected work.
 Box records live in the plugin's storage. The plugin tags each VM with the task
 and this installation's ID, sends an `Idempotency-Key` on create, and sweeps on

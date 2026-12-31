@@ -926,6 +926,32 @@ test("collect moves the local worktree to a rebased box branch, and target commi
   expect(boxRefs).toContain(target.slice(0, 12))
 })
 
+test("collect refuses a local worktree with uncommitted changes or on another branch", async () => {
+  const f = await setup()
+  const session = await startBoxWorker(f.context.ctx, "ses_o", f.worker, f.boxOptions)
+  await writeFile(join(f.boxWorktree, "work.txt"), "box\n")
+  await git(f.boxWorktree, ["add", "work.txt"])
+  await git(f.boxWorktree, ["commit", "-m", "work"])
+  const before = (await git(f.worktree, ["rev-parse", "HEAD"])).trim()
+  const branch = (await git(f.worktree, ["symbolic-ref", "--short", "HEAD"])).trim()
+  const prompts = f.box.prompts.length
+
+  await writeFile(join(f.worktree, "work.txt"), "local\n")
+  await git(f.worktree, ["add", "work.txt"])
+  await expect(f.backend(session).collect({ target: before })).rejects.toThrow(/uncommitted changes \(work\.txt\)/)
+  expect(await Bun.file(join(f.worktree, "work.txt")).text()).toBe("local\n")
+  expect(f.box.prompts).toHaveLength(prompts)
+
+  await git(f.worktree, ["rm", "-q", "-f", "work.txt"])
+  await git(f.worktree, ["switch", "-q", "-c", "elsewhere"])
+  await expect(f.backend(session).collect()).rejects.toThrow(/is on elsewhere/)
+  expect((await git(f.worktree, ["rev-parse", "HEAD"])).trim()).toBe(before)
+
+  await git(f.worktree, ["switch", "-q", branch])
+  expect((await f.backend(session).collect()).clean).toBe(true)
+  expect(await Bun.file(join(f.worktree, "work.txt")).text()).toBe("box\n")
+})
+
 test("close refuses uncollected and uncommitted box work without deleting the box", async () => {
   const f = await setup()
   const session = await startBoxWorker(f.context.ctx, "ses_o", f.worker, f.boxOptions)

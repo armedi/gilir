@@ -1053,7 +1053,7 @@ test "repo settings opens on demand, loads, renders and closes" {
   assert_eq(editor.memory, "4.5")
   assert_eq(editor.disk, "")
   assert_eq(editor.env_files.length(), 2)
-  assert_eq(editor.loaded_env_paths, [".env", "apps/api/.env"])
+  assert_eq(editor.loaded_env_files, editor.env_files)
   let html = manage_render(loaded)
   assert_true(html.contains("data-repo-settings-panel=\"1\""))
   assert_true(html.contains("Settings for repository alpha"))
@@ -1143,9 +1143,10 @@ test "repo settings editor edits every field and builds set, replace and clear p
     @json.Json::Array(items) => items
     _ => fail("env_files must be an array")
   }
-  assert_eq(files.length(), 3)
+  // The untouched env file is not sent.
+  assert_eq(files.length(), 2)
   assert_true(files[0].stringify().contains("A=2"))
-  assert_true(files[2].stringify().contains("apps/web/.env"))
+  assert_true(files[1].stringify().contains("apps/web/.env"))
   assert_false(args.stringify().contains("remove_env_files"))
 
   // Renaming a saved path sends the new upsert and removes the old path.
@@ -1164,7 +1165,8 @@ test "repo settings editor edits every field and builds set, replace and clear p
     @json.Json::array([@json.Json::string(".env")]).stringify(),
   )
 
-  // Clearing every field sends explicit nulls and removes all saved env files.
+  // Clearing every set field sends explicit nulls and removes all saved env
+  // files; disk was never set, so it is not sent.
   let (cleared, _) = update(model, RepoSettings(SetupChanged("")), no_emit())
   let (cleared, _) = update(
     cleared,
@@ -1190,7 +1192,7 @@ test "repo settings editor edits every field and builds set, replace and clear p
   assert_eq(args_field(args, "setup"), @json.null)
   assert_eq(args_field(args, "cpu"), @json.null)
   assert_eq(args_field(args, "memory"), @json.null)
-  assert_eq(args_field(args, "disk"), @json.null)
+  assert_false(args.stringify().contains("\"disk\""))
   assert_false(args.stringify().contains("\"env_files\""))
   assert_eq(
     args_field(args, "remove_env_files").stringify(),
@@ -1198,6 +1200,26 @@ test "repo settings editor edits every field and builds set, replace and clear p
       @json.Json::string(".env"),
       @json.Json::string("apps/api/.env"),
     ]).stringify(),
+  )
+}
+
+///|
+test "repo settings save sends only what changed since loading" {
+  let (edited, _) = update(
+    settings_loaded_model(),
+    RepoSettings(MinimumChanged(Memory, "8")),
+    no_emit(),
+  )
+  let args = match build_repo_settings_args(settings_editor_of(edited)) {
+    Ok(value) => value
+    Err(message) => fail("valid settings rejected: " + message)
+  }
+  assert_eq(
+    args,
+    @json.Json::object({
+      "repo_id": @json.Json::number(1.0),
+      "memory": @json.Json::number(8.0),
+    }),
   )
 }
 
@@ -1272,7 +1294,7 @@ test "repo settings save keeps its state across list refreshes and refreshes aft
   // come only from the read command.
   let (reloading, _) = update(
     refreshed,
-    RepoSettings(Saved(1L, seq, [".env", "apps/api/.env"])),
+    RepoSettings(Saved(1L, seq)),
     no_emit(),
   )
   let editor = settings_editor_of(reloading)
@@ -1322,7 +1344,7 @@ test "a failed post-save refresh keeps the saved env path set" {
   let seq = settings_editor_of(saving).seq
   let (reloading, _) = update(
     saving,
-    RepoSettings(Saved(1L, seq, [".env", "apps/api/.env", "new.env"])),
+    RepoSettings(Saved(1L, seq)),
     no_emit(),
   )
   let refresh_seq = settings_editor_of(reloading).seq
