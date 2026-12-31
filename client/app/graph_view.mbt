@@ -352,7 +352,11 @@ fn graph_world(
     layout.edges.map(fn(edge) {
       let (x, y) = edge.points[edge.points.length() - 1]
       let (top, bottom) = (y.to_double() - 4.5, y.to_double() + 4.5)
-      @svg.g(class="graph-edge" + tone(fn(line) { line.has_edge(edge) }), [
+      @svg.g(
+        class="graph-edge" +
+          (if edge.satisfied { " is-satisfied" } else { "" }) +
+          tone(fn(line) { line.has_edge(edge) }),
+        [
         @svg.path(d=edge.path(), class="graph-edge-line"),
         @svg.path(
           d="M\{x - 8} \{top}L\{x} \{y}L\{x - 8} \{bottom}Z",

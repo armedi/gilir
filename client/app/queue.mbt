@@ -72,6 +72,8 @@ pub(all) struct QueueTask {
   status : String
   status_detail : String
   status_since : Int64?
+  /// Every direct dependency, including blockers that are already done.
+  depends_on : Array[String]
   /// Direct blockers that are not done, as the server resolved them.
   blocked_by : Array[String]
   /// The raw priority, kept as text for the same reason.
@@ -112,6 +114,20 @@ fn json_time_field(fields : Map[String, Json], name : String) -> Int64? {
 }
 
 ///|
+fn json_string_array(fields : Map[String, Json], name : String) -> Array[String] {
+  match fields.get(name) {
+    Some(Json::Array(items)) =>
+      items.filter_map(fn(item) {
+        match item {
+          Json::String(id) => Some(id)
+          _ => None
+        }
+      })
+    _ => []
+  }
+}
+
+///|
 /// Decode one row, keeping unknown status and priority strings. Returns `None`
 /// only for a non-object entry, which main's `normalizeTask` also drops.
 pub fn queue_task_from_json(value : Json) -> QueueTask? {
@@ -136,16 +152,8 @@ pub fn queue_task_from_json(value : Json) -> QueueTask? {
     status: json_text_field(fields, "status").unwrap_or(""),
     status_detail: json_text_field(fields, "status_detail").unwrap_or(""),
     status_since: json_time_field(fields, "status_since"),
-    blocked_by: match fields.get("blocked_by") {
-      Some(Json::Array(items)) =>
-        items.filter_map(fn(item) {
-          match item {
-            Json::String(id) => Some(id)
-            _ => None
-          }
-        })
-      _ => []
-    },
+    depends_on: json_string_array(fields, "depends_on"),
+    blocked_by: json_string_array(fields, "blocked_by"),
     priority: json_text_field(fields, "priority").unwrap_or(""),
     updated_at: json_time_field(fields, "updated_at"),
     worktree: json_text_field(fields, "worktree"),

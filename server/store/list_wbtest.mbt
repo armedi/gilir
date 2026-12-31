@@ -90,6 +90,13 @@ async test "task list summaries filter, search, cap and resolve blockers" {
     blocker_todo.id.to_string(),
     blocker_review.id.to_string(),
   ])
+  // The completed blocker is still a direct dependency, so the graph keeps
+  // its edge even though it no longer blocks the task.
+  assert_eq(target_summary.depends_on.map(fn(id) { id.to_string() }), [
+    blocker_todo.id.to_string(),
+    blocker_review.id.to_string(),
+    blocker_done.id.to_string(),
+  ])
   // Only the blocker itself can be claimed; the others wait on it.
   let ready = store.list_task_summaries({ ..default_query, ready: true, })
   assert_eq(ready.tasks.map(fn(task) { task.id }), [blocker_todo.id])
@@ -116,6 +123,7 @@ async test "task list summaries filter, search, cap and resolve blockers" {
   })[0]
   assert_eq(backlog_summary.blocked_by.length(), 1)
   assert_eq(backlog_summary.blocked_by[0], blocker_todo.id)
+  assert_eq(backlog_summary.depends_on, [blocker_todo.id])
 
   // Add enough queued tasks to exercise the default cap and the exact
   // pre-limit group totals.

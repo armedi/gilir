@@ -34,6 +34,8 @@ pub(all) struct TaskSummary {
   status : TaskStatus
   status_detail : String
   priority : Priority
+  /// Every direct blocker, including ones already done.
+  depends_on : Array[TaskId]
   /// Direct blockers that are not done yet.
   blocked_by : Array[TaskId]
   status_since : Int64
@@ -224,6 +226,7 @@ pub fn build_task_list_page(
   // Blocker status comes from the complete task set, even for tasks filtered
   // out of this page.
   let unresolved_by_task = unresolved_blockers(tasks, dependencies)
+  let dependencies_by_task = direct_dependencies(dependencies)
   let tokens = search_tokens(query.search)
   let has_statuses = query.statuses.length() > 0
   let has_search = tokens.length() > 0
@@ -300,6 +303,7 @@ pub fn build_task_list_page(
       status: task.status,
       status_detail: detail,
       priority: task.priority,
+      depends_on: dependencies_by_task.get(task.id.value).unwrap_or([]),
       blocked_by: unresolved_by_task.get(task.id.value).unwrap_or([]),
       status_since: task.status_since,
       updated_at: task.updated_at,
@@ -322,8 +326,26 @@ pub fn build_task_list_page(
 }
 
 ///|
-/// Wire JSON for one compact task row. `status_detail` and `blocked_by` are
-/// omitted when empty.
+/// Each task's direct dependencies, keyed by task number and in ascending id
+/// order. Dependencies are permanent, so this includes blockers that are done.
+fn direct_dependencies(edges : Array[Dependency]) -> Map[Int64, Array[TaskId]] {
+  let dependencies : Map[Int64, Array[TaskId]] = Map([])
+  for edge in edges {
+    let blockers = dependencies.get(edge.task_id.value).unwrap_or([])
+    if !blockers.contains(edge.depends_on) {
+      blockers.push(edge.depends_on)
+    }
+    dependencies[edge.task_id.value] = blockers
+  }
+  for _, blockers in dependencies {
+    blockers.sort_by(fn(left, right) { left.compare(right) })
+  }
+  dependencies
+}
+
+///|
+/// Wire JSON for one compact task row. `status_detail`, `depends_on` and
+/// `blocked_by` are omitted when empty.
 pub fn task_summary_json(summary : TaskSummary) -> @json.Json {
   let fields : Map[String, @json.Json] = Map([])
   fields["id"] = @json.Json::string(summary.id.to_string())
@@ -337,6 +359,13 @@ pub fn task_summary_json(summary : TaskSummary) -> @json.Json {
     fields["status_detail"] = @json.Json::string(summary.status_detail)
   }
   fields["priority"] = @json.Json::string(summary.priority.to_string())
+  if summary.depends_on.length() > 0 {
+    let dependencies : Array[@json.Json] = []
+    for id in summary.depends_on {
+      dependencies.push(@json.Json::string(id.to_string()))
+    }
+    fields["depends_on"] = @json.Json::array(dependencies)
+  }
   if summary.blocked_by.length() > 0 {
     let blockers : Array[@json.Json] = []
     for id in summary.blocked_by {

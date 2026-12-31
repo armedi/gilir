@@ -719,6 +719,10 @@ fn list_summary_json_fixture() -> @json.Json {
         status: @domain.Blocked,
         status_detail: "Approve migration?",
         priority: @domain.High,
+        depends_on: [
+          @domain.TaskId::new(12L).unwrap(),
+          @domain.TaskId::new(13L).unwrap(),
+        ],
         blocked_by: [@domain.TaskId::new(12L).unwrap()],
         status_since: 1765859800000L,
         updated_at: 1765859800001L,
@@ -733,6 +737,7 @@ fn list_summary_json_fixture() -> @json.Json {
         status: @domain.Todo,
         status_detail: "",
         priority: @domain.Medium,
+        depends_on: [],
         blocked_by: [],
         status_since: 1765859800000L,
         updated_at: 1765859800000L,
@@ -769,6 +774,15 @@ test "task list envelope JSON omits empty optional fields and untruncated totals
                 Some(@json.Json::string("Approve migration?")),
               )
               assert_eq(
+                task.get("depends_on"),
+                Some(
+                  @json.Json::array([
+                    @json.Json::string("GILIR-12"),
+                    @json.Json::string("GILIR-13"),
+                  ]),
+                ),
+              )
+              assert_eq(
                 task.get("blocked_by"),
                 Some(@json.Json::array([@json.Json::string("GILIR-12")])),
               )
@@ -781,6 +795,7 @@ test "task list envelope JSON omits empty optional fields and untruncated totals
           match items[1] {
             @json.Json::Object(task) => {
               assert_eq(task.get("status_detail"), None)
+              assert_eq(task.get("depends_on"), None)
               assert_eq(task.get("blocked_by"), None)
             }
             _ => fail("task row must be an object")
