@@ -12,8 +12,7 @@ binary on the `PATH` of the OpenCode server.
 | --- | --- |
 | `gilir` | By itself, when a request mentions gilir or a `GILIR-<n>` task |
 | `gilir:write` | When you mention it: `@gilir:write turn this into tasks` |
-| `gilir:run` | When you mention it: `@gilir:run`, `@gilir:run only payments, 3 workers`, `@gilir:run stop` |
-| `gilir:template` | When you mention it: `@gilir:template` builds or refreshes an Agent37 VM template |
+| `gilir:drain` | When you mention it: `@gilir:drain`, `@gilir:drain only payments, 3 workers`, `@gilir:drain stop` |
 | `gilir:launch` | When you mention it: `@gilir:launch <idea>`, with `--land`, `--pr` or `--branch <name>` |
 
 A `gilir` skill installed as a file, for example with `npx skills add`, takes
@@ -26,10 +25,10 @@ any other, agents have to pass `--actor`.
 
 ## Build an Agent37 template
 
-Agent37 is optional. Without an Agent37 login, `gilir:run` uses local worktrees.
-When you are logged in to Agent37, each `gilir:run` worker gets its own fresh
+Agent37 is optional. Without an Agent37 login, `gilir:drain` uses local worktrees.
+When you are logged in to Agent37, each `gilir:drain` worker gets its own fresh
 VM (box) and the VM is deleted once the work has landed and been collected.
-Pass `--local` to `@gilir:run` to keep one run local. A template saves the tool
+Pass `--local` to `@gilir:drain` to keep one drain local. A template saves the tool
 installation and OpenCode setup for those boxes.
 
 1. Run `opencode auth login`, select **Agent37** and enter your API key.
@@ -38,7 +37,7 @@ installation and OpenCode setup for those boxes.
 2. Review your global OpenCode config and skills before uploading them.
    **Keys written inline in config end up in the template and every box
    created from it.** Treat the template as private.
-3. Ask OpenCode for `@gilir:template`. It calls `tools.gilir.build_template({})`
+3. Ask OpenCode to build the Gilir Agent37 template. It calls `tools.gilir.build_template({})`
    and reports the ready revision and build VM cleanup. Run it again after
    changing your setup or upgrading OpenCode to publish a new revision.
 
@@ -88,7 +87,7 @@ then loads OpenCode to check them. The OpenCode login store,
 Boxes are used only when Agent37 is logged in. The plugin never falls back to
 local silently: no capacity, workspace memory limit or balance leaves the task
 in `todo` with the reason reported, while a rejected key or missing template
-stops the run with a clear error. `--local` keeps one run on this machine.
+ends the drain with a clear error. `--local` keeps one drain on this machine.
 
 Each worker starts with its repository's settings from `gilir repo settings
 <id>`, for boxes and local worktrees alike. Settings carry env files (path and
@@ -138,7 +137,7 @@ copied into the orchestrating OpenCode before the box can be deleted: when the
 result is collected, when the worker fails, stops or is interrupted, and when it
 is closed. Find it in the orchestrator's OpenCode session history under its
 original title and session ID, attached to the worker's worktree path (which is
-removed when the worker closes). Its `metadata.gilirRun` keeps the orchestrator
+removed when the worker closes). Its `metadata.gilirDrain` keeps the orchestrator
 and task and adds how the task ended (`outcome`: `landed`, `blocked` or `given-up`)
 and the number of retries (`retries`). Long command output files named by the
 transcript are copied to the same place under the local OpenCode data directory
@@ -188,12 +187,12 @@ used: no new service or port is opened.
   too if needed). `gilir:launch` pushes the same per-task refs before creating
   the integration branch. Rewriting a task from a newer commit updates that
   task's ref; other tasks keep theirs. Unpushed
-  commits arrive over Git SSH; uncommitted changes stop and ask. Git LFS
+  commits arrive over Git SSH; uncommitted changes stay on the laptop. Git LFS
   objects and submodules are not transferred, and the plugin warns when the
   checkout uses them.
-- **Starting the run.** `gilir:launch` creates or joins the integration
+- **Starting the drain.** `gilir:launch` creates or joins the integration
   branch and worktree on the server from that commit and starts the
-  `gilir:run` session on the server's OpenCode over SSH. Report its session ID
+  `gilir:drain` session on the server's OpenCode over SSH. Report its session ID
   and follow it with `ssh -t <host> opencode --session <session-id>`. The
   laptop can be closed right after the launch starts.
 - **Landing.** `--land` merges the integration branch into the server's copy
@@ -203,7 +202,7 @@ used: no new service or port is opened.
   `git fetch ssh://<host><server-path> <branch>` and merge or inspect
   `FETCH_HEAD` yourself.
 - **Running tasks written on the laptop.** On the server, when a queued task
-  has a recorded `refs/gilir/<task>/base`, `gilir:run` checks that the branch
+  has a recorded `refs/gilir/<task>/base`, `gilir:drain` checks that the branch
   it would start from contains that commit. If it does not, the task is
   blocked with that reason instead of starting a worker on stale code.
 
@@ -213,13 +212,12 @@ no SSH commands are run.
 ## Launching tasks on an integration branch
 
 `@gilir:launch <idea>` writes the tasks with `gilir:write`, then starts working
-on them at once in a separate run session on a new integration branch
-`gilir/<short-name>` in its own worktree. The branch and worktree you launched
-from stay untouched. If the checkout has uncommitted changes, the launch stops
-and asks.
+on them at once in a separate drain session on a new integration branch
+`gilir/<short-name>` in its own worktree. The launch starts from the last
+commit and leaves uncommitted changes in your checkout alone.
 
 - `--branch <name>` joins an existing integration branch and its worktree
-  instead of creating a new one. Two runs sharing a branch land one at a time.
+  instead of creating a new one. Two drains sharing a branch land one at a time.
 - No finish flag keeps the integration branch when all tasks are done.
 - `--land` merges the integration branch into the branch the launch started
   from, in that branch's worktree, if it is clean.
@@ -229,11 +227,11 @@ and asks.
 - If any launch task is blocked, the branch is kept and the report says what is
   needed.
 
-The launching session is free as soon as the run session starts.
+The launching session is free as soon as the drain session starts.
 
-## How `gilir:run` is woken
+## How `gilir:drain` is woken
 
-The session that runs `gilir:run` subscribes with `tools.gilir.subscribe`. The
+The session that runs `gilir:drain` subscribes with `tools.gilir.subscribe`. The
 plugin then prompts it to run a pass when:
 
 - a worker it started goes idle, fails, is interrupted or is deleted, on this
@@ -247,16 +245,16 @@ Events that arrive together, or during a pass, become one follow-up pass.
 Subscriptions are kept in the plugin's storage and survive a restart: delivery
 resumes, from where the feed was left, once OpenCode loads the plugin again, which
 it does when a session or project is opened. An hourly automation covers missed
-events, for example while Gilir is unreachable. `@gilir:run stop` removes both.
+events, for example while Gilir is unreachable. `@gilir:drain stop` removes both.
 
 Workers are top-level sessions started by `tools.gilir.start_worker`. They run on
 OpenCode's default model unless you name another one, not on the model of the
-session that runs `gilir:run`. They run in Agent37 boxes when logged in, unless
+session that runs `gilir:drain`. They run in Agent37 boxes when logged in, unless
 the tool call passes `local: true` (the `--local` flag).
 
 ## Worker tools
 
-The `gilir:run` skill works on each worker only through these `tools.gilir.*` tools:
+The `gilir:drain` skill works on each worker only through these `tools.gilir.*` tools:
 
 - `start_worker` starts a worker session in an existing worktree and returns its
   session ID. With an Agent37 login it starts a box unless `local: true`.

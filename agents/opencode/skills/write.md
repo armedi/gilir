@@ -6,18 +6,13 @@ Run `gilir --help` before any other `gilir` command. Before writing, check exist
 
 Make small, reversible calls yourself. Ask the user with your recommendation only when an open decision changes the outcome; if they postpone it, keep that task in `backlog` with the question in the body.
 
-When the user names an existing task, read it with `gilir show` and rewrite it with `gilir update`. For new tasks, create them in `backlog`, add any dependencies, and only then move settled tasks to `todo`: a queued task can be claimed before its dependency exists.
+When the user names an existing task, read it with `gilir show` and rewrite it with `gilir update`. For new tasks, create them in `backlog`, add any dependencies, and only then move settled tasks to `todo`: a queued task can be claimed before its dependency exists. When `gilir:launch` loaded this skill, leave them all in `backlog`; it queues them.
 
-## Remote repository and commit
+## Remote
 
-First call `tools.gilir.prepare_remote` with the checkout (the absolute path from `git rev-parse --show-toplevel`). It matches the repository on the server by its first commit and returns JSON:
+Before creating tasks, call `tools.gilir.prepare_remote` with the checkout's top-level path. On `kind: "local"`, skip the rest of this section. On `ambiguous` or `unknown`, follow its `message`; if the user declines to create the repository, stop.
 
-- **`kind: "local"`:** no remote is configured; continue as before without the remote steps below.
-- **`kind: "ambiguous"`:** show the candidates (`id`, `path`) and ask which one to use; retry with that `repository` ID or path.
-- **`kind: "unknown"`:** ask whether to create the repository on the server at `suggestedPath` (or another absolute `createPath`); retry with `createPath` only after the user agrees.
-- **`kind: "remote"`:** use `repository.id` for `gilir create --repo <id>` and remember `commit` as `expectedCommit`. If the user declines creation or the checkout has uncommitted changes, stop and ask them to commit, stash or discard those changes.
-
-After creating or rewriting tasks, and before moving any to `todo`, call `tools.gilir.prepare_remote` again with the checkout, `repository`, the task IDs as `tasks`, and `expectedCommit`. It publishes each task's base commit under `refs/gilir/<task>/base` and the server branch. If it reports that the checkout moved, ask the user before continuing. Report any warnings (Git LFS or submodules are not transferred). When `gilir:launch` invoked this skill, leave the tasks in `backlog` for the launch to queue.
+On `remote`, create the tasks with `--repo <repository.id>`, the server's ID. Before moving any to `todo`, call it again with `repository` set to that ID, the new and rewritten tasks as `tasks`, and the first call's `commit` as `expectedCommit`: this pins each task to the code its brief describes. Report any warnings.
 
 ## Sizing
 

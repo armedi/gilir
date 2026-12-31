@@ -96,7 +96,7 @@ export async function startLocalWorker(
     title: `${task} ${title}`,
     location: { directory: worktree },
     // Events of tagged sessions wake the orchestrator.
-    metadata: { gilirRun: { orchestrator, task } },
+    metadata: { gilirDrain: { orchestrator, task } },
     // Without a model the session stores none, and OpenCode resolves its default when the prompt runs.
     ...(model === undefined ? {} : { model: await resolveModel(ctx, worktree, model) }),
   })

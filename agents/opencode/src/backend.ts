@@ -56,7 +56,7 @@ export type WorkerAction =
   | { type: "cancel"; form: string; message?: string }
   | { type: "interrupt" }
 
-/** The operations the gilir:run tools perform on one worker session. */
+/** The operations the gilir:drain tools perform on one worker session. */
 export interface WorkerBackend {
   status(): Promise<WorkerStatus>
   message(action: WorkerAction): Promise<void>

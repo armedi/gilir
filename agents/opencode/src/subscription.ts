@@ -8,17 +8,17 @@ const isRecord = (value: unknown): value is Record<string, unknown> =>
 
 /** What an orchestrator asked for, stored under `subscription/<session-id>`. */
 export interface Subscription extends Scope {
-  /** Stays the same until the orchestrator unsubscribes. What was stored for another run is void. */
-  readonly run: string
+  /** Stays the same until the orchestrator unsubscribes. What was stored for another drain is void. */
+  readonly drain: string
   readonly url: string
-  /** When this run began to follow `url`, in epoch milliseconds. */
+  /** When this drain began to follow `url`, in epoch milliseconds. */
   readonly since: number
   readonly prompt: string
 }
 
 /** How far a subscriber has been served, stored under `state/<session-id>`. */
 interface State {
-  run: string
+  drain: string
   /** The Gilir that `cursor` belongs to. */
   url: string
   cursor?: number
@@ -42,7 +42,7 @@ interface News {
 
 /** An orchestrator that is being served. */
 interface Subscriber {
-  readonly run: string
+  readonly drain: string
   readonly subscription: string
   readonly wake: (reason: string) => void
   readonly remember: (worker: string, task: string) => void
@@ -88,12 +88,12 @@ const shared: { turn: Promise<unknown>; poke: () => void } = ((globalThis as any
 export async function subscribe(
   ctx: Plugin.Context,
   sessionID: string,
-  request: Omit<Subscription, "run" | "since">,
+  request: Omit<Subscription, "drain" | "since">,
 ): Promise<void> {
   const earlier = (await ctx.storage.get(SUBSCRIPTION + sessionID)) as unknown as Subscription | undefined
   const subscription: Subscription = {
     ...request,
-    run: earlier?.run ?? randomUUID(),
+    drain: earlier?.drain ?? randomUUID(),
     since: earlier?.url === request.url ? earlier.since : Date.now(),
   }
   await ctx.storage.set(SUBSCRIPTION + sessionID, JSON.parse(JSON.stringify(subscription)))
@@ -103,7 +103,7 @@ export async function subscribe(
 /** End a subscription, and with it the wakes that are still held. */
 export async function unsubscribe(ctx: Plugin.Context, sessionID: string): Promise<void> {
   await ctx.storage.remove(SUBSCRIPTION + sessionID)
-  // Nobody may be serving it. A process that is can still save its state, but a later run ignores that.
+  // Nobody may be serving it. A process that is can still save its state, but a later drain ignores that.
   await ctx.storage.remove(STATE + sessionID)
   const news = `${NEWS}${sessionID}/`
   for (const key of (await scan(ctx, news)).keys()) await ctx.storage.remove(news + key)
@@ -155,8 +155,8 @@ async function lead(ctx: Plugin.Context, outer: AbortSignal): Promise<void> {
   try {
     while (!signal.aborted) {
       poked = Promise.withResolvers<void>()
-      // Read before the subscriptions: news without a subscription of its run is then stale, not early.
-      const news = await scan<News & { run: string }>(ctx, NEWS)
+      // Read before the subscriptions: news without a subscription of its drain is then stale, not early.
+      const news = await scan<News & { drain: string }>(ctx, NEWS)
       const subscriptions = await scan<Subscription>(ctx, SUBSCRIPTION)
       const lease = subscriptions.size ? await takeLease(ctx, owner) : "none"
       for (const [sessionID, subscriber] of subscribers) {
@@ -173,7 +173,7 @@ async function lead(ctx: Plugin.Context, outer: AbortSignal): Promise<void> {
         }
         for (const [key, item] of news) {
           const subscriber = subscribers.get(key.slice(0, key.indexOf("/")))
-          if (subscriber?.run === item.run) apply(subscriber, item)
+          if (subscriber?.drain === item.drain) apply(subscriber, item)
           await ctx.storage.remove(NEWS + key)
         }
       }
@@ -241,7 +241,7 @@ async function onEvent(ctx: Plugin.Context, subscribers: Map<string, Subscriber>
   }
 
   const session = event.type === "session.created" ? event.data : await ctx.session.get({ sessionID })
-  const tag = session.metadata?.gilirRun as
+  const tag = session.metadata?.gilirDrain as
     | { orchestrator?: unknown; task?: unknown; outcome?: unknown; transcript?: unknown }
     | undefined
   // A copied transcript carries the task's ending; it is history, not a live worker.
@@ -282,7 +282,7 @@ export async function reportWorkerNews(ctx: Plugin.Context, orchestrator: string
   const subscription = (await ctx.storage.get(SUBSCRIPTION + orchestrator)) as unknown as Subscription | undefined
   if (!subscription) return
   const key = `${NEWS}${orchestrator}/${Date.now()}-${String(reported++).padStart(9, "0")}-${randomUUID()}`
-  await ctx.storage.set(key, { run: subscription.run, ...news })
+  await ctx.storage.set(key, { drain: subscription.drain, ...news })
   shared.poke()
 }
 
@@ -300,7 +300,7 @@ async function report(
   if (!subscription) return
   // Keys sort by time, so that news is applied in the order it happened.
   const key = `${NEWS}${orchestrator}/${Date.now()}-${String(reported++).padStart(9, "0")}-${randomUUID()}`
-  await ctx.storage.set(key, { run: subscription.run, ...news })
+  await ctx.storage.set(key, { drain: subscription.drain, ...news })
 }
 
 function apply(subscriber: Subscriber, news: News): void {
@@ -315,11 +315,11 @@ function apply(subscriber: Subscriber, news: News): void {
 async function serve(ctx: Plugin.Context, sessionID: string, subscription: Subscription): Promise<Subscriber> {
   const stop = new AbortController()
   const { signal } = stop
-  const { url, run } = subscription
+  const { url, drain } = subscription
   const saved = (await ctx.storage.get(STATE + sessionID)) as unknown as State | undefined
-  const stored = saved?.run === run ? saved : undefined
+  const stored = saved?.drain === drain ? saved : undefined
   const state: State = {
-    run,
+    drain,
     url,
     cursor: stored?.url === url ? stored.cursor : undefined,
     pending: stored?.pending ?? [],
@@ -396,7 +396,7 @@ async function serve(ctx: Plugin.Context, sessionID: string, subscription: Subsc
   })
 
   return {
-    run,
+    drain,
     subscription: JSON.stringify(subscription),
     wake,
     remember: (worker, task) => {

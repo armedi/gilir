@@ -30,7 +30,7 @@ export interface LaunchOptions {
 }
 
 export interface IntegrationInput {
-  /** The launch session's checkout. It must be on a branch and clean. */
+  /** The launch session's checkout. It must be on a branch; uncommitted changes stay behind. */
   checkout: string
   /** Short name for a new integration branch; ignored when `branch` is given. */
   name?: string
@@ -202,7 +202,6 @@ export async function openIntegration(input: IntegrationInput, options: LaunchOp
   if (!directory?.isDirectory()) throw new Error(`Checkout ${checkout} does not exist`)
 
   const baseBranch = await currentBranch(git, checkout)
-  await assertClean(git, checkout, "Refusing to launch")
 
   if (input.branch !== undefined) {
     if (!isText(input.branch)) throw new Error("branch must be a non-empty branch name")
@@ -347,7 +346,7 @@ async function removeWorktree(
   if (projectID) await api(["worktree.remove", "-d", JSON.stringify({ projectID, directory: worktree, force: false })])
 }
 
-/** Start a separate top-level session that follows `gilir:run` for exactly `input.tasks`. */
+/** Start a separate top-level session that follows `gilir:drain` for exactly `input.tasks`. */
 export async function startLaunch(
   ctx: Plugin.Context,
   input: StartLaunchInput,
@@ -383,14 +382,14 @@ export function launchPrompt(
 ): string {
   const list = tasks.join(", ")
   const lines = [
-    `Load the \`gilir:run\` skill with the skill tool unless its instructions are in your context, then work through only these tasks: ${list}.`,
+    `Load the \`gilir:drain\` skill with the skill tool unless its instructions are in your context, then work through only these tasks: ${list}.`,
     "",
     `Active checkout: ${info.worktree} (integration branch ${info.branch}).`,
     `Scope: only these task IDs: ${list}. Use them as the \`tasks\` filter for tools.gilir.subscribe and do not claim other tasks.`,
-    "Land each worker into the integration branch with `tools.gilir.land` so runs sharing the branch land one at a time.",
-    "The owning launch session may still be moving these tasks to `todo`; keep waiting while any of them is backlog or todo and do not tear down early.",
+    "Land each worker into the integration branch with `tools.gilir.land` so drains sharing the branch land one at a time.",
+    "The owning launch session may still be moving these tasks to `todo`; keep waiting while any of them is backlog or todo, unless it waits on a blocked task, and do not tear down early.",
     `Finish mode: ${mode}. The launch started from branch ${info.baseBranch} in ${info.baseWorktree}.`,
-    "When every task above is done or blocked, Teardown calls `tools.gilir.finish_launch` with `worktree`, `branch`, `mode` and `blocked` (each blocked task as `\"<id>: <what it needs>\"`); report its result.",
+    "When every task above is done, blocked or waiting on a blocked task, Teardown calls `tools.gilir.finish_launch` with `worktree`, `branch`, `mode` and `blocked` (each blocked or waiting task as `\"<id>: <what it needs>\"`); report its result.",
   ]
   if (isText(options.title)) lines.push(`Launch title: ${options.title}`)
   if (isText(options.instructions)) lines.push(`Standing instructions: ${options.instructions.trim()}`)
@@ -731,7 +730,7 @@ async function dirtyFiles(git: GitRunner, cwd: string): Promise<string[]> {
     .filter(Boolean)
 }
 
-export async function assertClean(git: GitRunner, cwd: string, action: string): Promise<void> {
+async function assertClean(git: GitRunner, cwd: string, action: string): Promise<void> {
   const dirty = await dirtyFiles(git, cwd)
   if (dirty.length) {
     throw new Error(`${action}: ${cwd} has uncommitted changes (${summarizeFiles(dirty)})`)

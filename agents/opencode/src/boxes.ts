@@ -645,7 +645,7 @@ export async function startBoxWorker(
     templateInfo = await auth.api.template(template)
   } catch (error) {
     if (error instanceof Agent37Error && error.code === "not_found") {
-      throw new Error(`Agent37 template ${template} was not found. Build it with the gilir:template skill first.`)
+      throw new Error(`Agent37 template ${template} was not found. Ask the user to have it built with tools.gilir.build_template({}) first.`)
     }
     throw error
   }
@@ -815,7 +815,7 @@ export async function startBoxWorker(
       title: `${worker.task} ${worker.title}`,
       ...(model ? { model } : {}),
       location: { directory: worker.worktree },
-      metadata: { gilirRun: { orchestrator, task: worker.task } },
+      metadata: { gilirDrain: { orchestrator, task: worker.task } },
       permissions: [{ action: "*", resource: "*", effect: "allow" }],
     })
     if (!isText(session.id)) throw new Error("Box OpenCode did not return a session ID")
@@ -1092,7 +1092,7 @@ async function taskDetail(
     }
   }
   const retries = comments.filter((comment) => {
-    if (typeof comment.message !== "string" || !/^gilir:\s*run:\s*retry\s+\d+\s*\/\s*\d+/i.test(comment.message.trim())) {
+    if (typeof comment.message !== "string" || !/^gilir:\s*drain:\s*retry\s+\d+\s*\/\s*\d+/i.test(comment.message.trim())) {
       return false
     }
     const at = typeof comment.created_at === "number" ? comment.created_at : claimedAt

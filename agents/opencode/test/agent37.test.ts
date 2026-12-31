@@ -41,7 +41,7 @@ test("setup offers a key login without reading credentials; calls follow the act
     expect(methods).toMatchObject([{ integrationID: "agent37", method: { type: "key" } }])
     expect(tools.has("start_worker")).toBe(true)
     expect(reads).toBe(0)
-    expect(skills.get("gilir:template").autoinvoke).toBe(false)
+    expect(skills.has("gilir:template")).toBe(false)
     const build = tools.get("build_template")
     expect(build.options).toMatchObject({ namespace: "gilir", codemode: true })
     await expect(build.execute({}, {})).rejects.toThrow("opencode auth login")

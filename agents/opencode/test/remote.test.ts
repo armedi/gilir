@@ -354,27 +354,27 @@ test("an unknown repository is created by pushing and registered with gilir repo
   expect(registered.map((item) => item.path)).toContain(repoPath)
 })
 
-test("uncommitted changes stop preparation and launch", async () => {
+test("a remote launch publishes the last commit and leaves uncommitted changes alone", async () => {
   const f = await fixture()
   const laptop = join(f.root, "laptop", "dirty")
   await makeRepo(laptop)
   const server = join(f.serverRepos, "dirty")
   await cloneRepo(laptop, server)
   await f.register(server)
+  const head = (await git(laptop, ["rev-parse", "HEAD"])).trim()
   await writeFile(join(laptop, "uncommitted.txt"), "not committed\n")
-  const storage = memoryStorage()
 
-  await expect(prepareRemote({ checkout: laptop, tasks: ["GILIR-1"] }, "test-server", { storage })).rejects.toThrow(
-    /uncommitted/,
+  const result = await startRemoteLaunch(
+    { checkout: laptop, name: "dirty", tasks: ["GILIR-1"], mode: "keep" },
+    "test-server",
+    { storage: memoryStorage() },
   )
-  await expect(
-    startRemoteLaunch({ checkout: laptop, name: "dirty", tasks: ["GILIR-1"], mode: "keep" }, "test-server", { storage }),
-  ).rejects.toThrow(/uncommitted/)
-  await expect(git(server, ["show-ref", "--verify", "refs/gilir/GILIR-1/base"])).rejects.toThrow()
-  expect(await readFile(join(f.state, "opencode.log"), "utf8")).toBe("")
+  expect((await git(server, ["rev-parse", "refs/gilir/GILIR-1/base"])).trim()).toBe(head)
+  expect((await git(result.worktree, ["rev-parse", "HEAD"])).trim()).toBe(head)
+  expect(await readFile(join(laptop, "uncommitted.txt"), "utf8")).toBe("not committed\n")
 })
 
-test("an unpushed commit arrives and launch starts the run session on the server", async () => {
+test("an unpushed commit arrives and launch starts the drain session on the server", async () => {
   const f = await fixture()
   const laptop = join(f.root, "laptop", "payments")
   await makeRepo(laptop)

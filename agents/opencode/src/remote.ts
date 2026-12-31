@@ -3,7 +3,6 @@ import { createHash, randomUUID } from "node:crypto"
 import { readFile, stat } from "node:fs/promises"
 import { basename, join, resolve } from "node:path"
 import {
-  assertClean,
   currentBranch,
   defaultGit,
   integrationBranchName,
@@ -244,7 +243,6 @@ async function snapshot(checkout: string, expectedCommit: string | undefined, gi
   const info = await stat(resolved).catch(() => undefined)
   if (!info?.isDirectory()) throw new Error(`Checkout ${resolved} does not exist`)
   const root = (await git(resolved, ["rev-parse", "--show-toplevel"])).trim()
-  await assertClean(git, root, "Refusing to publish from a remote checkout")
   const branch = await currentBranch(git, root)
   const commit = (await git(root, ["rev-parse", "--verify", "HEAD"])).trim()
   if (expectedCommit !== undefined && commit !== expectedCommit) {
@@ -726,7 +724,7 @@ fi
 jq -n --arg sessionID "$session_id" '{sessionID:$sessionID}'
 `
   const output = await runRemoteScript(host, input, body, options)
-  const result = parseJsonOutput<{ sessionID: string }>(output, `ssh ${host} starting the run session`)
+  const result = parseJsonOutput<{ sessionID: string }>(output, `ssh ${host} starting the drain session`)
   if (!isText(result.sessionID)) throw new Error(`ssh ${host} did not return a session ID`)
   return result.sessionID
 }

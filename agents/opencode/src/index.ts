@@ -22,21 +22,15 @@ const SKILLS = [
     autoinvoke: false,
   },
   {
-    id: "gilir:run",
-    file: "run.md",
-    description: "Work through ready Gilir tasks, from claim to merge; pass instructions or 'stop'.",
-    autoinvoke: false,
-  },
-  {
-    id: "gilir:template",
-    file: "template.md",
-    description: "Build or refresh the Agent37 VM template for Gilir.",
+    id: "gilir:drain",
+    file: "drain.md",
+    description: "Drain the queue of ready Gilir tasks, from claim to merge; pass instructions or 'stop'.",
     autoinvoke: false,
   },
   {
     id: "gilir:launch",
     file: "launch.md",
-    description: "Turn an idea into tasks and start them on an integration branch; flags --land, --pr, --branch <name>.",
+    description: "Turn an idea into tasks and drain them at once on an integration branch; flags --land, --pr, --branch <name>.",
     autoinvoke: false,
   },
 ]

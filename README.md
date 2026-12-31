@@ -15,7 +15,7 @@ client for that service and never opens SQLite itself.
 Gilir does not run agents. It has no scheduler and knows no harness: whoever
 works a task claims it, records the session and worktree if they like, and moves
 it to review. That can be a person, an agent in any harness, or an orchestrator
-such as [`gilir:run`](#opencode-plugin).
+such as [`gilir:drain`](#opencode-plugin).
 
 It is written in MoonBit end to end:
 
@@ -105,18 +105,18 @@ under its session ID. Mention a skill in a prompt to use it:
   and points the agent at `gilir --help`.
 - `@gilir:write <what>` turns an idea or the conversation into well-formed tasks,
   and creates them once you approve.
-- `@gilir:run [instructions | stop]` works through ready tasks: it claims them,
+- `@gilir:drain [instructions | stop]` works through ready tasks: it claims them,
   starts a worker session for each in its own worktree, reviews the result,
   merges it locally and approves the task. By default it takes the current
   repository's tasks, two at a time, and stops when none are left.
 - `@gilir:launch [--land | --pr] [--branch <name>] <idea>` turns an idea into
-  tasks and starts working on them at once on a new integration branch
-  `gilir/<short-name>` in its own worktree, leaving the current branch
-  untouched. `--branch <name>` joins an existing integration branch; `--land`
-  merges it into the branch the launch started from when all tasks are done;
+  tasks and drains them at once on a new integration branch
+  `gilir/<short-name>` in its own worktree. `--branch <name>` joins an existing
+  integration branch; `--land` merges it into the branch the launch started from
+  when all tasks are done;
   `--pr` pushes it and opens one pull request instead. Without either flag the
   branch is kept. A blocked task keeps it and reports what is needed. With the
-  plugin's `remote` option set on a laptop, the branch and run session are
+  plugin's `remote` option set on a laptop, the branch and drain session are
   created on that SSH server and the laptop can be closed right after launch;
   see [`agents/opencode`](agents/opencode/README.md) for the setup.
 

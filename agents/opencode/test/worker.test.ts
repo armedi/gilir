@@ -24,7 +24,7 @@ function sessionInfo(overrides: Record<string, unknown> = {}) {
     id: "ses_w",
     projectID: "proj_1",
     location: { directory: WORKTREE },
-    metadata: { gilirRun: { orchestrator: "ses_o", task: "GILIR-1" } },
+    metadata: { gilirDrain: { orchestrator: "ses_o", task: "GILIR-1" } },
     time: { created: 1, updated: 2, busy: 1, idle: 2 },
     outcome: "succeeded",
     ...overrides,

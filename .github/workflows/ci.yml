@@ -67,7 +67,7 @@ jobs:
           cp ../../LICENSE LICENSE
           files="$(npm pack --dry-run --json | node -e 'const [pkg] = JSON.parse(require("node:fs").readFileSync(0, "utf8")); console.log(pkg.files.map((f) => f.path).join("\n"))')"
           printf '%s\n' "$files"
-          for required in package.json README.md LICENSE src/index.ts skills/gilir.md skills/write.md skills/run.md; do
+          for required in package.json README.md LICENSE src/index.ts skills/gilir.md skills/write.md skills/drain.md; do
             printf '%s\n' "$files" | grep -qx "$required" || {
               echo "missing from npm tarball: $required" >&2
               exit 1

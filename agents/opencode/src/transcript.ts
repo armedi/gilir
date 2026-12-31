@@ -167,8 +167,8 @@ export function annotateExports(
   for (const item of exports) {
     const info = item.info
     const metadata = isRecord(info.metadata) ? { ...info.metadata } : {}
-    const existing = isRecord(metadata.gilirRun) ? metadata.gilirRun : {}
-    metadata.gilirRun = {
+    const existing = isRecord(metadata.gilirDrain) ? metadata.gilirDrain : {}
+    metadata.gilirDrain = {
       ...existing,
       orchestrator: typeof existing.orchestrator === "string" ? existing.orchestrator : details.orchestrator,
       task: typeof existing.task === "string" ? existing.task : details.task,

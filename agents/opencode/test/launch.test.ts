@@ -117,12 +117,15 @@ test("a launch creates a new integration branch and worktree at the current comm
   expect((await git(main, ["status", "--porcelain"])).trim()).toBe("")
 })
 
-test("a launch refuses uncommitted changes in the current checkout", async () => {
+test("a launch starts from the last commit and leaves uncommitted changes alone", async () => {
   const { root, main } = await repo()
   const { api } = fakeOpenCode(root)
+  const head = (await git(main, ["rev-parse", "HEAD"])).trim()
   await writeFile(join(main, "dirty.txt"), "not committed\n")
-  await expect(openIntegration({ checkout: main, name: "dirty" }, { api })).rejects.toThrow(/uncommitted/)
-  await expect(git(main, ["show-ref", "--verify", "refs/heads/gilir/dirty"])).rejects.toThrow()
+  const info = await openIntegration({ checkout: main, name: "dirty" }, { api })
+  expect((await git(info.worktree, ["rev-parse", "HEAD"])).trim()).toBe(head)
+  expect((await git(info.worktree, ["status", "--porcelain"])).trim()).toBe("")
+  expect(await readFile(join(main, "dirty.txt"), "utf8")).toBe("not committed\n")
 })
 
 test("--branch joins an existing integration branch and its worktree", async () => {
@@ -156,7 +159,7 @@ test("--branch refuses the current branch and a different source branch", async 
   )
 })
 
-test("two runs land worker branches into one shared integration branch one at a time", async () => {
+test("two drains land worker branches into one shared integration branch one at a time", async () => {
   const { root, main } = await repo()
   const { api } = fakeOpenCode(root)
   const integration = await openIntegration({ checkout: main, name: "shared" }, { api })
@@ -507,7 +510,7 @@ test("finish pr keeps the branch when no pull request tool is known for the remo
   expect(toolCalled).toBe(false)
 })
 
-test("start_launch starts a separate top-level run session in the integration worktree", async () => {
+test("start_launch starts a separate top-level drain session in the integration worktree", async () => {
   const { root, main } = await repo()
   const { api } = fakeOpenCode(root)
   const created: any[] = []
@@ -543,12 +546,12 @@ test("start_launch starts a separate top-level run session in the integration wo
   expect(created[0].title).toContain("gilir/payments")
   expect(prompts[0].sessionID).toBe("ses_run")
   const text = prompts[0].text as string
-  expect(text).toContain("`gilir:run` skill")
+  expect(text).toContain("`gilir:drain` skill")
   expect(text).toContain("GILIR-1, GILIR-2")
   expect(text).toContain("Finish mode: land")
   expect(text).toContain(result.worktree)
   expect(text).toContain("tools.gilir.finish_launch")
   expect(text).toContain("keep diffs small")
-  // The launch session is free; only the run session was prompted.
+  // The launch session is free; only the drain session was prompted.
   expect(prompts).toHaveLength(1)
 })
