@@ -37,12 +37,28 @@ test("concurrent builders share one private identity, and only the SSH tunnel re
     console.error("proxy rejected", process.env.AGENT37_API_KEY)
     process.exit(1)
   `)
-  const error = await ssh("abc123def4", first.path, secret, bin)("true", 3000).catch((e) => e)
+  const wrapper = join(home, "ssh")
+  await writeFile(wrapper, `#!/bin/sh
+    printf '%s\\n' "$@" > "$0.args"
+    env > "$0.env"
+    exec "${Bun.which("ssh")}" "$@"
+  `, { mode: 0o700 })
+  const path = process.env.PATH
+  process.env.PATH = `${home}:${path}`
+  try {
+    const error = await ssh("abc123def4", first.path, secret, bin)("true", 3000).catch((e) => e)
+    expect(error.message).toContain("proxy rejected")
+    expect(Bun.inspect(error)).not.toContain(secret)
+  } finally {
+    process.env.PATH = path
+  }
+  const args = await readFile(`${wrapper}.args`, "utf8")
+  expect(args).toContain(`-F\n/dev/null\n-i\n${first.path}`)
+  expect(args).not.toContain(secret)
+  expect(await readFile(`${wrapper}.env`, "utf8")).not.toContain(secret)
   expect(JSON.parse(await readFile(join(home, "trace"), "utf8"))).toEqual({
     args: ["tunnel", "abc123def4.agent37.app"], received: true,
   })
-  expect(error.message).toContain("proxy rejected")
-  expect(Bun.inspect(error)).not.toContain(secret)
   expect(process.env.AGENT37_API_KEY).not.toBe(secret)
 })
 
@@ -64,7 +80,7 @@ test("the actual tarball keeps user settings and skills, excluding credentials, 
   for (const path of [
     join(config, "auth.json"), join(config, "plugins/opencode-gilir/index.ts"),
     join(home, ".local/share/opencode/opencode.db"), join(skill, "credentials.json"),
-    join(skill, ".env"), join(skill, ".env.example"), join(skill, "node_modules/lib/secret"),
+    join(skill, ".env"), join(skill, ".env.example"), join(skill, "node_modules/lib/secret"), join(skill, "opencode.db-wal"),
   ]) await writeFile(path, "secret")
   await symlink(join(config, "auth.json"), join(skill, "link"))
   const archive = await setupArchive(home, config)

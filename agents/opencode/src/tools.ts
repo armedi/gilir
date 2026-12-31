@@ -2,6 +2,7 @@ import { isAbsolute } from "node:path"
 import type { Plugin } from "@opencode/plugin"
 import { workerBackend, type FormAnswer, type PermissionDecision, type WorkerAction } from "./backend.ts"
 import { subscribe, unsubscribe, type Subscription } from "./subscription.ts"
+import { buildTemplate } from "./template.ts"
 import { startWorker, type Worker } from "./worker.ts"
 
 const TASK_ID = { type: "string", pattern: "^GILIR-[0-9]+$" } as const
@@ -33,10 +34,20 @@ const isPermission = (value: unknown): value is { request: string; decision: Per
   (value.decision === "once" || value.decision === "always" || value.decision === "reject") &&
   (value.message === undefined || typeof value.message === "string")
 
-/** Add the tools the gilir:run skill works with. They act for the session that calls them. */
+/** Add the tools for the Gilir skills. */
 export async function addTools(ctx: Plugin.Context): Promise<void> {
   await ctx.tool.transform((editor) => {
-    editor.namespace({ name: "gilir", description: "Workers and wake-ups for the gilir:run skill" })
+    editor.namespace({ name: "gilir", description: "Workers, wake-ups and Agent37 templates for Gilir skills" })
+    editor.add({
+      name: "build_template",
+      description: "For gilir:template only. Build or refresh the configured Agent37 VM template. Incurs cloud charges.",
+      input: { type: "object", properties: {}, additionalProperties: false },
+      options: OPTIONS,
+      execute: async (input, context) => {
+        check(isRecord(input) && !Object.keys(input).length, "build_template takes no options")
+        return { content: await buildTemplate(ctx, { signal: context.signal }) }
+      },
+    })
     editor.add({
       name: "start_worker",
       description:

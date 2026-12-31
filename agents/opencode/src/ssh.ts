@@ -44,6 +44,7 @@ export function ssh(
   identity: string,
   key: string,
   bin = fileURLToPath(import.meta.resolve("agent37/bin/agent37.js")),
+  signal?: AbortSignal,
 ): Remote {
   if (!/^[a-zA-Z0-9_-]+$/.test(id)) throw new Error("Invalid Agent37 instance id")
   const preload = new URL("./tunnel.mjs", import.meta.url).href
@@ -69,6 +70,7 @@ export function ssh(
       await new Promise<void>((resolve, reject) => {
         const child = execFile("ssh", args, {
           env: { PATH: process.env.PATH, HOME: process.env.HOME, GILIR_KEY_SOCKET: socket },
+          signal,
           timeout: timeoutMs,
           killSignal: "SIGKILL",
           maxBuffer: 8 * 1024 * 1024,

@@ -19,7 +19,7 @@ function isGilir(entry: unknown, directory: string): boolean {
 }
 
 function excluded(name: string): boolean {
-  return /^(\.env|\.git$|node_modules$|opencode-gilir\b|(?:auth|credentials?|login)(?:[.-]|$))/i.test(name)
+  return /^(\.env|\.git$|node_modules$|opencode-gilir\b|opencode\.db\b|(?:auth|credentials?|login)(?:[.-]|$))/i.test(name)
 }
 
 async function stage(source: string, target: string, config = false): Promise<void> {
@@ -27,6 +27,7 @@ async function stage(source: string, target: string, config = false): Promise<vo
   const info = await lstat(source).catch((error) => {
     if (error.code !== "ENOENT") throw error
   })
+  if (config && info?.isDirectory()) throw new Error(`Expected an OpenCode config file: ${source}`)
   if (info?.isDirectory()) {
     for (const name of await readdir(source)) await stage(join(source, name), join(target, name))
   } else if (info?.isFile()) {

@@ -9,6 +9,7 @@ test("setup offers a key login without reading credentials; calls follow the act
   const integration = { id: "", name: "" }
   const methods: unknown[] = []
   const tools = new Map()
+  const skills = new Map()
   let active = false
   let reads = 0
   const ctx: any = {
@@ -28,7 +29,7 @@ test("setup offers a key login without reading credentials; calls follow the act
         resolve: async (connection: any) => connection.id === 42 && { type: "key", key: secret },
       },
     },
-    skill: { transform: () => {} },
+    skill: { transform: (edit: any) => edit({ add: (skill: any) => skills.set(skill.id, skill) }) },
     shell: { hook: () => {} },
     tool: { transform: (edit: any) => edit({ namespace() {}, add: (tool: any) => tools.set(tool.name, tool) }) },
     event: { async *subscribe() {} },
@@ -40,7 +41,11 @@ test("setup offers a key login without reading credentials; calls follow the act
     expect(methods).toMatchObject([{ integrationID: "agent37", method: { type: "key" } }])
     expect(tools.has("start_worker")).toBe(true)
     expect(reads).toBe(0)
-    await expect(agent37Key(ctx)).rejects.toThrow("opencode auth login")
+    expect(skills.get("gilir:template").autoinvoke).toBe(false)
+    const build = tools.get("build_template")
+    expect(build.options).toMatchObject({ namespace: "gilir", codemode: true })
+    await expect(build.execute({}, {})).rejects.toThrow("opencode auth login")
+    await expect(build.execute({ key: "override" }, {})).rejects.toThrow("takes no options")
     active = true
     expect(await agent37Key(ctx)).toBe(secret)
   } finally {

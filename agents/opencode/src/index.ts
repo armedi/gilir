@@ -26,6 +26,12 @@ const SKILLS = [
     description: "Work through ready Gilir tasks, from claim to merge; pass instructions or 'stop'.",
     autoinvoke: false,
   },
+  {
+    id: "gilir:template",
+    file: "template.md",
+    description: "Build or refresh the Agent37 VM template for Gilir.",
+    autoinvoke: false,
+  },
 ]
 
 export default Plugin.define({
