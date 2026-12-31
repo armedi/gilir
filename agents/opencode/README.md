@@ -132,6 +132,20 @@ start and regularly: unknown VMs of this installation are deleted, done and
 collected boxes are deleted, boxes with uncollected work are reported and kept,
 and other installations' VMs are left alone.
 
+The transcript of each box worker, including all of its subagent sessions, is
+copied into the orchestrating OpenCode before the box can be deleted: when the
+result is collected, when the worker fails, stops or is interrupted, and when it
+is closed. Find it in the orchestrator's OpenCode session history under its
+original title and session ID, attached to the worker's worktree path (which is
+removed when the worker closes). Its `metadata.gilirRun` keeps the orchestrator
+and task and adds how the task ended (`outcome`: `landed`, `blocked` or `given-up`)
+and the number of retries (`retries`). Long command output files named by the
+transcript are copied to the same place under the local OpenCode data directory
+(`~/.local/share/opencode` or `$XDG_DATA_HOME/opencode`); older output files may
+already be gone. File snapshots are not copied, so the imported steps cannot be
+undone. Local workers need no copy, and `close_worker` refuses to delete a box
+when the last copy failed.
+
 ## Launching from a laptop onto a server
 
 The plugin works on the laptop and on an always-on server. Set the `remote`

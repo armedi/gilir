@@ -3,6 +3,9 @@ import { setTimeout as sleep } from "node:timers/promises"
 import type { Plugin } from "@opencode/plugin"
 import { followFeed, relevance, type Scope } from "./feed.ts"
 
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value)
+
 /** What an orchestrator asked for, stored under `subscription/<session-id>`. */
 export interface Subscription extends Scope {
   /** Stays the same until the orchestrator unsubscribes. What was stored for another run is void. */
@@ -208,9 +211,29 @@ async function releaseLease(ctx: Plugin.Context, owner: string): Promise<void> {
 const sessionEvents = (ctx: Plugin.Context, signal: AbortSignal) => ctx.event.subscribe({ types: [...EVENTS], signal })
 type SessionEvent = ReturnType<typeof sessionEvents> extends AsyncIterable<infer Event> ? Event : never
 
+async function isCopiedTranscript(ctx: Plugin.Context, sessionID: string): Promise<boolean> {
+  try {
+    if (await ctx.storage.get(`transcript/${sessionID}`)) return true
+    let after: string | undefined
+    do {
+      const page = await ctx.storage.scan({ prefix: "agent37/box/", after })
+      for (const entry of page?.entries ?? []) {
+        if (isRecord(entry.value) && entry.value.session === sessionID) return true
+      }
+      after = page?.next
+    } while (after)
+  } catch {
+    // Storage being unavailable must not make a deletion look like a live worker.
+    return true
+  }
+  return false
+}
+
 async function onEvent(ctx: Plugin.Context, subscribers: Map<string, Subscriber>, event: SessionEvent): Promise<void> {
   const sessionID = event.type === "form.created" ? event.data.form.sessionID : event.data.sessionID
   if (event.type === "session.deleted") {
+    // Replacing an old local transcript deletes it too; that is not a worker being deleted.
+    if (await isCopiedTranscript(ctx, sessionID)) return
     const subscriptions = await scan<Subscription>(ctx, SUBSCRIPTION)
     if (subscriptions.has(sessionID)) return unsubscribe(ctx, sessionID)
     for (const orchestrator of subscriptions.keys()) await report(ctx, subscribers, orchestrator, { deleted: sessionID })
@@ -218,8 +241,11 @@ async function onEvent(ctx: Plugin.Context, subscribers: Map<string, Subscriber>
   }
 
   const session = event.type === "session.created" ? event.data : await ctx.session.get({ sessionID })
-  const tag = session.metadata?.gilirRun as { orchestrator?: unknown; task?: unknown } | undefined
-  if (!tag) return
+  const tag = session.metadata?.gilirRun as
+    | { orchestrator?: unknown; task?: unknown; outcome?: unknown; transcript?: unknown }
+    | undefined
+  // A copied transcript carries the task's ending; it is history, not a live worker.
+  if (!tag || typeof tag.outcome === "string" || tag.transcript === true) return
   // Subagents inherit the tag. Their questions count, but only the worker itself can finish.
   const task = String(tag.task)
   const isWorker = !session.parentID

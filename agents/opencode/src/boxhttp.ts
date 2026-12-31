@@ -1,4 +1,5 @@
 import type { FormAnswer, PendingPermission, PendingQuestion, PermissionDecision } from "./backend.ts"
+import type { SessionExport } from "./transcript.ts"
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value)
@@ -34,10 +35,11 @@ export function boxClient(port: number, password: string, options: BoxClientOpti
     body?: unknown,
     signal?: AbortSignal,
     accept = "application/json",
+    requestTimeoutMs = timeoutMs,
   ): Promise<Response> {
     const signalOptions = signal
       ? { signal }
-      : { signal: AbortSignal.timeout(timeoutMs) }
+      : { signal: AbortSignal.timeout(requestTimeoutMs) }
     let response: Response
     try {
       response = await doFetch(`${base}${path}`, {
@@ -58,8 +60,13 @@ export function boxClient(port: number, password: string, options: BoxClientOpti
     return response
   }
 
-  async function request(method: string, path: string, body?: unknown): Promise<unknown> {
-    const response = await raw(method, path, body)
+  async function requestRaw(
+    method: string,
+    path: string,
+    body?: unknown,
+    requestTimeoutMs = timeoutMs,
+  ): Promise<unknown> {
+    const response = await raw(method, path, body, undefined, "application/json", requestTimeoutMs)
     const text = await response.text()
     let parsed: unknown
     if (text.trim()) {
@@ -82,6 +89,16 @@ export function boxClient(port: number, password: string, options: BoxClientOpti
               : text.trim() || response.statusText
       throw new BoxHttpError(response.status, method, path, redact(String(detail)).slice(0, 300))
     }
+    return parsed
+  }
+
+  async function request(
+    method: string,
+    path: string,
+    body?: unknown,
+    requestTimeoutMs = timeoutMs,
+  ): Promise<unknown> {
+    const parsed = await requestRaw(method, path, body, requestTimeoutMs)
     if (isRecord(parsed) && "data" in parsed) return parsed.data
     return parsed
   }
@@ -114,6 +131,38 @@ export function boxClient(port: number, password: string, options: BoxClientOpti
       return data
         .map((item) => (isRecord(item) && typeof item.id === "string" ? item.id : undefined))
         .filter((id): id is string => !!id)
+    },
+    sessionsByParent: async (parentID: string): Promise<string[]> => {
+      const ids: string[] = []
+      let cursor: string | undefined
+      do {
+        const query =
+          `parentID=${encodeURIComponent(parentID)}&limit=100` +
+          (cursor === undefined ? "" : `&cursor=${encodeURIComponent(cursor)}`)
+        const value = await requestRaw("GET", `/api/session?${query}`)
+        const data = isRecord(value) && Array.isArray(value.data) ? value.data : Array.isArray(value) ? value : undefined
+        if (!Array.isArray(data)) throw new Error("Box OpenCode session list did not return a list")
+        for (const item of data) {
+          if (isRecord(item) && typeof item.id === "string" && !ids.includes(item.id)) ids.push(item.id)
+        }
+        cursor =
+          isRecord(value) && isRecord(value.cursor) && typeof value.cursor.next === "string" && value.cursor.next
+            ? value.cursor.next
+            : undefined
+      } while (cursor !== undefined)
+      return ids
+    },
+    exportSession: async (sessionID: string): Promise<SessionExport> => {
+      const value = await request(
+        "GET",
+        `/api/experimental/session/${encodeURIComponent(sessionID)}/export`,
+        undefined,
+        120_000,
+      )
+      if (!isRecord(value) || !isRecord(value.info) || !Array.isArray(value.messages)) {
+        throw new Error(`Box OpenCode export of session ${sessionID} had an unexpected shape`)
+      }
+      return { info: value.info as Record<string, any>, messages: value.messages }
     },
     forms: async (worktree: string): Promise<PendingQuestion[]> => {
       const value = await request("GET", `/api/form?${locationQuery(worktree)}`)
