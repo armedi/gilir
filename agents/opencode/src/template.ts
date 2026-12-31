@@ -19,7 +19,10 @@ interface BuildOptions {
   signal?: AbortSignal
 }
 
-function settings(value: unknown = {}) {
+export const TEMPLATE_DISK_GB = 20
+export const templateRecordKey = (name: string) => `agent37/template/${name}`
+
+export function settings(value: unknown = {}) {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Expected agent37 options")
   const { template = "gilir-box", region } = value as Record<string, unknown>
   if (typeof template !== "string" || !/^[a-z][a-z0-9-]{1,62}$/.test(template) || template.startsWith("agent37-")) {
@@ -78,7 +81,8 @@ async function createVM(api: Agent37, template: string, region: string | undefin
     return await api.createInstance({
       template: "agent37-ubuntu", type: "vm", region, name,
       metadata: { gilir: "template-build", template, build },
-      resources: { cpu: 2, memory: 4, disk: 20 },
+      resources: { cpu: 2, memory: 4, disk: TEMPLATE_DISK_GB },
+      auto_sleep: false,
     }, build)
   } catch (error) {
     if (!(error instanceof Agent37Error && ["network", "invalid_response", "request_failed"].includes(error.code))) {
@@ -171,6 +175,12 @@ export async function buildTemplate(ctx: Plugin.Context, options: BuildOptions =
     // This loads configured plugins and exits, without starting a persistent OpenCode service.
     await run("cd /root && opencode auth list --standalone >/dev/null", 5 * 60_000)
     const revision = await publish(api, vm.id, template, version, pollMs, signal)
+    // Remember the disk a fresh template was built with, for when GET /templates omits it.
+    try {
+      await ctx.storage?.set?.(templateRecordKey(template), { disk: TEMPLATE_DISK_GB })
+    } catch {
+      // Storage is optional for tests and older contexts.
+    }
     return `Agent37 template ${template} revision ${revision} ready (OpenCode ${version}). Build VM ${vm.id} deleted.`
   } catch (error) {
     failure = error

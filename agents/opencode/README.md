@@ -26,8 +26,11 @@ any other, agents have to pass `--actor`.
 
 ## Build an Agent37 template
 
-Agent37 is optional. `gilir:run` still uses local worktrees. A template saves
-the tool installation and OpenCode setup for future task VMs (boxes).
+Agent37 is optional. Without an Agent37 login, `gilir:run` uses local worktrees.
+When you are logged in to Agent37, each `gilir:run` worker gets its own fresh
+VM (box) and the VM is deleted once the work has landed and been collected.
+Pass `--local` to `@gilir:run` to keep one run local. A template saves the tool
+installation and OpenCode setup for those boxes.
 
 1. Run `opencode auth login`, select **Agent37** and enter your API key.
    The plugin reads only the active OpenCode login. Keep the key out of
@@ -67,8 +70,8 @@ if cleanup fails, check Agent37 for the reported VM to stop ongoing charges.
 The OpenCode server needs `opencode`, Node.js 20+, `ssh`, `ssh-keygen` and
 `tar` on its `PATH`. The plugin registers one workspace-wide public SSH key
 per installation and keeps the private key under the OpenCode data directory
-in `gilir/agent37/`. Only the local Agent37 tunnel process receives the API
-key in its environment.
+in `gilir/agent37/`. Only the local Agent37 tunnel and git processes receive the
+API key in their environment.
 
 The template starts from `agent37-ubuntu` with Docker and Compose. It adds Git,
 the SSH client, jq, Node.js, Bun and the local OpenCode version. It copies
@@ -79,6 +82,39 @@ It honors `XDG_CONFIG_HOME` and leaves project settings alone. It removes
 installs the remaining configured package plugins with `opencode plugin add`,
 then loads OpenCode to check them. The OpenCode login store,
 `.env*` files, symlinks and `node_modules` are excluded.
+
+## Box workers
+
+Boxes are used only when Agent37 is logged in. The plugin never falls back to
+local silently: no capacity, workspace memory limit or balance leaves the task
+in `todo` with the reason reported, while a rejected key or missing template
+stops the run with a clear error. `--local` keeps one run on this machine.
+
+Each box is the cheapest shape meeting the repository's minimums (defaults:
+4 CPU, 8 GB memory, 20 GB disk). The available VM shapes are 2/4, 2/8, 4/8,
+4/16, 4/32, 8/32 and 8/64 with up to 100 GB disk (2/4 tops out at 60 GB).
+A sold-out shape falls through to the next larger fitting one, never a smaller
+one; the disk never shrinks below the template's. Shapes above the largest
+block the task with the limit named.
+
+The local worktree is still created as the place where work lands. On the box,
+`HOME` and the worktree keep the same absolute paths, git-ignored `.env*` files
+from the active checkout are copied over, and the repository is transferred
+over SSH with recent history only. `opencode serve` runs on loopback through a
+fresh per-box password, reached over `ssh -L`, with a restart loop and
+auto-sleep disabled. Only the OpenAI login is sent to a box, with a placeholder
+refresh token and no expiry so the box never refreshes it; the real refresh
+token never leaves this machine. A new credential replaces the active one
+when the access token changes.
+
+`collect_worker` fetches the box branch and moves the local worktree to it,
+including after the box rebased. `close_worker` deletes the box only after its
+last commit has been collected and refuses uncommitted or uncollected work.
+Box records live in the plugin's storage. The plugin tags each VM with the task
+and this installation's ID, sends an `Idempotency-Key` on create, and sweeps on
+start and regularly: unknown VMs of this installation are deleted, done and
+collected boxes are deleted, boxes with uncollected work are reported and kept,
+and other installations' VMs are left alone.
 
 ## Launching from a laptop onto a server
 
@@ -169,7 +205,8 @@ The launching session is free as soon as the run session starts.
 The session that runs `gilir:run` subscribes with `tools.gilir.subscribe`. The
 plugin then prompts it to run a pass when:
 
-- a worker it started goes idle, fails, is interrupted or is deleted;
+- a worker it started goes idle, fails, is interrupted or is deleted, on this
+  machine or in a box;
 - a worker or one of its subagents asks a question or for permission;
 - someone else changes a task in its scope. The plugin reads this from Gilir's
   event feed, so it works with `gilir serve` and `gilir service` alike and needs no
@@ -183,14 +220,17 @@ events, for example while Gilir is unreachable. `@gilir:run stop` removes both.
 
 Workers are top-level sessions started by `tools.gilir.start_worker`. They run on
 OpenCode's default model unless you name another one, not on the model of the
-session that runs `gilir:run`.
+session that runs `gilir:run`. They run in Agent37 boxes when logged in, unless
+the tool call passes `local: true` (the `--local` flag).
 
 ## Worker tools
 
 The `gilir:run` skill works on each worker only through these `tools.gilir.*` tools:
 
 - `start_worker` starts a worker session in an existing worktree and returns its
-  session ID. Its input is unchanged.
+  session ID. With an Agent37 login it starts a box unless `local: true`.
+  Optional `checkout` names the active checkout whose ignored `.env*` files are
+  copied to the box.
 - `worker_status` takes `session` and returns the worker's `state` (`running`,
   `asking`, `finished`, `failed`, `interrupted`, `stopped` or `missing`), pending
   questions and permissions with their IDs and content (including those of
@@ -204,13 +244,17 @@ The `gilir:run` skill works on each worker only through these `tools.gilir.*` to
   question ID), or `interrupt: true`.
 - `collect_worker` takes `session`, makes the worker's result available in the
   local worktree (already there for a local worker), and returns its worktree,
-  HEAD and whether the worktree is clean.
-- `close_worker` takes `session` and removes the worktree without force. It
-  refuses with a clear reason when there is uncommitted or unmerged work.
+  HEAD and whether the worktree is clean. For a box worker, optional `target`
+  pushes that local commit to the box and prompts the worker to merge or rebase
+  onto it and test there.
+- `close_worker` takes `session` and removes the worktree without force, and
+  deletes a box once its last commit has been collected. It refuses with a
+  clear reason when there is uncommitted, uncollected or unmerged work.
 
 `worker_status` and `message_worker` need `opencode` on the `PATH` of the
-OpenCode server for the queries and replies OpenCode's plugin API does not expose.
-`collect_worker` and `close_worker` need `git`.
+OpenCode server for local queries and replies OpenCode's plugin API does not
+expose. `collect_worker` and `close_worker` need `git`; boxes also use `ssh`,
+`ssh-keygen`, `tar` and Node.js 20+ on the orchestrating machine.
 
 ## Development
 

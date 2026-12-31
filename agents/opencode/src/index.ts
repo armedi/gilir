@@ -4,6 +4,7 @@ import { Plugin, Skill } from "@opencode/plugin"
 import { withActor } from "./actor.ts"
 import { addAgent37 } from "./login.ts"
 import { addTools } from "./tools.ts"
+import { serveBoxes } from "./boxes.ts"
 import { serveSubscriptions } from "./subscription.ts"
 
 // The IDs are set here because an ID taken from a SKILL.md path cannot hold a colon.
@@ -64,6 +65,11 @@ export default Plugin.define({
 
     await addAgent37(ctx)
     await addTools(ctx)
-    return serveSubscriptions(ctx)
+    const stopSubscriptions = await serveSubscriptions(ctx)
+    const stopBoxes = serveBoxes(ctx)
+    return async () => {
+      await stopBoxes()
+      await stopSubscriptions()
+    }
   },
 })

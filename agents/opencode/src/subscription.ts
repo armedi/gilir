@@ -242,6 +242,20 @@ function reasonFor(event: SessionEvent, sessionID: string, isWorker: boolean): s
   }
 }
 
+/**
+ * Tell a subscription about a remote worker without an OpenCode session event.
+ * It goes through storage so it works across plugin locations and survives a
+ * restart; the next lead pass applies it just like a session event.
+ */
+export async function reportWorkerNews(ctx: Plugin.Context, orchestrator: string, news: News): Promise<void> {
+  if (!news.worker && !news.deleted && !news.reason) return
+  const subscription = (await ctx.storage.get(SUBSCRIPTION + orchestrator)) as unknown as Subscription | undefined
+  if (!subscription) return
+  const key = `${NEWS}${orchestrator}/${Date.now()}-${String(reported++).padStart(9, "0")}-${randomUUID()}`
+  await ctx.storage.set(key, { run: subscription.run, ...news })
+  shared.poke()
+}
+
 /** Hand news to the subscriber, or leave it in storage for the process that holds the lease. */
 async function report(
   ctx: Plugin.Context,
