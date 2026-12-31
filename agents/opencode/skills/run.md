@@ -41,11 +41,11 @@ Take the first case that matches:
 
 ### 2. Fill free slots
 
-With a cutoff, check `date` first; once passed, skip to Drain. Free slots are concurrency minus your `in-progress` tasks. For each free slot, pick from the top of `gilir list --ready` in scope (preferring tasks whose files are disjoint from running work) and Start a worker.
+With a cutoff, check `date` first; once passed, skip to Drain. Free slots are concurrency minus your `in-progress` tasks. For each free slot, pick from the top of `gilir list --ready --limit 0` in scope (preferring tasks whose files are disjoint from running work) and Start a worker.
 
 ### 3. Drain
 
-- **Wait:** any of your tasks is `in-progress` or `in-review`, or no cutoff has passed and either ready tasks remain in scope or you are watching. End the turn in one line.
+- **Wait:** any of your tasks is `in-progress` or `in-review`, a task named by a launch pass prompt is not `done` or `blocked`, or no cutoff has passed and either ready tasks remain in scope or you are watching. End the turn in one line.
 - **Otherwise:** Teardown.
 
 ## Start a worker
@@ -76,7 +76,7 @@ Work lands on the active checkout's current branch: the way the standing instruc
 3. Use `tools.gilir.collect_worker` (`session`) for the worktree, its HEAD and whether it is clean. Check that it is clean and `git merge-tree --write-tree <head-sha> <branch>` (`head-sha` = active checkout's HEAD) exits 0. On uncommitted work or a conflict, prompt the worker with `tools.gilir.message_worker` (`prompt`) to commit, rebase onto `<head-sha>`, resolve, and re-run the tests.
 
    If `git merge-base --is-ancestor <head-sha> <branch>` fails, run `git merge <head-sha>` in the worktree and run the relevant tests; if they fail, prompt the worker with the failure.
-4. Comment `gilir:run: landing <sha>` with the branch's HEAD, then land it (local merge in the active checkout: `git merge --no-ff <branch> -m "<title>"`). If waiting elsewhere (e.g. an open pull request), `gilir update <id> --status in-review` and move on; otherwise continue once on the target.
+4. Comment `gilir:run: landing <sha>` with the branch's HEAD, then land it (local merge in the active checkout through `tools.gilir.land` with `worktree`, `branch` and `title`). If waiting elsewhere (e.g. an open pull request), `gilir update <id> --status in-review` and move on; otherwise continue once on the target.
 5. `gilir update <id> --status done`, then `gilir comment <id>` with the landed commit SHA and the worker's summary.
 6. `tools.gilir.close_worker` (`session`) removes the worktree without force, then `git branch -d <branch>`. If either refuses, leave it and mention it in the report.
 
@@ -84,4 +84,5 @@ Work lands on the active checkout's current branch: the way the standing instruc
 
 1. `await tools.gilir.unsubscribe()`.
 2. Delete the automation named `` `gilir:run (${sessionID})` ``.
-3. Report: landed tasks with their commits, blocked tasks with what each needs from the user, decisions you made for them, workers still running, and tasks in scope you skipped because someone else holds them or a blocker is not done.
+3. If the pass prompt names a launch finish and every task of that launch is done or blocked, call `tools.gilir.finish_launch` with `worktree`, `branch`, `mode` and `blocked` (each blocked task as `"<id>: <what it needs>"`). Report what it returns.
+4. Report: landed tasks with their commits, blocked tasks with what each needs from the user, decisions you made for them, workers still running, and tasks in scope you skipped because someone else holds them or a blocker is not done.

@@ -335,7 +335,7 @@ test("tools are registered and message_worker requires exactly one action", asyn
     },
   }
   await addTools(ctx)
-  for (const name of ["start_worker", "worker_status", "message_worker", "collect_worker", "close_worker"]) {
+  for (const name of ["start_worker", "worker_status", "message_worker", "collect_worker", "close_worker", "start_launch", "land", "finish_launch"]) {
     expect(tools.has(name)).toBe(true)
   }
   const message = tools.get("message_worker")

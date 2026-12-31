@@ -14,6 +14,7 @@ binary on the `PATH` of the OpenCode server.
 | `gilir:write` | When you mention it: `@gilir:write turn this into tasks` |
 | `gilir:run` | When you mention it: `@gilir:run`, `@gilir:run only payments, 3 workers`, `@gilir:run stop` |
 | `gilir:template` | When you mention it: `@gilir:template` builds or refreshes an Agent37 VM template |
+| `gilir:launch` | When you mention it: `@gilir:launch <idea>`, with `--land`, `--pr` or `--branch <name>` |
 
 A `gilir` skill installed as a file, for example with `npx skills add`, takes
 precedence over the plugin's. Remove it to use the plugin's version.
@@ -78,6 +79,27 @@ It honors `XDG_CONFIG_HOME` and leaves project settings alone. It removes
 installs the remaining configured package plugins with `opencode plugin add`,
 then loads OpenCode to check them. The OpenCode login store,
 `.env*` files, symlinks and `node_modules` are excluded.
+
+## Launching tasks on an integration branch
+
+`@gilir:launch <idea>` writes the tasks with `gilir:write`, then starts working
+on them at once in a separate run session on a new integration branch
+`gilir/<short-name>` in its own worktree. The branch and worktree you launched
+from stay untouched. If the checkout has uncommitted changes, the launch stops
+and asks.
+
+- `--branch <name>` joins an existing integration branch and its worktree
+  instead of creating a new one. Two runs sharing a branch land one at a time.
+- No finish flag keeps the integration branch when all tasks are done.
+- `--land` merges the integration branch into the branch the launch started
+  from, in that branch's worktree, if it is clean.
+- `--pr` pushes the integration branch and opens one pull request against the
+  branch the launch started from, with `gh` for GitHub or `glab` for GitLab. No
+  remote or no known tool keeps the branch and reports why.
+- If any launch task is blocked, the branch is kept and the report says what is
+  needed.
+
+The launching session is free as soon as the run session starts.
 
 ## How `gilir:run` is woken
 

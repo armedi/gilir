@@ -1,6 +1,7 @@
 import { isAbsolute } from "node:path"
 import type { Plugin } from "@opencode/plugin"
 import { workerBackend, type FormAnswer, type PermissionDecision, type WorkerAction } from "./backend.ts"
+import { finishLaunch, land as landBranch, startLaunch, type FinishBlocked, type FinishMode } from "./launch.ts"
 import { subscribe, unsubscribe, type Subscription } from "./subscription.ts"
 import { buildTemplate } from "./template.ts"
 import { startWorker, type Worker } from "./worker.ts"
@@ -8,6 +9,8 @@ import { startWorker, type Worker } from "./worker.ts"
 const TASK_ID = { type: "string", pattern: "^GILIR-[0-9]+$" } as const
 const OPTIONS = { namespace: "gilir", codemode: true } as const
 const SESSION = { type: "string", minLength: 1, description: "The worker's session ID" } as const
+const WORKTREE = { type: "string", pattern: "^/", description: "Absolute path of the checkout" } as const
+const FINISH_MODE = { type: "string", enum: ["keep", "land", "pr"], description: "What to do when all launch tasks finish" } as const
 
 // OpenCode shows the input schemas to the agent but does not enforce them.
 function check(valid: boolean, message: string): void {
@@ -37,7 +40,10 @@ const isPermission = (value: unknown): value is { request: string; decision: Per
 /** Add the tools for the Gilir skills. */
 export async function addTools(ctx: Plugin.Context): Promise<void> {
   await ctx.tool.transform((editor) => {
-    editor.namespace({ name: "gilir", description: "Workers, wake-ups and Agent37 templates for Gilir skills" })
+    editor.namespace({
+      name: "gilir",
+      description: "Workers, launches, wake-ups and Agent37 templates for Gilir skills",
+    })
     editor.add({
       name: "build_template",
       description: "For gilir:template only. Build or refresh the configured Agent37 VM template. Incurs cloud charges.",
@@ -235,6 +241,139 @@ export async function addTools(ctx: Plugin.Context): Promise<void> {
         check(isText(session), "session is required")
         await workerBackend(ctx, session as string).close()
         return { content: `Closed worker ${session}.` }
+      },
+    })
+    editor.add({
+      name: "start_launch",
+      description:
+        "For the gilir:launch skill only. Create a new integration branch `gilir/<short-name>` and its worktree from the " +
+        "clean checkout, or join an existing integration branch with `branch`, then start a separate top-level session " +
+        "that follows gilir:run for exactly these task IDs. Returns its session ID and the branch details as JSON.",
+      input: {
+        type: "object",
+        properties: {
+          checkout: WORKTREE,
+          name: { type: "string", minLength: 1, description: "Short name for a new integration branch" },
+          branch: { type: "string", minLength: 1, description: "Existing integration branch to join instead" },
+          tasks: { type: "array", items: TASK_ID, minItems: 1, description: "The new task IDs for this run" },
+          mode: FINISH_MODE,
+          title: { type: "string", minLength: 1, description: "Launch title, used for the pull request" },
+          instructions: { type: "string", description: "The user's standing instructions" },
+        },
+        required: ["checkout", "tasks", "mode"],
+        additionalProperties: false,
+      },
+      options: OPTIONS,
+      execute: async (input, context) => {
+        const launch = input as Record<string, unknown>
+        check(isText(launch.checkout) && isAbsolute(launch.checkout as string), "checkout must be an absolute path")
+        check(
+          launch.name === undefined || isText(launch.name),
+          "name must be non-empty text",
+        )
+        check(launch.branch === undefined || isText(launch.branch), "branch must be non-empty text")
+        check(isText(launch.name) || isText(launch.branch), "name or branch is required")
+        check(
+          isListOf(launch.tasks, isTaskID) && (launch.tasks as unknown[]).length > 0,
+          "tasks must be a non-empty list of GILIR-<n> IDs",
+        )
+        check(
+          launch.mode === "keep" || launch.mode === "land" || launch.mode === "pr",
+          "mode must be keep, land or pr",
+        )
+        check(launch.title === undefined || isText(launch.title), "title must be non-empty text")
+        check(
+          launch.instructions === undefined || typeof launch.instructions === "string",
+          "instructions must be text",
+        )
+        const result = await startLaunch(ctx, {
+          checkout: launch.checkout as string,
+          ...(launch.name === undefined ? {} : { name: launch.name as string }),
+          ...(launch.branch === undefined ? {} : { branch: launch.branch as string }),
+          tasks: launch.tasks as string[],
+          mode: launch.mode as FinishMode,
+          ...(launch.title === undefined ? {} : { title: launch.title as string }),
+          ...(launch.instructions === undefined ? {} : { instructions: launch.instructions as string }),
+        })
+        return { content: JSON.stringify(result, null, 2), metadata: { sessionID: result.sessionID } }
+      },
+    })
+    editor.add({
+      name: "land",
+      description:
+        "For the gilir:run skill only. Merge a worker's branch into the worktree's current branch, serialised by a lock " +
+        "per target branch so two runs sharing an integration branch land one at a time. Returns the new HEAD as JSON.",
+      input: {
+        type: "object",
+        properties: {
+          worktree: WORKTREE,
+          branch: { type: "string", minLength: 1, description: "Worker branch to merge" },
+          title: { type: "string", minLength: 1, description: "Merge commit subject" },
+        },
+        required: ["worktree", "branch"],
+        additionalProperties: false,
+      },
+      options: OPTIONS,
+      execute: async (input) => {
+        const merge = input as Record<string, unknown>
+        check(isText(merge.worktree) && isAbsolute(merge.worktree as string), "worktree must be an absolute path")
+        check(isText(merge.branch), "branch is required")
+        check(merge.title === undefined || isText(merge.title), "title must be non-empty text")
+        const result = await landBranch({
+          worktree: merge.worktree as string,
+          branch: merge.branch as string,
+          ...(merge.title === undefined ? {} : { title: merge.title as string }),
+        })
+        return { content: JSON.stringify(result, null, 2) }
+      },
+    })
+    editor.add({
+      name: "finish_launch",
+      description:
+        "For a gilir:run session started by gilir:launch, when every launch task is done or blocked. Keep the integration " +
+        "branch (keep), merge it into its source branch (land), or push it and open one pull request (pr); blocked tasks " +
+        "always keep it. Returns what happened as JSON.",
+      input: {
+        type: "object",
+        properties: {
+          worktree: WORKTREE,
+          branch: { type: "string", minLength: 1, description: "Integration branch" },
+          mode: FINISH_MODE,
+          blocked: {
+            type: "array",
+            items: { type: "string" },
+            description: "Blocked tasks as \"<id>: <what it needs>\"",
+          },
+          title: { type: "string", minLength: 1, description: "Pull request title; defaults to the launch title" },
+          body: { type: "string", description: "Pull request body; defaults to the launch tasks" },
+        },
+        required: ["worktree", "branch", "mode"],
+        additionalProperties: false,
+      },
+      options: OPTIONS,
+      execute: async (input) => {
+        const finish = input as Record<string, unknown>
+        check(isText(finish.worktree) && isAbsolute(finish.worktree as string), "worktree must be an absolute path")
+        check(isText(finish.branch), "branch is required")
+        check(
+          finish.mode === "keep" || finish.mode === "land" || finish.mode === "pr",
+          "mode must be keep, land or pr",
+        )
+        check(
+          finish.blocked === undefined || isListOf(finish.blocked, isText),
+          "blocked must be a list of strings",
+        )
+        check(finish.title === undefined || isText(finish.title), "title must be non-empty text")
+        check(finish.body === undefined || typeof finish.body === "string", "body must be text")
+        const result = await finishLaunch({
+          worktree: finish.worktree as string,
+          branch: finish.branch as string,
+          mode: finish.mode as FinishMode,
+          ...(finish.blocked === undefined ? {} : { blocked: finish.blocked as FinishBlocked[] }),
+          ...(finish.title === undefined ? {} : { title: finish.title as string }),
+          ...(finish.body === undefined ? {} : { body: finish.body as string }),
+        })
+        return { content: JSON.stringify(result, null, 2) }
       },
     })
     editor.add({
