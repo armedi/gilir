@@ -32,6 +32,12 @@ const SKILLS = [
     description: "Build or refresh the Agent37 VM template for Gilir.",
     autoinvoke: false,
   },
+  {
+    id: "gilir:launch",
+    file: "launch.md",
+    description: "Turn an idea into tasks and start them on an integration branch; flags --land, --pr, --branch <name>.",
+    autoinvoke: false,
+  },
 ]
 
 export default Plugin.define({
