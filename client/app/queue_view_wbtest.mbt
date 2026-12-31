@@ -468,7 +468,11 @@ test "cards say what state their task is in" {
 ///|
 test "hovering a card lights its lineage and dims the rest" {
   let first = queue_task(1, "todo", "medium", 1L)
-  let second = { ..queue_task(2, "todo", "medium", 1L), blocked_by: ["GILIR-1"], }
+  let second = {
+    ..queue_task(2, "todo", "medium", 1L),
+    depends_on: ["GILIR-1"],
+    blocked_by: ["GILIR-1"],
+  }
   let other = queue_task(3, "todo", "medium", 1L)
   let model = served_model([first, second, other], [alpha_repo()], [
     alpha_project(),
@@ -491,4 +495,57 @@ test "hovering a card lights its lineage and dims the rest" {
   assert_eq(panned.hovered, None)
   let (left, _) = update(hovered, CardLeft("GILIR-2"), no_emit())
   assert_false(queue_html(left).contains("is-dim"))
+}
+
+///|
+fn edge_count(html : String, marker : String) -> Int {
+  html.split(marker).count() - 1
+}
+
+///|
+test "done tasks keep their edges, satisfy them, and stay out of auto-pull" {
+  let done_first = queue_task(1, "done", "medium", 1L)
+  let done_second = {
+    ..queue_task(2, "done", "medium", 2L),
+    depends_on: ["GILIR-1"],
+  }
+  let todo_third = {
+    ..queue_task(3, "todo", "medium", 3L),
+    depends_on: ["GILIR-2"],
+  }
+  let todo_fourth = {
+    ..queue_task(4, "todo", "medium", 4L),
+    depends_on: ["GILIR-3"],
+    blocked_by: ["GILIR-3"],
+  }
+  let rows = [done_first, done_second, todo_third, todo_fourth]
+  let model = served_model(rows, [alpha_repo()], [alpha_project()])
+  // With Done off the done chain stays off the canvas: it is never auto-pulled.
+  let html = queue_html(model)
+  assert_false(html.contains("GILIR-1"))
+  assert_false(html.contains("GILIR-2"))
+  assert_eq(edge_count(html, "class=\"graph-edge is-satisfied"), 0)
+  assert_eq(edge_count(html, "graph-edge-line"), 1)
+  // Toggling Done on brings the chain back with its satisfied and active edges.
+  let (shown, _) = update(model, ToggleStatus("done"), no_emit())
+  let html = queue_html(shown)
+  assert_true(html.contains("GILIR-1"))
+  assert_true(html.contains("GILIR-2"))
+  assert_eq(edge_count(html, "class=\"graph-edge is-satisfied"), 2)
+  assert_eq(edge_count(html, "graph-edge-line"), 3)
+  // Soloing Done keeps the done-to-done edge.
+  let (solo, _) = update(model, SoloStatus("done"), no_emit())
+  let html = queue_html(solo)
+  assert_true(html.contains("GILIR-1"))
+  assert_true(html.contains("GILIR-2"))
+  assert_false(html.contains("GILIR-3"))
+  assert_eq(edge_count(html, "class=\"graph-edge is-satisfied\""), 1)
+  assert_eq(edge_count(html, "graph-edge-line"), 1)
+  // Hovering the active tail lights the full lineage through both done tasks.
+  let (hovered, _) = update(shown, CardEntered("GILIR-4"), no_emit())
+  let html = queue_html(hovered)
+  assert_eq(edge_count(html, "class=\"graph-edge is-satisfied is-lit\""), 2)
+  assert_eq(edge_count(html, "class=\"graph-edge is-lit\""), 1)
+  assert_true(tag_for(html, "data-task-card=\"GILIR-1\"").contains("is-lit"))
+  assert_true(tag_for(html, "data-task-card=\"GILIR-2\"").contains("is-lit"))
 }

@@ -27,6 +27,7 @@ fn manage_task(id : Int32, project_id : Int64) -> QueueTask {
     status: "todo",
     status_detail: "",
     status_since: Some(0L),
+    depends_on: [],
     blocked_by: [],
     priority: "medium",
     updated_at: Some(0L),
