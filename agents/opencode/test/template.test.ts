@@ -119,9 +119,13 @@ test("build_template waits for SSH and the new revision, uploads filtered setup 
   expect(idempotency).toBeTruthy()
   expect(probes).toBe(2)
   const commands = f.commands.join("\n")
-  for (const tool of ["git", "openssh-client", "jq", "nodejs", "bun.sh/install", "--version 2.7.0", "--standalone"]) {
+  for (const tool of [
+    "git", "openssh-client", "jq", "nodejs", "bun.sh/install", "--version 2.7.0",
+    "opencode plugin add 'example'", "--standalone",
+  ]) {
     expect(commands).toContain(tool)
   }
+  expect(commands).not.toContain("opencode-gilir")
   const contents = gunzipSync(archive!).toString()
   expect(contents).toContain("skill content")
   expect(contents).toContain('"plugins":["example"]')

@@ -75,7 +75,8 @@ the global `opencode.json` / `opencode.jsonc` (or `OPENCODE_CONFIG`), global
 instructions, agents, commands, skills, tools and plugins, plus `~/.agents/skills`.
 It honors `XDG_CONFIG_HOME` and leaves project settings alone. It removes
 `opencode-gilir` from the copied plugin list so boxes cannot start builds,
-then loads OpenCode to install the remaining plugins. The OpenCode login store,
+installs the remaining configured package plugins with `opencode plugin add`,
+then loads OpenCode to check them. The OpenCode login store,
 `.env*` files, symlinks and `node_modules` are excluded.
 
 ## How `gilir:run` is woken

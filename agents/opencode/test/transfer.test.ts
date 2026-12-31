@@ -83,7 +83,8 @@ test("the actual tarball keeps user settings and skills, excluding credentials, 
     join(skill, ".env"), join(skill, ".env.example"), join(skill, "node_modules/lib/secret"), join(skill, "opencode.db-wal"),
   ]) await writeFile(path, "secret")
   await symlink(join(config, "auth.json"), join(skill, "link"))
-  const archive = await setupArchive(home, config)
+  const { archive, plugins } = await setupArchive(home, config)
+  expect(plugins).toEqual(["example", "other"])
   const tar = join(home, "setup.tar.gz")
   await writeFile(tar, archive)
   const exec = promisify(execFile)

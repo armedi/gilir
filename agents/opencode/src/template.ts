@@ -52,6 +52,12 @@ opencode --version | grep -Fx -e "opencode v${version}" -e "${version}" -e "v${v
 '`
 }
 
+function installPlugins(plugins: readonly string[]): string {
+  const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`
+  const commands = plugins.map((plugin) => `opencode plugin add ${quote(plugin)}`)
+  return `set -e\ncd /root\n${commands.join("\n")}`
+}
+
 async function deleteVM(api: Agent37, id: string, pollMs: number) {
   for (let attempt = 1; ; attempt++) {
     try {
@@ -150,7 +156,7 @@ export async function buildTemplate(ctx: Plugin.Context, options: BuildOptions =
   if (!/^\d+\.\d+\.\d+(?:-[\w.-]+)?$/.test(version)) throw new Error("Unexpected opencode --version output")
   const config = join(env.XDG_CONFIG_HOME || join(home, ".config"), "opencode")
   const data = join(env.XDG_DATA_HOME || join(home, ".local/share"), "opencode")
-  const archive = await setupArchive(home, config, env.OPENCODE_CONFIG)
+  const { archive, plugins } = await setupArchive(home, config, env.OPENCODE_CONFIG)
   const identity = await sshIdentity(join(data, "gilir/agent37"))
   await api.registerKey(identity.publicKey, "opencode-gilir")
   signal?.throwIfAborted()
@@ -161,6 +167,7 @@ export async function buildTemplate(ctx: Plugin.Context, options: BuildOptions =
     await waitForSSH(api, vm, run, pollMs, signal)
     await run(install(version), 10 * 60_000)
     await run("tar -xzf - -C /root", 120_000, archive)
+    if (plugins.length) await run(installPlugins(plugins), 10 * 60_000)
     // This loads configured plugins and exits, without starting a persistent OpenCode service.
     await run("cd /root && opencode auth list --standalone >/dev/null", 5 * 60_000)
     const revision = await publish(api, vm.id, template, version, pollMs, signal)
