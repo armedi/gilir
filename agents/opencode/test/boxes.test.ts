@@ -11,6 +11,7 @@ import { copyEnvFiles, localGit } from "../src/boxgit.ts"
 import { serveSubscriptions, subscribe } from "../src/subscription.ts"
 import { workerBackend } from "../src/backend.ts"
 import { startWorker } from "../src/worker.ts"
+import type { GilirCommandResult, GilirRunner } from "../src/reposettings.ts"
 
 const execFile = promisify(execFileCb)
 const cleanups: (() => unknown)[] = []
@@ -78,7 +79,7 @@ function fakeRemote(worktree: string, boxWorktree: string, commands: string[]) {
   return async (command: string, _timeout: number, input?: Buffer): Promise<string> => {
     commands.push(command)
     if (command === "true" || command.includes("mount --bind") || command.includes("nohup")) return ""
-    if (!command.includes("git") && !command.includes("tar")) return ""
+    if (!command.includes("git") && !command.includes("tar") && !command.includes("GILIR_SETUP_")) return ""
     const translated = command.replaceAll(worktree, boxWorktree)
     return await new Promise<string>((resolve, reject) => {
       const child = spawn("sh", ["-c", translated], { env: process.env })
@@ -492,13 +493,37 @@ function fakeContext(
   }
 }
 
-async function setup(options: { capacity?: (body: any, count: number) => boolean; capacityError?: string; disk?: number; missingTemplate?: boolean } = {}) {
+function fakeGilirRunner(settings: Record<string, unknown> = {}) {
+  const calls: string[][] = []
+  const run: GilirRunner = async (args): Promise<GilirCommandResult> => {
+    calls.push([...args])
+    if (args[0] === "show") {
+      return { code: 0, stdout: JSON.stringify({ task: { repo_id: 7 } }), stderr: "" }
+    }
+    if (args[0] === "repo" && args[1] === "settings") {
+      return { code: 0, stdout: JSON.stringify({ repo_id: 7, env_files: [], ...settings }), stderr: "" }
+    }
+    return { code: 1, stdout: "", stderr: "unknown command" }
+  }
+  return { run, calls }
+}
+
+async function setup(options: {
+  capacity?: (body: any, count: number) => boolean
+  capacityError?: string
+  disk?: number
+  missingTemplate?: boolean
+  settings?: Record<string, unknown>
+  gilir?: GilirRunner
+  setupTimeoutMs?: number
+} = {}) {
   const r = await repo()
   const store = memoryStorage()
   const context = fakeContext(store, { checkout: r.main })
   const agent = fakeAgent37(options)
   const box = fakeBoxOpenCode()
   const gilir = fakeGilir()
+  const settingsRunner = fakeGilirRunner(options.settings)
   const script = await gitSshScript(r.root, r.worktree, r.boxWorktree)
   const commands: string[] = []
   const remote = fakeRemote(r.worktree, r.boxWorktree, commands)
@@ -514,6 +539,8 @@ async function setup(options: { capacity?: (body: any, count: number) => boolean
     ssh: () => remote,
     gitSshCommand: () => `'${script}'`,
     env: { ...process.env, HOME: r.home },
+    gilir: options.gilir ?? settingsRunner.run,
+    ...(options.setupTimeoutMs === undefined ? {} : { setupTimeoutMs: options.setupTimeoutMs }),
     pollMs: 0,
     watchMs: 20,
     stoppedMs: 25,
@@ -532,7 +559,7 @@ async function setup(options: { capacity?: (body: any, count: number) => boolean
   const backend = (session: string, overrides: Partial<BoxOptions> = {}) =>
     workerBackend(context.ctx, session, { ...boxOptions, ...overrides })
   cleanups.push(() => closeBoxes(context.ctx))
-  return { ...r, store, context, agent, box, gilir, commands, boxOptions, worker, backend }
+  return { ...r, store, context, agent, box, gilir, settingsRunner, commands, boxOptions, worker, backend }
 }
 
 test("a box worker goes from create to delete with the expected shape, credential and git transfer", async () => {
@@ -1011,4 +1038,76 @@ test("an SSE event wakes a box watcher before its poll interval", async () => {
     const record = (await listBoxRecords(f.context.ctx))[0]
     return !!record?.told.some((key) => key.startsWith(session) && key.endsWith(String(f.box.sessions.get(session).time.idle)))
   }, 1500)
+})
+
+test("repository settings env files win over copied files, and setup failure output is redacted in the brief", async () => {
+  const secret = "TOP_SECRET_SETTING_VALUE_123"
+  const f = await setup({
+    settings: {
+      setup: "cat .env; echo setup-failed-tail >&2; exit 4",
+      env_files: [{ path: ".env", content: `SECRET=${secret}\n` }],
+    },
+  })
+  await writeFile(join(f.main, ".gitignore"), ".env\n")
+  await git(f.main, ["add", ".gitignore"])
+  await git(f.main, ["commit", "-m", "ignore env"])
+  await writeFile(join(f.main, ".env"), "FROM_CHECKOUT=old\n")
+  await git(f.worktree, ["reset", "--hard", "main"])
+
+  const session = await startBoxWorker(f.context.ctx, "ses_o", f.worker, f.boxOptions)
+  expect(session).toBe("ses_box_1")
+  expect(await Bun.file(join(f.boxWorktree, ".env")).text()).toBe(`SECRET=${secret}\n`)
+  const prompt = f.box.prompts[0].text
+  expect(prompt).toContain("Repository setup command failed (exit 4)")
+  expect(prompt).toContain("setup-failed-tail")
+  expect(prompt).toContain("[redacted]")
+  expect(prompt).not.toContain(secret)
+  expect(f.commands.join("\n")).not.toContain(secret)
+  expect(JSON.stringify([...f.store.values])).not.toContain(secret)
+  await closeBoxes(f.context.ctx)
+})
+
+test("each repository minimum alone picks the box shape, including minimums below the defaults", async () => {
+  const cases: Array<[Record<string, unknown>, { cpu: number; memory: number; disk: number }]> = [
+    [{ cpu: 2 }, { cpu: 2, memory: 8, disk: 20 }],
+    [{ memory: 16 }, { cpu: 4, memory: 16, disk: 20 }],
+    [{ disk: 61 }, { cpu: 4, memory: 8, disk: 61 }],
+    [{ cpu: 2, memory: 4, disk: 10 }, { cpu: 2, memory: 4, disk: 10 }],
+  ]
+  for (const [settings, expected] of cases) {
+    const f = await setup({ settings })
+    const session = await startBoxWorker(f.context.ctx, "ses_o", f.worker, f.boxOptions)
+    expect(session).toBe("ses_box_1")
+    expect(f.agent.createBodies[0].resources).toEqual(expected)
+    await closeBoxes(f.context.ctx)
+  }
+}, 30_000)
+
+test("a repository minimum above the largest shape fails with the limit named and creates no box", async () => {
+  const f = await setup({ settings: { cpu: 9 } })
+  const error = await startBoxWorker(f.context.ctx, "ses_o", f.worker, f.boxOptions).catch((error) => error)
+  expect(error.message).toMatch(/largest shape has 8 CPU, 64 GB memory and 100 GB disk/)
+  expect(f.agent.createRequests).toEqual([])
+})
+
+test("a settings env path that Git does not ignore fails the box start naming the path", async () => {
+  const f = await setup({
+    settings: { env_files: [{ path: ".env", content: "SECRET=should-not-leak\n" }] },
+  })
+  const error = await startBoxWorker(f.context.ctx, "ses_o", f.worker, f.boxOptions).catch((error) => error)
+  expect(error.message).toContain(".env")
+  expect(error.message).toMatch(/not ignored/)
+  expect(error.message).not.toContain("should-not-leak")
+  expect(f.agent.createRequests).toEqual([])
+})
+
+test("an older gilir uses default box settings and mentions it in the brief", async () => {
+  const old: GilirRunner = async (args) => {
+    if (args[0] === "show") return { code: 0, stdout: JSON.stringify({ task: { repo_id: 7 } }), stderr: "" }
+    return { code: 2, stdout: "", stderr: 'unknown command "repo settings"' }
+  }
+  const f = await setup({ gilir: old })
+  await startBoxWorker(f.context.ctx, "ses_o", f.worker, f.boxOptions)
+  expect(f.agent.createBodies[0].resources).toEqual({ cpu: 4, memory: 8, disk: 20 })
+  expect(f.box.prompts[0].text).toContain("older gilir")
 })
