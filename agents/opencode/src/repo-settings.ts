@@ -4,7 +4,7 @@ import { lstat, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { dirname, isAbsolute, join, relative, resolve } from "node:path"
 import { promisify } from "node:util"
-import { shQuote } from "./boxgit.ts"
+import { shellQuote } from "./box-git.ts"
 import { DEFAULT_MINIMUMS, type ShapeMinimums } from "./shapes.ts"
 import type { Remote } from "./ssh.ts"
 
@@ -279,7 +279,7 @@ export function redactEnvContents(text: string, files: readonly RepoEnvFile[]): 
   return result
 }
 
-async function gitIgnored(cwd: string, path: string): Promise<boolean> {
+async function isGitIgnored(cwd: string, path: string): Promise<boolean> {
   try {
     await execFileAsync("git", ["-C", cwd, "check-ignore", "-q", "--", path], {
       encoding: "utf8",
@@ -296,7 +296,7 @@ async function gitIgnored(cwd: string, path: string): Promise<boolean> {
   }
 }
 
-function inside(root: string, target: string): boolean {
+function isInside(root: string, target: string): boolean {
   const rel = relative(resolve(root), resolve(target))
   return rel !== "" && !rel.startsWith("..") && !isAbsolute(rel)
 }
@@ -314,7 +314,7 @@ export async function assertEnvPathsIgnoredLocal(
   files: readonly RepoEnvFile[],
 ): Promise<void> {
   for (const { path } of normalizedFiles(files)) {
-    if (!(await gitIgnored(worktree, path))) throw new Error(notIgnoredMessage(path, worktree))
+    if (!(await isGitIgnored(worktree, path))) throw new Error(notIgnoredMessage(path, worktree))
   }
 }
 
@@ -346,12 +346,12 @@ async function assertNoSymlinkPath(root: string, path: string): Promise<void> {
 export async function applyLocalEnvFiles(worktree: string, files: readonly RepoEnvFile[]): Promise<number> {
   const normalized = normalizedFiles(files)
   for (const { path } of normalized) {
-    if (!(await gitIgnored(worktree, path))) throw new Error(notIgnoredMessage(path, worktree))
+    if (!(await isGitIgnored(worktree, path))) throw new Error(notIgnoredMessage(path, worktree))
     await assertNoSymlinkPath(worktree, path)
   }
   for (const { file, path } of normalized) {
     const target = resolve(worktree, path)
-    if (!inside(worktree, target)) {
+    if (!isInside(worktree, target)) {
       throw new Error(`Repository settings env file path ${JSON.stringify(path)} leaves the worktree`)
     }
     await mkdir(dirname(target), { recursive: true })
@@ -376,8 +376,8 @@ export async function applyBoxEnvFiles(input: BoxEnvInput): Promise<number> {
     const target = join(input.worktree, path)
     const output = String(
       await input.remote(
-        `if [ -L ${shQuote(target)} ]; then echo symlink; ` +
-          `elif git -C ${shQuote(input.worktree)} check-ignore -q -- ${shQuote(path)}; then echo ignored; ` +
+        `if [ -L ${shellQuote(target)} ]; then echo symlink; ` +
+          `elif git -C ${shellQuote(input.worktree)} check-ignore -q -- ${shellQuote(path)}; then echo ignored; ` +
           `else echo not-ignored; fi`,
         30_000,
       ),
@@ -410,7 +410,7 @@ export async function applyBoxEnvFiles(input: BoxEnvInput): Promise<number> {
       const parents = [...new Set(normalized.map(({ path }) => dirname(join(destination, path))))]
       try {
         await input.remote(
-          `mkdir -p ${parents.map(shQuote).join(" ")} && tar -xzf - -C ${shQuote(destination)}`,
+          `mkdir -p ${parents.map(shellQuote).join(" ")} && tar -xzf - -C ${shellQuote(destination)}`,
           120_000,
           archive,
         )
@@ -507,12 +507,12 @@ export async function runRemoteSetup(
   // exit marker so a timeout or failure still reaches the brief.
   const script = [
     `tmp=$(mktemp) || exit 1`,
-    `cd ${shQuote(worktree)} || { rm -f "$tmp"; printf '\\n${marker}%s\\n' 1; exit 0; }`,
+    `cd ${shellQuote(worktree)} || { rm -f "$tmp"; printf '\\n${marker}%s\\n' 1; exit 0; }`,
     `if command -v timeout >/dev/null 2>&1; then`,
-    `  timeout -k 5s ${timeoutSeconds}s sh -c ${shQuote(command)} >"$tmp" 2>&1`,
+    `  timeout -k 5s ${timeoutSeconds}s sh -c ${shellQuote(command)} >"$tmp" 2>&1`,
     `  code=$?`,
     `else`,
-    `  sh -c ${shQuote(command)} >"$tmp" 2>&1 &`,
+    `  sh -c ${shellQuote(command)} >"$tmp" 2>&1 &`,
     `  pid=$!`,
     `  ( sleep ${timeoutSeconds} & sp=$!; trap 'kill $sp 2>/dev/null; exit 0' TERM; wait $sp; ` +
       `if kill -0 $pid 2>/dev/null; then echo 1 >"$tmp.timedout"; kill -TERM $pid 2>/dev/null; sleep 1; kill -KILL $pid 2>/dev/null; fi ) &`,

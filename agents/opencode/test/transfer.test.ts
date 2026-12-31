@@ -87,11 +87,11 @@ test("the actual tarball keeps user settings and skills, excluding credentials, 
   expect(plugins).toEqual(["example", "other"])
   const tar = join(home, "setup.tar.gz")
   await writeFile(tar, archive)
-  const exec = promisify(execFile)
-  const files = (await exec("tar", ["-tzf", tar])).stdout.split("\n").filter((p) => p && !p.endsWith("/"))
+  const execFileAsync = promisify(execFile)
+  const files = (await execFileAsync("tar", ["-tzf", tar])).stdout.split("\n").filter((p) => p && !p.endsWith("/"))
   expect(files.sort()).toEqual([
     "./.agents/skills/demo/SKILL.md", "./.config/opencode/opencode.jsonc", "./.config/opencode/plugins/example.ts",
   ])
-  const settings = await exec("tar", ["-xOzf", tar, "./.config/opencode/opencode.jsonc"])
+  const settings = await execFileAsync("tar", ["-xOzf", tar, "./.config/opencode/opencode.jsonc"])
   expect(JSON.parse(settings.stdout)).toEqual({ plugins: ["example"], plugin: ["other"], model: "local/model" })
 })

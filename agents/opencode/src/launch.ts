@@ -592,10 +592,10 @@ async function finishPullRequest(
       : remotes.includes("origin")
         ? "origin"
         : remotes[0]
-  const remoteURL = await git(worktree, ["remote", "get-url", remote])
+  const remoteUrl = await git(worktree, ["remote", "get-url", remote])
     .then((value) => value.trim())
     .catch(() => "")
-  const host = hostOfRemote(remoteURL)
+  const host = hostOfRemote(remoteUrl)
   const tool = host ? prToolForHost(host) : undefined
   if (!tool) {
     return kept(
@@ -627,7 +627,7 @@ async function finishPullRequest(
         : ""
   try {
     const output = await program(tool.command, tool.args(record.branch, record.baseBranch, title, body), worktree)
-    const pullRequestUrl = firstURL(`${output.stdout}\n${output.stderr}`)
+    const pullRequestUrl = firstUrl(`${output.stdout}\n${output.stderr}`)
     if (pullRequestUrl) await saveRecord(git, worktree, { ...record, pullRequestUrl })
     return {
       outcome: "pull-request",
@@ -694,7 +694,7 @@ function blockedText(item: FinishBlocked): string | undefined {
   return isText(item.message) ? `${item.id.trim()}: ${item.message.trim()}` : item.id.trim()
 }
 
-function firstURL(text: string): string | undefined {
+function firstUrl(text: string): string | undefined {
   const match = /(https?:\/\/\S+)/.exec(text)
   return match?.[1]?.replace(/[.,);]+$/, "")
 }

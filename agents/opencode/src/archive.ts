@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url"
 import { promisify } from "node:util"
 import { parse, type ParseError } from "jsonc-parser"
 
-const exec = promisify(execFile)
+const execFileAsync = promisify(execFile)
 const pluginRoot = fileURLToPath(new URL("../", import.meta.url))
 
 function isGilir(entry: unknown, directory: string): boolean {
@@ -18,7 +18,7 @@ function isGilir(entry: unknown, directory: string): boolean {
     resolve(directory, path) === resolve(pluginRoot) || resolve(directory, path) === join(pluginRoot, "src/index.ts")
 }
 
-function excluded(name: string): boolean {
+function isExcluded(name: string): boolean {
   return /^(\.env|\.git$|node_modules$|opencode-gilir\b|opencode\.db\b|(?:auth|credentials?|login)(?:[.-]|$))/i.test(name)
 }
 
@@ -38,7 +38,7 @@ function addedPlugins(entry: unknown, directory: string): string {
 }
 
 async function stage(source: string, target: string, config = false, plugins: string[] = []): Promise<void> {
-  if (excluded(basename(source))) return
+  if (isExcluded(basename(source))) return
   const info = await lstat(source).catch((error) => {
     if (error.code !== "ENOENT") throw error
   })
@@ -91,7 +91,7 @@ export async function setupArchive(home: string, configDir: string, configFile?:
     }
     await stage(join(home, ".agents/skills"), join(staging, ".agents/skills"))
     const flags = process.platform === "darwin" ? ["--no-xattrs"] : []
-    const { stdout } = await exec("tar", [...flags, "-czf", "-", "-C", staging, "."], {
+    const { stdout } = await execFileAsync("tar", [...flags, "-czf", "-", "-C", staging, "."], {
       encoding: "buffer", timeout: 60_000, maxBuffer: 64 * 1024 * 1024,
       env: { PATH: process.env.PATH, COPYFILE_DISABLE: "1" },
     })

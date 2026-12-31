@@ -11,7 +11,7 @@ import {
   runLocalSetup,
   withNotice,
   type WorkerSettingsOptions,
-} from "./reposettings.ts"
+} from "./repo-settings.ts"
 
 export interface Worker {
   readonly task: string

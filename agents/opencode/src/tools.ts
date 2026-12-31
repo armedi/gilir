@@ -18,7 +18,7 @@ function check(valid: boolean, message: string): void {
   if (!valid) throw new Error(message)
 }
 const isText = (value: unknown) => typeof value === "string" && value.trim() !== ""
-const isTaskID = (value: unknown) => typeof value === "string" && /^GILIR-[0-9]+$/.test(value)
+const isTaskId = (value: unknown) => typeof value === "string" && /^GILIR-[0-9]+$/.test(value)
 const isListOf = (value: unknown, valid: (item: unknown) => boolean) => Array.isArray(value) && value.every(valid)
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value)
@@ -93,7 +93,7 @@ export async function addTools(ctx: Plugin.Context): Promise<void> {
       options: OPTIONS,
       execute: async (input, context) => {
         const worker = input as Worker
-        check(isTaskID(worker.task), "task must be a GILIR-<n> ID")
+        check(isTaskId(worker.task), "task must be a GILIR-<n> ID")
         check(isText(worker.title), "title is required")
         check(isText(worker.worktree) && isAbsolute(worker.worktree), "worktree must be an absolute path")
         check(isText(worker.brief), "brief is required")
@@ -320,7 +320,7 @@ export async function addTools(ctx: Plugin.Context): Promise<void> {
         check(prep.repository === undefined || isRepoSelector(prep.repository), "repository must be an ID or path")
         check(prep.createPath === undefined || isText(prep.createPath), "createPath must be non-empty text")
         check(
-          prep.tasks === undefined || isListOf(prep.tasks, isTaskID),
+          prep.tasks === undefined || isListOf(prep.tasks, isTaskId),
           "tasks must be a list of GILIR-<n> IDs",
         )
         check(prep.expectedCommit === undefined || isText(prep.expectedCommit), "expectedCommit must be non-empty text")
@@ -386,7 +386,7 @@ export async function addTools(ctx: Plugin.Context): Promise<void> {
         check(launch.branch === undefined || isText(launch.branch), "branch must be non-empty text")
         check(isText(launch.name) || isText(launch.branch), "name or branch is required")
         check(
-          isListOf(launch.tasks, isTaskID) && (launch.tasks as unknown[]).length > 0,
+          isListOf(launch.tasks, isTaskId) && (launch.tasks as unknown[]).length > 0,
           "tasks must be a non-empty list of GILIR-<n> IDs",
         )
         check(
@@ -536,7 +536,7 @@ export async function addTools(ctx: Plugin.Context): Promise<void> {
         check(isText(prompt), "prompt is required")
         check(isListOf(repos, Number.isInteger), "repos must be a list of integer IDs")
         check(isListOf(projects, Number.isInteger), "projects must be a list of integer IDs")
-        check(isListOf(tasks, isTaskID), "tasks must be a list of GILIR-<n> IDs")
+        check(isListOf(tasks, isTaskId), "tasks must be a list of GILIR-<n> IDs")
         await subscribe(ctx, context.sessionID, { url: origin, prompt, repos, projects, tasks })
         const reachable = await fetch(`${origin}/api/v1/health`, { signal: AbortSignal.timeout(3000) }).then(
           (response) => response.ok,

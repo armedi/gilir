@@ -46,7 +46,7 @@ export async function localGit(cwd: string, args: readonly string[], options: Gi
   }
 }
 
-export const shQuote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`
+export const shellQuote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`
 
 export async function remoteOutput(remote: Remote, command: string, timeoutMs = 60_000): Promise<string> {
   return String((await remote(command, timeoutMs)) ?? "")
@@ -83,7 +83,7 @@ export async function gitStatus(cwd: string): Promise<{ clean: boolean; files: s
 }
 
 export async function boxGitStatus(remote: Remote, worktree: string): Promise<{ head: string; clean: boolean; files: string[] }> {
-  const quoted = shQuote(worktree)
+  const quoted = shellQuote(worktree)
   const head = (await remoteOutput(remote, `git -C ${quoted} rev-parse --verify HEAD`, 30_000)).trim()
   const raw = await remoteOutput(
     remote,
@@ -149,8 +149,8 @@ export async function prepareBoxRepo(input: PrepareBoxRepoInput): Promise<void> 
   const { commonDir, worktree, branch, commit, remote, host, worktree: boxWorktree } = input
   const { root, thin } = await thinClone(commonDir, branch)
   try {
-    const quoted = shQuote(boxWorktree)
-    const parent = shQuote(dirname(worktree))
+    const quoted = shellQuote(boxWorktree)
+    const parent = shellQuote(dirname(worktree))
     await remote(`mkdir -p ${parent} && git init -q -b box ${quoted} && git -C ${quoted} config receive.shallowUpdate true`, 60_000)
     await localGit(
       thin,
@@ -158,9 +158,9 @@ export async function prepareBoxRepo(input: PrepareBoxRepoInput): Promise<void> 
       { env: gitSshEnv(input), redact: [input.key], timeoutMs: 180_000 },
     )
     await remote(
-      `git -C ${quoted} config user.name ${shQuote(input.userName)} && ` +
-        `git -C ${quoted} config user.email ${shQuote(input.userEmail)} && ` +
-        `git -C ${quoted} checkout -q ${shQuote(branch)}`,
+      `git -C ${quoted} config user.name ${shellQuote(input.userName)} && ` +
+        `git -C ${quoted} config user.email ${shellQuote(input.userEmail)} && ` +
+        `git -C ${quoted} checkout -q ${shellQuote(branch)}`,
       60_000,
     )
   } finally {
@@ -312,15 +312,15 @@ export async function copyEnvFiles(input: CopyEnvInput): Promise<number> {
   destinations.add(input.checkoutOnBox ?? source)
   destinations.add(input.worktreeOnBox ?? input.worktree)
   for (const destination of destinations) {
-    const quoted = shQuote(destination)
+    const quoted = shellQuote(destination)
     const parents = [...new Set(files.map((file) => dirname(join(destination, file))))]
-    await input.remote(`mkdir -p ${parents.map(shQuote).join(" ")} && tar -xzf - -C ${quoted}`, 120_000, archive)
+    await input.remote(`mkdir -p ${parents.map(shellQuote).join(" ")} && tar -xzf - -C ${quoted}`, 120_000, archive)
   }
   const worktree = input.worktreeOnBox ?? input.worktree
   const exclude = `${worktree}/.git/info/exclude`
   const patterns = files.map((file) => `/${file.replaceAll("\\", "/")}`)
   await input.remote(
-    `mkdir -p ${shQuote(dirname(exclude))} && printf '%s\n' ${patterns.map(shQuote).join(" ")} >> ${shQuote(exclude)}`,
+    `mkdir -p ${shellQuote(dirname(exclude))} && printf '%s\n' ${patterns.map(shellQuote).join(" ")} >> ${shellQuote(exclude)}`,
     30_000,
   )
   return files.length

@@ -26,7 +26,7 @@ export interface Template {
   disk?: number
 }
 
-export interface SSHKey {
+export interface SshKey {
   id: string
   fingerprint: string
 }
@@ -57,31 +57,31 @@ export class Agent37Error extends Error {
   }
 }
 
-function record(value: unknown): value is Record<string, unknown> {
+function isRecord(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === "object" && !Array.isArray(value)
 }
 
 function instance(value: unknown): Instance {
-  if (!record(value) || typeof value.id !== "string" || !/^[\w-]+$/.test(value.id) || typeof value.status !== "string") {
+  if (!isRecord(value) || typeof value.id !== "string" || !/^[\w-]+$/.test(value.id) || typeof value.status !== "string") {
     throw new Agent37Error("invalid_response")
   }
-  const { id, status, name, metadata, mount_path, resources } = value
+  const { id, status, name, metadata, mount_path: mountPath, resources } = value
   return {
     id, status,
     name: typeof name === "string" ? name : undefined,
-    metadata: record(metadata) ? Object.fromEntries(Object.entries(metadata).filter(
+    metadata: isRecord(metadata) ? Object.fromEntries(Object.entries(metadata).filter(
       (entry): entry is [string, string] => typeof entry[1] === "string",
     )) : undefined,
-    mount_path: typeof mount_path === "string" ? mount_path : undefined,
-    resources: record(resources) && typeof resources.cpu === "number" && typeof resources.memory === "number" &&
+    mount_path: typeof mountPath === "string" ? mountPath : undefined,
+    resources: isRecord(resources) && typeof resources.cpu === "number" && typeof resources.memory === "number" &&
       typeof resources.disk === "number"
       ? { cpu: resources.cpu, memory: resources.memory, disk: resources.disk }
       : undefined,
   }
 }
 
-function sshKey(value: unknown): SSHKey {
-  if (!record(value) || typeof value.id !== "string" || typeof value.fingerprint !== "string") {
+function sshKey(value: unknown): SshKey {
+  if (!isRecord(value) || typeof value.id !== "string" || typeof value.fingerprint !== "string") {
     throw new Agent37Error("invalid_response")
   }
   return { id: value.id, fingerprint: value.fingerprint }
@@ -91,11 +91,11 @@ function templateDisk(value: Record<string, unknown>): number | undefined {
   const direct = [value.disk, value.min_disk, value.disk_gb, value.diskGB]
   for (const candidate of direct) if (typeof candidate === "number" && candidate > 0) return candidate
   for (const nested of [value.resources, value.spec, value.snapshot, value.template]) {
-    if (record(nested) && typeof nested.disk === "number" && nested.disk > 0) return nested.disk
+    if (isRecord(nested) && typeof nested.disk === "number" && nested.disk > 0) return nested.disk
   }
   const revisions = Array.isArray(value.revisions) ? value.revisions : []
   for (const revision of revisions) {
-    if (record(revision) && typeof revision.size_bytes === "number" && revision.size_bytes > 0) {
+    if (isRecord(revision) && typeof revision.size_bytes === "number" && revision.size_bytes > 0) {
       return Math.ceil(revision.size_bytes / (1024 * 1024 * 1024))
     }
   }
@@ -103,7 +103,7 @@ function templateDisk(value: Record<string, unknown>): number | undefined {
 }
 
 function template(value: unknown): Template {
-  if (!record(value) || typeof value.status !== "string" || typeof value.revision !== "number") {
+  if (!isRecord(value) || typeof value.status !== "string" || typeof value.revision !== "number") {
     throw new Agent37Error("invalid_response")
   }
   const disk = templateDisk(value)
@@ -116,7 +116,7 @@ function template(value: unknown): Template {
 }
 
 function list(value: unknown): unknown[] {
-  if (!record(value) || !Array.isArray(value.data)) throw new Agent37Error("invalid_response")
+  if (!isRecord(value) || !Array.isArray(value.data)) throw new Agent37Error("invalid_response")
   return value.data
 }
 
@@ -148,7 +148,7 @@ export function agent37(key: string, base = "https://api.agent37.com/v1") {
       throw new Agent37Error("invalid_response", response.status)
     }
     if (!response.ok) {
-      const code = record(data) && record(data.error) && data.error.code
+      const code = isRecord(data) && isRecord(data.error) && data.error.code
       throw new Agent37Error(
         typeof code === "string" && Object.hasOwn(errors, code) ? code as keyof typeof errors : "request_failed",
         response.status,
@@ -167,9 +167,9 @@ export function agent37(key: string, base = "https://api.agent37.com/v1") {
       template(await request("POST", `instances/${encodeURIComponent(id)}/snapshot`, { name, description })),
     template: async (name: string) => template(await request("GET", `templates/${encodeURIComponent(name)}`)),
     deleteTemplate: async (name: string) => { await request("DELETE", `templates/${encodeURIComponent(name)}`) },
-    registerKey: async (public_key: string, name: string) => {
+    registerKey: async (publicKey: string, name: string) => {
       try {
-        return sshKey(await request("POST", "ssh-keys", { public_key, name }))
+        return sshKey(await request("POST", "ssh-keys", { public_key: publicKey, name }))
       } catch (error) {
         if (!(error instanceof Agent37Error && error.code === "ssh_key_exists")) throw error
       }

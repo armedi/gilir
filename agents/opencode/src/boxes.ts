@@ -27,9 +27,9 @@ import {
   localGit,
   prepareBoxRepo,
   pushTargetToBox,
-  shQuote,
-} from "./boxgit.ts"
-import { boxClient, type BoxClient } from "./boxhttp.ts"
+  shellQuote,
+} from "./box-git.ts"
+import { boxClient, type BoxClient } from "./box-http.ts"
 import { agent37Key } from "./login.ts"
 import { candidateShapes, chooseShape, shapeKey, type BoxShape } from "./shapes.ts"
 import { openTunnel, ssh, sshCommand, sshHost, sshIdentity, type Remote, type Tunnel } from "./ssh.ts"
@@ -44,7 +44,7 @@ import {
   withNotice,
   type RepoEnvFile,
   type WorkerSettingsOptions,
-} from "./reposettings.ts"
+} from "./repo-settings.ts"
 import { reportWorkerNews } from "./subscription.ts"
 import { settings, templateRecordKey } from "./template.ts"
 import {
@@ -67,7 +67,7 @@ const EVENT_TYPES = new Set([
   "form.created",
   "permission.asked",
 ])
-const authFailurePattern = /auth|login|credential|401|unauthor|invalid_grant|oauth/i
+const AUTH_FAILURE = /auth|login|credential|401|unauthor|invalid_grant|oauth/i
 const COPY_LOCKS = Symbol.for("opencode-gilir.copy-locks")
 const sharedCopyLocks: Map<string, Promise<void>> = ((globalThis as any)[COPY_LOCKS] ??= new Map())
 
@@ -590,18 +590,18 @@ async function setupHome(remote: Remote, home: string, mountPath?: string): Prom
   if (mount && !inside) {
     const boxHome = `${mount}/box-home`
     await remote(
-      `mkdir -p ${shQuote(boxHome)} ${shQuote(home)} && mount --bind ${shQuote(boxHome)} ${shQuote(home)}`,
+      `mkdir -p ${shellQuote(boxHome)} ${shellQuote(home)} && mount --bind ${shellQuote(boxHome)} ${shellQuote(home)}`,
       60_000,
     )
   } else {
-    await remote(`mkdir -p ${shQuote(home)}`, 60_000)
+    await remote(`mkdir -p ${shellQuote(home)}`, 60_000)
   }
   if (home.replace(/\/+$/, "") !== "/root") {
     // The template keeps global config and skills under /root; bring them to
     // the worker's HOME, which has the same path as on this machine.
     await remote(
       `for dir in .config .agents; do ` +
-        `if [ -d "/root/$dir" ] && [ ! -e ${shQuote(home)}"/$dir" ]; then cp -a "/root/$dir" ${shQuote(home)}"/"; fi; ` +
+        `if [ -d "/root/$dir" ] && [ ! -e ${shellQuote(home)}"/$dir" ]; then cp -a "/root/$dir" ${shellQuote(home)}"/"; fi; ` +
         `done`,
       60_000,
     )
@@ -799,10 +799,10 @@ export async function startBoxWorker(
     if (setup) brief = briefWithSetupFailure(brief, setup, redactFiles, timeoutMs)
 
     const serverCommand =
-      `cd ${shQuote(worker.worktree)} || exit 1\n` +
-      `HOME=${shQuote(home)} OPENCODE_PASSWORD=${shQuote(password)} ` +
+      `cd ${shellQuote(worker.worktree)} || exit 1\n` +
+      `HOME=${shellQuote(home)} OPENCODE_PASSWORD=${shellQuote(password)} ` +
       `nohup sh -c 'while :; do opencode serve --port 4096; sleep 1; done' ` +
-      `>${shQuote(join(home, "server.log"))} 2>&1 </dev/null &`
+      `>${shellQuote(join(home, "server.log"))} 2>&1 </dev/null &`
     try {
       await remote(serverCommand, 60_000)
     } catch (error) {
@@ -1124,7 +1124,7 @@ async function copyBoxOutputFiles(
       let output: string | void
       try {
         output = await remote(
-          `if [ -f ${shQuote(source)} ]; then printf '__GILIR_PRESENT__'; base64 < ${shQuote(source)}; else printf '__GILIR_MISSING__'; fi`,
+          `if [ -f ${shellQuote(source)} ]; then printf '__GILIR_PRESENT__'; base64 < ${shellQuote(source)}; else printf '__GILIR_MISSING__'; fi`,
           60_000,
         )
       } catch (error) {
@@ -1346,7 +1346,7 @@ async function look(manager: BoxManager, record: BoxRecord): Promise<void> {
   const failedOverLogin =
     (observation.outcome === "failed" || observation.status.state === "failed") &&
     observation.error !== undefined &&
-    authFailurePattern.test(observation.error)
+    AUTH_FAILURE.test(observation.error)
   const due = credentialCheckedAt === undefined || now - credentialCheckedAt >= (options.credentialCheckMs ?? 3_600_000)
   if (due || (failedOverLogin && reloginFor !== failureKey)) {
     try {

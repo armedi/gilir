@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test"
-import { execFile as execFileCb, spawn } from "node:child_process"
+import { execFile, spawn } from "node:child_process"
 import { existsSync } from "node:fs"
 import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
@@ -8,13 +8,13 @@ import { promisify } from "node:util"
 import { agent37, Agent37Error } from "../src/agent37.ts"
 import type { BoxOptions } from "../src/boxes.ts"
 import { boxStatus, closeBoxes, listBoxRecords, serveBoxes, startBoxWorker, sweepBoxes } from "../src/boxes.ts"
-import { copyEnvFiles, localGit } from "../src/boxgit.ts"
+import { copyEnvFiles, localGit } from "../src/box-git.ts"
 import { serveSubscriptions, subscribe } from "../src/subscription.ts"
 import { workerBackend } from "../src/backend.ts"
 import { startWorker } from "../src/worker.ts"
-import type { GilirCommandResult, GilirRunner } from "../src/reposettings.ts"
+import type { GilirCommandResult, GilirRunner } from "../src/repo-settings.ts"
 
-const execFile = promisify(execFileCb)
+const execFileAsync = promisify(execFile)
 const cleanups: (() => unknown)[] = []
 afterEach(async () => {
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup()
@@ -49,7 +49,7 @@ function memoryStorage() {
 }
 
 async function git(cwd: string, args: string[]): Promise<string> {
-  const result = await execFile("git", ["-C", cwd, ...args], {
+  const result = await execFileAsync("git", ["-C", cwd, ...args], {
     encoding: "utf8",
     env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
   })
@@ -1206,14 +1206,14 @@ test("only repository-ignored .env files without secrets are copied, and they st
     },
   })
   expect(commands.filter((item) => item.input).length).toBe(2)
-  const list = (await execFile("tar", ["-tzf", archivePath], { encoding: "utf8" })).stdout
+  const list = (await execFileAsync("tar", ["-tzf", archivePath], { encoding: "utf8" })).stdout
   expect(list).toContain(".env\n")
   expect(list).toContain("nested/.env.local\n")
   expect(list).not.toContain(".env.info")
   expect(list).not.toContain(".env.key")
   expect(commands.some((item) => item.command.includes(".git/info/exclude") && item.command.includes("/.env"))).toBe(true)
   await mkdir(join(r.root, "extract"), { recursive: true })
-  await execFile("tar", ["-xzf", archivePath, "-C", join(r.root, "extract")])
+  await execFileAsync("tar", ["-xzf", archivePath, "-C", join(r.root, "extract")])
   expect(await Bun.file(join(r.root, "extract/nested/.env.local")).text()).toBe("OTHER=two\n")
   expect(await localGit(r.main, ["status", "--porcelain"])).not.toContain(".env")
 })

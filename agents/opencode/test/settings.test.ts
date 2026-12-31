@@ -12,7 +12,7 @@ import {
   redactEnvContents,
   shapeMinimums,
   type GilirRunner,
-} from "../src/reposettings.ts"
+} from "../src/repo-settings.ts"
 import { startWorker } from "../src/worker.ts"
 
 const execFileAsync = promisify(execFile)

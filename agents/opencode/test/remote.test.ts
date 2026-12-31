@@ -13,16 +13,16 @@ import { startWorker } from "../src/worker.ts"
 const execFileAsync = promisify(execFile)
 const cleanups: (() => unknown)[] = []
 const originalPath = process.env.PATH
-const originalURL = process.env.GILIR_URL
+const originalUrl = process.env.GILIR_URL
 
 afterEach(async () => {
   process.env.PATH = originalPath
-  if (originalURL === undefined) delete process.env.GILIR_URL
-  else process.env.GILIR_URL = originalURL
+  if (originalUrl === undefined) delete process.env.GILIR_URL
+  else process.env.GILIR_URL = originalUrl
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup()
 })
 
-const shq = (value: string) => `'${value.replaceAll("'", "'\\''")}'`
+const shellQuote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`
 
 async function git(cwd: string, args: readonly string[]): Promise<string> {
   const result = await execFileAsync("git", ["-C", cwd, ...args], {
@@ -92,7 +92,7 @@ async function fixture() {
     join(bin, "ssh"),
     `#!/bin/sh
 if [ "$1" = "-G" ]; then
-  exec ${shq(realSsh)} "$@"
+  exec ${shellQuote(realSsh)} "$@"
 fi
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -107,8 +107,8 @@ if [ "$host" != "test-server" ]; then
   echo "unexpected ssh host: $host" >&2
   exit 255
 fi
-export HOME=${shq(serverHome)}
-export PATH=${shq(bin)}:"$PATH"
+export HOME=${shellQuote(serverHome)}
+export PATH=${shellQuote(bin)}:"$PATH"
 exec sh -c "$*"
 `,
     { mode: 0o755 },
@@ -116,8 +116,8 @@ exec sh -c "$*"
   await writeFile(
     join(bin, "gilir"),
     `#!/bin/sh
-printf '%s\\t%s\\n' "\${GILIR_URL-}" "$*" >> ${shq(gilirLog)}
-state=${shq(reposJson)}
+printf '%s\\t%s\\n' "\${GILIR_URL-}" "$*" >> ${shellQuote(gilirLog)}
+state=${shellQuote(reposJson)}
 case "$1 $2" in
   "repo list")
     cat "$state"
@@ -147,7 +147,7 @@ esac
   await writeFile(
     join(bin, "opencode"),
     `#!/bin/sh
-printf '%s\\n' "$*" >> ${shq(opencodeLog)}
+printf '%s\\n' "$*" >> ${shellQuote(opencodeLog)}
 op="api $2"
 shift 2
 param=""
@@ -161,7 +161,7 @@ while [ $# -gt 0 ]; do
 done
 case "$op" in
   "api session.create")
-    n_file=${shq(state)}/session-count
+    n_file=${shellQuote(state)}/session-count
     n=$(cat "$n_file" 2>/dev/null || echo 0)
     n=$((n+1))
     printf '%s' "$n" > "$n_file"

@@ -61,7 +61,7 @@ function installPlugins(plugins: readonly string[]): string {
   return `set -e\ncd /root\n${commands.join("\n")}`
 }
 
-async function deleteVM(api: Agent37, id: string, pollMs: number) {
+async function deleteVm(api: Agent37, id: string, pollMs: number) {
   for (let attempt = 1; ; attempt++) {
     try {
       return await api.deleteInstance(id)
@@ -74,7 +74,7 @@ async function deleteVM(api: Agent37, id: string, pollMs: number) {
   }
 }
 
-async function createVM(api: Agent37, template: string, region: string | undefined, pollMs: number) {
+async function createVm(api: Agent37, template: string, region: string | undefined, pollMs: number) {
   const build = randomUUID()
   const name = `gilir-build-${build}`
   try {
@@ -96,7 +96,7 @@ async function createVM(api: Agent37, template: string, region: string | undefin
         const matches = (await api.instances()).filter((vm) =>
           vm.name === name && vm.metadata?.gilir === "template-build" && vm.metadata.build === build)
         if (!matches.length) continue
-        await Promise.all(matches.map((vm) => deleteVM(api, vm.id, pollMs)))
+        await Promise.all(matches.map((vm) => deleteVm(api, vm.id, pollMs)))
         found = true
         break
       }
@@ -108,7 +108,7 @@ async function createVM(api: Agent37, template: string, region: string | undefin
   }
 }
 
-async function waitForSSH(api: Agent37, vm: Instance, run: Remote, pollMs: number, signal?: AbortSignal) {
+async function waitForSsh(api: Agent37, vm: Instance, run: Remote, pollMs: number, signal?: AbortSignal) {
   const deadline = Date.now() + 180_000
   let lastError: unknown
   while (Date.now() < deadline) {
@@ -164,11 +164,11 @@ export async function buildTemplate(ctx: Plugin.Context, options: BuildOptions =
   const identity = await sshIdentity(join(data, "gilir/agent37"))
   await api.registerKey(identity.publicKey, "opencode-gilir")
   signal?.throwIfAborted()
-  const vm = await createVM(api, template, region, pollMs)
+  const vm = await createVm(api, template, region, pollMs)
   let failure: unknown
   try {
     const run = (options.ssh ?? ssh)(vm.id, identity.path, key, undefined, signal)
-    await waitForSSH(api, vm, run, pollMs, signal)
+    await waitForSsh(api, vm, run, pollMs, signal)
     await run(install(version), 10 * 60_000)
     await run("tar -xzf - -C /root", 120_000, archive)
     if (plugins.length) await run(installPlugins(plugins), 10 * 60_000)
@@ -187,7 +187,7 @@ export async function buildTemplate(ctx: Plugin.Context, options: BuildOptions =
     throw error
   } finally {
     try {
-      await deleteVM(api, vm.id, pollMs)
+      await deleteVm(api, vm.id, pollMs)
     } catch (cleanup) {
       if (failure) throw new Error(`${failure}. ${cleanup}`)
       throw cleanup

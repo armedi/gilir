@@ -36,8 +36,8 @@ async function fixture(failure?: "install" | "create" | "unknown" | "snapshot" |
       requests.push(`${req.method} ${path}`)
       if (req.headers.get("Authorization") !== `Bearer ${secret}`) return new Response(null, { status: 401 })
       if (path === "/v1/ssh-keys" && req.method === "POST") {
-        const { public_key } = await req.json() as any
-        if (!public_key.startsWith("ssh-ed25519 ")) return new Response(null, { status: 400 })
+        const { public_key: publicKey } = await req.json() as any
+        if (!publicKey.startsWith("ssh-ed25519 ")) return new Response(null, { status: 400 })
         return Response.json({ id: "key", fingerprint: "SHA256:example" })
       }
       if (path === "/v1/instances" && req.method === "POST") {

@@ -6,7 +6,7 @@ import { join } from "node:path"
 import { fileURLToPath } from "node:url"
 import { promisify } from "node:util"
 
-const exec = promisify(execFile)
+const execFileAsync = promisify(execFile)
 
 /** Publish the private key atomically: multiple OpenCode locations can build at once. */
 export async function sshIdentity(directory: string) {
@@ -20,7 +20,7 @@ export async function sshIdentity(directory: string) {
     const staging = await mkdtemp(join(directory, "generate-"))
     try {
       const key = join(staging, "key")
-      await exec("ssh-keygen", ["-q", "-t", "ed25519", "-N", "", "-C", "gilir", "-f", key], { timeout: 10_000 })
+      await execFileAsync("ssh-keygen", ["-q", "-t", "ed25519", "-N", "", "-C", "gilir", "-f", key], { timeout: 10_000 })
       await link(key, path).catch((error) => {
         if (error.code !== "EEXIST") throw error
       })
@@ -29,7 +29,7 @@ export async function sshIdentity(directory: string) {
     }
   }
   // Derive from the winner even after a crash between publishing the two files.
-  const publicKey = (await exec("ssh-keygen", ["-y", "-P", "", "-f", path], { timeout: 10_000 })).stdout.trim()
+  const publicKey = (await execFileAsync("ssh-keygen", ["-y", "-P", "", "-f", path], { timeout: 10_000 })).stdout.trim()
   await writeFile(`${path}.pub`, `${publicKey}\n`, { mode: 0o600 })
   await chmod(`${path}.pub`, 0o600)
   return { path, publicKey }
@@ -174,7 +174,7 @@ function canConnect(port: number): Promise<boolean> {
 export async function openTunnel(id: string, identity: string, key: string, options: TunnelOptions = {}): Promise<Tunnel> {
   const preload = new URL("./tunnel.mjs", import.meta.url).href
   const bin = agent37Bin(options.bin)
-  const optionsSSH = sshOptions(id, identity, preload, bin)
+  const connectionOptions = sshOptions(id, identity, preload, bin)
   const port = options.port ?? (await freePort())
   const remotePort = options.remotePort ?? 4096
   const directory = await mkdtemp(join(tmpdir(), "gilir-tunnel-"))
@@ -188,7 +188,7 @@ export async function openTunnel(id: string, identity: string, key: string, opti
   })
 
   const args = [
-    "-F", "/dev/null", "-i", identity, ...optionsSSH.flatMap((o) => ["-o", o]),
+    "-F", "/dev/null", "-i", identity, ...connectionOptions.flatMap((o) => ["-o", o]),
     "-N", "-o", "ExitOnForwardFailure=yes",
     "-L", `127.0.0.1:${port}:127.0.0.1:${remotePort}`,
     `root@${sshHost(id)}`,
