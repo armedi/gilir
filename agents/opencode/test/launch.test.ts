@@ -181,7 +181,7 @@ test("two runs land worker branches into one shared integration branch one at a 
   expect((await git(integration.worktree, ["status", "--porcelain"])).trim()).toBe("")
   const again = await land({ worktree: integration.worktree, branch: "worker-a", title: "Add a" })
   expect(again.already).toBe(true)
-  expect(again.head).toBe(b.head)
+  expect(again.head).toBe(finalHead)
 })
 
 test("land rechecks the target branch and source commit under the lock", async () => {

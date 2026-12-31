@@ -1,4 +1,5 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto"
+import { readFile } from "node:fs/promises"
 import { homedir } from "node:os"
 import { join } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
@@ -14,6 +15,7 @@ import type {
 } from "./backend.ts"
 import {
   boxGitStatus,
+  changedFilesFromInput,
   collectBoxRepo,
   copyEnvFiles,
   gitBranch,
@@ -28,8 +30,20 @@ import {
 } from "./boxgit.ts"
 import { boxClient, type BoxClient } from "./boxhttp.ts"
 import { agent37Key } from "./login.ts"
-import { DEFAULT_MINIMUMS, candidateShapes, chooseShape, shapeKey, type BoxShape } from "./shapes.ts"
+import { candidateShapes, chooseShape, shapeKey, type BoxShape } from "./shapes.ts"
 import { openTunnel, ssh, sshCommand, sshHost, sshIdentity, type Remote, type Tunnel } from "./ssh.ts"
+import {
+  DEFAULT_SETUP_TIMEOUT_MS,
+  applyBoxEnvFiles,
+  assertEnvPathsIgnoredLocal,
+  briefWithSetupFailure,
+  loadWorkerSettings,
+  runRemoteSetup,
+  shapeMinimums,
+  withNotice,
+  type RepoEnvFile,
+  type WorkerSettingsOptions,
+} from "./reposettings.ts"
 import { reportWorkerNews } from "./subscription.ts"
 import { settings, templateRecordKey } from "./template.ts"
 import type { Worker } from "./worker.ts"
@@ -76,7 +90,7 @@ export interface BoxRecord {
   outbox?: Array<{ id: string; reason: string }>
 }
 
-export interface BoxOptions {
+export interface BoxOptions extends WorkerSettingsOptions {
   agent37Api?: Agent37
   baseURL?: string
   /** Gilir origin used to check whether a box's task is done during a sweep. */
@@ -589,6 +603,7 @@ export async function startBoxWorker(
 ): Promise<string> {
   const manager = managerFor(ctx, options)
   const auth = await requireAuth(ctx, options)
+  const { settings: repoSettings, notice } = await loadWorkerSettings(ctx, worker.task, options)
   const { template, region } = settings(ctx.options?.agent37)
   let templateInfo: Template
   try {
@@ -612,8 +627,10 @@ export async function startBoxWorker(
     templateInfo.disk ??
     (isRecord(remembered) && typeof remembered.disk === "number" ? remembered.disk : undefined) ??
     0
-  const minimum = DEFAULT_MINIMUMS
+  const minimum = shapeMinimums(repoSettings)
   if (!candidateShapes(minimum, templateDisk).length) chooseShape(minimum, { templateDisk })
+  // Fail before buying a box when a settings env path could be committed.
+  await assertEnvPathsIgnoredLocal(worker.worktree, repoSettings.envFiles)
 
   const branch = await gitBranch(worker.worktree)
   const commit = await gitHead(worker.worktree)
@@ -715,14 +732,36 @@ export async function startBoxWorker(
       userName: user.name,
       userEmail: user.email,
     })
+    const copiedEnvContents: RepoEnvFile[] = []
+    for (const path of await changedFilesFromInput(worker.worktree, checkout).catch(() => [])) {
+      const content = await readFile(join(checkout, path), "utf8").catch(() => undefined)
+      if (content !== undefined) copiedEnvContents.push({ path, content })
+    }
+    const boxSecrets = [auth.key, login.refresh].filter(Boolean)
     await copyEnvFiles({
       remote,
       checkout,
       worktree: worker.worktree,
       checkoutOnBox: checkout,
       worktreeOnBox: worker.worktree,
-      secrets: [auth.key, login.refresh],
+      secrets: boxSecrets,
     })
+    const boxEnvFiles = repoSettings.envFiles.filter(
+      (file) => !boxSecrets.some((secret) => file.content.includes(secret)),
+    )
+    await applyBoxEnvFiles({
+      remote,
+      worktree: worker.worktree,
+      checkout,
+      files: boxEnvFiles,
+    })
+    const timeoutMs = options.setupTimeoutMs ?? DEFAULT_SETUP_TIMEOUT_MS
+    const setup = repoSettings.setup
+      ? await runRemoteSetup(remote, worker.worktree, repoSettings.setup, timeoutMs)
+      : undefined
+    const redactFiles = [...repoSettings.envFiles, ...copiedEnvContents]
+    let brief = withNotice(worker.brief, notice)
+    if (setup) brief = briefWithSetupFailure(brief, setup, redactFiles, timeoutMs)
 
     const serverCommand =
       `cd ${shQuote(worker.worktree)} || exit 1\n` +
@@ -751,9 +790,9 @@ export async function startBoxWorker(
     record.phase = "running"
     await writeRecord(ctx, record)
     try {
-      await client.prompt(session.id, worker.brief)
+      await client.prompt(session.id, brief)
     } catch (error) {
-      throw new Error(redact((error as Error).message, [worker.brief, password, auth.key]))
+      throw new Error(redact((error as Error).message, [brief, password, auth.key]))
     }
     manager.unmarkProvisioning(instance.id)
     manager.ensureWatch(record)
@@ -829,6 +868,16 @@ function formatError(error: unknown): string | undefined {
     }
   }
   return String(error)
+}
+
+const OUT_OF_MEMORY = /out of memory|\boom\b|oom[-_ ]?kill|enomem|cannot allocate memory|allocation failed|heap limit/i
+
+function withMemoryHint(error: string | undefined): string | undefined {
+  if (!error || !OUT_OF_MEMORY.test(error) || /memory setting/i.test(error)) return error
+  return (
+    `${error} The box ran out of memory; raise the repository's memory setting with ` +
+    "`gilir repo settings <repo-id> --memory <gb>`."
+  )
 }
 
 function messagesOfRemote(raw: any[]): { text?: string; error?: string; errorAt?: number } {
@@ -915,10 +964,10 @@ async function observeBox(client: BoxClient, record: BoxRecord, options: BoxOpti
   else if (activeInWorktree) state = "running"
   else if (terminal) {
     state = terminal
-    if (terminal === "failed") error = messages.error ?? "session failed"
+    if (terminal === "failed") error = withMemoryHint(messages.error ?? "session failed") ?? "session failed"
   } else if (currentError) {
     state = "failed"
-    error = messages.error ?? "session failed"
+    error = withMemoryHint(messages.error ?? "session failed") ?? "session failed"
   } else if (stopped) state = "stopped"
 
   return {

@@ -3,6 +3,15 @@ import { setTimeout as sleep } from "node:timers/promises"
 import type { Plugin } from "@opencode/plugin"
 import { startBoxWorker, type BoxOptions } from "./boxes.ts"
 import { defaultGit, type GitRunner } from "./launch.ts"
+import {
+  DEFAULT_SETUP_TIMEOUT_MS,
+  applyLocalEnvFiles,
+  briefWithSetupFailure,
+  loadWorkerSettings,
+  runLocalSetup,
+  withNotice,
+  type WorkerSettingsOptions,
+} from "./reposettings.ts"
 
 export interface Worker {
   readonly task: string
@@ -66,12 +75,23 @@ export async function startWorker(
     const connection = await ctx.integration?.connection?.active?.("agent37")
     if (connection) return startBoxWorker(ctx, orchestrator, worker, options)
   }
-  return startLocalWorker(ctx, orchestrator, worker)
+  return startLocalWorker(ctx, orchestrator, worker, options)
 }
 
 /** Start a top-level local session in the worktree and return its ID. */
-export async function startLocalWorker(ctx: Plugin.Context, orchestrator: string, worker: Worker): Promise<string> {
-  const { task, title, worktree, brief, model } = worker
+export async function startLocalWorker(
+  ctx: Plugin.Context,
+  orchestrator: string,
+  worker: Worker,
+  options: WorkerSettingsOptions = {},
+): Promise<string> {
+  const { task, title, worktree, model } = worker
+  const { settings, notice } = await loadWorkerSettings(ctx, task, options)
+  await applyLocalEnvFiles(worktree, settings.envFiles)
+  const timeoutMs = options.setupTimeoutMs ?? DEFAULT_SETUP_TIMEOUT_MS
+  const setup = settings.setup ? await runLocalSetup(worktree, settings.setup, timeoutMs) : undefined
+  let brief = withNotice(worker.brief, notice)
+  if (setup) brief = briefWithSetupFailure(brief, setup, settings.envFiles, timeoutMs)
   const { id: sessionID } = await ctx.session.create({
     title: `${task} ${title}`,
     location: { directory: worktree },
