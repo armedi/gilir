@@ -2,6 +2,7 @@ import { isAbsolute } from "node:path"
 import type { Plugin } from "@opencode/plugin"
 import { workerBackend, type FormAnswer, type PermissionDecision, type WorkerAction } from "./backend.ts"
 import { finishLaunch, land as landBranch, startLaunch, type FinishBlocked, type FinishMode } from "./launch.ts"
+import { prepareRemote, remoteHost, startRemoteLaunch, type RemoteStorage } from "./remote.ts"
 import { subscribe, unsubscribe, type Subscription } from "./subscription.ts"
 import { buildTemplate } from "./template.ts"
 import { startWorker, type Worker } from "./worker.ts"
@@ -36,9 +37,23 @@ const isPermission = (value: unknown): value is { request: string; decision: Per
   isText(value.request) &&
   (value.decision === "once" || value.decision === "always" || value.decision === "reject") &&
   (value.message === undefined || typeof value.message === "string")
+const isRepoSelector = (value: unknown) =>
+  isText(value) || (typeof value === "number" && Number.isInteger(value) && value > 0)
+
+function remoteStorage(ctx: Plugin.Context): RemoteStorage | undefined {
+  const storage = ctx.storage
+  if (!storage) return undefined
+  return {
+    get: async (key) => storage.get(key),
+    set: async (key, value) => {
+      await storage.set(key, value as any)
+    },
+  }
+}
 
 /** Add the tools for the Gilir skills. */
 export async function addTools(ctx: Plugin.Context): Promise<void> {
+  const remote = remoteHost(ctx.options)
   await ctx.tool.transform((editor) => {
     editor.namespace({
       name: "gilir",
@@ -244,11 +259,73 @@ export async function addTools(ctx: Plugin.Context): Promise<void> {
       },
     })
     editor.add({
+      name: "prepare_remote",
+      description:
+        "For the gilir:write and gilir:launch skills. With a remote configured, resolve the server repository for the " +
+        "checkout by its first commit and, once task IDs are given, push the checkout commit to " +
+        "refs/gilir/<task>/base on the server. Returns JSON with kind local, remote, ambiguous or unknown; retry with " +
+        "repository or createPath after asking the user. Without a remote it only returns kind local.",
+      input: {
+        type: "object",
+        properties: {
+          checkout: WORKTREE,
+          repository: {
+            anyOf: [{ type: "string", minLength: 1 }, { type: "integer", minimum: 1 }],
+            description: "Server repository ID or path when the match is ambiguous",
+          },
+          createPath: {
+            type: "string",
+            minLength: 1,
+            description: "Absolute server path to create the repository at, after the user agrees",
+          },
+          tasks: {
+            type: "array",
+            items: TASK_ID,
+            description: "Task IDs whose base commit should be published",
+          },
+          expectedCommit: {
+            type: "string",
+            minLength: 1,
+            description: "The commit captured before the tasks were written",
+          },
+        },
+        required: ["checkout"],
+        additionalProperties: false,
+      },
+      options: OPTIONS,
+      execute: async (input) => {
+        const prep = input as Record<string, unknown>
+        check(isText(prep.checkout) && isAbsolute(prep.checkout as string), "checkout must be an absolute path")
+        check(prep.repository === undefined || isRepoSelector(prep.repository), "repository must be an ID or path")
+        check(prep.createPath === undefined || isText(prep.createPath), "createPath must be non-empty text")
+        check(
+          prep.tasks === undefined || isListOf(prep.tasks, isTaskID),
+          "tasks must be a list of GILIR-<n> IDs",
+        )
+        check(prep.expectedCommit === undefined || isText(prep.expectedCommit), "expectedCommit must be non-empty text")
+        if (!remote) return { content: JSON.stringify({ kind: "local" }, null, 2) }
+        const storage = remoteStorage(ctx)
+        const result = await prepareRemote(
+          {
+            checkout: prep.checkout as string,
+            ...(prep.repository === undefined ? {} : { repository: prep.repository as string | number }),
+            ...(prep.createPath === undefined ? {} : { createPath: prep.createPath as string }),
+            ...(prep.tasks === undefined ? {} : { tasks: prep.tasks as string[] }),
+            ...(prep.expectedCommit === undefined ? {} : { expectedCommit: prep.expectedCommit as string }),
+          },
+          remote,
+          storage ? { storage } : {},
+        )
+        return { content: JSON.stringify(result, null, 2) }
+      },
+    })
+    editor.add({
       name: "start_launch",
       description:
         "For the gilir:launch skill only. Create a new integration branch `gilir/<short-name>` and its worktree from the " +
         "clean checkout, or join an existing integration branch with `branch`, then start a separate top-level session " +
-        "that follows gilir:run for exactly these task IDs. Returns its session ID and the branch details as JSON.",
+        "that follows gilir:run for exactly these task IDs. With a remote plugin option, the branch and run session are " +
+        "on the server over SSH. Returns its session ID and the branch details as JSON.",
       input: {
         type: "object",
         properties: {
@@ -259,6 +336,20 @@ export async function addTools(ctx: Plugin.Context): Promise<void> {
           mode: FINISH_MODE,
           title: { type: "string", minLength: 1, description: "Launch title, used for the pull request" },
           instructions: { type: "string", description: "The user's standing instructions" },
+          repository: {
+            anyOf: [{ type: "string", minLength: 1 }, { type: "integer", minimum: 1 }],
+            description: "Server repository ID or path when remote matching is ambiguous",
+          },
+          createPath: {
+            type: "string",
+            minLength: 1,
+            description: "Absolute server path to create the repository at, after the user agrees",
+          },
+          expectedCommit: {
+            type: "string",
+            minLength: 1,
+            description: "The commit captured when the tasks were prepared",
+          },
         },
         required: ["checkout", "tasks", "mode"],
         additionalProperties: false,
@@ -286,7 +377,10 @@ export async function addTools(ctx: Plugin.Context): Promise<void> {
           launch.instructions === undefined || typeof launch.instructions === "string",
           "instructions must be text",
         )
-        const result = await startLaunch(ctx, {
+        check(launch.repository === undefined || isRepoSelector(launch.repository), "repository must be an ID or path")
+        check(launch.createPath === undefined || isText(launch.createPath), "createPath must be non-empty text")
+        check(launch.expectedCommit === undefined || isText(launch.expectedCommit), "expectedCommit must be non-empty text")
+        const local = {
           checkout: launch.checkout as string,
           ...(launch.name === undefined ? {} : { name: launch.name as string }),
           ...(launch.branch === undefined ? {} : { branch: launch.branch as string }),
@@ -294,7 +388,22 @@ export async function addTools(ctx: Plugin.Context): Promise<void> {
           mode: launch.mode as FinishMode,
           ...(launch.title === undefined ? {} : { title: launch.title as string }),
           ...(launch.instructions === undefined ? {} : { instructions: launch.instructions as string }),
-        })
+        }
+        if (!remote) {
+          const result = await startLaunch(ctx, local)
+          return { content: JSON.stringify(result, null, 2), metadata: { sessionID: result.sessionID } }
+        }
+        const storage = remoteStorage(ctx)
+        const result = await startRemoteLaunch(
+          {
+            ...local,
+            ...(launch.repository === undefined ? {} : { repository: launch.repository as string | number }),
+            ...(launch.createPath === undefined ? {} : { createPath: launch.createPath as string }),
+            ...(launch.expectedCommit === undefined ? {} : { expectedCommit: launch.expectedCommit as string }),
+          },
+          remote,
+          storage ? { storage } : {},
+        )
         return { content: JSON.stringify(result, null, 2), metadata: { sessionID: result.sessionID } }
       },
     })

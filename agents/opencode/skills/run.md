@@ -51,7 +51,7 @@ With a cutoff, check `date` first; once passed, skip to Drain. Free slots are co
 ## Start a worker
 
 1. `gilir claim <id> --json`.
-2. **Worktree.** Reuse the recorded `worktree` when there is one: if its directory is gone, `gilir block`; if the task was blocked only for its landing, go to Land. Otherwise create it from the active checkout's HEAD (`from` matters, because the default may start from another branch):
+2. **Worktree.** Reuse the recorded `worktree` when there is one: if its directory is gone, `gilir block`; if the task was blocked only for its landing, go to Land. If `refs/gilir/<id>/base` exists in the repository, check that the active checkout's branch contains it (`git merge-base --is-ancestor refs/gilir/<id>/base HEAD`). If not, `gilir block <id> --message` with the branch and recorded commit that it lacks, and move on to the next task. Otherwise create the worktree from the active checkout's HEAD (`from` matters, because the default may start from another branch):
 
    ```sh
    opencode api location.get --param 'location[directory]=<active checkout>'   # project.id
@@ -59,7 +59,7 @@ With a cutoff, check `date` first; once passed, skip to Drain. Free slots are co
    ```
 
    Its HEAD must equal the active checkout's.
-3. **Session.** Start workers only with `tools.gilir.start_worker`. Pass `model` only when the user named one, as the exact reference from `tools.opencode.models`.
+3. **Session.** Start workers only with `tools.gilir.start_worker`. Pass `model` only when the user named one, as the exact reference from `tools.opencode.models`. If `start_worker` refuses because the worktree's branch does not contain the task's recorded commit, `gilir block <id> --message` with that reason and move on.
 4. `gilir session add <id> <sid> --worktree <worktree>` (pass `--url` if known).
 5. Report the task ID, session ID and worktree path.
 

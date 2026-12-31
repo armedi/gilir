@@ -1,6 +1,7 @@
 import { stat } from "node:fs/promises"
 import { setTimeout as sleep } from "node:timers/promises"
 import type { Plugin } from "@opencode/plugin"
+import { defaultGit, type GitRunner } from "./launch.ts"
 
 export interface Worker {
   readonly task: string
@@ -11,11 +12,45 @@ export interface Worker {
   readonly model?: string
 }
 
+/** Refuse a worker whose branch lacks the commit the task was written against. */
+export async function checkTaskBase(task: string, worktree: string, git: GitRunner = defaultGit): Promise<void> {
+  const ref = `refs/gilir/${task}/base`
+  try {
+    await git(worktree, ["show-ref", "--verify", "--quiet", ref])
+  } catch (error) {
+    const code = (error as { code?: unknown }).code
+    if (code === 1 || code === "1") return
+    throw error
+  }
+  const base = (await git(worktree, ["rev-parse", "--verify", `${ref}^{commit}`])).trim()
+  const head = (await git(worktree, ["rev-parse", "--verify", "HEAD"])).trim()
+  if (await isAncestor(git, worktree, base, head)) return
+  const branch = await git(worktree, ["symbolic-ref", "--quiet", "--short", "HEAD"]).then(
+    (value) => value.trim(),
+    () => "HEAD",
+  )
+  throw new Error(
+    `Task ${task}: branch ${branch} does not contain the task's recorded commit ${base}. Block the task with this reason.`,
+  )
+}
+
+async function isAncestor(git: GitRunner, cwd: string, ancestor: string, descendant: string): Promise<boolean> {
+  try {
+    await git(cwd, ["merge-base", "--is-ancestor", ancestor, descendant])
+    return true
+  } catch (error) {
+    const code = (error as { code?: unknown }).code
+    if (code === 1 || code === "1") return false
+    throw error
+  }
+}
+
 /** Start a top-level session in the worktree and return its ID. Nothing is left behind on failure. */
 export async function startWorker(ctx: Plugin.Context, orchestrator: string, worker: Worker): Promise<string> {
   const { task, title, worktree, brief, model } = worker
   const directory = await stat(worktree).catch(() => undefined)
   if (!directory?.isDirectory()) throw new Error(`Worktree ${worktree} does not exist`)
+  await checkTaskBase(task, worktree)
 
   const { id: sessionID } = await ctx.session.create({
     title: `${task} ${title}`,
