@@ -80,6 +80,69 @@ installs the remaining configured package plugins with `opencode plugin add`,
 then loads OpenCode to check them. The OpenCode login store,
 `.env*` files, symlinks and `node_modules` are excluded.
 
+## Launching from a laptop onto a server
+
+The plugin works on the laptop and on an always-on server. Set the `remote`
+option on the laptop only, naming a host in your SSH config that can reach the
+server without a prompt (for example with a key or the SSH agent):
+
+```jsonc
+{
+  "plugins": [
+    {
+      "package": "opencode-gilir",
+      "options": {
+        "remote": "gilir-server"
+      }
+    }
+  ]
+}
+```
+
+On the laptop, point `GILIR_URL` at the Gilir service on the server (over
+Tailscale or an SSH tunnel), just as you would for the `gilir` CLI. The plugin
+never sets or overrides `GILIR_URL`. The server runs the same plugin without
+`remote`, plus `gilir`, `opencode`, `git`, `jq` and Node.js on the server's
+`PATH` (the plugin also looks in `~/.local/bin` and `~/.opencode/bin`) and an
+adequate Git identity for merges. Only the SSH access you already have is
+used: no new service or port is opened.
+
+- **Matching a repository.** On the first remote operation the plugin lists
+  every repository known to Gilir on the server and its first commit in one
+  SSH call, matches the laptop checkout by first commit, and remembers the
+  match in the plugin's storage. If several server repositories have the same
+  first commit, it lists them and asks which to use. If none match, it offers
+  to create a non-bare repository on the server (suggested at
+  `~/gilir/repos/<name>`, or an absolute `createPath`), pushes the commit and
+  registers it with `gilir repo add`.
+- **Pinning the code.** `gilir:write` first resolves the server repository so
+  `gilir create --repo` uses the server ID, then pushes the current commit to
+  `refs/gilir/<task>/base` for each task it wrote (creating the server branch
+  too if needed). `gilir:launch` pushes the same per-task refs before creating
+  the integration branch. Rewriting a task from a newer commit updates that
+  task's ref; other tasks keep theirs. Unpushed
+  commits arrive over Git SSH; uncommitted changes stop and ask. Git LFS
+  objects and submodules are not transferred, and the plugin warns when the
+  checkout uses them.
+- **Starting the run.** `gilir:launch` creates or joins the integration
+  branch and worktree on the server from that commit and starts the
+  `gilir:run` session on the server's OpenCode over SSH. Report its session ID
+  and follow it with `ssh -t <host> opencode --session <session-id>`. The
+  laptop can be closed right after the launch starts.
+- **Landing.** `--land` merges the integration branch into the server's copy
+  of the branch the laptop is on, in its own worktree, creating that worktree
+  if the branch is not checked out. The laptop checkout is never touched.
+  Fetch the result later with
+  `git fetch ssh://<host><server-path> <branch>` and merge or inspect
+  `FETCH_HEAD` yourself.
+- **Running tasks written on the laptop.** On the server, when a queued task
+  has a recorded `refs/gilir/<task>/base`, `gilir:run` checks that the branch
+  it would start from contains that commit. If it does not, the task is
+  blocked with that reason instead of starting a worker on stale code.
+
+Without `remote`, `gilir:write` and `gilir:launch` behave exactly as before and
+no SSH commands are run.
+
 ## Launching tasks on an integration branch
 
 `@gilir:launch <idea>` writes the tasks with `gilir:write`, then starts working

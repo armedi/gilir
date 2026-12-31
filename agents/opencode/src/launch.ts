@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process"
 import { createHash, randomUUID } from "node:crypto"
 import { mkdir, open, readFile, rename, rm, stat, writeFile } from "node:fs/promises"
-import { isAbsolute, join, resolve } from "node:path"
+import { basename, dirname, isAbsolute, join, resolve } from "node:path"
 import { setTimeout as sleep } from "node:timers/promises"
 import { promisify } from "node:util"
 import type { Plugin } from "@opencode/plugin"
@@ -105,6 +105,8 @@ interface LaunchRecord {
   title?: string
   tasks?: string[]
   pullRequestUrl?: string
+  /** Set when a laptop started this launch on a server over SSH. */
+  remoteLaunch?: boolean
   createdAt: number
 }
 
@@ -128,7 +130,7 @@ const isText = (value: unknown): value is string => typeof value === "string" &&
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value)
 
-async function defaultGit(cwd: string, args: readonly string[]): Promise<string> {
+export async function defaultGit(cwd: string, args: readonly string[]): Promise<string> {
   try {
     const result = await execFileAsync("git", ["-C", cwd, ...args], {
       encoding: "utf8",
@@ -500,13 +502,28 @@ async function finishLand(
   const worktree = resolve(input.worktree)
   const base = { mode: "land" as const, branch: record.branch, worktree, baseBranch: record.baseBranch }
   const kept = (message: string): FinishResult => ({ outcome: "kept", ...base, message })
-  const entries = await worktrees(git, worktree)
-  const target = entries.find((entry) => entry.branch === record.baseBranch)
-  if (!target) {
-    return kept(`Kept integration branch ${record.branch}: ${record.baseBranch} is not checked out in any worktree.`)
-  }
   const release = await acquireLock(git, worktree, record.baseBranch, options)
   try {
+    const entries = await worktrees(git, worktree)
+    let target = entries.find((entry) => entry.branch === record.baseBranch)
+    if (!target) {
+      if (!record.remoteLaunch) {
+        return kept(`Kept integration branch ${record.branch}: ${record.baseBranch} is not checked out in any worktree.`)
+      }
+      if (!(await branchExists(git, worktree, record.baseBranch))) {
+        return kept(`Kept integration branch ${record.branch}: branch ${record.baseBranch} does not exist.`)
+      }
+      const main = entries[0]?.path ?? worktree
+      const path = await allocateWorktreePath(main, record.baseBranch)
+      try {
+        await git(main, ["worktree", "add", path, record.baseBranch])
+        target = { path, branch: record.baseBranch }
+      } catch (error) {
+        return kept(
+          `Kept integration branch ${record.branch}: could not create a worktree for ${record.baseBranch}: ${messageOf(error)}`,
+        )
+      }
+    }
     const targetBranch = await currentBranch(git, target.path).catch(() => undefined)
     if (targetBranch !== record.baseBranch) {
       return kept(`Kept integration branch ${record.branch}: ${target.path} is not on ${record.baseBranch}.`)
@@ -544,6 +561,16 @@ async function finishLand(
     }
   } finally {
     await release()
+  }
+}
+
+async function allocateWorktreePath(main: string, branch: string): Promise<string> {
+  const slug = branch.replace(/[^a-zA-Z0-9._-]+/g, "-").replace(/^-+|-+$/g, "") || "worktree"
+  const base = basename(main).replace(/\.git$/, "") || "repo"
+  const parent = dirname(main)
+  for (let suffix = 1; ; suffix++) {
+    const candidate = join(parent, `${base}-gilir-${slug}${suffix === 1 ? "" : `-${suffix}`}`)
+    if (!(await stat(candidate).catch(() => undefined))) return candidate
   }
 }
 
@@ -677,7 +704,7 @@ function summarizeFiles(files: readonly string[]): string {
   return files.length > 5 ? `${shown}, and ${files.length - 5} more` : shown || "working tree"
 }
 
-async function currentBranch(git: GitRunner, cwd: string): Promise<string> {
+export async function currentBranch(git: GitRunner, cwd: string): Promise<string> {
   try {
     return (await git(cwd, ["symbolic-ref", "--quiet", "--short", "HEAD"])).trim()
   } catch {
@@ -703,7 +730,7 @@ async function dirtyFiles(git: GitRunner, cwd: string): Promise<string[]> {
     .filter(Boolean)
 }
 
-async function assertClean(git: GitRunner, cwd: string, action: string): Promise<void> {
+export async function assertClean(git: GitRunner, cwd: string, action: string): Promise<void> {
   const dirty = await dirtyFiles(git, cwd)
   if (dirty.length) {
     throw new Error(`${action}: ${cwd} has uncommitted changes (${summarizeFiles(dirty)})`)
@@ -767,6 +794,7 @@ async function loadRecord(git: GitRunner, cwd: string, branch: string): Promise<
       ...(isText(parsed.title) ? { title: parsed.title } : {}),
       ...(Array.isArray(parsed.tasks) ? { tasks: parsed.tasks.filter(isText) } : {}),
       ...(isText(parsed.pullRequestUrl) ? { pullRequestUrl: parsed.pullRequestUrl } : {}),
+      ...(parsed.remoteLaunch === true ? { remoteLaunch: true } : {}),
       createdAt: typeof parsed.createdAt === "number" ? parsed.createdAt : 0,
     }
   } catch {

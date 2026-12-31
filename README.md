@@ -115,7 +115,10 @@ under its session ID. Mention a skill in a prompt to use it:
   untouched. `--branch <name>` joins an existing integration branch; `--land`
   merges it into the branch the launch started from when all tasks are done;
   `--pr` pushes it and opens one pull request instead. Without either flag the
-  branch is kept. A blocked task keeps it and reports what is needed.
+  branch is kept. A blocked task keeps it and reports what is needed. With the
+  plugin's `remote` option set on a laptop, the branch and run session are
+  created on that SSH server and the laptop can be closed right after launch;
+  see [`agents/opencode`](agents/opencode/README.md) for the setup.
 
 See [`agents/opencode`](agents/opencode/README.md) for details.
 
