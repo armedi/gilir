@@ -226,11 +226,14 @@ default port still works with it. Any other port requires setting `GILIR_URL` to
 an address the service accepts. If the service binds `[::1]` specifically, set
 `GILIR_URL` to that address too, because the client default is IPv4 loopback.
 
-The database schema is version 2 and is not migrated. A file from any other
-version, or one Gilir did not write, is refused at startup and left untouched,
-with an error saying so. To start over, stop the service, move or delete the
-file (and any `-wal`/`-shm` siblings) and start it again; Gilir creates a fresh
-one. Task history is not carried across schema versions.
+The database schema is version 3. A version 2 database from an earlier release
+is upgraded in place on startup, keeping projects, repositories, tasks,
+comments and history; the upgrade runs in one transaction, so a failure leaves
+the version 2 database working. A file from any other version, or one Gilir did
+not write, is refused at startup and left untouched, with an error saying so.
+To start over, stop the service, move or delete the file (and any `-wal`/`-shm`
+siblings) and start it again; Gilir creates a fresh one. Task history is not
+carried across other schema versions.
 
 | Variable | Default | Meaning |
 | --- | --- | --- |

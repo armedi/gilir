@@ -197,6 +197,7 @@ async test "a database under a regular file reports Go's ENOTDIR" {
 async test "prepare_database canonicalizes and keeps an existing mode" {
   let dir = @fs.tmpdir(prefix="gilir-prepare-test-")
   defer @fs.rmdir(dir, recursive=true)
+  let dir = @fs.realpath(dir)
   let real = dir + "/real/db.sqlite"
   @fs.mkdir(dir + "/real", permission=0o700, recursive=true)
   @fs.write_file(real, "")
@@ -437,6 +438,7 @@ test "an absolute --db does not need HOME to resolve the data directory" {
 async test "prepare_database keeps an existing read-only file" {
   let dir = @fs.tmpdir(prefix="gilir-paths-readonly-")
   defer @fs.rmdir(dir, recursive=true)
+  let dir = @fs.realpath(dir)
   let path = dir + "/readonly.sqlite"
   @fs.write_file(path, "", permission=0o600) catch {
     _ => fail("seed the database file")

@@ -925,3 +925,56 @@ async test "run_reloadable adds, updates and removes hooks without restarting" {
   })
   assert_eq(reports.length(), 0)
 }
+
+///|
+async test "settings change hooks receive paths but never env contents" {
+  let (store, task) = seeded_store("gilir-hook-settings-")
+  let log = new_log(store, "settings-hook")
+  let server = @http.Server::Server(@socket.Addr::parse("127.0.0.1:0"))
+  let url = "http://127.0.0.1:" + server.addr.port().to_string()
+  store.save_hook_cursor("settings-hook", 0L)
+  let config : HookConfig = {
+    name: "settings-hook",
+    events: ["repo.settings_changed"],
+    destination: Webhook(url),
+  }
+  let reports : Array[String] = []
+  let sentinel = "GILIR70_HOOK_SENTINEL_4117"
+  let mut event = 0L
+  @async.with_timeout(10_000, async fn() {
+    @async.with_task_group(async fn(group) {
+      group.spawn_bg(no_wait=true, () => {
+        server.run_forever((request, body, conn) => {
+          record_webhook(log, request, body, conn)
+        })
+      })
+      group.spawn_bg(no_wait=true, () => {
+        run(store, [config], "", fn(message) { reports.push(message) })
+      })
+      store.update_repo_settings("user", task.repo_id, {
+        setup: @domain.SetTo("make dev"),
+        cpu: @domain.SetTo(2.0),
+        memory: @domain.Keep,
+        disk: @domain.Keep,
+        env_files: [{ path: ".env", content: "SECRET=" + sentinel + "\n" }],
+        remove_env_files: [],
+      })
+      event = store.latest_activity_id()
+      eventually("cursor to reach the settings event", () => {
+        let (cursor, _) = try {
+          store.hook_cursor("settings-hook")
+        } catch {
+          _ => (0L, false)
+        }
+        cursor == event
+      })
+    })
+  })
+  assert_eq(reports.length(), 0)
+  assert_eq(log.requests.length(), 1)
+  let body = log.requests[0].body
+  assert_true(body.contains("repo.settings_changed"))
+  assert_true(body.contains(".env"))
+  assert_false(body.contains(sentinel))
+  assert_false(body.contains("SECRET="))
+}

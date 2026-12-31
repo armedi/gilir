@@ -31,6 +31,13 @@ fn workflow_guide() -> String {
     #|  through its states; nothing else will. To give up a claim, move the task back
     #|  to todo. Plan, delete or review tasks only when asked to.
     #|
+    #|Repository settings:
+    #|  gilir repo settings <repo-id> --json    env files, setup command, minimum
+    #|                                          CPU, memory and disk for the checkout
+    #|  Settings belong to the repository and are never applied by Gilir. Env file
+    #|  contents are returned only by that settings read, never by lists, tasks,
+    #|  events, activity or hooks.
+    #|
     #|Actor:
     #|  Every write records who made it. Agents identify themselves with
     #|  --actor "agent:<session-id>" or GILIR_ACTOR. An export lasts only as long as

@@ -109,43 +109,123 @@ async test "a file that is not a database is refused with a clear message" {
 }
 
 ///|
+/// The full DDL for a fresh version 2 database, for building upgrade fixtures.
+fn v2_schema_ddl() -> Array[String] {
+  let statements : Array[String] = []
+  for entry in v2_table_definitions {
+    statements.push("CREATE TABLE " + entry.0 + " " + entry.1)
+  }
+  for statement in schema_objects {
+    statements.push(statement)
+  }
+  statements
+}
+
+///|
+/// The schema snapshot, excluding SQLite's internal objects, for comparing a
+/// fresh and a migrated database exactly.
+fn schema_snapshot(path : String) -> Array[String] raise {
+  let conn = @sqlite3.Connection::open(path)
+  let stmt = conn.prepare(
+    "SELECT type, name, tbl_name, coalesce(sql, '') FROM sqlite_master WHERE name NOT GLOB 'sqlite_*' ORDER BY type, name",
+  )
+  let rows : Array[String] = []
+  while stmt.step() {
+    let kind : String = stmt.column(index=0)
+    let name : String = stmt.column(index=1)
+    let table : String = stmt.column(index=2)
+    let sql : String = stmt.column(index=3)
+    rows.push(kind + "|" + name + "|" + table + "|" + sql)
+  }
+  stmt.finalize() catch { _ => () }
+  conn.close()
+  rows
+}
+
+///|
+fn raw_int(path : String, sql : String) -> Int64 raise {
+  let conn = @sqlite3.Connection::open(path)
+  let stmt = conn.prepare(sql)
+  let _ = stmt.step()
+  let value : Int64 = stmt.column(index=0)
+  stmt.finalize() catch { _ => () }
+  conn.close()
+  value
+}
+
+///|
+fn raw_text(path : String, sql : String) -> String raise {
+  let conn = @sqlite3.Connection::open(path)
+  let stmt = conn.prepare(sql)
+  let _ = stmt.step()
+  let value : String = stmt.column(index=0)
+  stmt.finalize() catch { _ => () }
+  conn.close()
+  value
+}
+
+///|
+/// A genuine version 2 database with records in every existing table.
+let v2_fixture_rows : Array[String] = [
+  "INSERT INTO store_meta (key, value) VALUES ('database_id', 'v2-fixed-identity')",
+  "INSERT INTO projects (id, name) VALUES (7, 'Legacy')",
+  "INSERT INTO repos (id, path) VALUES (3, '/srv/legacy')",
+  "INSERT INTO project_repos (project_id, repo_id) VALUES (7, 3)",
+  "INSERT INTO tasks (seq, project_id, repo_id, title, body, status, status_detail, status_since, priority, worktree, created_at, updated_at) VALUES (11, 7, 3, 'Legacy task', 'kept body', 'todo', '', 1000, 'high', NULL, 1000, 1000)",
+  "INSERT INTO tasks (seq, project_id, repo_id, title, body, status, status_detail, status_since, priority, worktree, created_at, updated_at) VALUES (12, 7, 3, 'Dependent task', '', 'todo', '', 1000, 'medium', NULL, 1000, 1000)",
+  "INSERT INTO task_dependencies (task_id, depends_on_id, project_id, created_at) VALUES (12, 11, 7, 1000)",
+  "INSERT INTO sessions (task_id, id, url, worktree, created_at) VALUES (11, 's-legacy', '', NULL, 1000)",
+  "INSERT INTO comments (id, task_id, actor, message, created_at, edited_at, removed_at) VALUES (5, 11, 'alice', 'kept comment', 1000, NULL, NULL)",
+  "INSERT INTO hook_cursors (hook, last_id, updated_at) VALUES ('legacy-hook', 9, 1000)",
+  "INSERT INTO activity (id, type, actor, task_id, project_id, timestamp, data) VALUES (9, 'task.created', 'alice', 11, 7, 1000, '{\"task_id\":\"GILIR-11\"}')",
+  "INSERT INTO events (id, timestamp, actor, type, data) VALUES (9, 1000, 'alice', 'task.created', '{\"id\":9,\"timestamp\":1000,\"actor\":\"alice\",\"type\":\"task.created\",\"data\":{}}')",
+]
+
+///|
 async test "a stamped version alone does not make a database ours" {
   let dir = @fs.tmpdir(prefix="gilir-fake-stamp-")
   defer @fs.rmdir(dir, recursive=true)
-  let stamped = dir + "/stamped.sqlite"
-  raw_database(stamped, [
-    "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)",
-    "INSERT INTO notes (body) VALUES ('keep me')",
-    "PRAGMA user_version = 2",
-  ])
-  let before = @fs.read_file(stamped).binary()
-  let refused = error_of(() => Store::open(stamped).close())
-  match refused {
-    Some(@protocol.Conflict(message)) =>
-      assert_true(
-        message.contains(
-          "claims schema version 2 but is not a gilir database; delete the database file",
-        ),
-      )
-    other => fail("expected a conflict, got \{message_of(other)}")
+  for version in [2, 3] {
+    let stamped = "\{dir}/stamped-\{version}.sqlite"
+    raw_database(stamped, [
+      "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)",
+      "INSERT INTO notes (body) VALUES ('keep me')",
+      "PRAGMA user_version = \{version}",
+    ])
+    let before = @fs.read_file(stamped).binary()
+    let refused = error_of(() => Store::open(stamped).close())
+    match refused {
+      Some(@protocol.Conflict(message)) =>
+        assert_true(
+          message.contains(
+            "claims schema version \{version} but is not a gilir database; delete the database file",
+          ),
+        )
+      other => fail("expected a conflict, got \{message_of(other)}")
+    }
+    assert_eq(@fs.read_file(stamped).binary(), before)
   }
-  assert_eq(@fs.read_file(stamped).binary(), before)
 
   // Every table but no database_id is equally not ours, and neither is a file
   // whose tables have other definitions.
-  let altered = schema_ddl.map(fn(sql) {
-    sql.replace(old="'in-review', 'done'", new="'in-review', 'done', 'failed'")
-  })
   let identity = "INSERT INTO store_meta (key, value) VALUES ('database_id', 'x')"
-  for i, statements in [schema_ddl, altered + [identity]] {
-    let path = "\{dir}/partial-\{i}.sqlite"
-    raw_database(path, statements + ["PRAGMA user_version = 2"])
-    let before = @fs.read_file(path).binary()
-    let message = message_of(error_of(() => Store::open(path).close()))
-    assert_true(
-      message.contains("claims schema version 2 but is not a gilir database"),
-    )
-    assert_eq(@fs.read_file(path).binary(), before)
+  for version in [2, 3] {
+    let base = if version == 2 { v2_schema_ddl() } else { schema_ddl }
+    let altered = base.map(fn(sql) {
+      sql.replace(old="'in-review', 'done'", new="'in-review', 'done', 'failed'")
+    })
+    for i, statements in [base, altered + [identity]] {
+      let path = "\{dir}/partial-\{version}-\{i}.sqlite"
+      raw_database(path, statements + ["PRAGMA user_version = \{version}"])
+      let before = @fs.read_file(path).binary()
+      let message = message_of(error_of(() => Store::open(path).close()))
+      assert_true(
+        message.contains(
+          "claims schema version \{version} but is not a gilir database",
+        ),
+      )
+      assert_eq(@fs.read_file(path).binary(), before)
+    }
   }
 }
 
@@ -154,17 +234,17 @@ async test "other and newer schema versions are refused untouched" {
   let dir = @fs.tmpdir(prefix="gilir-version-")
   defer @fs.rmdir(dir, recursive=true)
   let newer = dir + "/newer.sqlite"
-  raw_database(newer, ["CREATE TABLE t (x INTEGER)", "PRAGMA user_version = 3"])
+  raw_database(newer, ["CREATE TABLE t (x INTEGER)", "PRAGMA user_version = 4"])
   let before = @fs.read_file(newer).binary()
   let message = message_of(error_of(() => Store::open(newer).close()))
   assert_true(
     message.contains(
-      "database schema version 3 is newer than supported version 2",
+      "database schema version 4 is newer than supported version 3",
     ),
   )
   assert_eq(@fs.read_file(newer).binary(), before)
 
-  // Version 1 was the scheduler's schema. It is refused, not migrated.
+  // Version 1 was the scheduler's schema; only version 2 migrates.
   for version in [1, -3] {
     let other = "\{dir}/other-\{version}.sqlite"
     raw_database(other, [
@@ -175,11 +255,146 @@ async test "other and newer schema versions are refused untouched" {
     let message = message_of(error_of(() => Store::open(other).close()))
     assert_true(
       message.contains(
-        "has schema version \{version}, but this gilir needs version 2 and cannot migrate it; move or delete the database file",
+        "has schema version \{version}, but this gilir needs version 3 and can only migrate from version 2; move or delete the database file",
       ),
     )
     assert_eq(@fs.read_file(other).binary(), before)
   }
+}
+
+///|
+async test "version 2 databases migrate in place keeping every record" {
+  let dir = @fs.tmpdir(prefix="gilir-migrate-")
+  defer @fs.rmdir(dir, recursive=true)
+  let path = dir + "/v2.sqlite"
+  raw_database(
+    path,
+    v2_schema_ddl() + v2_fixture_rows + ["PRAGMA user_version = 2"],
+  )
+
+  let store = Store::open(path)
+  assert_eq(
+    store.query_int("PRAGMA user_version", "version"),
+    SCHEMA_VERSION.to_int64(),
+  )
+  assert_eq(store.database_id(), "v2-fixed-identity")
+  let projects = store.list_projects()
+  assert_eq(projects.length(), 1)
+  assert_eq(projects[0].id, 7L)
+  assert_eq(projects[0].name, "Legacy")
+  let repos = store.list_repos(None)
+  assert_eq(repos.length(), 1)
+  assert_eq(repos[0].id, 3L)
+  assert_eq(repos[0].path, "/srv/legacy")
+  assert_eq(repos[0].project_ids, [7L])
+  let task = store.task_by_id(@domain.TaskId::new(11L).unwrap())
+  assert_eq(task.title, "Legacy task")
+  assert_eq(task.body, "kept body")
+  assert_eq(task.priority, @domain.High)
+  let detail = store.show(task.id)
+  assert_eq(detail.comments.length(), 1)
+  assert_eq(detail.comments[0].message, "kept comment")
+  assert_eq(detail.sessions.length(), 1)
+  assert_eq(detail.sessions[0].id, "s-legacy")
+  let dependent = store.show(@domain.TaskId::new(12L).unwrap())
+  assert_eq(dependent.blockers, [task.id])
+  assert_eq(dependent.task.title, "Dependent task")
+  let activity = store.activity_after(0L, 100)
+  assert_eq(activity.length(), 1)
+  assert_eq(activity[0].id, 9L)
+  assert_eq(activity[0].kind, "task.created")
+  let events = store.event_envelopes(0L, 100)
+  assert_eq(events.length(), 1)
+  assert_true(events[0].stringify().contains("\"id\":9"))
+  assert_eq(store.hook_cursor("legacy-hook"), (9L, true))
+  assert_eq(store.repo_settings(3L), @domain.empty_repo_settings(3L))
+  store.close()
+
+  // The upgraded schema is exactly the one a fresh database gets.
+  let fresh = dir + "/fresh.sqlite"
+  let fresh_store = Store::open(fresh)
+  fresh_store.close()
+  assert_eq(schema_snapshot(path), schema_snapshot(fresh))
+
+  // Reopening the migrated database keeps the same records.
+  let reopened = Store::open(path)
+  defer reopened.close()
+  assert_eq(reopened.list_projects()[0].name, "Legacy")
+  assert_eq(reopened.task_by_id(task.id).body, "kept body")
+  assert_eq(reopened.database_id(), "v2-fixed-identity")
+  assert_eq(reopened.comments_for_task(task.id)[0].message, "kept comment")
+  assert_eq(reopened.activity_after(0L, 100)[0].id, 9L)
+}
+
+///|
+async test "a failed version 2 upgrade rolls back and leaves version 2 intact" {
+  let dir = @fs.tmpdir(prefix="gilir-migrate-fail-")
+  defer @fs.rmdir(dir, recursive=true)
+  let path = dir + "/v2.sqlite"
+  raw_database(
+    path,
+    v2_schema_ddl() +
+    v2_fixture_rows +
+    [
+      "PRAGMA user_version = 2",
+      // The second migration table's name already exists with another shape,
+      // so the first CREATE succeeds and the second fails midway.
+      "CREATE TABLE repo_env_files (bogus TEXT)",
+    ],
+  )
+  let refused = error_of(() => Store::open(path).close())
+  assert_true(refused is Some(_))
+  assert_eq(raw_int(path, "PRAGMA user_version"), 2L)
+  assert_eq(
+    raw_int(
+      path,
+      "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'repo_settings'",
+    ),
+    0L,
+  )
+  assert_eq(
+    raw_int(
+      path,
+      "SELECT count(*) FROM tasks WHERE seq = 11 AND title = 'Legacy task'",
+    ),
+    1L,
+  )
+  assert_eq(
+    raw_int(
+      path,
+      "SELECT count(*) FROM comments WHERE id = 5 AND message = 'kept comment'",
+    ),
+    1L,
+  )
+  assert_eq(raw_int(path, "SELECT count(*) FROM events WHERE id = 9"), 1L)
+  assert_eq(
+    raw_int(path, "SELECT count(*) FROM task_dependencies WHERE task_id = 12 AND depends_on_id = 11"),
+    1L,
+  )
+  assert_eq(
+    raw_text(path, "SELECT value FROM store_meta WHERE key = 'database_id'"),
+    "v2-fixed-identity",
+  )
+  assert_eq(
+    raw_int(
+      path,
+      "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'repo_env_files' AND sql LIKE '%bogus%'",
+    ),
+    1L,
+  )
+  // Once the conflicting object is gone, the same database upgrades cleanly.
+  raw_database(path, ["DROP TABLE repo_env_files"])
+  let store = Store::open(path)
+  defer store.close()
+  assert_eq(
+    store.query_int("PRAGMA user_version", "version"),
+    SCHEMA_VERSION.to_int64(),
+  )
+  assert_eq(store.list_projects()[0].name, "Legacy")
+  assert_eq(
+    store.comments_for_task(@domain.TaskId::new(11L).unwrap()).length(),
+    1,
+  )
 }
 
 ///|
@@ -364,6 +579,8 @@ test "the schema rejects invalid values and accepts valid ones" {
     session_insert("'ses_x', '', ' '"),
     "INSERT INTO events (id, timestamp, actor, type, data) VALUES (900, 1, ' ', 'x', '{}')",
     "INSERT INTO activity (type, actor, timestamp) VALUES ('', 'user', 1)",
+    "INSERT INTO repo_settings (repo_id, cpu) VALUES (1, 0)",
+    "INSERT INTO repo_env_files (repo_id, path, content) VALUES (1, '', 'x')",
   ]
   for sql in rejected {
     let error = error_of(() => store.exec(sql))
