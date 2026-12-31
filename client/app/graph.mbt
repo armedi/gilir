@@ -174,6 +174,8 @@ pub(all) struct GraphNode {
 pub(all) struct GraphEdge {
   blocker : String
   dependent : String
+  /// Whether the blocker is already done, so the edge no longer blocks.
+  satisfied : Bool
   points : Array[(Int32, Int32)]
 }
 
@@ -240,7 +242,7 @@ fn connected(tasks : Array[QueueTask]) -> Array[Array[QueueTask]] {
   }
   let neighbours : Array[Array[Int32]] = sorted.map(fn(_task) { [] })
   for i, task in sorted {
-    for id in task.blocked_by {
+    for id in task.depends_on {
       if index.get(id) is Some(j) {
         neighbours[i].push(j)
         neighbours[j].push(i)
@@ -347,7 +349,7 @@ fn place_component(tasks : Array[QueueTask]) -> Component {
   let blockers : Array[Array[Int32]] = tasks.map(fn(_task) { [] })
   let dependents : Array[Array[Int32]] = tasks.map(fn(_task) { [] })
   for i, task in tasks {
-    for id in task.blocked_by {
+    for id in task.depends_on {
       if index.get(id) is Some(j) && !blockers[i].contains(j) {
         blockers[i].push(j)
         dependents[j].push(i)
@@ -439,7 +441,12 @@ fn place_component(tasks : Array[QueueTask]) -> Component {
       points.push((x + CARD_WIDTH, middle(lane)))
     }
     points.push((column_x(columns[to]), middle(to)))
-    { blocker: tasks[from].id, dependent: tasks[to].id, points, }
+    {
+      blocker: tasks[from].id,
+      dependent: tasks[to].id,
+      satisfied: tasks[from].status == "done",
+      points,
+    }
   })
   {
     lead: tasks[0],

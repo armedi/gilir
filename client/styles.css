@@ -965,6 +965,13 @@ p {
   color: var(--border-strong);
 }
 
+.graph-canvas[data-panning] .graph-world[data-lineage="hover"] .graph-edge.is-satisfied.is-dim,
+.graph-canvas[data-wheeling] .graph-world[data-lineage="hover"] .graph-edge.is-satisfied.is-dim,
+.graph-canvas[data-panning] .graph-world[data-lineage="hover"] .graph-edge.is-satisfied.is-lit,
+.graph-canvas[data-wheeling] .graph-world[data-lineage="hover"] .graph-edge.is-satisfied.is-lit {
+  opacity: 0.55;
+}
+
 .graph-canvas.is-gliding {
   transition:
     background-position 320ms var(--ease-out),
@@ -1022,6 +1029,22 @@ p {
   fill: none;
   stroke: currentColor;
   stroke-width: 1.75;
+}
+
+.graph-edge.is-satisfied {
+  opacity: 0.55;
+}
+
+.graph-edge.is-satisfied .graph-edge-line {
+  stroke-dasharray: 4 3;
+}
+
+.graph-edge.is-satisfied.is-dim {
+  opacity: 0.25;
+}
+
+.graph-edge.is-satisfied.is-lit {
+  opacity: 1;
 }
 
 .graph-edge-head {
