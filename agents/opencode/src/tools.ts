@@ -55,7 +55,7 @@ export async function addTools(ctx: Plugin.Context): Promise<void> {
     editor.add({
       name: "start_worker",
       description:
-        "For the gilir:drain skill only. Start a worker as an independent session in an existing worktree and return its " +
+        "For the gilir:run skill only. Start a worker as an independent session in an existing worktree and return its " +
         "session ID. It runs in an Agent37 box when logged in, unless `local` is true. This session is woken when the " +
         "worker stops or asks something, if it is subscribed.",
       input: {
@@ -101,7 +101,7 @@ export async function addTools(ctx: Plugin.Context): Promise<void> {
     editor.add({
       name: "worker_status",
       description:
-        "For the gilir:drain skill only. Inspect one worker session and return JSON with its state (running, asking, " +
+        "For the gilir:run skill only. Inspect one worker session and return JSON with its state (running, asking, " +
         "finished, failed, interrupted, stopped, missing), pending questions and permissions from it and its subagents " +
         "in the worktree, its last assistant text, any error and its worktree.",
       input: {
@@ -120,7 +120,7 @@ export async function addTools(ctx: Plugin.Context): Promise<void> {
     editor.add({
       name: "message_worker",
       description:
-        "For the gilir:drain skill only. Send exactly one thing to a worker session: a `prompt`, an `answer` to a " +
+        "For the gilir:run skill only. Send exactly one thing to a worker session: a `prompt`, an `answer` to a " +
         "pending question ({ form, values }), a `permission` decision ({ request, decision, message? }), a `cancel` " +
         "of a pending question (its ID), or `interrupt: true`.",
       input: {
@@ -225,7 +225,7 @@ export async function addTools(ctx: Plugin.Context): Promise<void> {
     editor.add({
       name: "collect_worker",
       description:
-        "For the gilir:drain skill only. Make one worker's result available in the local worktree (already there for a " +
+        "For the gilir:run skill only. Make one worker's result available in the local worktree (already there for a " +
         "local worker) and return JSON with its worktree, HEAD and whether the worktree is clean. For a box worker, " +
         "`target` pushes a local commit to the box and prompts the worker to merge or rebase onto it and test there.",
       input: {
@@ -254,7 +254,7 @@ export async function addTools(ctx: Plugin.Context): Promise<void> {
     editor.add({
       name: "close_worker",
       description:
-        "For the gilir:drain skill only. Remove one worker's worktree without force, and delete a box once its last " +
+        "For the gilir:run skill only. Remove one worker's worktree without force, and delete a box once its last " +
         "commit has been collected. Refuses with a clear reason when it has uncommitted or uncollected/unmerged work.",
       input: {
         type: "object",
@@ -273,8 +273,8 @@ export async function addTools(ctx: Plugin.Context): Promise<void> {
     editor.add({
       name: "land",
       description:
-        "For the gilir:drain skill only. Merge a worker's branch into the worktree's current branch, serialised by a lock " +
-        "per target branch so two drains sharing a branch land one at a time. Returns the new HEAD as JSON.",
+        "For the gilir:run skill only. Merge a worker's branch into the worktree's current branch, serialised by a lock " +
+        "per target branch so two runs sharing a branch land one at a time. Returns the new HEAD as JSON.",
       input: {
         type: "object",
         properties: {
@@ -302,7 +302,7 @@ export async function addTools(ctx: Plugin.Context): Promise<void> {
     editor.add({
       name: "subscribe",
       description:
-        "For the gilir:drain skill only. Wake this session with `prompt` and the reasons when one of its workers goes idle, " +
+        "For the gilir:run skill only. Wake this session with `prompt` and the reasons when one of its workers goes idle, " +
         "fails, is interrupted, is deleted or asks something, or when someone else changes a task in scope in Gilir. What " +
         "happens while this session is busy becomes one wake afterwards. Survives restarts; calling it again replaces the " +
         "earlier subscription.",
@@ -344,7 +344,7 @@ export async function addTools(ctx: Plugin.Context): Promise<void> {
     })
     editor.add({
       name: "unsubscribe",
-      description: "For the gilir:drain skill only. End the subscription, and drop wakes that are still held.",
+      description: "For the gilir:run skill only. End the subscription, and drop wakes that are still held.",
       input: { type: "object", properties: {}, additionalProperties: false },
       options: OPTIONS,
       execute: async (_input, context) => {

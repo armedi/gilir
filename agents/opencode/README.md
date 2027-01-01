@@ -12,7 +12,7 @@ binary on the `PATH` of the OpenCode server.
 | --- | --- |
 | `gilir` | By itself, when a request mentions gilir or a `GILIR-<n>` task |
 | `gilir:write` | When you mention it: `@gilir:write turn this into tasks` |
-| `gilir:drain` | When you mention it: `@gilir:drain`, `@gilir:drain only payments, 3 workers`, `@gilir:drain stop` |
+| `gilir:run` | When you mention it: `@gilir:run`, `@gilir:run only payments, 3 workers`, `@gilir:run stop` |
 
 A `gilir` skill installed as a file, for example with `npx skills add`, takes
 precedence over the plugin's. Remove it to use the plugin's version.
@@ -24,10 +24,10 @@ any other, agents have to pass `--actor`.
 
 ## Build an Agent37 template
 
-Agent37 is optional. Without an Agent37 login, `gilir:drain` uses local worktrees.
-When you are logged in to Agent37, each `gilir:drain` worker gets its own fresh
+Agent37 is optional. Without an Agent37 login, `gilir:run` uses local worktrees.
+When you are logged in to Agent37, each `gilir:run` worker gets its own fresh
 VM (box) and the VM is deleted once the work has landed and been collected.
-Pass `--local` to `@gilir:drain` to keep one drain local. A template saves the tool
+Pass `--local` to `@gilir:run` to keep one run local. A template saves the tool
 installation and OpenCode setup for those boxes.
 
 1. Run `opencode auth login`, select **Agent37** and enter your API key.
@@ -86,7 +86,7 @@ then loads OpenCode to check them. The OpenCode login store,
 Boxes are used only when Agent37 is logged in. The plugin never falls back to
 local silently: no capacity, workspace memory limit or balance leaves the task
 in `todo` with the reason reported, while a rejected key or missing template
-ends the drain with a clear error. `--local` keeps one drain on this machine.
+ends the run with a clear error. `--local` keeps one run on this machine.
 
 Each worker starts with its repository's settings from `gilir repo settings
 <id>`, for boxes and local worktrees alike. Settings carry env files (path and
@@ -137,7 +137,7 @@ copied into the orchestrating OpenCode before the box can be deleted: when the
 result is collected, when the worker fails, stops or is interrupted, and when it
 is closed. Find it in the orchestrator's OpenCode session history under its
 original title and session ID, attached to the worker's worktree path (which is
-removed when the worker closes). Its `metadata.gilirDrain` keeps the orchestrator
+removed when the worker closes). Its `metadata.gilirRun` keeps the orchestrator
 and task and adds how the task ended (`outcome`: `landed`, `blocked` or `given-up`)
 and the number of retries (`retries`). Long command output files named by the
 transcript are copied to the same place under the local OpenCode data directory
@@ -146,9 +146,9 @@ already be gone. File snapshots are not copied, so the imported steps cannot be
 undone. Local workers need no copy, and `close_worker` refuses to delete a box
 when the last copy failed.
 
-## How `gilir:drain` is woken
+## How `gilir:run` is woken
 
-The session that runs `gilir:drain` subscribes with `tools.gilir.subscribe`. The
+The session that runs `gilir:run` subscribes with `tools.gilir.subscribe`. The
 plugin then prompts it to run a pass when:
 
 - a worker it started goes idle, fails, is interrupted or is deleted, on this
@@ -162,16 +162,16 @@ Events that arrive together, or during a pass, become one follow-up pass.
 Subscriptions are kept in the plugin's storage and survive a restart: delivery
 resumes, from where the feed was left, once OpenCode loads the plugin again, which
 it does when a session or project is opened. An hourly automation covers missed
-events, for example while Gilir is unreachable. `@gilir:drain stop` removes both.
+events, for example while Gilir is unreachable. `@gilir:run stop` removes both.
 
 Workers are top-level sessions started by `tools.gilir.start_worker`. They run on
 OpenCode's default model unless you name another one, not on the model of the
-session that runs `gilir:drain`. They run in Agent37 boxes when logged in, unless
+session that runs `gilir:run`. They run in Agent37 boxes when logged in, unless
 the tool call passes `local: true` (the `--local` flag).
 
 ## Worker tools
 
-The `gilir:drain` skill works on each worker only through these `tools.gilir.*` tools:
+The `gilir:run` skill works on each worker only through these `tools.gilir.*` tools:
 
 - `start_worker` starts a worker session in an existing worktree and returns its
   session ID. A worktree on a detached HEAD, as OpenCode creates them, needs

@@ -22,9 +22,9 @@ const SKILLS = [
     autoinvoke: false,
   },
   {
-    id: "gilir:drain",
-    file: "drain.md",
-    description: "Drain the queue of ready Gilir tasks, from claim to merge; pass instructions or 'stop'.",
+    id: "gilir:run",
+    file: "run.md",
+    description: "Work through ready Gilir tasks, from claim to merge; pass instructions or 'stop'.",
     autoinvoke: false,
   },
 ]

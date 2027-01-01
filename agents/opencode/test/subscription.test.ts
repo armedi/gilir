@@ -53,7 +53,7 @@ function opencode(metadataBySession: Record<string, any> = {}) {
     session: {
       get: async ({ sessionID }: { sessionID: string }) => ({
         metadata: metadataBySession[sessionID]?.metadata ?? {
-          gilirDrain: { orchestrator: "ses_o", task: "GILIR-1" },
+          gilirRun: { orchestrator: "ses_o", task: "GILIR-1" },
         },
       }),
       wait: async () => {},
@@ -114,13 +114,13 @@ test("a deleted task matters only in its scope", async () => {
 test("unsubscribing drops held wakes although nobody serves the subscription", async () => {
   const { ctx, store } = opencode()
   await subscribe(ctx, "ses_o", request("http://unused"))
-  const { drain } = store.get("subscription/ses_o")
-  store.set("state/ses_o", { drain, pending: ["old"] })
-  store.set("news/ses_o/1", { drain, reason: "old" })
+  const { run } = store.get("subscription/ses_o")
+  store.set("state/ses_o", { run, pending: ["old"] })
+  store.set("news/ses_o/1", { run, reason: "old" })
   await unsubscribe(ctx, "ses_o")
   expect(store.size).toBe(0)
   await subscribe(ctx, "ses_o", request("http://unused"))
-  expect(store.get("subscription/ses_o").drain).not.toBe(drain)
+  expect(store.get("subscription/ses_o").run).not.toBe(run)
 })
 
 test("worker events seen without the lease reach the orchestrator through storage", async () => {
@@ -146,7 +146,7 @@ test("worker events seen without the lease reach the orchestrator through storag
 
 test("copied transcripts and their replacement deletions do not wake the orchestrator", async () => {
   const { ctx, store, prompts, emit } = opencode({
-    ses_copy: { metadata: { gilirDrain: { orchestrator: "ses_o", task: "GILIR-1", outcome: "landed", retries: 1 } } },
+    ses_copy: { metadata: { gilirRun: { orchestrator: "ses_o", task: "GILIR-1", outcome: "landed", retries: 1 } } },
   })
   const url = gilir([])
   await subscribe(ctx, "ses_o", request(url))
@@ -154,7 +154,7 @@ test("copied transcripts and their replacement deletions do not wake the orchest
   store.set("transcript/ses_copy", { task: "GILIR-1", at: 1 })
   // Importing a copy and replacing it must not look like a live worker starting or being deleted.
   emit("session.created", "ses_copy", {
-    metadata: { gilirDrain: { orchestrator: "ses_o", task: "GILIR-1", outcome: "landed", retries: 1 } },
+    metadata: { gilirRun: { orchestrator: "ses_o", task: "GILIR-1", outcome: "landed", retries: 1 } },
   })
   emit("session.execution.succeeded", "ses_copy")
   emit("session.deleted", "ses_copy")

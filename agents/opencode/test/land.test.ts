@@ -56,7 +56,7 @@ async function lockPathFor(worktree: string, key: string): Promise<string> {
   return join(common, "gilir", "locks", `${name}.lock`)
 }
 
-test("two drains land worker branches into one shared branch one at a time", async () => {
+test("two runs land worker branches into one shared branch one at a time", async () => {
   const main = await repo()
   const head = (await git(main, ["rev-parse", "HEAD"])).trim()
   await workerBranch(main, "worker-a", head, "a.txt", "a\n")

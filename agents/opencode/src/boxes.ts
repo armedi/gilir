@@ -817,7 +817,7 @@ export async function startBoxWorker(
       title: `${worker.task} ${worker.title}`,
       ...(model ? { model } : {}),
       location: { directory: worker.worktree },
-      metadata: { gilirDrain: { orchestrator, task: worker.task } },
+      metadata: { gilirRun: { orchestrator, task: worker.task } },
       permissions: [{ action: "*", resource: "*", effect: "allow" }],
     })
     if (!isText(session.id)) throw new Error("Box OpenCode did not return a session ID")
@@ -1094,7 +1094,7 @@ async function taskDetail(
     }
   }
   const retries = comments.filter((comment) => {
-    if (typeof comment.message !== "string" || !/^gilir:\s*drain:\s*retry\s+\d+\s*\/\s*\d+/i.test(comment.message.trim())) {
+    if (typeof comment.message !== "string" || !/^gilir:\s*run:\s*retry\s+\d+\s*\/\s*\d+/i.test(comment.message.trim())) {
       return false
     }
     const at = typeof comment.created_at === "number" ? comment.created_at : claimedAt

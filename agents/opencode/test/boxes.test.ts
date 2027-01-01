@@ -535,7 +535,7 @@ function fakeOrchestrator(password = "orchpass") {
         projectID: projectFor(directory),
         title: `Local ${id}`,
         location: { directory },
-        metadata: { gilirDrain: { orchestrator: "ses_o", task: "GILIR-LOCAL" } },
+        metadata: { gilirRun: { orchestrator: "ses_o", task: "GILIR-LOCAL" } },
         time: { created: 1, updated: 1 },
         ...overrides,
       }
@@ -765,7 +765,7 @@ test("a box worker goes from create to delete with the expected shape, credentia
   expect(credential.id).toStartWith("cred_")
   expect(JSON.stringify(credential)).not.toContain("refresh_secret_must_not_reach_box")
 
-  expect(f.box.sessions.get(session).metadata).toEqual({ gilirDrain: { orchestrator: "ses_o", task: "GILIR-1" } })
+  expect(f.box.sessions.get(session).metadata).toEqual({ gilirRun: { orchestrator: "ses_o", task: "GILIR-1" } })
   expect(f.box.sessions.get(session).permissions).toEqual([{ action: "*", resource: "*", effect: "allow" }])
   expect(f.box.prompts[0]).toEqual({ sessionID: session, text: f.worker.brief })
   expect(f.box.lastAuth()).toStartWith("Basic ")
@@ -1357,7 +1357,7 @@ test("collect copies the worker session and nested subagents with final metadata
   const grandchild = f.box.addChild(child, "ses_grand_1")
   f.box.sessions.get(session).title = "GILIR-1 Test box task"
   f.box.sessions.get(session).metadata = {
-    gilirDrain: { orchestrator: "ses_o", task: "GILIR-1" },
+    gilirRun: { orchestrator: "ses_o", task: "GILIR-1" },
     extra: { kept: true },
   }
   f.box.messages.get(session)!.push({
@@ -1378,9 +1378,9 @@ test("collect copies the worker session and nested subagents with final metadata
       { type: "task.status_changed", timestamp: 200, data: { new: "in-progress", reason: "claimed" } },
     ],
     comments: [
-      { id: 1, message: "gilir:drain: retry 1/2", created_at: 100 },
-      { id: 2, message: "gilir:drain: retry 1/2", created_at: 210 },
-      { id: 3, message: "gilir:drain: retry 2/2", created_at: 220 },
+      { id: 1, message: "gilir:run: retry 1/2", created_at: 100 },
+      { id: 2, message: "gilir:run: retry 1/2", created_at: 210 },
+      { id: 3, message: "gilir:run: retry 2/2", created_at: 220 },
       { id: 4, message: "ordinary comment", created_at: 230 },
     ],
   })
@@ -1395,7 +1395,7 @@ test("collect copies the worker session and nested subagents with final metadata
   const root = f.orch.imports[0].info
   expect(root.title).toBe("GILIR-1 Test box task")
   expect(root.metadata.extra).toEqual({ kept: true })
-  expect(root.metadata.gilirDrain).toMatchObject({
+  expect(root.metadata.gilirRun).toMatchObject({
     orchestrator: "ses_o",
     task: "GILIR-1",
     outcome: "landed",
@@ -1452,7 +1452,7 @@ test("a failed worker's transcript is copied with its error and blocked outcome"
 
   const status = await f.backend(session).status()
   expect(status.state).toBe("failed")
-  expect(f.orch.sessions.get(session)?.metadata.gilirDrain).toMatchObject({
+  expect(f.orch.sessions.get(session)?.metadata.gilirRun).toMatchObject({
     task: "GILIR-1",
     outcome: "blocked",
     retries: 0,

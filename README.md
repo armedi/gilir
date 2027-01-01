@@ -15,7 +15,7 @@ client for that service and never opens SQLite itself.
 Gilir does not run agents. It has no scheduler and knows no harness: whoever
 works a task claims it, records the session and worktree if they like, and moves
 it to review. That can be a person, an agent in any harness, or an orchestrator
-such as [`gilir:drain`](#opencode-plugin).
+such as [`gilir:run`](#opencode-plugin).
 
 It is written in MoonBit end to end:
 
@@ -105,7 +105,7 @@ under its session ID. Mention a skill in a prompt to use it:
   and points the agent at `gilir --help`.
 - `@gilir:write <what>` turns an idea or the conversation into well-formed tasks,
   and creates them once you approve.
-- `@gilir:drain [instructions | stop]` works through ready tasks: it claims them,
+- `@gilir:run [instructions | stop]` works through ready tasks: it claims them,
   starts a worker session for each in its own worktree, reviews the result,
   merges it locally and approves the task. By default it takes the current
   repository's tasks, two at a time, and stops when none are left.
