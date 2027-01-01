@@ -29,6 +29,7 @@ import {
   redactAll,
 } from "./box-git.ts"
 import { boxClient, type BoxClient } from "./box-http.ts"
+import { collectLogins, loginHashes, nextRenewal, pushLogins, skippedNotice, type BoxLogins } from "./box-logins.ts"
 import { isLanded, summarizeFiles } from "./land.ts"
 import { latestMessages, terminalState } from "./local.ts"
 import { agent37Key } from "./login.ts"
@@ -60,6 +61,8 @@ import type { Worker } from "./worker.ts"
 
 const BOX_PREFIX = "agent37/box/"
 const INSTALLATION = "agent37/installation"
+/** `agy acp` as registered by opencode-acp-provider. */
+const ANTIGRAVITY_PROVIDER = "acp-agy"
 const WATCH_LEASE = "agent37/watch-lease"
 const LEASE_MS = 60_000
 /** Longer than any box start, including the 10 minute setup limit. */
@@ -96,8 +99,13 @@ export interface BoxRecord {
   told: string[]
   stalledBusy?: number
   stalledSince?: number
-  credentialHash?: string
+  /** Hash of the login last pushed for each integration. */
+  credentialHashes?: Record<string, string>
   credentialCheckedAt?: number
+  /** When a pushed login will have been renewed here and has to be pushed again. */
+  credentialRenewsAt?: number
+  /** Provider of the worker's model. */
+  provider?: string
   reloginFor?: string
   pendingReloginFor?: string
   /** Facts committed with `told` but not yet handed to the subscription. */
@@ -133,9 +141,11 @@ export interface BoxOptions extends RepoSettingsOptions {
   stoppedMs?: number
   stoppedRecheckMs?: number
   credentialCheckMs?: number
+  renewalRetryMs?: number
   sweepMs?: number
   scanMs?: number
   locationTimeoutMs?: number
+  modelTimeoutMs?: number
 }
 
 export interface SweepSummary {
@@ -293,45 +303,6 @@ export function parseModelRef(reference: string): { providerID: string; id: stri
   return { providerID, id, ...(variant ? { variant } : {}) }
 }
 
-function accessHash(access: string): string {
-  return createHash("sha256").update(access).digest("hex")
-}
-
-async function openaiLogin(ctx: Plugin.Context) {
-  const connection = await ctx.integration?.connection?.active?.("openai")
-  if (!connection) {
-    throw new Error(
-      "No OpenAI login is active. Log in with `opencode auth login` and select OpenAI; box workers support only OpenAI.",
-    )
-  }
-  const credential = await ctx.integration.connection.resolve(connection)
-  if (!credential || credential.type !== "oauth") {
-    throw new Error(
-      "Only an OpenAI OAuth login can be sent to Agent37 boxes. Log in with `opencode auth login` and select OpenAI.",
-    )
-  }
-  return credential
-}
-
-async function pushCredential(client: BoxClient, login: { methodID: string; access: string; metadata?: Record<string, unknown> }) {
-  // expires: 0 means no known lifetime, so the box never tries to refresh. The
-  // refresh token stays here: it works once and a copy would sign the user out.
-  await client.createCredential({
-    id: `cred_${randomUUID()}`,
-    integrationID: "openai",
-    label: "gilir",
-    activate: true,
-    value: {
-      type: "oauth",
-      methodID: login.methodID,
-      access: login.access,
-      refresh: "held-by-gilir",
-      expires: 0,
-      metadata: login.metadata ?? {},
-    },
-  })
-}
-
 class BoxManager {
   private readonly pending = new Map<string, Promise<BoxClient>>()
   private readonly connections = new Map<string, { client: BoxClient; tunnel: Tunnel }>()
@@ -443,14 +414,19 @@ class BoxManager {
 
   async remote(record: BoxRecord, key: string): Promise<Remote> {
     const identity = await this.identity()
-    return this.options.ssh ? this.options.ssh(record.instance, identity.path, key) : ssh(record.instance, identity.path, key)
+    if (this.options.ssh) return this.options.ssh(record.instance, identity.path, key)
+    return ssh(record.instance, identity.path, key, undefined, undefined, () => this.control(record.instance))
   }
 
   async gitSsh(instance: string): Promise<string> {
     const identity = await this.identity()
     return this.options.gitSshCommand
       ? this.options.gitSshCommand(instance, identity.path)
-      : sshCommand(instance, identity.path)
+      : sshCommand(instance, identity.path, this.control(instance))
+  }
+
+  private control(instance: string): string | undefined {
+    return this.connections.get(instance)?.tunnel.control
   }
 
   ensureWatch(record: BoxRecord): void {
@@ -555,16 +531,17 @@ async function waitForBox(
   manager: BoxManager,
   api: Agent37,
   initial: Instance,
-  remote: Remote,
+  record: BoxRecord,
 ): Promise<Instance> {
-  const pollMs = manager.options.pollMs ?? 2500
+  const pollMs = manager.options.pollMs ?? 1000
   const deadline = nowOf(manager.options) + 180_000
   let vm = initial
   let lastError: unknown
   while (nowOf(manager.options) < deadline) {
     if (vm.status === "running") {
       try {
-        await remote("true", Math.max(1, Math.min(25_000, deadline - nowOf(manager.options))))
+        // The tunnel proves that SSH works, and every later command shares its connection.
+        await manager.client(record)
         return vm
       } catch (error) {
         lastError = error
@@ -581,25 +558,23 @@ async function waitForBox(
 async function setupHome(remote: Remote, home: string, mountPath?: string): Promise<void> {
   const mount = mountPath?.replace(/\/+$/, "")
   const inside = mount && (home === mount || home.startsWith(`${mount}/`))
+  const quoted = shellQuote(home)
+  let command = `mkdir -p ${quoted}`
   if (mount && !inside) {
-    const boxHome = `${mount}/box-home`
-    await remote(
-      `mkdir -p ${shellQuote(boxHome)} ${shellQuote(home)} && mount --bind ${shellQuote(boxHome)} ${shellQuote(home)}`,
-      60_000,
-    )
-  } else {
-    await remote(`mkdir -p ${shellQuote(home)}`, 60_000)
+    const boxHome = shellQuote(`${mount}/box-home`)
+    command = `mkdir -p ${boxHome} ${quoted} && mount --bind ${boxHome} ${quoted}`
   }
   if (home.replace(/\/+$/, "") !== "/root") {
     // The template keeps global config and skills under /root; bring them to
     // the worker's HOME, which has the same path as on this machine.
-    await remote(
-      `for dir in .config .agents; do ` +
-        `if [ -d "/root/$dir" ] && [ ! -e ${shellQuote(home)}"/$dir" ]; then cp -a "/root/$dir" ${shellQuote(home)}"/"; fi; ` +
-        `done`,
-      60_000,
-    )
+    command +=
+      ` && for dir in .config .agents; do ` +
+      `if [ -d "/root/$dir" ] && [ ! -e ${quoted}"/$dir" ]; then cp -a "/root/$dir" ${quoted}"/" || exit 1; fi; ` +
+      `done && ` +
+      // OpenCode's installed plugins. Without them it downloads them again before it accepts a prompt.
+      `if [ -d /root/.cache ] && [ ! -e ${quoted}/.cache ]; then ln -s /root/.cache ${quoted}/.cache; fi`
   }
+  await remote(command, 60_000)
 }
 
 async function waitForLocation(manager: BoxManager, record: BoxRecord): Promise<BoxClient> {
@@ -612,11 +587,46 @@ async function waitForLocation(manager: BoxManager, record: BoxRecord): Promise<
       return client
     } catch (error) {
       lastError = error
-      await pause(manager.options.sleep, Math.min(1000, manager.options.pollMs ?? 1000))
+      await pause(manager.options.sleep, Math.min(250, manager.options.pollMs ?? 250))
     }
   }
   throw new Error(`Timed out waiting for OpenCode in box ${record.instance}: ${lastError}`)
 }
+
+type ModelRef = ReturnType<typeof parseModelRef>
+
+/**
+ * Wait until the box offers the worker's model, as its catalog follows a pushed login with a delay.
+ * Returns the model to set on the session: none when the box's own default is already the right one,
+ * which keeps the variant configured with it.
+ */
+async function resolveBoxModel(
+  manager: BoxManager,
+  client: BoxClient,
+  worktree: string,
+  requested: ModelRef | undefined,
+  fallback: ModelRef | undefined,
+): Promise<ModelRef | undefined> {
+  const wanted = requested ?? fallback
+  if (!wanted) return undefined
+  const same = (model: { providerID: string; id: string } | undefined) =>
+    model?.providerID === wanted.providerID && model.id === wanted.id
+  const deadline = nowOf(manager.options) + (manager.options.modelTimeoutMs ?? 60_000)
+  while (!(await client.models(worktree)).some(same)) {
+    if (nowOf(manager.options) >= deadline) {
+      throw new Error(
+        `Model ${wanted.providerID}/${wanted.id} is not available on the box. Check that its provider is logged in here ` +
+          "and, if a plugin or the OpenCode config adds it, that the Agent37 template was rebuilt since.",
+      )
+    }
+    await pause(manager.options.sleep, Math.min(250, manager.options.pollMs ?? 250))
+  }
+  if (requested) return requested
+  return same(await client.defaultModel(worktree)) ? undefined : wanted
+}
+
+const exports = (env: BoxLogins["env"]): string =>
+  Object.entries(env).map(([name, value]) => `export ${name}=${shellQuote(value)}\n`).join("")
 
 export async function startBoxWorker(
   ctx: Plugin.Context,
@@ -659,8 +669,34 @@ export async function startBoxWorker(
   const commit = await gitHead(worker.worktree)
   const commonDir = await gitCommonDir(worker.worktree)
   const model = worker.model ? parseModelRef(worker.model) : undefined
-  const login = await openaiLogin(ctx)
-  const initialCredentialHash = accessHash(login.access)
+  // A new worktree can answer before its providers are ready, so ask there only when it is another project's.
+  const elsewhere = isText(worker.projectID) && worker.projectID !== ctx.location?.project?.id
+  const fallback = model
+    ? undefined
+    : (await ctx.model.default(elsewhere ? { location: { directory: worker.worktree } } : undefined)).data
+  const provider = (model ?? fallback)?.providerID
+  // Fail before buying a box when the worker's own model could not run on it.
+  if (provider === ANTIGRAVITY_PROVIDER) {
+    throw new Error(
+      "Antigravity does not run on Agent37 boxes, because its sign-in stays with agy on the machine where it was made. " +
+        "Name another model, or start the run with --local.",
+    )
+  }
+  const logins = await collectLogins(ctx)
+  const unusable = logins.skipped.find(({ id }) => id === provider)
+  if (unusable) throw new Error(`${unusable.name} cannot be used on an Agent37 box: ${unusable.reason}.`)
+  const signedOut = logins.signedOut.find(({ id }) => id === provider)
+  // Free models and keys in the config need no login, so ask the catalog here. Another project's can be incomplete.
+  if (signedOut && !elsewhere) {
+    const wanted = model ?? fallback
+    const { data } = await ctx.model.list()
+    if (!data.some(({ providerID, id }) => providerID === wanted?.providerID && id === wanted.id)) {
+      throw new Error(
+        `Model ${wanted?.providerID}/${wanted?.id} is not available: ${signedOut.name} is not signed in. ` +
+          `Run opencode auth login and select ${signedOut.name}.`,
+      )
+    }
+  }
   const identity = await manager.identity()
   await auth.api.registerKey(identity.publicKey, "opencode-gilir")
 
@@ -726,7 +762,7 @@ export async function startBoxWorker(
   try {
     await writeRecord(ctx, record)
     const remote = await manager.remote(record, auth.key)
-    const running = await waitForBox(manager, auth.api, instance, remote)
+    const running = await waitForBox(manager, auth.api, instance, record)
     if (running.mount_path && running.mount_path !== record.mountPath) {
       record.mountPath = running.mount_path
       await writeRecord(ctx, record)
@@ -752,7 +788,7 @@ export async function startBoxWorker(
       const content = await readFile(join(checkout, path), "utf8").catch(() => undefined)
       if (content !== undefined) copiedEnvContents.push({ path, content })
     }
-    const boxSecrets = [auth.key, login.refresh].filter(Boolean)
+    const boxSecrets = [auth.key, ...logins.withheld]
     await copyEnvFiles({
       remote,
       checkout,
@@ -773,33 +809,47 @@ export async function startBoxWorker(
       ? await runRemoteSetup(remote, worker.worktree, repoSettings.setup, timeoutMs)
       : undefined
     const redactFiles = [...repoSettings.envFiles, ...copiedEnvContents]
-    let brief = withNotice(worker.brief, notice)
+    let brief = withNotice(withNotice(worker.brief, notice), skippedNotice(logins))
     if (setup) brief = briefWithSetupFailure(brief, setup, redactFiles, timeoutMs)
 
+    const serverEnv = shellQuote(join(home, ".gilir-server-env"))
+    // The server's secrets go through stdin into a private file, so they show up in no command line.
     const serverCommand =
+      `(umask 077; cat > ${serverEnv}) || exit 1\n` +
       `cd ${shellQuote(worker.worktree)} || exit 1\n` +
+      `. ${serverEnv}\n` +
       `HOME=${shellQuote(home)} OPENCODE_PASSWORD=${shellQuote(password)} ` +
       `nohup sh -c 'while :; do opencode serve --port 4096; sleep 1; done' ` +
       `>${shellQuote(join(home, "server.log"))} 2>&1 </dev/null &`
     try {
-      await remote(serverCommand, 60_000)
+      await remote(serverCommand, 60_000, Buffer.from(exports(logins.env)))
     } catch (error) {
       throw new Error(redactAll((error as Error).message, [password, auth.key]))
     }
 
     const client = await waitForLocation(manager, record)
-    await pushCredential(client, login)
+    await pushLogins(client, logins.logins)
+    const sessionModel = await resolveBoxModel(
+      manager,
+      client,
+      worker.worktree,
+      model,
+      fallback ? { providerID: fallback.providerID, id: fallback.id } : undefined,
+    )
     const session = await client.createSession({
       title: `${worker.task} ${worker.title}`,
-      ...(model ? { model } : {}),
+      ...(sessionModel ? { model: sessionModel } : {}),
       location: { directory: worker.worktree },
       metadata: { gilirRun: { orchestrator, task: worker.task } },
       permissions: [{ action: "*", resource: "*", effect: "allow" }],
     })
     if (!isText(session.id)) throw new Error("Box OpenCode did not return a session ID")
     record.session = session.id
-    record.credentialHash = initialCredentialHash
+    record.credentialHashes = loginHashes(logins.logins)
     record.credentialCheckedAt = nowOf(options)
+    const renewsAt = nextRenewal(logins.logins)
+    if (renewsAt !== undefined) record.credentialRenewsAt = renewsAt
+    if (provider) record.provider = provider
     record.phase = "running"
     await writeRecord(ctx, record)
     try {
@@ -1236,8 +1286,9 @@ async function look(manager: BoxManager, record: BoxRecord): Promise<void> {
     addFact(`${record.session}${observation.idle}`, reason)
   }
 
-  let credentialHash = current.credentialHash
+  let credentialHashes = current.credentialHashes
   let credentialCheckedAt = current.credentialCheckedAt
+  let credentialRenewsAt = current.credentialRenewsAt
   let reloginFor = current.reloginFor
   let pendingReloginFor = current.pendingReloginFor
   const failureKey = `${record.session}${observation.idle ?? observation.busy ?? ""}`
@@ -1246,20 +1297,24 @@ async function look(manager: BoxManager, record: BoxRecord): Promise<void> {
     (observation.outcome === "failed" || observation.status.state === "failed") &&
     observation.error !== undefined &&
     AUTH_FAILURE.test(observation.error)
-  const due = credentialCheckedAt === undefined || now - credentialCheckedAt >= (options.credentialCheckMs ?? 3_600_000)
+  const sinceCheck = credentialCheckedAt === undefined ? Infinity : now - credentialCheckedAt
+  const due =
+    sinceCheck >= (options.credentialCheckMs ?? 3_600_000) ||
+    // A login that could not be renewed stays overdue, so do not ask for it on every look.
+    (credentialRenewsAt !== undefined && now >= credentialRenewsAt && sinceCheck >= (options.renewalRetryMs ?? 60_000))
   if (due || (failedOverLogin && reloginFor !== failureKey)) {
     try {
-      const login = await openaiLogin(ctx)
-      const hash = accessHash(login.access)
-      if (hash !== credentialHash) {
-        await pushCredential(client, login)
-        credentialHash = hash
-        // Only a credential that actually changed can make a failed login recover.
-        if (failedOverLogin) pendingReloginFor = failureKey
+      const { logins } = await collectLogins(ctx)
+      const pushed = await pushLogins(client, logins, credentialHashes)
+      credentialHashes = { ...credentialHashes, ...loginHashes(logins) }
+      credentialRenewsAt = nextRenewal(logins)
+      // Only a changed login of the worker's own provider can make a failed login recover.
+      if (failedOverLogin && (record.provider ? pushed.includes(record.provider) : pushed.length > 0)) {
+        pendingReloginFor = failureKey
       }
       credentialCheckedAt = now
     } catch {
-      // A missing login is reported when a worker starts; keep watching the session.
+      // A login that cannot be read is reported when a worker starts; keep watching the session.
     }
   }
   const promptAfterLogin =
@@ -1282,7 +1337,9 @@ async function look(manager: BoxManager, record: BoxRecord): Promise<void> {
     else fresh.stalledBusy = stalledBusy
     if (stalledSince === undefined) delete fresh.stalledSince
     else fresh.stalledSince = stalledSince
-    if (credentialHash !== undefined) fresh.credentialHash = credentialHash
+    if (credentialHashes !== undefined) fresh.credentialHashes = credentialHashes
+    if (credentialRenewsAt === undefined) delete fresh.credentialRenewsAt
+    else fresh.credentialRenewsAt = credentialRenewsAt
     if (credentialCheckedAt !== undefined) fresh.credentialCheckedAt = credentialCheckedAt
     if (reloginFor !== undefined) fresh.reloginFor = reloginFor
     if (pendingReloginFor !== undefined) fresh.pendingReloginFor = pendingReloginFor
@@ -1292,7 +1349,7 @@ async function look(manager: BoxManager, record: BoxRecord): Promise<void> {
   if (facts.length) await flushOutbox(manager, record.instance)
   if (promptAfterLogin) {
     try {
-      await client.prompt(record.session, "Your OpenAI login was refreshed. Continue the task from where you stopped.")
+      await client.prompt(record.session, "Your login was refreshed. Continue the task from where you stopped.")
       await patchRecord(ctx, record.instance, (fresh) => {
         fresh.reloginFor = failureKey
         delete fresh.pendingReloginFor

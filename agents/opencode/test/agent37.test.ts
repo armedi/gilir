@@ -6,7 +6,7 @@ import { agent37Key } from "../src/login.ts"
 const secret = "sk_test_secret"
 
 test("setup offers a key login without reading credentials; calls follow the active connection", async () => {
-  const integration = { id: "", name: "" }
+  const integrations: Record<string, { name: string }> = {}
   const methods: unknown[] = []
   const tools = new Map()
   const skills = new Map()
@@ -16,8 +16,7 @@ test("setup offers a key login without reading credentials; calls follow the act
     integration: {
       transform: (edit: any) => edit({
         update: (id: string, update: any) => {
-          integration.id = id
-          update(integration)
+          update((integrations[id] ??= { name: "" }))
         },
         method: { update: (method: unknown) => methods.push(method) },
       }),
@@ -37,8 +36,14 @@ test("setup offers a key login without reading credentials; calls follow the act
   }
   const stop = await plugin.setup(ctx)
   try {
-    expect(integration).toEqual({ id: "agent37", name: "Agent37" })
-    expect(methods).toMatchObject([{ integrationID: "agent37", method: { type: "key" } }])
+    expect(integrations).toEqual({
+      agent37: { name: "Agent37" },
+      "gilir-claude-agent": { name: "Claude Agent for Agent37 boxes" },
+    })
+    expect(methods).toMatchObject([
+      { integrationID: "agent37", method: { type: "key" } },
+      { integrationID: "gilir-claude-agent", method: { type: "key" } },
+    ])
     expect(tools.has("start_worker")).toBe(true)
     expect(reads).toBe(0)
     expect(skills.has("gilir:template")).toBe(false)

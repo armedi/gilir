@@ -20,6 +20,8 @@ export interface BoxClientOptions {
   timeoutMs?: number
 }
 
+const PROMPT_TIMEOUT_MS = 120_000
+
 /** The box's OpenCode HTTP API, authenticated with the random per-box password. */
 export function boxClient(port: number, password: string, options: BoxClientOptions = {}) {
   const base = `http://127.0.0.1:${port}`
@@ -188,7 +190,8 @@ export function boxClient(port: number, password: string, options: BoxClientOpti
       return value
     },
     prompt: async (sessionID: string, text: string): Promise<void> => {
-      await request("POST", `/api/session/${encodeURIComponent(sessionID)}/prompt`, { text })
+      // OpenCode answers once its plugins have seen the prompt, and the first one on a new box can be slow.
+      await request("POST", `/api/session/${encodeURIComponent(sessionID)}/prompt`, { text }, PROMPT_TIMEOUT_MS)
     },
     interrupt: async (sessionID: string): Promise<void> => {
       await request("POST", `/api/session/${encodeURIComponent(sessionID)}/interrupt`, {})
@@ -218,6 +221,17 @@ export function boxClient(port: number, password: string, options: BoxClientOpti
         `/api/session/${encodeURIComponent(sessionID)}/permission/${encodeURIComponent(requestID)}/reply`,
         { decision, ...(message === undefined ? {} : { message }) },
       )
+    },
+    models: async (worktree: string): Promise<Array<{ providerID: string; id: string }>> => {
+      const value = await request("GET", `/api/model?${locationQuery(worktree)}`)
+      if (!Array.isArray(value)) throw new Error("Box OpenCode model list did not return a list")
+      return value
+    },
+    defaultModel: async (worktree: string): Promise<{ providerID: string; id: string } | undefined> => {
+      const value = await request("GET", `/api/model/default?${locationQuery(worktree)}`)
+      return isRecord(value) && typeof value.providerID === "string" && typeof value.id === "string"
+        ? { providerID: value.providerID, id: value.id }
+        : undefined
     },
     createCredential: async (body: Record<string, unknown>): Promise<void> => {
       await request("POST", "/api/credential", body)

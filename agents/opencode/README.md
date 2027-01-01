@@ -33,6 +33,9 @@ installation and OpenCode setup for those boxes.
 1. Run `opencode auth login`, select **Agent37** and enter your API key.
    The plugin reads only the active OpenCode login. Keep the key out of
    environment variables, plugin options and chat.
+   To use the Claude Agent provider on boxes, also run `claude setup-token`, then
+   `opencode auth login`, select **Claude Agent for Agent37 boxes** and paste the
+   token. Claude Code keeps its normal login outside OpenCode, so it cannot be copied.
 2. Review your global OpenCode config and skills before uploading them.
    **Keys written inline in config end up in the template and every box
    created from it.** Treat the template as private.
@@ -51,7 +54,7 @@ edit the existing plugin entry in `~/.config/opencode/opencode.json(c)`:
       "options": {
         "agent37": {
           "template": "gilir-box",
-          "region": "<your Agent37 region>" // optional; omit for the default
+          "region": "ap-south" // optional: us, eu or ap-south; omit for the default
         }
       }
     }
@@ -78,7 +81,10 @@ instructions, agents, commands, skills, tools and plugins, plus `~/.agents/skill
 It honors `XDG_CONFIG_HOME` and leaves project settings alone. It removes
 `opencode-gilir` from the copied plugin list so boxes cannot start builds,
 installs the remaining configured package plugins with `opencode plugin add`,
-then loads OpenCode to check them. The OpenCode login store,
+then loads OpenCode to check them. Plugins configured by local path are not
+copied, so use their published packages. Claude Code is installed as well when
+Claude Agent is connected, so rebuild after connecting it. Machines that share an Agent37 workspace share its
+templates too: give each its own `template` name unless their setups are the same. The OpenCode login store,
 `.env*` files, symlinks and `node_modules` are excluded.
 
 ## Box workers
@@ -113,13 +119,28 @@ memory setting.
 The local worktree is still created as the place where work lands. On the box,
 `HOME` and the worktree keep the same absolute paths, git-ignored `.env*` files
 from the active checkout are copied over (files containing the Agent37 key or
-OpenAI refresh token are never sent), and the repository is transferred
+a withheld refresh token are never sent), and the repository is transferred
 over SSH with recent history only. `opencode serve` runs on loopback through a
 fresh per-box password, reached over `ssh -L`, with a restart loop and
-auto-sleep disabled. Only the OpenAI login is sent to a box, with a placeholder
-refresh token and no expiry so the box never refreshes it; the real refresh
-token never leaves this machine. A new credential replaces the active one
-when the access token changes.
+auto-sleep disabled.
+
+Every active OpenCode login is sent to the box: API keys, OAuth logins and MCP
+servers, for all integrations except Agent37 itself. **Anything running on the box
+can use them.** OAuth logins get a placeholder refresh token and no expiry, so the
+box never renews them; the real refresh token stays on this machine, except for
+GitHub Copilot and logins that use one token for both. This machine renews a login
+when it is about to expire and sends the new one, so keep OpenCode running here.
+Two kinds are not always renewed in time. OpenCode renews MCP OAuth logins only
+while it uses the server itself, so a box can lose an MCP server when this machine
+leaves it idle. A shared identity with `token: "id"` stops working on the box when
+its ID token expires, unless this machine has renewed and sent it before then.
+Logins kept outside OpenCode cannot be sent, apart from Claude Agent
+with the token above. The brief names every login that is missing on the box.
+
+Workers use the default model of the machine that runs Gilir unless you name another. The start fails
+before a box is created when that model's login is missing or cannot be sent, and deletes the
+box when the model does not show up there. Antigravity (`acp-agy/*`) is not
+supported on boxes, as its sign-in stays with `agy`; use `--local` for it.
 
 `collect_worker` fetches the box branch and moves the local worktree to it,
 including after the box rebased. It refuses when the local worktree has

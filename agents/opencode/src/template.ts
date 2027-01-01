@@ -55,6 +55,13 @@ opencode --version | grep -Fx -e "opencode v${version}" -e "${version}" -e "v${v
 '`
 }
 
+/** The Claude Agent provider runs the Claude Code program, which OpenCode does not bring along. */
+const INSTALL_CLAUDE = `bash -euo pipefail -c '
+curl -fsSL https://claude.ai/install.sh | bash
+ln -sf /root/.local/bin/claude /usr/local/bin/claude
+claude --version
+'`
+
 function installPlugins(plugins: readonly string[]): string {
   const commands = plugins.map((plugin) => `opencode plugin add ${shellQuote(plugin)}`)
   return `set -e\ncd /root\n${commands.join("\n")}`
@@ -160,6 +167,7 @@ export async function buildTemplate(ctx: Plugin.Context, options: BuildOptions =
   const config = join(env.XDG_CONFIG_HOME || join(home, ".config"), "opencode")
   const data = join(env.XDG_DATA_HOME || join(home, ".local/share"), "opencode")
   const { archive, plugins } = await setupArchive(home, config, env.OPENCODE_CONFIG)
+  const claude = await ctx.integration.connection.active("claude-agent")
   const identity = await sshIdentity(join(data, "gilir/agent37"))
   await api.registerKey(identity.publicKey, "opencode-gilir")
   signal?.throwIfAborted()
@@ -169,6 +177,7 @@ export async function buildTemplate(ctx: Plugin.Context, options: BuildOptions =
     const run = (options.ssh ?? ssh)(vm.id, identity.path, key, undefined, signal)
     await waitForSsh(api, vm, run, pollMs, signal)
     await run(install(version), 10 * 60_000)
+    if (claude) await run(INSTALL_CLAUDE, 10 * 60_000)
     await run("tar -xzf - -C /root", 120_000, archive)
     if (plugins.length) await run(installPlugins(plugins), 10 * 60_000)
     // This loads configured plugins and exits, without starting a persistent OpenCode service.
