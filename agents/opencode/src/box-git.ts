@@ -275,7 +275,7 @@ export interface CopyEnvInput {
   readonly worktree: string
   readonly checkoutOnBox?: string
   readonly worktreeOnBox?: string
-  /** Values that must never be sent to a box, such as the Agent37 key and OpenAI refresh token. */
+  /** Values that must never be sent to a box, such as the Agent37 key and OAuth refresh tokens. */
   readonly secrets?: readonly string[]
 }
 

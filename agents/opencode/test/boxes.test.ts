@@ -6,6 +6,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { promisify } from "node:util"
 import { agent37, Agent37Error } from "../src/agent37.ts"
+import { boxClient } from "../src/box-http.ts"
 import type { BoxOptions } from "../src/boxes.ts"
 import { closeBoxes, listBoxRecords, serveBoxes, startBoxWorker, sweepBoxes } from "../src/boxes.ts"
 import { copyEnvFiles, localGit } from "../src/box-git.ts"
@@ -199,6 +200,10 @@ function fakeBoxOpenCode() {
   const forms: any[] = []
   const permissions: any[] = []
   const credentials: any[] = []
+  const catalog = {
+    models: [{ providerID: "openai", id: "gpt-test" }],
+    default: { providerID: "openai", id: "gpt-test" } as any,
+  }
   const prompts: Array<{ sessionID: string; text: string }> = []
   const replies = { form: [] as any[], cancel: [] as any[], permission: [] as any[], interrupt: [] as any[] }
   const streams = new Set<ReadableStreamDefaultController<Uint8Array>>()
@@ -244,6 +249,8 @@ function fakeBoxOpenCode() {
       if (path === "/api/location" && req.method === "GET") {
         return json({ data: { directory: url.searchParams.get("location[directory]"), project: { id: "proj_box" } } })
       }
+      if (path === "/api/model" && req.method === "GET") return json({ data: catalog.models })
+      if (path === "/api/model/default" && req.method === "GET") return json({ data: catalog.default })
       if (path === "/api/credential" && req.method === "POST") {
         const body = await req.json() as any
         credentials.push(body)
@@ -379,6 +386,7 @@ function fakeBoxOpenCode() {
     forms,
     permissions,
     credentials,
+    catalog,
     prompts,
     replies,
     exportFailures,
@@ -594,6 +602,9 @@ function fakeContext(
     expires: Date.now() + 1_000_000,
     metadata: { accountID: "acct_1" },
   }
+  /** Further logins by integration ID. An Error stands for a login that cannot be renewed. */
+  const logins: Record<string, any> = {}
+  const localDefault: { data: any } = { data: { providerID: "openai", id: "gpt-test" } }
   const created: any[] = []
   const prompts: any[] = []
   const removedWorktrees: any[] = []
@@ -601,15 +612,27 @@ function fakeContext(
     storage,
     options: {},
     location: { directory: options.checkout, project: { id: "proj_1" } },
+    model: { default: async () => localDefault },
     integration: {
+      list: async () => ({
+        data: [
+          ...(agent37Login ? [{ id: "agent37", name: "Agent37", connections: [{ id: 1 }] }] : []),
+          ...(openai ? [{ id: "openai", name: "OpenAI", connections: [{ id: 2 }] }] : []),
+          ...Object.keys(logins).map((id) => ({ id, name: `Name of ${id}`, connections: [{ id }] })),
+          { id: "unused", name: "Unused", connections: [] },
+        ],
+      }),
       connection: {
         active: async (id: string) => {
           if (id === "agent37") return agent37Login ? { id: 1 } : undefined
           if (id === "openai") return openai ? { id: 2 } : undefined
+          return id in logins ? { id } : undefined
         },
         resolve: async (connection: any) => {
           if (connection.id === 1) return { type: "key", key: SECRET }
           if (connection.id === 2) return openaiLogin
+          if (logins[connection.id] instanceof Error) throw logins[connection.id]
+          return logins[connection.id]
         },
       },
     },
@@ -645,6 +668,8 @@ function fakeContext(
   return {
     ctx,
     openaiLogin,
+    logins,
+    localDefault,
     created,
     prompts,
     removedWorktrees,
@@ -693,7 +718,12 @@ async function setup(options: {
   )
   const script = await gitSshScript(r.root, r.worktree, r.boxWorktree)
   const commands: string[] = []
-  const remote = fakeRemote(r.worktree, r.boxWorktree, commands)
+  const inputs = new Map<string, string>()
+  const runRemote = fakeRemote(r.worktree, r.boxWorktree, commands)
+  const remote: typeof runRemote = (command, timeout, input) => {
+    if (input) inputs.set(command, input.toString())
+    return runRemote(command, timeout, input)
+  }
   const boxOptions: BoxOptions = {
     agent37Api: agent37(SECRET, agent.base),
     key: SECRET,
@@ -727,7 +757,7 @@ async function setup(options: {
   const backend = (session: string, overrides: Partial<BoxOptions> = {}) =>
     workerBackend(context.ctx, session, { ...boxOptions, ...overrides })
   cleanups.push(() => closeBoxes(context.ctx))
-  return { ...r, store, context, agent, box, gilir, settingsRunner, orch, stateHome, commands, boxOptions, worker, backend }
+  return { ...r, store, context, agent, box, gilir, settingsRunner, orch, stateHome, commands, inputs, boxOptions, worker, backend }
 }
 
 test("a box worker goes from create to delete with the expected shape, credential and git transfer", async () => {
@@ -806,6 +836,108 @@ test("a box worker goes from create to delete with the expected shape, credentia
   expect(f.agent.deleted).toEqual(["vm1"])
   expect(f.context.removedWorktrees).toEqual([{ projectID: "proj_1", directory: f.worktree, force: false }])
   expect(await listBoxRecords(f.context.ctx)).toEqual([])
+})
+
+test("every active login reaches the box in a usable form, except Agent37's and refresh tokens", async () => {
+  const f = await setup()
+  Object.assign(f.context.logins, {
+    commandcode: { type: "key", key: "cmd_key", metadata: { team: "a" } },
+    mcp_linear: { type: "oauth", methodID: "mcp_linear", access: "mcp_access", refresh: "mcp_refresh_secret", expires: 5 },
+    "github-copilot": { type: "oauth", methodID: "device", access: "session", refresh: "copilot_token", expires: 0 },
+    "same-token": { type: "oauth", methodID: "device", access: "one_token", refresh: "one_token", expires: 0 },
+    "azure-cli": { type: "external", methodID: "azure-cli" },
+    "signed-out": { type: "oauth", methodID: "m", access: "", refresh: "", expires: 0, metadata: { rejected: true } },
+    broken: new Error("invalid_grant broken_refresh_secret"),
+  })
+  await startBoxWorker(f.context.ctx, "ses_o", f.worker, f.boxOptions)
+  const sent = Object.fromEntries(f.box.credentials.map((item) => [item.integrationID, item.value]))
+  expect(Object.keys(sent).sort()).toEqual(["commandcode", "github-copilot", "mcp_linear", "openai", "same-token"])
+  expect(sent.commandcode).toEqual({ type: "key", key: "cmd_key", metadata: { team: "a" } })
+  expect(sent.mcp_linear).toMatchObject({ access: "mcp_access", refresh: "held-by-gilir", expires: 0 })
+  expect(sent["github-copilot"].refresh).toBe("copilot_token")
+  expect(sent["same-token"].refresh).toBe("one_token")
+  expect(JSON.stringify(f.box.credentials)).not.toContain("refresh_secret")
+  expect(JSON.stringify(f.box.credentials)).not.toContain(SECRET)
+  const brief = f.box.prompts[0].text
+  for (const name of ["azure-cli", "signed-out", "broken"]) expect(brief).toContain(`Name of ${name} (`)
+  expect(brief).not.toContain("broken_refresh_secret")
+  expect(JSON.stringify([...f.store.values])).not.toContain("cmd_key")
+})
+
+test("a box worker runs this machine's default model with a key login and no OpenAI login", async () => {
+  const f = await setup()
+  f.context.setOpenAI(false)
+  f.context.logins.commandcode = { type: "key", key: "cmd_key" }
+  f.context.localDefault.data = { providerID: "commandcode", id: "deepseek/flash" }
+  f.box.catalog.models.push({ providerID: "commandcode", id: "deepseek/flash" })
+  // The template still has an older default.
+  const stale = await startBoxWorker(f.context.ctx, "ses_o", f.worker, f.boxOptions)
+  expect(f.box.sessions.get(stale).model).toEqual({ providerID: "commandcode", id: "deepseek/flash" })
+  // With the same default, the box's config decides, which keeps its variant.
+  f.box.catalog.default = { providerID: "commandcode", id: "deepseek/flash" }
+  const same = await startBoxWorker(f.context.ctx, "ses_o", f.worker, f.boxOptions)
+  expect(f.box.sessions.get(same).model).toBeUndefined()
+})
+
+test("a model the box never offers fails the start and deletes the box", async () => {
+  const f = await setup()
+  await expect(
+    startBoxWorker(f.context.ctx, "ses_o", { ...f.worker, model: "nowhere/model" }, { ...f.boxOptions, modelTimeoutMs: 20 }),
+  ).rejects.toThrow("nowhere/model is not available on the box")
+  expect(f.agent.deleted).toEqual(["vm1"])
+  expect(f.box.prompts).toHaveLength(0)
+})
+
+test("Claude Agent needs its box token, which reaches only the server's private environment file", async () => {
+  const f = await setup()
+  f.context.logins["claude-agent"] = { type: "external", methodID: "claude-login" }
+  f.box.catalog.models.push({ providerID: "claude-agent", id: "opus" })
+  const worker = { ...f.worker, model: "claude-agent/opus" }
+  await expect(startBoxWorker(f.context.ctx, "ses_o", worker, f.boxOptions)).rejects.toThrow("claude setup-token")
+  expect(f.agent.createRequests).toHaveLength(0)
+
+  f.context.logins["gilir-claude-agent"] = { type: "key", key: "claude_box_token" }
+  await startBoxWorker(f.context.ctx, "ses_o", worker, f.boxOptions)
+  expect(f.box.credentials.map((item) => item.integrationID).sort()).toEqual(["claude-agent", "openai"])
+  expect([...f.inputs.values()]).toContain("export CLAUDE_CODE_OAUTH_TOKEN='claude_box_token'\n")
+  expect(f.commands.join("\n")).not.toContain("claude_box_token")
+  expect(JSON.stringify([...f.store.values])).not.toContain("claude_box_token")
+})
+
+test("an Antigravity model, named or this machine's default, stops before a box is created", async () => {
+  const f = await setup()
+  const named = { ...f.worker, model: "acp-agy/gemini-4-neon#high" }
+  await expect(startBoxWorker(f.context.ctx, "ses_o", named, f.boxOptions)).rejects.toThrow("--local")
+  f.context.localDefault.data = { providerID: "acp-agy", id: "gemini-4-neon" }
+  await expect(startBoxWorker(f.context.ctx, "ses_o", f.worker, f.boxOptions)).rejects.toThrow("--local")
+  expect(f.agent.createRequests).toHaveLength(0)
+})
+
+test("a slow first prompt outlasts the limit for other requests", async () => {
+  const slow = ((_url: string, init: RequestInit) =>
+    new Promise<Response>((resolve, reject) => {
+      init.signal?.addEventListener("abort", () => reject(new Error("timed out")))
+      setTimeout(() => resolve(Response.json({ data: {} })), 100)
+    })) as unknown as typeof fetch
+  const client = boxClient(1, "pw", { fetch: slow, timeoutMs: 10 })
+  await expect(client.location("/w")).rejects.toThrow("timed out")
+  await client.prompt("ses_a", "hi")
+})
+
+test("a login is pushed again once it was due for renewal, and only that login", async () => {
+  const f = await setup()
+  f.context.logins.commandcode = { type: "key", key: "cmd_key" }
+  f.context.openaiLogin.expires = Date.now() + 1000
+  await startBoxWorker(f.context.ctx, "ses_o", f.worker, {
+    ...f.boxOptions, credentialCheckMs: 3_600_000, renewalRetryMs: 20,
+  })
+  expect(f.box.credentials).toHaveLength(2)
+  f.context.openaiLogin.access = "access_token_renewed"
+  f.context.openaiLogin.expires = Date.now() + 3_600_000
+  await until(() => f.box.credentials.length === 3)
+  await Bun.sleep(100)
+  expect(f.box.credentials).toHaveLength(3)
+  expect(f.box.credentials[2]).toMatchObject({ integrationID: "openai", value: { access: "access_token_renewed" } })
 })
 
 test("close deletes a box whose work was squashed into the named target", async () => {
@@ -888,8 +1020,8 @@ test("a failed login only prompts to continue after a new credential is pushed",
   expect(f.box.credentials).toHaveLength(1)
 
   f.context.openaiLogin.access = "access_token_after_failure"
-  await until(() => f.box.credentials.length === 2)
   await until(() => f.box.prompts.length === 2)
+  expect(f.box.credentials).toHaveLength(2)
   expect(f.box.prompts[1].text).toContain("login was refreshed")
   await Bun.sleep(100)
   expect(f.box.prompts).toHaveLength(2)

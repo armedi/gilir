@@ -121,7 +121,7 @@ test("build_template waits for SSH and the new revision, uploads filtered setup 
   const commands = f.commands.join("\n")
   for (const tool of [
     "git", "openssh-client", "jq", "nodejs", "bun.sh/install", "--version 2.7.0",
-    "opencode plugin add 'example'", "--standalone",
+    "opencode plugin add 'example'", "claude.ai/install.sh", "--standalone",
   ]) {
     expect(commands).toContain(tool)
   }

@@ -1,4 +1,5 @@
 import { execFile, spawn, type ChildProcess } from "node:child_process"
+import { existsSync } from "node:fs"
 import { chmod, link, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises"
 import { connect, createServer } from "node:net"
 import { tmpdir } from "node:os"
@@ -64,14 +65,17 @@ export function sshHost(id: string): string {
   return `${id}.agent37.app`
 }
 
+/** Run over an open tunnel's connection; ssh connects by itself when its control socket is gone. */
+const sharing = (control: string | undefined) => (control ? ["-S", control] : [])
+
 /**
  * The command Git receives as `GIT_SSH_COMMAND`. Git appends the host and its
  * command, and the Agent37 API key comes from the environment of that process.
  */
-export function sshCommand(id: string, identity: string): string {
+export function sshCommand(id: string, identity: string, control?: string): string {
   const preload = new URL("./tunnel.mjs", import.meta.url).href
   const options = sshOptions(id, preload, agent37Bin())
-  const args = ["ssh", "-F", "/dev/null", "-i", identity, ...options.flatMap((o) => ["-o", o])]
+  const args = ["ssh", "-F", "/dev/null", "-i", identity, ...options.flatMap((o) => ["-o", o]), ...sharing(control)]
   return args.map(shellQuote).join(" ")
 }
 
@@ -81,6 +85,7 @@ export function ssh(
   key: string,
   bin = agent37Bin(),
   signal?: AbortSignal,
+  control: () => string | undefined = () => undefined,
 ): Remote {
   if (!/^[a-zA-Z0-9_-]+$/.test(id)) throw new Error("Invalid Agent37 instance id")
   const preload = new URL("./tunnel.mjs", import.meta.url).href
@@ -97,7 +102,7 @@ export function ssh(
       await new Promise<void>((resolve, reject) => {
         server.once("error", reject).listen(socket, resolve)
       })
-      const args = ["-F", "/dev/null", "-i", identity, ...options.flatMap((o) => ["-o", o]), `root@${sshHost(id)}`, command]
+      const args = ["-F", "/dev/null", "-i", identity, ...options.flatMap((o) => ["-o", o]), ...sharing(control()), `root@${sshHost(id)}`, command]
       return await new Promise<string | void>((resolve, reject) => {
         const child = execFile("ssh", args, {
           env: { PATH: process.env.PATH, HOME: process.env.HOME, GILIR_KEY_SOCKET: socket },
@@ -122,6 +127,8 @@ export function ssh(
 
 export interface Tunnel {
   readonly port: number
+  /** Control socket through which other ssh commands can use this connection. */
+  readonly control?: string
   readonly exited: Promise<void>
   close(): void
 }
@@ -163,6 +170,9 @@ export async function openTunnel(id: string, identity: string, key: string): Pro
   const port = await freePort()
   const directory = await mkdtemp(join(tmpdir(), "gilir-tunnel-"))
   const socket = join(directory, "key")
+  const path = join(directory, "ssh")
+  // ssh refuses a socket path over about 100 bytes, including the suffix it adds while creating it.
+  const control = path.length <= 80 ? path : undefined
   const server = createServer((client) => {
     server.close()
     client.on("error", () => {}).end(key)
@@ -173,7 +183,7 @@ export async function openTunnel(id: string, identity: string, key: string): Pro
 
   const args = [
     "-F", "/dev/null", "-i", identity, ...connectionOptions.flatMap((o) => ["-o", o]),
-    "-N", "-o", "ExitOnForwardFailure=yes",
+    "-N", "-o", "ExitOnForwardFailure=yes", ...(control ? ["-M", "-S", control] : []),
     "-L", `127.0.0.1:${port}:127.0.0.1:4096`,
     `root@${sshHost(id)}`,
   ]
@@ -209,9 +219,10 @@ export async function openTunnel(id: string, identity: string, key: string): Pro
   })
   while (Date.now() < deadline) {
     if (failure) break
-    if (await canConnect(port)) {
+    if ((!control || existsSync(control)) && (await canConnect(port))) {
       return {
         port,
+        ...(control ? { control } : {}),
         exited,
         close: () => {
           if (!closed) child.kill("SIGTERM")
