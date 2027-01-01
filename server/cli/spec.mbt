@@ -217,6 +217,41 @@ pub fn command_specs() -> Array[Spec] {
       }),
     ),
     spec(
+      "repo settings",
+      wire="repo.settings",
+      usage="gilir repo settings <id> [--setup <command>] [--clear-setup] [--cpu <cores>] [--clear-cpu] [--memory <gb>] [--clear-memory] [--disk <gb>] [--clear-disk] [--env <path>=<local-file>] [--remove-env <path>]",
+      summary="Show or change a repository's working settings: setup command, minimum resources and env files.",
+      notes=(
+        #|Settings belong to the repository, not to a project, so every project
+        #|linked to it sees the same values. With no options the current settings
+        #|are printed, including env file contents; --json is the machine-readable
+        #|form.
+        #|
+        #|--setup stores a command for a fresh checkout. Gilir never runs it. --cpu,
+        #|--memory and --disk are optional minimums in cores and GB (positive
+        #|numbers); Gilir only stores them and knows nothing about providers or VM
+        #|sizes. --clear-* removes one value. Omitted fields stay unchanged.
+        #|
+        #|Env files are whole files named by a path relative to the repository root,
+        #|such as .env or apps/api/.env. Absolute paths and paths that leave the
+        #|repository are rejected. --env <path>=<local-file> reads the local file on
+        #|this machine and sets that path's whole content, replacing any earlier
+        #|content; --remove-env removes one path. One --env and one --remove-env may
+        #|be given per invocation. Gilir never copies or writes the files itself.
+        #|
+        #|Contents are returned only by this settings read. They never appear in
+        #|repo list, task output, events, activity or hook payloads; a change event
+        #|names only the changed fields and env paths. Updates print an
+        #|acknowledgement, not the settings.
+      ),
+      positionals=["<id>"],
+      flags=["setup", "cpu", "memory", "disk", "env", "remove-env"],
+      bool_flags=["clear-setup", "clear-cpu", "clear-memory", "clear-disk"],
+      build=Some(fn(positionals, flags) raise Usage {
+        build_repo_settings_args(positionals, flags)
+      }),
+    ),
+    spec(
       "list",
       wire="task.list",
       usage="gilir list [--project <id>] [--repo <id>] [--status <s1,s2>] [--priority <priority>] [--search <query>] [--limit <n>] [--all | --ready]",

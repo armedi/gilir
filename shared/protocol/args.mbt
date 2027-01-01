@@ -419,3 +419,134 @@ fn ArgReader::priority(
       }
   }
 }
+
+///|
+/// A nullable string patch field: absent keeps, explicit null clears, a string
+/// sets. Used by repository settings.
+fn ArgReader::text_change(
+  self : ArgReader,
+  key : String,
+) -> @domain.FieldChange[String] {
+  self.seen.insert(key)
+  match self.fields.get(key) {
+    None => @domain.Keep
+    Some(@json.Json::Null) => @domain.Clear
+    Some(@json.Json::String(value)) => @domain.SetTo(value)
+    Some(_) => {
+      self.fail_type("\{key} must be a string")
+      @domain.Keep
+    }
+  }
+}
+
+///|
+/// A nullable number patch field: absent keeps, explicit null clears, a
+/// positive finite number sets.
+fn ArgReader::number_change(
+  self : ArgReader,
+  key : String,
+) -> @domain.FieldChange[Double] {
+  self.seen.insert(key)
+  match self.fields.get(key) {
+    None => @domain.Keep
+    Some(@json.Json::Null) => @domain.Clear
+    Some(@json.Json::Number(value, ..)) =>
+      if @domain.valid_minimum(value) {
+        @domain.SetTo(value)
+      } else {
+        self.fail_value("\{key} must be a positive number")
+        @domain.Keep
+      }
+    Some(_) => {
+      self.fail_type("\{key} must be a number")
+      @domain.Keep
+    }
+  }
+}
+
+///|
+/// An array of `{path, content}` file upserts. Missing is empty; explicit null
+/// and non-arrays are type errors. `content` must be a present string (empty is
+/// allowed); `path` is validated later with the whole patch.
+fn ArgReader::env_files(
+  self : ArgReader,
+  key : String,
+) -> Array[@domain.EnvFile] {
+  self.seen.insert(key)
+  match self.fields.get(key) {
+    None => []
+    Some(@json.Json::Array(items)) => {
+      let files : Array[@domain.EnvFile] = []
+      for item in items {
+        match item {
+          @json.Json::Object(fields) => {
+            let mut path = ""
+            let mut content = ""
+            let mut has_path = false
+            let mut has_content = false
+            for nested_key, value in fields {
+              match nested_key {
+                "path" => {
+                  has_path = true
+                  match value {
+                    @json.Json::String(text) => path = text
+                    _ => self.fail_type("env file path must be a string")
+                  }
+                }
+                "content" => {
+                  has_content = true
+                  match value {
+                    @json.Json::String(text) => content = text
+                    _ => self.fail_type("env file content must be a string")
+                  }
+                }
+                _ =>
+                  self.fail_type(
+                    "unknown field \{quote(nested_key)} in env file",
+                  )
+              }
+            }
+            if !has_path {
+              self.fail_type("env file path is required")
+            }
+            if !has_content {
+              self.fail_type("env file content is required")
+            }
+            let file : @domain.EnvFile = { path, content }
+            files.push(file)
+          }
+          _ => self.fail_type("\{key} must be an array of objects")
+        }
+      }
+      files
+    }
+    Some(_) => {
+      self.fail_type("\{key} must be an array")
+      []
+    }
+  }
+}
+
+///|
+/// An array of env path strings to remove. Missing is empty; explicit null and
+/// non-arrays are type errors.
+fn ArgReader::path_list(self : ArgReader, key : String) -> Array[String] {
+  self.seen.insert(key)
+  match self.fields.get(key) {
+    None => []
+    Some(@json.Json::Array(items)) => {
+      let paths : Array[String] = []
+      for item in items {
+        match item {
+          @json.Json::String(text) => paths.push(text)
+          _ => self.fail_type("\{key} must be an array of strings")
+        }
+      }
+      paths
+    }
+    Some(_) => {
+      self.fail_type("\{key} must be an array")
+      []
+    }
+  }
+}

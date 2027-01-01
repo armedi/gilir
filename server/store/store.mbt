@@ -51,12 +51,13 @@ using @protocol {type AppError}
 /// so listeners can block instead of polling. Hook-cursor writes and
 /// transactions without activity never bump it.
 ///
-/// Opening. `Store::open` only accepts an empty file or a database stamped with
-/// `SCHEMA_VERSION` that carries every table and a `database_id`. Anything else
-/// is refused before any write; the journal mode is switched to WAL only after
-/// the file is accepted, so a refusal leaves it byte-identical. (SQLite itself
-/// may replay a hot journal left by a crashed writer on first read; that is
-/// recovery, not a write of ours.)
+/// Opening. `Store::open` accepts an empty file, a current database stamped
+/// with `SCHEMA_VERSION`, or a genuine previous-version database that an
+/// additive migration can upgrade in one transaction. Anything else is refused
+/// before any write; the journal mode is switched to WAL only after the file is
+/// accepted or upgraded, so a refusal or failed upgrade leaves it unchanged.
+/// (SQLite itself may replay a hot journal left by a crashed writer on first
+/// read; that is recovery, not a write of ours.)
 pub struct Store {
   conn : @sqlite3.Connection
   path : String
@@ -71,6 +72,7 @@ pub struct Store {
 priv enum SchemaState {
   Fresh
   Current
+  MigrateV2
 }
 
 ///|
@@ -106,6 +108,12 @@ pub fn Store::open(path : String) -> Store raise AppError {
         store.enable_wal()
       }
       Current => store.enable_wal()
+      MigrateV2 => {
+        // The upgrade is its own transaction: a failure rolls the new tables
+        // and the version stamp back, leaving the version 2 database working.
+        store.migrate_v3()
+        store.enable_wal()
+      }
     }
   }
   store
@@ -127,11 +135,20 @@ fn Store::inspect_schema(self : Store) -> SchemaState raise AppError {
   if version == SCHEMA_VERSION.to_int64() {
     // The marker is not proof of ownership: a foreign file can carry the same
     // number.
-    if self.is_gilir_database() {
+    if self.is_gilir_database(table_definitions) {
       return Current
     }
     raise @protocol.Conflict(
       "database file \{self.path} claims schema version \{SCHEMA_VERSION} but is not a gilir database; delete the database file and restart to recreate it",
+    )
+  }
+  if version == previous_schema_version.to_int64() {
+    // Additive changes migrate: a genuine version 2 file is upgraded in place.
+    if self.is_gilir_database(v2_table_definitions) {
+      return MigrateV2
+    }
+    raise @protocol.Conflict(
+      "database file \{self.path} claims schema version \{previous_schema_version} but is not a gilir database; delete the database file and restart to recreate it",
     )
   }
   if version > SCHEMA_VERSION.to_int64() {
@@ -141,7 +158,7 @@ fn Store::inspect_schema(self : Store) -> SchemaState raise AppError {
   }
   if version != 0L {
     raise @protocol.Conflict(
-      "database \{self.path} has schema version \{version}, but this gilir needs version \{SCHEMA_VERSION} and cannot migrate it; move or delete the database file and restart to create a new one",
+      "database \{self.path} has schema version \{version}, but this gilir needs version \{SCHEMA_VERSION} and can only migrate from version \{previous_schema_version}; move or delete the database file and restart to create a new one",
     )
   }
   // `name GLOB 'sqlite_*'`, not `NOT LIKE 'sqlite_%'`: `_` is a LIKE wildcard,
@@ -200,12 +217,15 @@ fn unreadable_database(path : String, error : Error) -> AppError {
 }
 
 ///|
-/// Whether the file is a current Gilir database: every table exists with exactly
-/// this release's definition, and a `database_id` is recorded. Table names alone
-/// are not enough: a file stamped with the right version but other definitions
-/// would otherwise pass as current.
-fn Store::is_gilir_database(self : Store) -> Bool raise AppError {
-  for entry in table_definitions {
+/// Whether the file has every expected table with exactly this release's
+/// definition, and a `database_id` is recorded. Table names alone are not
+/// enough: a file stamped with the right version but other definitions would
+/// otherwise pass as current.
+fn Store::is_gilir_database(
+  self : Store,
+  definitions : Array[(String, String)],
+) -> Bool raise AppError {
+  for entry in definitions {
     let (table, body) = entry
     let stmt = self.prepare(
       "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?",
@@ -293,6 +313,27 @@ fn Store::create_schema(self : Store) -> Unit raise AppError {
     )
     bind_text(meta, 1, database_id)
     step_write(meta, "database id record")
+    self.exec("PRAGMA user_version = \{SCHEMA_VERSION}")
+  })
+}
+
+///|
+/// Upgrade a genuine version 2 database to version 3: add the repository
+/// settings tables and stamp the version in one transaction. A failure anywhere
+/// rolls both back and leaves the version 2 database intact.
+fn Store::migrate_v3(self : Store) -> Unit raise AppError {
+  self.with_tx(fn() raise AppError {
+    // Guard against another writer finishing the upgrade between inspection
+    // and this transaction, the same way `create_schema` does.
+    if self.schema_version() != previous_schema_version.to_int64() ||
+      !self.is_gilir_database(v2_table_definitions) {
+      raise @protocol.Conflict(
+        "database \{self.path} changed while it was being upgraded; retry",
+      )
+    }
+    for statement in migration_v3_ddl {
+      self.exec(statement)
+    }
     self.exec("PRAGMA user_version = \{SCHEMA_VERSION}")
   })
 }
@@ -645,6 +686,24 @@ pub fn bind_opt_int(
 }
 
 ///|
+pub fn bind_opt_real(
+  stmt : @sqlite3.Statement,
+  index : Int32,
+  value : Double?,
+) -> Unit raise AppError {
+  match value {
+    Some(number) =>
+      stmt.bind(index~, number) catch {
+        _ => raise @protocol.Internal("sqlite: bind failed")
+      }
+    None =>
+      stmt.bind(index~, @sqlite3.Value::Null) catch {
+        _ => raise @protocol.Internal("sqlite: bind failed")
+      }
+  }
+}
+
+///|
 pub fn column_text(
   stmt : @sqlite3.Statement,
   index : Int32,
@@ -697,6 +756,22 @@ pub fn column_opt_int64(
     @sqlite3.Value::Null => None
     @sqlite3.Value::Integer(number) => Some(number)
     _ => None
+  }
+}
+
+///|
+pub fn column_opt_real(
+  stmt : @sqlite3.Statement,
+  index : Int32,
+) -> Double? raise AppError {
+  let value : @sqlite3.Value = stmt.column(index~) catch {
+    _ => raise @protocol.Internal("sqlite: column read failed")
+  }
+  match value {
+    @sqlite3.Value::Null => None
+    @sqlite3.Value::Real(number) => Some(number)
+    @sqlite3.Value::Integer(number) => Some(number.to_double())
+    _ => raise @protocol.Internal("sqlite: column read failed")
   }
 }
 

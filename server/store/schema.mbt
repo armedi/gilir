@@ -3,10 +3,17 @@
 /// is formatted only at the API/CLI boundary.
 ///
 /// `PRAGMA user_version` is the schema marker. `Store::open` refuses, without
-/// writing a byte, any database with another version and any non-empty database
-/// without one. There are no migrations: version 2 replaced the scheduler's
-/// attempts, queue settings and nested statuses, which have no counterpart
-/// here, so a version 1 database has to be moved aside.
+/// writing a byte, any database with a version other than 2 or 3 and any
+/// non-empty database without one. Version 2 replaced the scheduler's attempts,
+/// queue settings and nested statuses, which have no counterpart here, so a
+/// version 1 database still has to be moved aside.
+///
+/// Additive changes migrate in place. Version 3 adds the repository settings
+/// tables (`repo_settings` and `repo_env_files`) without touching any existing
+/// table; `Store::open` creates them and stamps version 3 in one transaction,
+/// so a failed upgrade leaves a working version 2 database. A migrated database
+/// has exactly the schema a fresh version 3 database gets. There is no general
+/// migration framework: each additive version gets one explicit step.
 ///
 /// Two append-only feeds are written together by `Store::append_event`:
 ///
@@ -18,7 +25,11 @@
 ///
 /// Every `events` row reuses the id of the `activity` row written in the same
 /// transaction, so the feeds share one cursor space with no gaps or drift.
-pub const SCHEMA_VERSION : Int32 = 2
+pub const SCHEMA_VERSION : Int32 = 3
+
+///|
+/// The schema version this release upgrades from.
+let previous_schema_version : Int32 = 2
 
 ///|
 /// Connection settings applied on every open, after the read-only schema
@@ -37,10 +48,10 @@ pub let connection_pragmas : Array[String] = [
 pub let journal_pragma : String = "PRAGMA journal_mode=WAL"
 
 ///|
-/// Table definitions keyed by table name, in dependency order. Timestamps are
-/// epoch milliseconds; they are validated on read (`column_timestamp`), not by
-/// CHECKs, so a corrupt value is reported where it is used.
-let table_definitions : Array[(String, String)] = [
+/// Table definitions present since version 2, keyed by table name, in
+/// dependency order. These bodies are frozen: changing an existing table would
+/// mean a new additive version and a migration step instead.
+let v2_table_definitions : Array[(String, String)] = [
   (
     "projects", "(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL CHECK (length(trim(name)) > 0), UNIQUE (name)) STRICT",
   ),
@@ -77,6 +88,32 @@ let table_definitions : Array[(String, String)] = [
 ]
 
 ///|
+/// Tables added by version 3: per-repository settings and whole env files.
+/// Both cascade from a successful repository removal. Scalar settings are one
+/// lazy row; absent means all defaults.
+let settings_table_definitions : Array[(String, String)] = [
+  (
+    "repo_settings", "(repo_id INTEGER PRIMARY KEY, setup TEXT NOT NULL DEFAULT '', cpu REAL CHECK (cpu IS NULL OR cpu > 0), memory REAL CHECK (memory IS NULL OR memory > 0), disk REAL CHECK (disk IS NULL OR disk > 0), FOREIGN KEY (repo_id) REFERENCES repos(id) ON DELETE CASCADE) STRICT",
+  ),
+  (
+    "repo_env_files", "(repo_id INTEGER NOT NULL, path TEXT NOT NULL CHECK (length(path) > 0), content TEXT NOT NULL, PRIMARY KEY (repo_id, path), FOREIGN KEY (repo_id) REFERENCES repos(id) ON DELETE CASCADE) STRICT",
+  ),
+]
+
+///|
+/// Every current table in dependency order.
+let table_definitions : Array[(String, String)] = {
+  let all : Array[(String, String)] = []
+  for entry in v2_table_definitions {
+    all.push(entry)
+  }
+  for entry in settings_table_definitions {
+    all.push(entry)
+  }
+  all
+}
+
+///|
 /// Indexes and append-only triggers.
 let schema_objects : Array[String] = [
   "CREATE INDEX IF NOT EXISTS idx_project_repos_repo ON project_repos (repo_id)",
@@ -92,14 +129,28 @@ let schema_objects : Array[String] = [
 ]
 
 ///|
+fn table_statements(
+  definitions : Array[(String, String)],
+) -> Array[String] {
+  let statements : Array[String] = []
+  for entry in definitions {
+    let (name, body) = entry
+    statements.push("CREATE TABLE \{name} \{body}")
+  }
+  statements
+}
+
+///|
+/// The statements version 3 adds to a version 2 database. Plain CREATE TABLE:
+/// an unexpected existing object fails the transaction instead of being
+/// silently skipped, so a partial upgrade can never look finished.
+let migration_v3_ddl : Array[String] = table_statements(settings_table_definitions)
+
+///|
 /// The full DDL for a fresh database: tables, indexes and triggers. It never
 /// writes rows; seeding happens in `Store::open`'s creation transaction.
 pub let schema_ddl : Array[String] = {
-  let statements : Array[String] = []
-  for entry in table_definitions {
-    let (name, body) = entry
-    statements.push("CREATE TABLE IF NOT EXISTS \{name} \{body}")
-  }
+  let statements = table_statements(table_definitions)
   for statement in schema_objects {
     statements.push(statement)
   }

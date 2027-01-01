@@ -131,8 +131,28 @@ pub async fn run(
     UsageError(message) => return failed(args.json, spec.path + ": " + message, 2)
   }
 
+  let mut wire = spec.wire
+  let payload = if spec.path == "repo settings" {
+    try {
+      let prepared = prepare_repo_settings_payload(payload)
+      if repo_settings_mutates(args.flags) {
+        wire = "repo.settings.update"
+      }
+      prepared
+    } catch {
+      UsageError(message) => return failed(
+        args.json,
+        spec.path + ": " + message,
+        2,
+      )
+      error => return failed(args.json, app_error_message(error), 1)
+    }
+  } else {
+    payload
+  }
+
   let result : @json.Json? = try {
-    Some(execute(spec.wire, actor, payload))
+    Some(execute(wire, actor, payload))
   } catch {
     @protocol.Refused(result~, message~) => {
       // A refusal still carries a result: JSON callers get that shape on

@@ -33,7 +33,7 @@ function gilir(events: object[]) {
 }
 
 /** An OpenCode with in-memory storage, and a way to emit session events. */
-function opencode() {
+function opencode(metadataBySession: Record<string, any> = {}) {
   const store = new Map<string, any>()
   const prompts: string[] = []
   const queue: object[] = []
@@ -51,7 +51,11 @@ function opencode() {
       }),
     },
     session: {
-      get: async () => ({ metadata: { gilirRun: { orchestrator: "ses_o", task: "GILIR-1" } } }),
+      get: async ({ sessionID }: { sessionID: string }) => ({
+        metadata: metadataBySession[sessionID]?.metadata ?? {
+          gilirRun: { orchestrator: "ses_o", task: "GILIR-1" },
+        },
+      }),
       wait: async () => {},
       prompt: async ({ text }: { text: string }) => void prompts.push(text),
     },
@@ -66,8 +70,8 @@ function opencode() {
       },
     },
   }
-  const emit = (type: string, sessionID: string) => {
-    queue.push({ type, data: { sessionID } })
+  const emit = (type: string, sessionID: string, extra: Record<string, unknown> = {}) => {
+    queue.push({ type, data: { sessionID, ...extra } })
     arrived.resolve()
   }
   const news = () => [...store.keys()].filter((key) => key.startsWith("news/"))
@@ -138,3 +142,25 @@ test("worker events seen without the lease reach the orchestrator through storag
   expect(prompts[0]).toContain("GILIR-1: worker ses_w was deleted")
   expect(news()).toEqual([])
 }, 10_000)
+
+
+test("copied transcripts and their replacement deletions do not wake the orchestrator", async () => {
+  const { ctx, store, prompts, emit } = opencode({
+    ses_copy: { metadata: { gilirRun: { orchestrator: "ses_o", task: "GILIR-1", outcome: "landed", retries: 1 } } },
+  })
+  const url = gilir([])
+  await subscribe(ctx, "ses_o", request(url))
+  cleanups.push(serveSubscriptions(ctx))
+  store.set("transcript/ses_copy", { task: "GILIR-1", at: 1 })
+  // Importing a copy and replacing it must not look like a live worker starting or being deleted.
+  emit("session.created", "ses_copy", {
+    metadata: { gilirRun: { orchestrator: "ses_o", task: "GILIR-1", outcome: "landed", retries: 1 } },
+  })
+  emit("session.execution.succeeded", "ses_copy")
+  emit("session.deleted", "ses_copy")
+  await Bun.sleep(150)
+  expect(prompts).toEqual([])
+  // A genuine worker still wakes it.
+  emit("session.execution.succeeded", "ses_live")
+  await until(() => prompts.some((prompt) => prompt.includes("GILIR-1: worker ses_live is idle")))
+})

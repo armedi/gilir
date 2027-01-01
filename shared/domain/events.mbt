@@ -67,6 +67,12 @@ pub(all) enum DomainEvent {
   RepoLinked(repo_id~ : Int64, project_id~ : Int64)
   RepoUnlinked(repo_id~ : Int64, project_id~ : Int64)
   RepoRemoved(repo_id~ : Int64)
+  /// Settings changed: names the changed fields and env paths, never contents.
+  RepoSettingsChanged(
+    repo_id~ : Int64,
+    fields~ : Array[String],
+    env_paths~ : Array[String],
+  )
   TaskCreated(task~ : Task)
   TaskUpdated(task~ : Task, old~ : Task, patch~ : TaskPatch)
   TaskDeleted(task~ : Task)
@@ -104,6 +110,7 @@ pub fn DomainEvent::kind(self : DomainEvent) -> String {
     RepoLinked(..) => "repo.linked"
     RepoUnlinked(..) => "repo.unlinked"
     RepoRemoved(..) => "repo.removed"
+    RepoSettingsChanged(..) => "repo.settings_changed"
     TaskCreated(..) => "task.created"
     TaskUpdated(..) => "task.updated"
     TaskDeleted(..) => "task.deleted"
@@ -152,6 +159,12 @@ pub fn EventEnvelope::to_json(self : EventEnvelope) -> @json.Json {
       })
     RepoRemoved(repo_id~) =>
       @json.Json::object({ "repo_id": int64_json(repo_id) })
+    RepoSettingsChanged(repo_id~, fields~, env_paths~) =>
+      @json.Json::object({
+        "repo_id": int64_json(repo_id),
+        "fields": strings_json(fields),
+        "env_paths": strings_json(env_paths),
+      })
     // The whole task stays (the port's own shape); main's summary fields are
     // duplicated alongside it so the dashboard can say "Todo, High priority"
     // and list the changed fields from the payload alone.
@@ -278,6 +291,51 @@ fn ids_json(ids : Array[Int64]) -> @json.Json {
     items.push(int64_json(id))
   }
   @json.Json::array(items)
+}
+
+///|
+fn strings_json(values : Array[String]) -> @json.Json {
+  let items : Array[@json.Json] = []
+  for value in values {
+    items.push(@json.Json::string(value))
+  }
+  @json.Json::array(items)
+}
+
+///|
+pub fn env_file_json(file : EnvFile) -> @json.Json {
+  @json.Json::object({
+    "path": @json.Json::string(file.path),
+    "content": @json.Json::string(file.content),
+  })
+}
+
+///|
+/// The one settings shape that carries env file contents. Only `repo.settings`
+/// returns it; lists, tasks, events, activity and hooks never include it.
+pub fn repo_settings_json(settings : RepoSettings) -> @json.Json {
+  let fields = {
+    "repo_id": int64_json(settings.repo_id),
+    "env_files": @json.Json::array(
+      settings.env_files.map(fn(file) { env_file_json(file) }),
+    ),
+  }
+  if settings.setup.length() > 0 {
+    fields["setup"] = @json.Json::string(settings.setup)
+  }
+  match settings.cpu {
+    Some(value) => fields["cpu"] = @json.Json::number(value)
+    None => ()
+  }
+  match settings.memory {
+    Some(value) => fields["memory"] = @json.Json::number(value)
+    None => ()
+  }
+  match settings.disk {
+    Some(value) => fields["disk"] = @json.Json::number(value)
+    None => ()
+  }
+  @json.Json::object(fields)
 }
 
 ///|

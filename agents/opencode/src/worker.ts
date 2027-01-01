@@ -1,22 +1,79 @@
 import { stat } from "node:fs/promises"
+import { resolve } from "node:path"
 import { setTimeout as sleep } from "node:timers/promises"
 import type { Plugin } from "@opencode/plugin"
+import { parseModelRef, startBoxWorker, type BoxOptions } from "./boxes.ts"
+import { defaultGit as git } from "./git.ts"
+import {
+  DEFAULT_SETUP_TIMEOUT_MS,
+  applyLocalEnvFiles,
+  briefWithSetupFailure,
+  loadWorkerSettings,
+  runLocalSetup,
+  withNotice,
+  type RepoSettingsOptions,
+} from "./repo-settings.ts"
 
 export interface Worker {
   readonly task: string
   readonly title: string
   readonly worktree: string
   readonly brief: string
+  /** Name for the branch to create when the worktree is on a detached HEAD. */
+  readonly branch?: string
   /** `provider/model` or `provider/model#variant`. */
   readonly model?: string
+  /** The active checkout whose ignored .env files are copied to the box. */
+  readonly checkout?: string
+  /** OpenCode project ID of the worktree, when known. */
+  readonly projectID?: string
+  /** Keep this worker local even when logged in to Agent37. */
+  readonly local?: boolean
 }
 
-/** Start a top-level session in the worktree and return its ID. Nothing is left behind on failure. */
-export async function startWorker(ctx: Plugin.Context, orchestrator: string, worker: Worker): Promise<string> {
-  const { task, title, worktree, brief, model } = worker
-  const directory = await stat(worktree).catch(() => undefined)
-  if (!directory?.isDirectory()) throw new Error(`Worktree ${worktree} does not exist`)
+/** OpenCode creates worktrees on a detached HEAD, but work is collected and landed by branch. */
+async function ensureBranch(worktree: string, branch: string | undefined): Promise<void> {
+  if ((await git(worktree, ["branch", "--show-current"])).trim()) return
+  // A reused worktree can be detached because a rebase stopped halfway; its branch returns when that ends.
+  for (const state of ["rebase-merge", "rebase-apply"]) {
+    const path = (await git(worktree, ["rev-parse", "--git-path", state])).trim()
+    if (await stat(resolve(worktree, path)).catch(() => undefined)) return
+  }
+  if (!branch) throw new Error(`Worktree ${worktree} has no branch yet; pass \`branch\` with a name based on the task`)
+  await git(worktree, ["switch", "-c", branch])
+}
 
+/** Start a worker in an Agent37 box when logged in, otherwise locally. */
+export async function startWorker(
+  ctx: Plugin.Context,
+  orchestrator: string,
+  worker: Worker,
+  options: BoxOptions = {},
+): Promise<string> {
+  const directory = await stat(worker.worktree).catch(() => undefined)
+  if (!directory?.isDirectory()) throw new Error(`Worktree ${worker.worktree} does not exist`)
+  await ensureBranch(worker.worktree, worker.branch)
+  if (!worker.local) {
+    const connection = await ctx.integration?.connection?.active?.("agent37")
+    if (connection) return startBoxWorker(ctx, orchestrator, worker, options)
+  }
+  return startLocalWorker(ctx, orchestrator, worker, options)
+}
+
+/** Start a top-level local session in the worktree and return its ID. */
+async function startLocalWorker(
+  ctx: Plugin.Context,
+  orchestrator: string,
+  worker: Worker,
+  options: RepoSettingsOptions = {},
+): Promise<string> {
+  const { task, title, worktree, model } = worker
+  const { settings, notice } = await loadWorkerSettings(ctx, task, options)
+  await applyLocalEnvFiles(worktree, settings.envFiles)
+  const timeoutMs = options.setupTimeoutMs ?? DEFAULT_SETUP_TIMEOUT_MS
+  const setup = settings.setup ? await runLocalSetup(worktree, settings.setup, timeoutMs) : undefined
+  let brief = withNotice(worker.brief, notice)
+  if (setup) brief = briefWithSetupFailure(brief, setup, settings.envFiles, timeoutMs)
   const { id: sessionID } = await ctx.session.create({
     title: `${task} ${title}`,
     location: { directory: worktree },
@@ -36,8 +93,7 @@ export async function startWorker(ctx: Plugin.Context, orchestrator: string, wor
 
 /** Check the model first: a wrong one otherwise fails only after the session has started. */
 async function resolveModel(ctx: Plugin.Context, directory: string, reference: string) {
-  const [, providerID, id, variant] = /^([^/#]+)\/([^#]+)(?:#(.+))?$/.exec(reference) ?? []
-  if (!providerID || !id) throw new Error(`Not a provider/model#variant reference: ${reference}`)
+  const { providerID, id, variant } = parseModelRef(reference)
   // A location that was just loaded, as a new worktree is, can answer before its providers are ready.
   for (let tries = 5; tries > 0; tries--) {
     const { data } = await ctx.model.list({ location: { directory } })

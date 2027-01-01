@@ -15,6 +15,7 @@ fn queue_task(
     status,
     status_detail: "",
     status_since: Some(0L),
+    depends_on: [],
     blocked_by: [],
     priority,
     updated_at: if updated_at > 0L { Some(updated_at) } else { None },
@@ -237,7 +238,7 @@ test "task.list arguments ask for every status and never cap the reply" {
 ///|
 test "queue_tasks reads the envelope tasks array and drops non-envelopes" {
   let payload = @json.parse(
-    "{\"tasks\":[{\"id\":\"GILIR-2\",\"project_id\":1,\"repo_id\":1,\"title\":\"B\",\"status\":\"todo\",\"status_detail\":\"why\",\"blocked_by\":[\"GILIR-9\"],\"priority\":\"high\",\"status_since\":5,\"updated_at\":20},{\"id\":\"GILIR-1\",\"project_id\":1,\"repo_id\":1,\"title\":\"A\",\"status\":\"todo\",\"priority\":\"low\",\"updated_at\":10}],\"total\":2,\"hidden\":{\"done\":3},\"truncated\":0}",
+    "{\"tasks\":[{\"id\":\"GILIR-2\",\"project_id\":1,\"repo_id\":1,\"title\":\"B\",\"status\":\"todo\",\"status_detail\":\"why\",\"depends_on\":[\"GILIR-8\",\"GILIR-9\"],\"blocked_by\":[\"GILIR-9\"],\"priority\":\"high\",\"status_since\":5,\"updated_at\":20},{\"id\":\"GILIR-1\",\"project_id\":1,\"repo_id\":1,\"title\":\"A\",\"status\":\"todo\",\"priority\":\"low\",\"updated_at\":10}],\"total\":2,\"hidden\":{\"done\":3},\"truncated\":0}",
   ) catch {
     _ => fail("fixture must parse")
   }
@@ -245,7 +246,12 @@ test "queue_tasks reads the envelope tasks array and drops non-envelopes" {
   assert_eq(queue_task_ids(rows), ["GILIR-2"])
   assert_eq(rows[0].status, "todo")
   assert_eq(rows[0].status_detail, "why")
+  assert_eq(rows[0].depends_on, ["GILIR-8", "GILIR-9"])
   assert_eq(rows[0].blocked_by, ["GILIR-9"])
+  // Readiness still reads only unresolved blockers, even when every dependency
+  // is served separately.
+  assert_eq(rows[0].readiness(), Some(("waits", "Waits on GILIR-9")))
+  assert_eq({ ..rows[0], blocked_by: [] }.readiness(), Some(("ready", "Ready")))
   let legacy_array = @json.parse(
     "[{\"id\":\"GILIR-1\",\"status\":\"todo\"}]",
   ) catch {

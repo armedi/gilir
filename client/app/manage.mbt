@@ -89,6 +89,65 @@ pub fn idle_repo_row() -> RepoRowState {
 }
 
 ///|
+/// One env file row in the dashboard editor.
+#derive(Eq, @debug.Debug)
+pub(all) struct RepoEnvDraft {
+  path : String
+  content : String
+}
+
+///|
+/// The single active repository-settings editor. Kept independent of
+/// repository rows so a list poll cannot clear an in-progress save. The
+/// `loaded_*` fields hold the last known server settings, which a save is
+/// compared with.
+#derive(Eq, @debug.Debug)
+pub(all) struct RepoSettingsEditor {
+  repo_id : Int64
+  seq : Int32
+  loading : Bool
+  saving : Bool
+  loaded : Bool
+  error : String
+  setup : String
+  cpu : String
+  memory : String
+  disk : String
+  env_files : Array[RepoEnvDraft]
+  loaded_setup : String
+  loaded_cpu : String
+  loaded_memory : String
+  loaded_disk : String
+  loaded_env_files : Array[RepoEnvDraft]
+}
+
+///|
+#derive(Eq, @debug.Debug)
+pub(all) enum MinimumField {
+  Cpu
+  Memory
+  Disk
+}
+
+///|
+#derive(Eq, @debug.Debug)
+pub(all) enum RepoSettingsMsg {
+  Open(Int64)
+  Loaded(Int64, Int32, RepoSettings)
+  LoadFailed(Int64, Int32, String)
+  SetupChanged(String)
+  MinimumChanged(MinimumField, String)
+  FileAdded
+  FilePathChanged(Int, String)
+  FileContentChanged(Int, String)
+  FileRemoved(Int)
+  Save
+  Saved(Int64, Int32)
+  SaveFailed(Int64, Int32, String)
+  Close
+}
+
+///|
 /// One project row's transient state.
 #derive(Eq, @debug.Debug)
 pub(all) struct ProjectRowState {
@@ -432,7 +491,16 @@ pub fn Model::prune_manage_rows(self : Model) -> Model {
       project_rows[project.id] = state
     }
   }
-  { ..self, repo_rows, project_rows }
+  let settings_editor = match self.settings_editor {
+    Some(editor) =>
+      if self.repos.any(fn(repo) { repo.id == editor.repo_id }) {
+        Some(editor)
+      } else {
+        None
+      }
+    None => None
+  }
+  { ..self, repo_rows, project_rows, settings_editor }
 }
 
 ///|
@@ -994,6 +1062,486 @@ pub fn update_project_row(
         model.with_project_row(id, fn(row) {
           { ..row, busy: None, error: error_text(message) }
         }),
+        @rabbita.none,
+      )
+  }
+}
+
+///|
+pub fn empty_repo_settings_editor(
+  repo_id : Int64,
+  seq : Int32,
+) -> RepoSettingsEditor {
+  {
+    repo_id,
+    seq,
+    loading: true,
+    saving: false,
+    loaded: false,
+    error: "",
+    setup: "",
+    cpu: "",
+    memory: "",
+    disk: "",
+    env_files: [],
+    loaded_setup: "",
+    loaded_cpu: "",
+    loaded_memory: "",
+    loaded_disk: "",
+    loaded_env_files: [],
+  }
+}
+
+///|
+fn format_minimum(value : Double?) -> String {
+  match value {
+    None => ""
+    Some(number) => @json.Json::number(number).stringify()
+  }
+}
+
+///|
+/// Replace the editor's fields with the server's settings, keeping its request
+/// identity and clearing loading/error state.
+pub fn editor_from_settings(
+  editor : RepoSettingsEditor,
+  settings : RepoSettings,
+) -> RepoSettingsEditor {
+  let drafts : Array[RepoEnvDraft] = []
+  for file in settings.env_files {
+    drafts.push({ path: file.path, content: file.content })
+  }
+  let editor = {
+    ..editor,
+    loading: false,
+    loaded: true,
+    error: "",
+    setup: settings.setup,
+    cpu: format_minimum(settings.cpu),
+    memory: format_minimum(settings.memory),
+    disk: format_minimum(settings.disk),
+    env_files: drafts,
+  }
+  editor.with_loaded_fields()
+}
+
+///|
+/// Make the current fields the ones that the next save is compared with.
+fn RepoSettingsEditor::with_loaded_fields(
+  self : RepoSettingsEditor,
+) -> RepoSettingsEditor {
+  let files : Array[RepoEnvDraft] = []
+  for draft in self.env_files {
+    match @domain.normalize_env_path(draft.path) {
+      Some(path) => files.push({ path, content: draft.content })
+      None => ()
+    }
+  }
+  {
+    ..self,
+    loaded_setup: self.setup,
+    loaded_cpu: self.cpu,
+    loaded_memory: self.memory,
+    loaded_disk: self.disk,
+    loaded_env_files: files,
+  }
+}
+
+///|
+fn parse_minimum_input(
+  label : String,
+  raw : String,
+) -> Result[Double?, String] {
+  let text = raw.trim().to_owned()
+  if text.length() == 0 {
+    return Ok(None)
+  }
+  let value = @string.parse_double(text) catch {
+    _ => return Err(label + " must be a positive number.")
+  }
+  if !@domain.valid_minimum(value) {
+    return Err(label + " must be a positive number.")
+  }
+  Ok(Some(value))
+}
+
+///|
+/// Build the `repo.settings.update` args for the editor. Only fields and env
+/// files that differ from the loaded settings are sent, so a stale form cannot
+/// overwrite someone else's change to the rest. Cleared scalars become explicit
+/// nulls, and any loaded path no longer present is named in `remove_env_files`.
+pub fn build_repo_settings_args(
+  editor : RepoSettingsEditor,
+) -> Result[@json.Json, String] {
+  let cpu = match parse_minimum_input("CPU", editor.cpu) {
+    Ok(value) => value
+    Err(message) => return Err(message)
+  }
+  let memory = match parse_minimum_input("Memory", editor.memory) {
+    Ok(value) => value
+    Err(message) => return Err(message)
+  }
+  let disk = match parse_minimum_input("Disk", editor.disk) {
+    Ok(value) => value
+    Err(message) => return Err(message)
+  }
+  let normalized_paths : Array[String] = []
+  let seen : Map[String, Bool] = Map([])
+  let files : Array[@json.Json] = []
+  for draft in editor.env_files {
+    let path = match @domain.normalize_env_path(draft.path) {
+      Some(path) => path
+      None =>
+        return Err(
+          "Env file paths must be relative to the repository root and stay inside it.",
+        )
+    }
+    if seen.contains(path) {
+      return Err("Duplicate env file path \"" + path + "\".")
+    }
+    seen[path] = true
+    normalized_paths.push(path)
+    if !editor.loaded_env_files.contains({ path, content: draft.content }) {
+      files.push(
+        @json.Json::object({
+          "path": @json.Json::string(path),
+          "content": @json.Json::string(draft.content),
+        }),
+      )
+    }
+  }
+  let fields : Map[String, @json.Json] = Map([
+    ("repo_id", @json.Json::number(editor.repo_id.to_double())),
+  ])
+  if editor.setup != editor.loaded_setup {
+    fields["setup"] = if @domain.is_blank(editor.setup) {
+      @json.null
+    } else {
+      @json.Json::string(editor.setup)
+    }
+  }
+  let set_minimum = fn(name : String, value : Double?) {
+    fields[name] = match value {
+      None => @json.null
+      Some(number) => @json.Json::number(number)
+    }
+  }
+  if editor.cpu != editor.loaded_cpu {
+    set_minimum("cpu", cpu)
+  }
+  if editor.memory != editor.loaded_memory {
+    set_minimum("memory", memory)
+  }
+  if editor.disk != editor.loaded_disk {
+    set_minimum("disk", disk)
+  }
+  if files.length() > 0 {
+    fields["env_files"] = @json.Json::array(files)
+  }
+  let removed : Array[@json.Json] = []
+  for file in editor.loaded_env_files {
+    if !normalized_paths.contains(file.path) {
+      removed.push(@json.Json::string(file.path))
+    }
+  }
+  if removed.length() > 0 {
+    fields["remove_env_files"] = @json.Json::array(removed)
+  }
+  Ok(@json.Json::object(fields))
+}
+
+///|
+fn cmd_repo_settings_load(
+  repo_id : Int64,
+  seq : Int32,
+  emit : @cmd.Emit[Msg],
+) -> @cmd.Cmd {
+  rpc_cmd(
+    "repo.settings",
+    @json.Json::object({
+      "repo_id": @json.Json::number(repo_id.to_double()),
+    }),
+    slot="repo.settings." + repo_id.to_string(),
+    fn(result) {
+      match result {
+        Ok(value) => {
+          let settings = @protocol.repo_settings_from_json(value) catch {
+            error =>
+              return emit(
+                RepoSettings(LoadFailed(repo_id, seq, error.message())),
+              )
+          }
+          emit(RepoSettings(Loaded(repo_id, seq, settings)))
+        }
+        Err(error) =>
+          emit(
+            RepoSettings(
+              LoadFailed(repo_id, seq, error_text(error.message)),
+            ),
+          )
+      }
+    },
+  )
+}
+
+///|
+/// Apply one repository-settings message. Opening issues exactly one read;
+/// list refreshes leave this editor untouched; saving posts the patch and
+/// refreshes the editor on acknowledgement.
+pub fn update_repo_settings(
+  model : Model,
+  msg : RepoSettingsMsg,
+  emit : @cmd.Emit[Msg],
+) -> (Model, @cmd.Cmd) {
+  match msg {
+    Open(repo_id) => {
+      let seq = model.settings_seq + 1
+      let editor = empty_repo_settings_editor(repo_id, seq)
+      (
+        {
+          ..model,
+          settings_seq: seq,
+          settings_editor: Some(editor),
+        },
+        cmd_repo_settings_load(repo_id, seq, emit),
+      )
+    }
+    Loaded(repo_id, seq, settings) =>
+      match model.settings_editor {
+        Some(editor) if editor.repo_id == repo_id && editor.seq == seq =>
+          (
+            {
+              ..model,
+              settings_editor: Some(editor_from_settings(editor, settings)),
+            },
+            @rabbita.none,
+          )
+        _ => (model, @rabbita.none)
+      }
+    LoadFailed(repo_id, seq, message) =>
+      match model.settings_editor {
+        Some(editor) if editor.repo_id == repo_id && editor.seq == seq =>
+          (
+            {
+              ..model,
+              settings_editor: Some({
+                ..editor,
+                loading: false,
+                saving: false,
+                error: error_text(message),
+              }),
+            },
+            @rabbita.none,
+          )
+        _ => (model, @rabbita.none)
+      }
+    SetupChanged(value) =>
+      match model.settings_editor {
+        Some(editor) if !editor.loading && !editor.saving =>
+          (
+            {
+              ..model,
+              settings_editor: Some({
+                ..editor,
+                setup: value,
+                error: "",
+              }),
+            },
+            @rabbita.none,
+          )
+        _ => (model, @rabbita.none)
+      }
+    MinimumChanged(field, value) =>
+      match model.settings_editor {
+        Some(editor) if !editor.loading && !editor.saving =>
+          (
+            {
+              ..model,
+              settings_editor: Some(
+                match field {
+                  Cpu => { ..editor, cpu: value, error: "" }
+                  Memory => { ..editor, memory: value, error: "" }
+                  Disk => { ..editor, disk: value, error: "" }
+                },
+              ),
+            },
+            @rabbita.none,
+          )
+        _ => (model, @rabbita.none)
+      }
+    FileAdded =>
+      match model.settings_editor {
+        Some(editor) if !editor.loading && !editor.saving => {
+          let files = editor.env_files.copy()
+          files.push({ path: "", content: "" })
+          (
+            {
+              ..model,
+              settings_editor: Some({ ..editor, env_files: files, error: "" }),
+            },
+            @rabbita.none,
+          )
+        }
+        _ => (model, @rabbita.none)
+      }
+    FilePathChanged(index, value) =>
+      match model.settings_editor {
+        Some(editor) if !editor.loading && !editor.saving =>
+          if index < 0 || index >= editor.env_files.length() {
+            (model, @rabbita.none)
+          } else {
+            let files = editor.env_files.copy()
+            let current = files[index]
+            files[index] = { path: value, content: current.content }
+            (
+              {
+                ..model,
+                settings_editor: Some({
+                  ..editor,
+                  env_files: files,
+                  error: "",
+                }),
+              },
+              @rabbita.none,
+            )
+          }
+        _ => (model, @rabbita.none)
+      }
+    FileContentChanged(index, value) =>
+      match model.settings_editor {
+        Some(editor) if !editor.loading && !editor.saving =>
+          if index < 0 || index >= editor.env_files.length() {
+            (model, @rabbita.none)
+          } else {
+            let files = editor.env_files.copy()
+            let current = files[index]
+            files[index] = { path: current.path, content: value }
+            (
+              {
+                ..model,
+                settings_editor: Some({
+                  ..editor,
+                  env_files: files,
+                  error: "",
+                }),
+              },
+              @rabbita.none,
+            )
+          }
+        _ => (model, @rabbita.none)
+      }
+    FileRemoved(index) =>
+      match model.settings_editor {
+        Some(editor) if !editor.loading && !editor.saving =>
+          if index < 0 || index >= editor.env_files.length() {
+            (model, @rabbita.none)
+          } else {
+            let files : Array[RepoEnvDraft] = []
+            for i, draft in editor.env_files {
+              if i != index {
+                files.push(draft)
+              }
+            }
+            (
+              {
+                ..model,
+                settings_editor: Some({
+                  ..editor,
+                  env_files: files,
+                  error: "",
+                }),
+              },
+              @rabbita.none,
+            )
+          }
+        _ => (model, @rabbita.none)
+      }
+    Save =>
+      match model.settings_editor {
+        Some(editor) if editor.loaded && !editor.loading && !editor.saving =>
+          match build_repo_settings_args(editor) {
+            Err(message) =>
+              (
+                {
+                  ..model,
+                  settings_editor: Some({ ..editor, error: message }),
+                },
+                @rabbita.none,
+              )
+            Ok(args) => {
+              let repo_id = editor.repo_id
+              let seq = editor.seq
+              (
+                {
+                  ..model,
+                  settings_editor: Some({
+                    ..editor,
+                    saving: true,
+                    error: "",
+                  }),
+                },
+                rpc_cmd("repo.settings.update", args, fn(result) {
+                  match result {
+                    Ok(_) => emit(RepoSettings(Saved(repo_id, seq)))
+                    Err(error) =>
+                      emit(
+                        RepoSettings(
+                          SaveFailed(repo_id, seq, error_text(error.message)),
+                        ),
+                      )
+                  }
+                }),
+              )
+            }
+          }
+        _ => (model, @rabbita.none)
+      }
+    Saved(repo_id, seq) =>
+      match model.settings_editor {
+        Some(editor) if editor.repo_id == repo_id &&
+          editor.seq == seq &&
+          editor.saving => {
+          let next_seq = model.settings_seq + 1
+          let refreshing = {
+            ..editor.with_loaded_fields(),
+            seq: next_seq,
+            saving: false,
+            loading: true,
+            error: "",
+          }
+          (
+            {
+              ..model,
+              settings_seq: next_seq,
+              settings_editor: Some(refreshing),
+            },
+            cmd_repo_settings_load(repo_id, next_seq, emit),
+          )
+        }
+        _ => (model, @rabbita.none)
+      }
+    SaveFailed(repo_id, seq, message) =>
+      match model.settings_editor {
+        Some(editor) if editor.repo_id == repo_id && editor.seq == seq =>
+          (
+            {
+              ..model,
+              settings_editor: Some({
+                ..editor,
+                saving: false,
+                error: error_text(message),
+              }),
+            },
+            @rabbita.none,
+          )
+        _ => (model, @rabbita.none)
+      }
+    Close =>
+      (
+        {
+          ..model,
+          settings_editor: None,
+        },
         @rabbita.none,
       )
   }

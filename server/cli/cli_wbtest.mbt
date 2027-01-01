@@ -1062,3 +1062,171 @@ test "host literals follow net.ParseIP" {
     assert_false(valid_host_value(host), msg="expected invalid: \{host}")
   }
 }
+
+///|
+async test "repo settings reads and updates each field through the CLI" {
+  let settings = obj([
+    ("repo_id", id(7)),
+    ("setup", str("make dev")),
+    ("cpu", @json.Json::number(2.0)),
+    ("memory", @json.Json::number(4.5)),
+    ("env_files", @json.Json::array([
+      obj([("path", str(".env")), ("content", str("A=1\n"))]),
+    ])),
+  ])
+  let executor = recorder()
+  executor.results["repo.settings"] = settings
+  let outcome = run_cli(executor, ["repo", "settings", "7", "--json"])
+  assert_eq(outcome.code, 0)
+  assert_call(executor, "repo.settings", "user", obj([("repo_id", id(7))]))
+  assert_true(outcome.stdout.contains("\"setup\": \"make dev\""))
+  assert_true(outcome.stdout.contains("A=1"))
+
+  let executor = recorder()
+  let outcome = run_cli(
+    executor,
+    [
+      "repo", "settings", "7", "--setup", "make dev", "--cpu", "2",
+      "--memory", "4.5", "--disk", "20",
+    ],
+  )
+  assert_eq(outcome.code, 0)
+  assert_call(
+    executor,
+    "repo.settings.update",
+    "user",
+    obj([
+      ("repo_id", id(7)),
+      ("setup", str("make dev")),
+      ("cpu", @json.Json::number(2.0)),
+      ("memory", @json.Json::number(4.5)),
+      ("disk", @json.Json::number(20.0)),
+    ]),
+  )
+
+  let executor = recorder()
+  let outcome = run_cli(
+    executor,
+    [
+      "repo", "settings", "7", "--clear-setup", "--clear-cpu",
+      "--clear-memory", "--clear-disk",
+    ],
+  )
+  assert_eq(outcome.code, 0)
+  assert_call(
+    executor,
+    "repo.settings.update",
+    "user",
+    obj([
+      ("repo_id", id(7)),
+      ("setup", @json.null),
+      ("cpu", @json.null),
+      ("memory", @json.null),
+      ("disk", @json.null),
+    ]),
+  )
+}
+
+///|
+async test "repo settings adds an env file from a local file and removes paths" {
+  let dir = @fs.tmpdir(prefix="gilir-cli-settings-")
+  defer @fs.rmdir(dir, recursive=true)
+  let local_file = dir + "/local.env"
+  @fs.write_file(local_file, "API_KEY=one\nTWO=two\n")
+
+  let executor = recorder()
+  let outcome = run_cli(
+    executor,
+    ["repo", "settings", "7", "--env", "./apps/../.env=" + local_file],
+  )
+  assert_eq(outcome.code, 0)
+  assert_call(
+    executor,
+    "repo.settings.update",
+    "user",
+    obj([
+      ("repo_id", id(7)),
+      ("env_files", @json.Json::array([
+        obj([("path", str(".env")), ("content", str("API_KEY=one\nTWO=two\n"))]),
+      ])),
+    ]),
+  )
+  // The local source filename stays on the client; only content reaches the wire.
+  assert_false(executor.calls[0].args.stringify().contains(local_file))
+
+  let executor = recorder()
+  let outcome = run_cli(
+    executor,
+    ["repo", "settings", "7", "--remove-env", "apps/api/.env"],
+  )
+  assert_eq(outcome.code, 0)
+  assert_call(
+    executor,
+    "repo.settings.update",
+    "user",
+    obj([
+      ("repo_id", id(7)),
+      ("remove_env_files", @json.Json::array([
+        @json.Json::string("apps/api/.env"),
+      ])),
+    ]),
+  )
+
+  // Bad flag shapes and unsafe paths are usage errors before any RPC.
+  for args in [
+    ["repo", "settings", "7", "--env", ".env"],
+    ["repo", "settings", "7", "--env", "/etc/passwd=" + local_file],
+    ["repo", "settings", "7", "--env", "../outside=" + local_file],
+    ["repo", "settings", "7", "--env", "C:/env=" + local_file],
+    ["repo", "settings", "7", "--remove-env", "../outside"],
+    ["repo", "settings", "7", "--remove-env", "/etc/passwd"],
+    ["repo", "settings", "7", "--setup", "x", "--clear-setup"],
+    ["repo", "settings", "7", "--cpu", "0"],
+    ["repo", "settings", "7", "--cpu", "abc"],
+    ["repo", "settings", "7", "--memory", "-1"],
+    ["repo", "settings", "7", "--disk", "inf"],
+    ["repo", "settings", "7", "--env", ".env=" + local_file, "--remove-env", ".env"],
+  ] {
+    let executor = recorder()
+    let outcome = run_cli(executor, args)
+    assert_eq(outcome.code, 2)
+    assert_eq(outcome.stdout, "")
+    assert_eq(executor.calls.length(), 0)
+  }
+
+  // A missing local file fails before RPC with exit 1.
+  let executor = recorder()
+  let outcome = run_cli(
+    executor,
+    ["repo", "settings", "7", "--env", ".env=" + dir + "/missing"],
+  )
+  assert_eq(outcome.code, 1)
+  assert_true(outcome.stderr.contains("cannot read env file"))
+  assert_eq(executor.calls.length(), 0)
+}
+
+///|
+async test "repo settings help documents the minimum and privacy rules" {
+  let executor = recorder()
+  let outcome = run_cli(executor, ["repo", "settings", "--help"])
+  assert_eq(outcome.code, 0)
+  assert_eq(outcome.stderr, "")
+  for want in [
+    "gilir repo settings <id>",
+    "--setup <command>",
+    "--clear-cpu",
+    "--env <path=file>",
+    "--remove-env <path>",
+    "ores and GB",
+    "relative to the repository root",
+    "never runs it",
+    "never appear in",
+    "repo list, task output, events, activity or hook payloads",
+  ] {
+    assert_true(
+      outcome.stdout.contains(want),
+      msg="repo settings help missing \{want}:\n\{outcome.stdout}",
+    )
+  }
+  assert_eq(executor.calls.length(), 0)
+}

@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto"
 import { setTimeout as sleep } from "node:timers/promises"
 import type { Plugin } from "@opencode/plugin"
 import { followFeed, relevance, type Scope } from "./feed.ts"
+import { isRecord } from "./values.ts"
 
 /** What an orchestrator asked for, stored under `subscription/<session-id>`. */
 export interface Subscription extends Scope {
@@ -23,10 +24,13 @@ interface State {
   pending: string[]
   /** Task by worker session. A deleted session can no longer be asked for its metadata. */
   workers: Record<string, string>
+  /** Stable IDs of remote facts already applied, so a crash-safe resend is not reported twice. */
+  delivered?: string[]
 }
 
 /** What a session event means to an orchestrator. */
 interface News {
+  readonly id?: string
   readonly worker?: string
   readonly task?: string
   readonly reason?: string
@@ -41,6 +45,7 @@ interface Subscriber {
   readonly wake: (reason: string) => void
   readonly remember: (worker: string, task: string) => void
   readonly forget: (worker: string) => string | undefined
+  readonly seen: (id: string) => boolean
   readonly stop: () => Promise<void>
 }
 
@@ -204,9 +209,29 @@ async function releaseLease(ctx: Plugin.Context, owner: string): Promise<void> {
 const sessionEvents = (ctx: Plugin.Context, signal: AbortSignal) => ctx.event.subscribe({ types: [...EVENTS], signal })
 type SessionEvent = ReturnType<typeof sessionEvents> extends AsyncIterable<infer Event> ? Event : never
 
+async function isCopiedTranscript(ctx: Plugin.Context, sessionID: string): Promise<boolean> {
+  try {
+    if (await ctx.storage.get(`transcript/${sessionID}`)) return true
+    let after: string | undefined
+    do {
+      const page = await ctx.storage.scan({ prefix: "agent37/box/", after })
+      for (const entry of page?.entries ?? []) {
+        if (isRecord(entry.value) && entry.value.session === sessionID) return true
+      }
+      after = page?.next
+    } while (after)
+  } catch {
+    // Storage being unavailable must not make a deletion look like a live worker.
+    return true
+  }
+  return false
+}
+
 async function onEvent(ctx: Plugin.Context, subscribers: Map<string, Subscriber>, event: SessionEvent): Promise<void> {
   const sessionID = event.type === "form.created" ? event.data.form.sessionID : event.data.sessionID
   if (event.type === "session.deleted") {
+    // Replacing an old local transcript deletes it too; that is not a worker being deleted.
+    if (await isCopiedTranscript(ctx, sessionID)) return
     const subscriptions = await scan<Subscription>(ctx, SUBSCRIPTION)
     if (subscriptions.has(sessionID)) return unsubscribe(ctx, sessionID)
     for (const orchestrator of subscriptions.keys()) await report(ctx, subscribers, orchestrator, { deleted: sessionID })
@@ -214,8 +239,11 @@ async function onEvent(ctx: Plugin.Context, subscribers: Map<string, Subscriber>
   }
 
   const session = event.type === "session.created" ? event.data : await ctx.session.get({ sessionID })
-  const tag = session.metadata?.gilirRun as { orchestrator?: unknown; task?: unknown } | undefined
-  if (!tag) return
+  const tag = session.metadata?.gilirRun as
+    | { orchestrator?: unknown; task?: unknown; outcome?: unknown }
+    | undefined
+  // A copied transcript carries the task's ending; it is history, not a live worker.
+  if (!tag || typeof tag.outcome === "string") return
   // Subagents inherit the tag. Their questions count, but only the worker itself can finish.
   const task = String(tag.task)
   const isWorker = !session.parentID
@@ -242,6 +270,20 @@ function reasonFor(event: SessionEvent, sessionID: string, isWorker: boolean): s
   }
 }
 
+/**
+ * Tell a subscription about a remote worker without an OpenCode session event.
+ * It goes through storage so it works across plugin locations and survives a
+ * restart; the next lead pass applies it just like a session event.
+ */
+export async function reportWorkerNews(ctx: Plugin.Context, orchestrator: string, news: News): Promise<void> {
+  if (!news.worker && !news.deleted && !news.reason) return
+  const subscription = (await ctx.storage.get(SUBSCRIPTION + orchestrator)) as unknown as Subscription | undefined
+  if (!subscription) return
+  const key = `${NEWS}${orchestrator}/${Date.now()}-${String(reported++).padStart(9, "0")}-${randomUUID()}`
+  await ctx.storage.set(key, { run: subscription.run, ...news })
+  shared.poke()
+}
+
 /** Hand news to the subscriber, or leave it in storage for the process that holds the lease. */
 async function report(
   ctx: Plugin.Context,
@@ -260,6 +302,7 @@ async function report(
 }
 
 function apply(subscriber: Subscriber, news: News): void {
+  if (news.id && subscriber.seen(news.id)) return
   if (news.worker && news.task) subscriber.remember(news.worker, news.task)
   if (news.reason) subscriber.wake(news.reason)
   if (!news.deleted) return
@@ -279,6 +322,7 @@ async function serve(ctx: Plugin.Context, sessionID: string, subscription: Subsc
     cursor: stored?.url === url ? stored.cursor : undefined,
     pending: stored?.pending ?? [],
     workers: stored?.workers ?? {},
+    delivered: stored?.delivered ?? [],
   }
 
   let saving = Promise.resolve()
@@ -364,6 +408,14 @@ async function serve(ctx: Plugin.Context, sessionID: string, subscription: Subsc
       delete state.workers[worker]
       save()
       return task
+    },
+    seen: (id) => {
+      const delivered = state.delivered ??= []
+      if (delivered.includes(id)) return true
+      delivered.push(id)
+      if (delivered.length > 500) delivered.splice(0, delivered.length - 500)
+      save()
+      return false
     },
     stop: async () => {
       stop.abort()
