@@ -3,6 +3,7 @@ import { promisify } from "node:util"
 import { setTimeout as delay } from "node:timers/promises"
 import type { Plugin } from "@opencode/plugin"
 import type {
+  CloseOptions,
   CollectedWorker,
   FormAnswer,
   PendingPermission,
@@ -12,6 +13,7 @@ import type {
   WorkerState,
   WorkerStatus,
 } from "./backend.ts"
+import { isLanded } from "./land.ts"
 import { openCodeApi, unwrapData } from "./opencode.ts"
 import { isRecord, isText } from "./values.ts"
 
@@ -221,7 +223,7 @@ export function localWorkerBackend(
       return { worktree, head, clean: changes.length === 0 }
     },
 
-    async close(): Promise<void> {
+    async close({ target }: CloseOptions = {}): Promise<void> {
       const { info, worktree } = await requireWorktree()
       const changes = await git(worktree, ["status", "--porcelain=v1", "-z", "--untracked-files=all"])
       if (changes.length > 0) {
@@ -239,19 +241,7 @@ export function localWorkerBackend(
         (value) => value.trim(),
         () => undefined,
       )
-      const refs = (await git(worktree, ["for-each-ref", "--format=%(refname)", "refs/heads"]))
-        .split(/\r?\n/)
-        .map((ref) => ref.trim())
-        .filter((ref) => ref !== "" && ref !== (branch ? `refs/heads/${branch}` : undefined))
-
-      let merged = false
-      for (const ref of refs) {
-        if (await isAncestor(worktree, head, ref)) {
-          merged = true
-          break
-        }
-      }
-      if (!merged) {
+      if (!(await isLanded(worktree, target))) {
         throw new Error(
           `Refusing to close ${worktree}: it has unmerged work on ${branch ?? "detached HEAD"} at ${head.slice(0, 12)}`,
         )
@@ -447,18 +437,5 @@ async function git(cwd: string, args: string[]): Promise<string> {
     const failure = error as { stderr?: string | Buffer; message?: string }
     const detail = String(failure.stderr ?? "").trim() || failure.message || String(error)
     throw new Error(`git ${args[0]} failed in ${cwd}: ${detail}`)
-  }
-}
-
-async function isAncestor(cwd: string, ancestor: string, descendant: string): Promise<boolean> {
-  try {
-    await gitRaw(cwd, ["merge-base", "--is-ancestor", ancestor, descendant])
-    return true
-  } catch (error) {
-    const code = (error as { code?: unknown }).code
-    if (code === 1 || code === "1") return false
-    const failure = error as { stderr?: string | Buffer; message?: string }
-    const detail = String(failure.stderr ?? "").trim() || failure.message || String(error)
-    throw new Error(`git merge-base failed in ${cwd}: ${detail}`)
   }
 }

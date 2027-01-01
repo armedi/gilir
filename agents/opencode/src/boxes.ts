@@ -6,6 +6,7 @@ import { setTimeout as delay } from "node:timers/promises"
 import type { Plugin } from "@opencode/plugin"
 import { agent37, Agent37Error, type Agent37, type Instance, type Template } from "./agent37.ts"
 import type {
+  CloseOptions,
   CollectedWorker,
   FormAnswer,
   WorkerAction,
@@ -22,14 +23,13 @@ import {
   gitCommonDir,
   gitHead,
   gitStatus,
-  isAncestor,
   localGit,
   prepareBoxRepo,
   pushTargetToBox,
   redactAll,
 } from "./box-git.ts"
 import { boxClient, type BoxClient } from "./box-http.ts"
-import { summarizeFiles } from "./land.ts"
+import { isLanded, summarizeFiles } from "./land.ts"
 import { latestMessages, terminalState } from "./local.ts"
 import { agent37Key } from "./login.ts"
 import { candidateShapes } from "./shapes.ts"
@@ -1404,7 +1404,7 @@ export async function boxCollect(
   return { worktree: current.worktree, head: collected.head, clean: collected.clean }
 }
 
-async function checkLocalWorktree(record: BoxRecord): Promise<void> {
+async function checkLocalWorktree(record: BoxRecord, target?: string): Promise<void> {
   const status = await gitStatus(record.worktree).catch(() => undefined)
   if (!status) throw new Error(`Local worktree ${record.worktree} no longer exists`)
   if (!status.clean) {
@@ -1422,18 +1422,7 @@ async function checkLocalWorktree(record: BoxRecord): Promise<void> {
     )
   }
   const branch = await gitBranch(record.worktree).catch(() => undefined)
-  const refs = (await localGit(record.worktree, ["for-each-ref", "--format=%(refname)", "refs/heads"]))
-    .split(/\r?\n/)
-    .map((ref) => ref.trim())
-    .filter((ref) => ref !== "" && ref !== (branch ? `refs/heads/${branch}` : undefined))
-  let merged = false
-  for (const ref of refs) {
-    if (await isAncestor(record.worktree, head, ref)) {
-      merged = true
-      break
-    }
-  }
-  if (!merged) {
+  if (!(await isLanded(record.worktree, target))) {
     throw new Error(
       `Refusing to close box ${record.instance}: local worktree has unmerged work on ${branch ?? "detached HEAD"} at ${head.slice(0, 12)}`,
     )
@@ -1458,6 +1447,7 @@ async function removeLocalWorktree(ctx: Plugin.Context, record: BoxRecord): Prom
 export async function boxClose(
   ctx: Plugin.Context,
   record: BoxRecord,
+  { target }: CloseOptions = {},
   options: BoxOptions = {},
 ): Promise<void> {
   const manager = managerFor(ctx, options)
@@ -1487,7 +1477,7 @@ export async function boxClose(
       `Refusing to close box ${current.instance}: it has uncollected work (last commit ${status.head.slice(0, 12)} has not been collected)`,
     )
   }
-  await checkLocalWorktree(current)
+  await checkLocalWorktree(current, target)
   const latest = (await readRecord(ctx, current.instance)) ?? current
   if (latest.transcript?.state === "failed") {
     throw new Error(

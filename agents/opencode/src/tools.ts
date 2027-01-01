@@ -256,41 +256,53 @@ export async function addTools(ctx: Plugin.Context): Promise<void> {
         "commit has been collected. Refuses with a clear reason when it has uncommitted or uncollected/unmerged work.",
       input: {
         type: "object",
-        properties: { session: SESSION },
+        properties: {
+          session: SESSION,
+          target: {
+            type: "string",
+            minLength: 1,
+            description: "The local branch the work landed on; needed when it was squashed",
+          },
+        },
         required: ["session"],
         additionalProperties: false,
       },
       options: OPTIONS,
       execute: async (input) => {
-        const { session } = input as { session?: unknown }
+        const { session, target } = input as { session?: unknown; target?: unknown }
         check(isText(session), "session is required")
-        await workerBackend(ctx, session as string).close()
+        check(target === undefined || isText(target), "target must be a branch name")
+        await workerBackend(ctx, session as string).close(target === undefined ? {} : { target: target as string })
         return { content: `Closed worker ${session}.` }
       },
     })
     editor.add({
       name: "land",
       description:
-        "For the gilir:run skill only. Merge a worker's branch into the worktree's current branch, serialised by a lock " +
-        "per target branch so two runs sharing a branch land one at a time. Returns the new HEAD as JSON.",
+        "For the gilir:run skill only. Merge a worker's branch into the target branch checked out in the worktree, serialised " +
+        "by a lock per target branch so two runs sharing a branch land one at a time. Refuses when the worktree is on " +
+        "another branch. Returns the new HEAD as JSON.",
       input: {
         type: "object",
         properties: {
           worktree: WORKTREE,
+          target: { type: "string", minLength: 1, description: "Branch to land on" },
           branch: { type: "string", minLength: 1, description: "Worker branch to merge" },
           title: { type: "string", minLength: 1, description: "Merge commit subject" },
         },
-        required: ["worktree", "branch"],
+        required: ["worktree", "target", "branch"],
         additionalProperties: false,
       },
       options: OPTIONS,
       execute: async (input) => {
         const merge = input as Record<string, unknown>
         check(isText(merge.worktree) && isAbsolute(merge.worktree as string), "worktree must be an absolute path")
+        check(isText(merge.target), "target is required")
         check(isText(merge.branch), "branch is required")
         check(merge.title === undefined || isText(merge.title), "title must be non-empty text")
         const result = await landBranch({
           worktree: merge.worktree as string,
+          target: merge.target as string,
           branch: merge.branch as string,
           ...(merge.title === undefined ? {} : { title: merge.title as string }),
         })

@@ -224,20 +224,6 @@ export async function collectBoxRepo(input: CollectBoxInput): Promise<{ head: st
   return { head: fetched, clean: status.clean, files: status.files }
 }
 
-export async function isAncestor(cwd: string, ancestor: string, descendant: string): Promise<boolean> {
-  try {
-    await execFileAsync("git", ["-C", cwd, "merge-base", "--is-ancestor", ancestor, descendant], {
-      encoding: "utf8",
-      timeout: 30_000,
-    })
-    return true
-  } catch (error) {
-    if ((error as { code?: unknown }).code === 1 || (error as { code?: unknown }).code === "1") return false
-    const failure = error as { stderr?: string | Buffer; message?: string }
-    throw new Error(`git merge-base failed in ${cwd}: ${String(failure.stderr || failure.message || error).trim()}`)
-  }
-}
-
 async function ignoredByRepositoryGitignore(cwd: string, path: string): Promise<boolean> {
   try {
     const output = await localGit(cwd, ["check-ignore", "-v", "--no-index", "--", path])

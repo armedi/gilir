@@ -46,6 +46,11 @@ export interface CollectOptions {
   target?: string
 }
 
+export interface CloseOptions {
+  /** The local branch the work landed on, so a squash merge there counts as merged. */
+  target?: string
+}
+
 export type FormAnswer = Record<string, string | number | boolean | string[]>
 export type PermissionDecision = "once" | "always" | "reject"
 
@@ -61,7 +66,7 @@ export interface WorkerBackend {
   status(): Promise<WorkerStatus>
   message(action: WorkerAction): Promise<void>
   collect(options?: CollectOptions): Promise<CollectedWorker>
-  close(): Promise<void>
+  close(options?: CloseOptions): Promise<void>
 }
 
 export type WorkerBackendOptions = LocalWorkerOptions & BoxOptions
@@ -88,9 +93,9 @@ export function workerBackend(
       if (input?.target !== undefined) throw new Error("Pushing target commits is only supported for box workers")
       return local.collect()
     },
-    async close() {
+    async close(input) {
       const record = await findBoxBySession(ctx, session)
-      return record ? boxClose(ctx, record, options) : local.close()
+      return record ? boxClose(ctx, record, input, options) : local.close(input)
     },
   }
 }

@@ -13,8 +13,10 @@ export interface LandOptions {
 }
 
 export interface LandInput {
-  /** The active checkout whose current branch receives the merge. */
+  /** The active checkout that receives the merge. */
   worktree: string
+  /** The branch to land on; landing is refused when the checkout is on another one. */
+  target: string
   /** Branch or commit to merge into it. */
   branch: string
   title?: string
@@ -34,54 +36,81 @@ const LOCK_TIMEOUT_MS = 5 * 60 * 1000
 const LOCK_POLL_MS = 25
 const LOCK_STALE_MS = 10 * 60 * 1000
 
-/** Merge a worker branch into the worktree's current branch, one merge at a time per target branch. */
+/** Merge a worker branch into the target branch checked out in the worktree, one merge at a time per target branch. */
 export async function land(input: LandInput, options: LandOptions = {}): Promise<LandResult> {
   const worktree = resolve(input.worktree)
   if (!isText(input.branch)) throw new Error("branch is required")
+  if (!isText(input.target)) throw new Error("target is required")
   const source = input.branch.trim()
   const title = isText(input.title) ? input.title.trim() : `Merge ${source}`
 
-  for (;;) {
-    const target = await currentBranch(worktree)
-    if (source === target) throw new Error(`Cannot land ${source} into itself`)
-    const release = await acquireLock(worktree, target, options)
-    try {
-      // Another merge could have switched the checkout while this call waited for the lock.
-      if ((await currentBranch(worktree)) !== target) continue
-      // Re-read the source under the lock too, so a moving branch is not merged half new.
-      const merged = (await git(worktree, ["rev-parse", "--verify", `${source}^{commit}`])).trim()
-      await assertClean(worktree, "Refusing to land")
-      const before = (await git(worktree, ["rev-parse", "--verify", "HEAD"])).trim()
-      if (await isAncestor(worktree, merged, before)) {
-        return {
-          worktree,
-          target,
-          branch: source,
-          head: before,
-          merged,
-          already: true,
-          message: `Already landed ${source} in ${target}.`,
-        }
-      }
-      try {
-        await git(worktree, ["merge", "--no-ff", merged, "-m", title])
-      } catch (error) {
-        await git(worktree, ["merge", "--abort"]).catch(() => {})
-        throw new Error(`Could not land ${source} into ${target} in ${worktree}: ${messageOf(error)}`)
-      }
-      const head = (await git(worktree, ["rev-parse", "--verify", "HEAD"])).trim()
+  const target = input.target.trim()
+  if (source === target) throw new Error(`Cannot land ${source} into itself`)
+  await assertOnBranch(worktree, target)
+  const release = await acquireLock(worktree, target, options)
+  try {
+    // The checkout could have been switched while this call waited for the lock.
+    await assertOnBranch(worktree, target)
+    // Re-read the source under the lock too, so a moving branch is not merged half new.
+    const merged = (await git(worktree, ["rev-parse", "--verify", `${source}^{commit}`])).trim()
+    await assertClean(worktree, "Refusing to land")
+    const before = (await git(worktree, ["rev-parse", "--verify", "HEAD"])).trim()
+    if (await isAncestor(worktree, merged, before)) {
       return {
         worktree,
         target,
         branch: source,
-        head,
+        head: before,
         merged,
-        already: false,
-        message: `Landed ${source} into ${target} at ${head.slice(0, 12)}.`,
+        already: true,
+        message: `Already landed ${source} in ${target}.`,
       }
-    } finally {
-      await release()
     }
+    try {
+      await git(worktree, ["merge", "--no-ff", merged, "-m", title])
+    } catch (error) {
+      await git(worktree, ["merge", "--abort"]).catch(() => {})
+      throw new Error(`Could not land ${source} into ${target} in ${worktree}: ${messageOf(error)}`)
+    }
+    const head = (await git(worktree, ["rev-parse", "--verify", "HEAD"])).trim()
+    return {
+      worktree,
+      target,
+      branch: source,
+      head,
+      merged,
+      already: false,
+      message: `Landed ${source} into ${target} at ${head.slice(0, 12)}.`,
+    }
+  } finally {
+    await release()
+  }
+}
+
+/**
+ * Whether the worktree's HEAD is reachable from another local branch. With `target`, a squash merge counts too:
+ * merging HEAD into that branch would change nothing.
+ */
+export async function isLanded(worktree: string, target?: string): Promise<boolean> {
+  const head = (await git(worktree, ["rev-parse", "--verify", "HEAD"])).trim()
+  const own = await git(worktree, ["symbolic-ref", "--quiet", "HEAD"]).then(
+    (ref) => ref.trim(),
+    () => undefined,
+  )
+  const refs = (await git(worktree, ["for-each-ref", "--format=%(refname)", "refs/heads"])).split(/\r?\n/)
+  for (const ref of refs.map((ref) => ref.trim())) {
+    if (ref && ref !== own && (await isAncestor(worktree, head, ref))) return true
+  }
+  if (target === undefined) return false
+  const ref = `refs/heads/${target.trim()}`
+  // Merging a branch into itself never changes anything, so it proves nothing.
+  if (ref === own) return false
+  const tree = (await git(worktree, ["rev-parse", "--verify", `${ref}^{tree}`])).trim()
+  try {
+    return (await git(worktree, ["merge-tree", "--write-tree", ref, head])).trim() === tree
+  } catch (error) {
+    if (isExitOne(error)) return false // conflicts
+    throw error
   }
 }
 
@@ -96,6 +125,11 @@ async function currentBranch(cwd: string): Promise<string> {
   } catch {
     throw new Error(`${cwd} is not on a branch`)
   }
+}
+
+async function assertOnBranch(cwd: string, target: string): Promise<void> {
+  const current = await currentBranch(cwd)
+  if (current !== target) throw new Error(`Refusing to land: ${cwd} is on ${current}, not ${target}`)
 }
 
 async function dirtyFiles(cwd: string): Promise<string[]> {
@@ -119,10 +153,14 @@ async function isAncestor(cwd: string, ancestor: string, descendant: string): Pr
     await git(cwd, ["merge-base", "--is-ancestor", ancestor, descendant])
     return true
   } catch (error) {
-    const code = (error as { code?: unknown }).code
-    if (code === 1 || code === "1") return false
+    if (isExitOne(error)) return false
     throw error
   }
+}
+
+function isExitOne(error: unknown): boolean {
+  const code = (error as { code?: unknown }).code
+  return code === 1 || code === "1"
 }
 
 async function commonDir(cwd: string): Promise<string> {

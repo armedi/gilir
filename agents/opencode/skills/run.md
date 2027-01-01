@@ -87,9 +87,9 @@ Work lands on the active checkout's current branch: the way the standing instruc
    If the active checkout's HEAD (`<head-sha>`) is not an ancestor of `<branch>`:
    - **Box worker:** call `collect_worker` again with `target: <head-sha>`. It prompts the worker to integrate that commit and test, so send no prompt of your own and run no project tests here. Wait for the worker.
    - **Local worker:** if `git merge-tree --write-tree <head-sha> <branch>` reports a conflict, prompt the worker to rebase onto `<head-sha>`, resolve and re-run the tests. Otherwise `git merge <head-sha>` in the worktree and run the relevant tests; if they fail, prompt the worker with the failure.
-4. Comment `gilir:run: landing <sha>` with the branch's HEAD, then land it (for a local merge, `tools.gilir.land` with the active checkout as `worktree` and the task's title). If waiting elsewhere (e.g. an open pull request), `gilir update <id> --status in-review` and move on; otherwise continue once on the target.
+4. Comment `gilir:run: landing <sha>` with the branch's HEAD, then land it (for a local merge, `tools.gilir.land` with the active checkout as `worktree`, the target branch as `target` and the task's title). If waiting elsewhere (e.g. an open pull request), `gilir update <id> --status in-review` and move on; otherwise continue once on the target.
 5. `gilir update <id> --status done`, then `gilir comment <id>` with the landed commit SHA and the worker's summary.
-6. `tools.gilir.close_worker`, then `git branch -d <branch>`. If either refuses, leave it and mention it in the report.
+6. `tools.gilir.close_worker` with the target branch as `target`, then `git branch -d <branch>`. If either refuses, leave it and mention it in the report.
 
 ## Teardown
 

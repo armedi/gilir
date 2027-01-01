@@ -197,7 +197,12 @@ The `gilir:run` skill works on each worker only through these `tools.gilir.*` to
   onto it and test there.
 - `close_worker` takes `session` and removes the worktree without force, and
   deletes a box once its last commit has been collected. It refuses with a
-  clear reason when there is uncommitted, uncollected or unmerged work.
+  clear reason when there is uncommitted, uncollected or unmerged work. Optional
+  `target` names the local branch the work landed on, so a squash merge there
+  counts as merged.
+- `land` takes `worktree`, `target`, `branch` and an optional `title`, and merges
+  the worker's branch into the target branch. It refuses when the worktree is on
+  another branch.
 
 `worker_status` and `message_worker` need `opencode` on the `PATH` of the
 OpenCode server for local queries and replies OpenCode's plugin API does not

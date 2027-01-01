@@ -62,8 +62,8 @@ test("two runs land worker branches into one shared branch one at a time", async
   await workerBranch(main, "worker-a", head, "a.txt", "a\n")
   await workerBranch(main, "worker-b", head, "b.txt", "b\n")
   const [a, b] = await Promise.all([
-    land({ worktree: main, branch: "worker-a", title: "Add a" }),
-    land({ worktree: main, branch: "worker-b", title: "Add b" }),
+    land({ worktree: main, target: "main", branch: "worker-a", title: "Add a" }),
+    land({ worktree: main, target: "main", branch: "worker-b", title: "Add b" }),
   ])
   expect(a.already).toBe(false)
   expect(b.already).toBe(false)
@@ -77,12 +77,12 @@ test("two runs land worker branches into one shared branch one at a time", async
   expect(await readFile(join(main, "a.txt"), "utf8")).toBe("a\n")
   expect(await readFile(join(main, "b.txt"), "utf8")).toBe("b\n")
   expect((await git(main, ["status", "--porcelain"])).trim()).toBe("")
-  const again = await land({ worktree: main, branch: "worker-a", title: "Add a" })
+  const again = await land({ worktree: main, target: "main", branch: "worker-a", title: "Add a" })
   expect(again.already).toBe(true)
   expect(again.head).toBe(finalHead)
 })
 
-test("land rechecks the target branch and source commit under the lock", async () => {
+test("land refuses when the checkout leaves the target branch while it waits for the lock", async () => {
   const main = await repo()
   const oldTarget = "main"
   const head = (await git(main, ["rev-parse", "HEAD"])).trim()
@@ -91,8 +91,8 @@ test("land rechecks the target branch and source commit under the lock", async (
   await mkdir(join(path, ".."), { recursive: true })
   await writeFile(path, JSON.stringify({ token: "held", key: oldTarget, pid: 1, at: Date.now() }))
   let moved = false
-  const result = await land(
-    { worktree: main, branch: "worker-change", title: "Change guard" },
+  const landing = land(
+    { worktree: main, target: oldTarget, branch: "worker-change", title: "Change guard" },
     {
       lockPollMs: 1,
       lockTimeoutMs: 5000,
@@ -107,10 +107,9 @@ test("land rechecks the target branch and source commit under the lock", async (
       },
     },
   )
-  expect(result.target).toBe("other")
-  expect(result.already).toBe(false)
-  expect(await readFile(join(main, "work.txt"), "utf8")).toBe("work\n")
-  await expect(git(main, ["show", `${oldTarget}:work.txt`])).rejects.toThrow()
+  await expect(landing).rejects.toThrow(/is on other, not main/)
+  expect(moved).toBe(true)
+  expect((await git(main, ["rev-parse", "main", "other"])).trim()).toBe(`${head}\n${head}`)
 })
 
 test("concurrent waiters recover a stale landing lock without merging twice at once", async () => {
@@ -125,8 +124,8 @@ test("concurrent waiters recover a stale landing lock without merging twice at o
   await utimes(path, old, old)
   const options: LandOptions = { lockPollMs: 1 }
   const [a, b] = await Promise.all([
-    land({ worktree: main, branch: "stale-a", title: "Add a" }, options),
-    land({ worktree: main, branch: "stale-b", title: "Add b" }, options),
+    land({ worktree: main, target: "main", branch: "stale-a", title: "Add a" }, options),
+    land({ worktree: main, target: "main", branch: "stale-b", title: "Add b" }, options),
   ])
   expect(a.already).toBe(false)
   expect(b.already).toBe(false)

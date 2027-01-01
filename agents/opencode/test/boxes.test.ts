@@ -808,6 +808,22 @@ test("a box worker goes from create to delete with the expected shape, credentia
   expect(await listBoxRecords(f.context.ctx)).toEqual([])
 })
 
+test("close deletes a box whose work was squashed into the named target", async () => {
+  const f = await setup()
+  const session = await startBoxWorker(f.context.ctx, "ses_o", f.worker, f.boxOptions)
+  await Bun.write(join(f.boxWorktree, "work.txt"), "hello\n")
+  await git(f.boxWorktree, ["add", "work.txt"])
+  await git(f.boxWorktree, ["commit", "-m", "work"])
+  await f.backend(session).collect()
+  await git(f.main, ["merge", "--squash", "gilir-1"])
+  await git(f.main, ["commit", "-m", "squash"])
+  await expect(f.backend(session).close()).rejects.toThrow(/unmerged/)
+  expect(f.agent.deleted).toEqual([])
+  const target = (await git(f.main, ["branch", "--show-current"])).trim()
+  await f.backend(session).close({ target })
+  expect(f.agent.deleted).toEqual(["vm1"])
+})
+
 test("questions and permissions are answered through the box API", async () => {
   const f = await setup()
   const session = await startBoxWorker(f.context.ctx, "ses_o", f.worker, f.boxOptions)
