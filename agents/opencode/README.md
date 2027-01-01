@@ -130,8 +130,10 @@ can use them.** OAuth logins get a placeholder refresh token and no expiry, so t
 box never renews them; the real refresh token stays on this machine, except for
 GitHub Copilot and logins that use one token for both. This machine renews a login
 when it is about to expire and sends the new one, so keep OpenCode running here.
-MCP OAuth logins are the exception: OpenCode renews them only while it uses the
-server itself, so a box can lose an MCP server when this machine leaves it idle.
+Two kinds are not always renewed in time. OpenCode renews MCP OAuth logins only
+while it uses the server itself, so a box can lose an MCP server when this machine
+leaves it idle. A shared identity with `token: "id"` stops working on the box when
+its ID token expires, unless this machine has renewed and sent it before then.
 Logins kept outside OpenCode cannot be sent, apart from Claude Agent
 with the token above. The brief names every login that is missing on the box.
 
