@@ -520,10 +520,6 @@ fn ArgReader::env_files(
       }
       files
     }
-    Some(@json.Json::Null) => {
-      self.fail_type("\{key} must be an array")
-      []
-    }
     Some(_) => {
       self.fail_type("\{key} must be an array")
       []
@@ -547,10 +543,6 @@ fn ArgReader::path_list(self : ArgReader, key : String) -> Array[String] {
         }
       }
       paths
-    }
-    Some(@json.Json::Null) => {
-      self.fail_type("\{key} must be an array")
-      []
     }
     Some(_) => {
       self.fail_type("\{key} must be an array")

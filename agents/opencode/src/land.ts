@@ -2,10 +2,10 @@ import { createHash, randomUUID } from "node:crypto"
 import { mkdir, open, readFile, rename, rm, stat } from "node:fs/promises"
 import { isAbsolute, join, resolve } from "node:path"
 import { setTimeout as sleep } from "node:timers/promises"
-import { defaultGit, type GitRunner } from "./git.ts"
+import { defaultGit as git } from "./git.ts"
+import { isText, messageOf } from "./values.ts"
 
 export interface LandOptions {
-  git?: GitRunner
   sleep?: (ms: number) => Promise<void>
   lockTimeoutMs?: number
   lockPollMs?: number
@@ -34,28 +34,25 @@ const LOCK_TIMEOUT_MS = 5 * 60 * 1000
 const LOCK_POLL_MS = 25
 const LOCK_STALE_MS = 10 * 60 * 1000
 
-const isText = (value: unknown): value is string => typeof value === "string" && value.trim() !== ""
-
 /** Merge a worker branch into the worktree's current branch, one merge at a time per target branch. */
 export async function land(input: LandInput, options: LandOptions = {}): Promise<LandResult> {
-  const git = options.git ?? defaultGit
   const worktree = resolve(input.worktree)
   if (!isText(input.branch)) throw new Error("branch is required")
   const source = input.branch.trim()
   const title = isText(input.title) ? input.title.trim() : `Merge ${source}`
 
   for (;;) {
-    const target = await currentBranch(git, worktree)
+    const target = await currentBranch(worktree)
     if (source === target) throw new Error(`Cannot land ${source} into itself`)
-    const release = await acquireLock(git, worktree, target, options)
+    const release = await acquireLock(worktree, target, options)
     try {
       // Another merge could have switched the checkout while this call waited for the lock.
-      if ((await currentBranch(git, worktree)) !== target) continue
+      if ((await currentBranch(worktree)) !== target) continue
       // Re-read the source under the lock too, so a moving branch is not merged half new.
       const merged = (await git(worktree, ["rev-parse", "--verify", `${source}^{commit}`])).trim()
-      await assertClean(git, worktree, "Refusing to land")
+      await assertClean(worktree, "Refusing to land")
       const before = (await git(worktree, ["rev-parse", "--verify", "HEAD"])).trim()
-      if (await isAncestor(git, worktree, merged, before)) {
+      if (await isAncestor(worktree, merged, before)) {
         return {
           worktree,
           target,
@@ -88,12 +85,12 @@ export async function land(input: LandInput, options: LandOptions = {}): Promise
   }
 }
 
-function summarizeFiles(files: readonly string[]): string {
+export function summarizeFiles(files: readonly string[]): string {
   const shown = files.slice(0, 5).join(", ")
   return files.length > 5 ? `${shown}, and ${files.length - 5} more` : shown || "working tree"
 }
 
-async function currentBranch(git: GitRunner, cwd: string): Promise<string> {
+async function currentBranch(cwd: string): Promise<string> {
   try {
     return (await git(cwd, ["symbolic-ref", "--quiet", "--short", "HEAD"])).trim()
   } catch {
@@ -101,7 +98,7 @@ async function currentBranch(git: GitRunner, cwd: string): Promise<string> {
   }
 }
 
-async function dirtyFiles(git: GitRunner, cwd: string): Promise<string[]> {
+async function dirtyFiles(cwd: string): Promise<string[]> {
   const changes = await git(cwd, ["status", "--porcelain=v1", "-z", "--untracked-files=all"])
   return changes
     .split("\0")
@@ -110,14 +107,14 @@ async function dirtyFiles(git: GitRunner, cwd: string): Promise<string[]> {
     .filter(Boolean)
 }
 
-async function assertClean(git: GitRunner, cwd: string, action: string): Promise<void> {
-  const dirty = await dirtyFiles(git, cwd)
+async function assertClean(cwd: string, action: string): Promise<void> {
+  const dirty = await dirtyFiles(cwd)
   if (dirty.length) {
     throw new Error(`${action}: ${cwd} has uncommitted changes (${summarizeFiles(dirty)})`)
   }
 }
 
-async function isAncestor(git: GitRunner, cwd: string, ancestor: string, descendant: string): Promise<boolean> {
+async function isAncestor(cwd: string, ancestor: string, descendant: string): Promise<boolean> {
   try {
     await git(cwd, ["merge-base", "--is-ancestor", ancestor, descendant])
     return true
@@ -128,13 +125,12 @@ async function isAncestor(git: GitRunner, cwd: string, ancestor: string, descend
   }
 }
 
-async function commonDir(git: GitRunner, cwd: string): Promise<string> {
+async function commonDir(cwd: string): Promise<string> {
   const raw = (await git(cwd, ["rev-parse", "--git-common-dir"])).trim()
   return isAbsolute(raw) ? raw : resolve(cwd, raw)
 }
 
 async function acquireLock(
-  git: GitRunner,
   cwd: string,
   key: string,
   options: LandOptions,
@@ -143,7 +139,7 @@ async function acquireLock(
   const timeout = options.lockTimeoutMs ?? LOCK_TIMEOUT_MS
   const poll = options.lockPollMs ?? LOCK_POLL_MS
   const stale = options.lockStaleMs ?? LOCK_STALE_MS
-  const directory = join(await commonDir(git, cwd), "gilir", "locks")
+  const directory = join(await commonDir(cwd), "gilir", "locks")
   await mkdir(directory, { recursive: true })
   const lockPath = join(directory, `${createHash("sha256").update(key).digest("hex").slice(0, 24)}.lock`)
   const token = randomUUID()
@@ -199,8 +195,4 @@ async function acquireLock(
       await pause(poll)
     }
   }
-}
-
-function messageOf(error: unknown): string {
-  return error instanceof Error ? error.message : String(error)
 }

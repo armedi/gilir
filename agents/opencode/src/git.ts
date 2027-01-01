@@ -1,8 +1,6 @@
 import { execFile } from "node:child_process"
 import { promisify } from "node:util"
 
-export type GitRunner = (cwd: string, args: readonly string[]) => Promise<string>
-
 const execFileAsync = promisify(execFile) as (
   command: string,
   args: readonly string[],

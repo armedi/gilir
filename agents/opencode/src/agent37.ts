@@ -1,3 +1,5 @@
+import { isRecord } from "./values.ts"
+
 export interface CreateInstance {
   template: string
   type: "vm"
@@ -55,10 +57,6 @@ export class Agent37Error extends Error {
   constructor(readonly code: keyof typeof errors, readonly status?: number) {
     super(`Agent37${status ? ` (${status})` : ""}: ${errors[code]} [${code}]`)
   }
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return !!value && typeof value === "object" && !Array.isArray(value)
 }
 
 function instance(value: unknown): Instance {
@@ -166,7 +164,6 @@ export function agent37(key: string, base = "https://api.agent37.com/v1") {
     snapshot: async (id: string, name: string, description: string) =>
       template(await request("POST", `instances/${encodeURIComponent(id)}/snapshot`, { name, description })),
     template: async (name: string) => template(await request("GET", `templates/${encodeURIComponent(name)}`)),
-    deleteTemplate: async (name: string) => { await request("DELETE", `templates/${encodeURIComponent(name)}`) },
     registerKey: async (publicKey: string, name: string) => {
       try {
         return sshKey(await request("POST", "ssh-keys", { public_key: publicKey, name }))
@@ -174,8 +171,6 @@ export function agent37(key: string, base = "https://api.agent37.com/v1") {
         if (!(error instanceof Agent37Error && error.code === "ssh_key_exists")) throw error
       }
     },
-    keys: async () => list(await request("GET", "ssh-keys")).map(sshKey),
-    deleteKey: async (id: string) => { await request("DELETE", `ssh-keys/${encodeURIComponent(id)}`) },
   }
 }
 

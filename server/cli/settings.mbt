@@ -40,7 +40,6 @@ fn add_setting_number(
   args : Map[String, @json.Json],
   flags : Map[String, String],
   flag : String,
-  key : String,
 ) -> Unit raise Usage {
   let clear_flag = "clear-" + flag
   let has_value = flags.contains(flag)
@@ -51,10 +50,10 @@ fn add_setting_number(
     )
   }
   if has_clear {
-    args[key] = @json.null
+    args[flag] = @json.null
   } else {
     match flags.get(flag) {
-      Some(raw) => args[key] = @json.Json::number(parse_setting_number(flag, raw))
+      Some(raw) => args[flag] = @json.Json::number(parse_setting_number(flag, raw))
       None => ()
     }
   }
@@ -85,9 +84,9 @@ pub fn build_repo_settings_args(
       None => ()
     }
   }
-  add_setting_number(args, flags, "cpu", "cpu")
-  add_setting_number(args, flags, "memory", "memory")
-  add_setting_number(args, flags, "disk", "disk")
+  add_setting_number(args, flags, "cpu")
+  add_setting_number(args, flags, "memory")
+  add_setting_number(args, flags, "disk")
   let mut env_path : String? = None
   match flags.get("env") {
     Some(encoded) => {

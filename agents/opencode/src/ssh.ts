@@ -37,19 +37,19 @@ export async function sshIdentity(directory: string) {
 
 /** Quote a value for a POSIX shell and double percent signs so ssh keeps them literally. */
 const quotePercent = (arg: string) => `'${arg.replaceAll("'", "'\\''").replaceAll("%", "%%")}'`
-const shellQuote = (arg: string) => `'${arg.replaceAll("'", "'\\''")}'`
+export const shellQuote = (arg: string) => `'${arg.replaceAll("'", "'\\''")}'`
 
 export type Remote = (command: string, timeoutMs: number, input?: Buffer) => Promise<string | void>
 
-function agent37Bin(bin?: string): string {
-  return bin || fileURLToPath(import.meta.resolve("agent37/bin/agent37.js"))
+function agent37Bin(): string {
+  return fileURLToPath(import.meta.resolve("agent37/bin/agent37.js"))
 }
 
 function proxyCommand(preload: string, bin: string): string {
   return `node --import ${quotePercent(preload)} ${quotePercent(bin)} tunnel %h`
 }
 
-function sshOptions(id: string, identity: string, preload: string, bin: string): string[] {
+function sshOptions(id: string, preload: string, bin: string): string[] {
   if (!/^[a-zA-Z0-9_-]+$/.test(id)) throw new Error("Invalid Agent37 instance id")
   return [
     "IdentitiesOnly=yes", "BatchMode=yes", "ConnectTimeout=20", "LogLevel=ERROR", "ServerAliveInterval=15",
@@ -68,13 +68,9 @@ export function sshHost(id: string): string {
  * The command Git receives as `GIT_SSH_COMMAND`. Git appends the host and its
  * command, and the Agent37 API key comes from the environment of that process.
  */
-export function sshCommand(
-  id: string,
-  identity: string,
-  bin = agent37Bin(),
-): string {
+export function sshCommand(id: string, identity: string): string {
   const preload = new URL("./tunnel.mjs", import.meta.url).href
-  const options = sshOptions(id, identity, preload, bin)
+  const options = sshOptions(id, preload, agent37Bin())
   const args = ["ssh", "-F", "/dev/null", "-i", identity, ...options.flatMap((o) => ["-o", o])]
   return args.map(shellQuote).join(" ")
 }
@@ -88,7 +84,7 @@ export function ssh(
 ): Remote {
   if (!/^[a-zA-Z0-9_-]+$/.test(id)) throw new Error("Invalid Agent37 instance id")
   const preload = new URL("./tunnel.mjs", import.meta.url).href
-  const options = sshOptions(id, identity, preload, bin)
+  const options = sshOptions(id, preload, bin)
   return async (command, timeoutMs, input) => {
     // A private, single-use Unix socket keeps even ssh and its shell free of the key.
     const directory = await mkdtemp(join(tmpdir(), "gilir-"))
@@ -130,16 +126,6 @@ export interface Tunnel {
   close(): void
 }
 
-export interface TunnelOptions {
-  /** Local port; a free one is chosen by default. */
-  port?: number
-  /** Port on the box to forward; OpenCode serves 4096. */
-  remotePort?: number
-  bin?: string
-  signal?: AbortSignal
-  readyTimeoutMs?: number
-}
-
 function freePort(): Promise<number> {
   return new Promise((resolve, reject) => {
     const server = createServer()
@@ -171,12 +157,10 @@ function canConnect(port: number): Promise<boolean> {
  * Open `ssh -N -L 127.0.0.1:<local>:127.0.0.1:<remote>` to a box. The Agent37
  * key reaches only the local ProxyCommand, through a one-use socket.
  */
-export async function openTunnel(id: string, identity: string, key: string, options: TunnelOptions = {}): Promise<Tunnel> {
+export async function openTunnel(id: string, identity: string, key: string): Promise<Tunnel> {
   const preload = new URL("./tunnel.mjs", import.meta.url).href
-  const bin = agent37Bin(options.bin)
-  const connectionOptions = sshOptions(id, identity, preload, bin)
-  const port = options.port ?? (await freePort())
-  const remotePort = options.remotePort ?? 4096
+  const connectionOptions = sshOptions(id, preload, agent37Bin())
+  const port = await freePort()
   const directory = await mkdtemp(join(tmpdir(), "gilir-tunnel-"))
   const socket = join(directory, "key")
   const server = createServer((client) => {
@@ -190,7 +174,7 @@ export async function openTunnel(id: string, identity: string, key: string, opti
   const args = [
     "-F", "/dev/null", "-i", identity, ...connectionOptions.flatMap((o) => ["-o", o]),
     "-N", "-o", "ExitOnForwardFailure=yes",
-    "-L", `127.0.0.1:${port}:127.0.0.1:${remotePort}`,
+    "-L", `127.0.0.1:${port}:127.0.0.1:4096`,
     `root@${sshHost(id)}`,
   ]
   const child: ChildProcess = spawn("ssh", args, {
@@ -218,32 +202,24 @@ export async function openTunnel(id: string, identity: string, key: string, opti
     })
   })
 
-  const abort = () => {
-    if (!closed) child.kill("SIGTERM")
-  }
-  options.signal?.addEventListener("abort", abort, { once: true })
-  if (options.signal?.aborted) abort()
-
-  const deadline = Date.now() + (options.readyTimeoutMs ?? 30_000)
+  const deadline = Date.now() + 30_000
   let failure: string | undefined
   child.once("exit", (code) => {
     failure = `Agent37 tunnel exited (${code ?? "signal"}): ${stderr.replaceAll(key, "[redacted]").trim().slice(-1000)}`
   })
-  while (Date.now() < deadline && !options.signal?.aborted) {
+  while (Date.now() < deadline) {
     if (failure) break
     if (await canConnect(port)) {
       return {
         port,
         exited,
         close: () => {
-          options.signal?.removeEventListener("abort", abort)
           if (!closed) child.kill("SIGTERM")
         },
       }
     }
     await new Promise((resolve) => setTimeout(resolve, 100))
   }
-  options.signal?.removeEventListener("abort", abort)
   if (!closed) child.kill("SIGTERM")
   await exited
   if (failure) throw new Error(failure)

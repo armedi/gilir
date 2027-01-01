@@ -22,7 +22,7 @@ export interface ShapeMinimums {
 export const DEFAULT_MINIMUMS: ShapeMinimums = { cpu: 4, memory: 8, disk: 20 }
 
 // Cheapest to dearest. Only the first shape tops out below 100 GB.
-export const VM_SHAPES: readonly VmShape[] = [
+const VM_SHAPES: readonly VmShape[] = [
   { cpu: 2, memory: 4, maxDisk: 60 },
   { cpu: 2, memory: 8, maxDisk: 100 },
   { cpu: 4, memory: 8, maxDisk: 100 },
@@ -33,22 +33,10 @@ export const VM_SHAPES: readonly VmShape[] = [
 ]
 
 export class ShapeError extends Error {
-  constructor(
-    message: string,
-    readonly reason: "too_large" | "sold_out",
-  ) {
+  constructor(message: string) {
     super(message)
     this.name = "ShapeError"
   }
-}
-
-export const shapeKey = (shape: Pick<VmShape, "cpu" | "memory">) => `${shape.cpu}/${shape.memory}`
-
-export interface ShapeOptions {
-  /** A template's disk cannot shrink below the disk it was made from. */
-  readonly templateDisk?: number
-  /** Shapes that answered sold out, as `"cpu/memory"` keys or shape objects. */
-  readonly soldOut?: Iterable<string | Pick<VmShape, "cpu" | "memory">>
 }
 
 const positive = (name: string, value: number): number => {
@@ -66,22 +54,13 @@ function minimums(minimum: ShapeMinimums): { cpu: number; memory: number; disk: 
   return { cpu, memory, disk }
 }
 
-/** Every shape that fits, cheapest first, with the disk to request. */
+/**
+ * Every shape that meets the minimums and the template's disk, cheapest first, with the disk to request.
+ * The disk never shrinks below the template's. Throws when no shape is large enough.
+ */
 export function candidateShapes(minimum: ShapeMinimums, templateDisk = 0): readonly BoxShape[] {
   const wanted = minimums(minimum)
   const disk = Math.max(wanted.disk, Math.ceil(positive("templateDisk", templateDisk)))
-  return VM_SHAPES.filter((shape) => shape.cpu >= wanted.cpu && shape.memory >= wanted.memory && shape.maxDisk >= disk)
-    .map((shape) => ({ cpu: shape.cpu, memory: shape.memory, disk }))
-}
-
-/**
- * Pick the cheapest shape that meets all three minimums and the template's
- * disk. A sold-out shape is skipped for the next larger one; the disk never
- * shrinks below the template's.
- */
-export function chooseShape(minimum: ShapeMinimums = DEFAULT_MINIMUMS, options: ShapeOptions = {}): BoxShape {
-  const wanted = minimums(minimum)
-  const disk = Math.max(wanted.disk, Math.ceil(positive("templateDisk", options.templateDisk ?? 0)))
   const fitting = VM_SHAPES.filter(
     (shape) => shape.cpu >= wanted.cpu && shape.memory >= wanted.memory && shape.maxDisk >= disk,
   )
@@ -90,18 +69,7 @@ export function chooseShape(minimum: ShapeMinimums = DEFAULT_MINIMUMS, options: 
     throw new ShapeError(
       `No Agent37 VM shape meets ${wanted.cpu} CPU, ${wanted.memory} GB memory, ${disk} GB disk; the largest ` +
         `shape has ${largest.cpu} CPU, ${largest.memory} GB memory and ${largest.maxDisk} GB disk.`,
-      "too_large",
     )
   }
-  const soldOut = new Set<string>()
-  for (const item of options.soldOut ?? []) soldOut.add(typeof item === "string" ? item : shapeKey(item))
-  const shape = fitting.find((item) => !soldOut.has(shapeKey(item)))
-  if (!shape) {
-    throw new ShapeError(
-      `All Agent37 VM shapes that meet ${wanted.cpu} CPU, ${wanted.memory} GB memory, ${disk} GB disk are sold out ` +
-        `(${fitting.map((item) => `${shapeKey(item)} up to ${item.maxDisk} GB`).join(", ")}).`,
-      "sold_out",
-    )
-  }
-  return { cpu: shape.cpu, memory: shape.memory, disk }
+  return fitting.map((shape) => ({ cpu: shape.cpu, memory: shape.memory, disk }))
 }

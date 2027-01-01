@@ -13,6 +13,7 @@ import type {
   WorkerStatus,
 } from "./backend.ts"
 import { openCodeApi, unwrapData } from "./opencode.ts"
+import { isRecord, isText } from "./values.ts"
 
 export interface LocalWorkerOptions {
   /** Runs one `opencode api` invocation and returns its parsed JSON (or undefined for empty output). */
@@ -30,10 +31,6 @@ const execFileAsync = promisify(execFile) as (
   args: readonly string[],
   options?: Record<string, unknown>,
 ) => Promise<{ stdout: string; stderr: string }>
-
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-  typeof value === "object" && value !== null && !Array.isArray(value)
-const isText = (value: unknown): value is string => typeof value === "string" && value.trim() !== ""
 
 export function localWorkerBackend(
   ctx: Plugin.Context,
@@ -66,7 +63,7 @@ export function localWorkerBackend(
       await api(["form.list", "--param", `location[directory]=${worktree}`]),
     )
     if (!Array.isArray(raw)) throw new Error("opencode api form.list did not return a list")
-    return raw.map((item) => questionFrom(item))
+    return raw.map((item) => questionFrom(item, "opencode api form.list"))
   }
 
   const permissionsIn = async (worktree: string): Promise<PendingPermission[]> => {
@@ -74,7 +71,7 @@ export function localWorkerBackend(
       await api(["permission.request.list", "--param", `location[directory]=${worktree}`]),
     )
     if (!Array.isArray(raw)) throw new Error("opencode api permission.request.list did not return a list")
-    return raw.map((item) => permissionFrom(item))
+    return raw.map((item) => permissionFrom(item, "opencode api permission.request.list"))
   }
 
   /** One observation of the worker. `stopped` is a candidate until confirmed by a second look. */
@@ -269,7 +266,7 @@ function isSessionNotFound(error: unknown): boolean {
   return isRecord(error) && error._tag === "SessionNotFoundError"
 }
 
-function terminalState(outcome: SessionInfo["outcome"]): WorkerState | undefined {
+export function terminalState(outcome: unknown): WorkerState | undefined {
   switch (outcome) {
     case "succeeded":
       return "finished"
@@ -311,6 +308,11 @@ async function messagesOf(
     ]),
   )
   if (!Array.isArray(raw)) throw new Error("opencode api session.message.list did not return a list")
+  return latestMessages(raw)
+}
+
+/** The newest assistant text, and the error of the newest assistant message. */
+export function latestMessages(raw: unknown[]): { text?: string; error?: string; errorAt?: number } {
   const messages = raw.filter(isRecord).slice().sort((a, b) => timeOf(b) - timeOf(a))
   const assistants = messages.filter(isAssistant)
   const latest = assistants[0]
@@ -366,9 +368,9 @@ function formatError(error: unknown): string | undefined {
   return String(error)
 }
 
-function questionFrom(item: unknown): PendingQuestion {
+export function questionFrom(item: unknown, source: string): PendingQuestion {
   if (!isRecord(item) || !isText(item.id) || !isText(item.sessionID)) {
-    throw new Error("opencode api form.list returned an unexpected form")
+    throw new Error(`${source} returned an unexpected form`)
   }
   return {
     ...item,
@@ -379,9 +381,9 @@ function questionFrom(item: unknown): PendingQuestion {
   }
 }
 
-function permissionFrom(item: unknown): PendingPermission {
+export function permissionFrom(item: unknown, source: string): PendingPermission {
   if (!isRecord(item) || !isText(item.id) || !isText(item.sessionID) || !isText(item.action)) {
-    throw new Error("opencode api permission.request.list returned an unexpected request")
+    throw new Error(`${source} returned an unexpected request`)
   }
   return {
     ...item,

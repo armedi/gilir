@@ -1,8 +1,7 @@
 import type { FormAnswer, PendingPermission, PendingQuestion, PermissionDecision } from "./backend.ts"
+import { permissionFrom, questionFrom } from "./local.ts"
 import type { SessionExport } from "./transcript.ts"
-
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-  typeof value === "object" && value !== null && !Array.isArray(value)
+import { isRecord } from "./values.ts"
 
 export class BoxHttpError extends Error {
   constructor(
@@ -167,12 +166,12 @@ export function boxClient(port: number, password: string, options: BoxClientOpti
     forms: async (worktree: string): Promise<PendingQuestion[]> => {
       const value = await request("GET", `/api/form?${locationQuery(worktree)}`)
       if (!Array.isArray(value)) throw new Error("Box OpenCode form list did not return a list")
-      return value.map(questionFrom)
+      return value.map((item) => questionFrom(item, "Box OpenCode form list"))
     },
     permissions: async (worktree: string): Promise<PendingPermission[]> => {
       const value = await request("GET", `/api/permission/request?${locationQuery(worktree)}`)
       if (!Array.isArray(value)) throw new Error("Box OpenCode permission list did not return a list")
-      return value.map(permissionFrom)
+      return value.map((item) => permissionFrom(item, "Box OpenCode permission list"))
     },
     messages: async (sessionID: string): Promise<any[]> => {
       const value = await request(
@@ -269,34 +268,3 @@ export function boxClient(port: number, password: string, options: BoxClientOpti
 }
 
 export type BoxClient = ReturnType<typeof boxClient>
-
-function isText(value: unknown): value is string {
-  return typeof value === "string" && value.trim() !== ""
-}
-
-function questionFrom(item: unknown): PendingQuestion {
-  if (!isRecord(item) || !isText(item.id) || !isText(item.sessionID)) {
-    throw new Error("Box OpenCode form list returned an unexpected form")
-  }
-  return {
-    ...item,
-    id: item.id,
-    sessionID: item.sessionID,
-    ...(typeof item.title === "string" ? { title: item.title } : {}),
-    fields: Array.isArray(item.fields) ? item.fields : [],
-  }
-}
-
-function permissionFrom(item: unknown): PendingPermission {
-  if (!isRecord(item) || !isText(item.id) || !isText(item.sessionID) || !isText(item.action)) {
-    throw new Error("Box OpenCode permission list returned an unexpected request")
-  }
-  return {
-    ...item,
-    id: item.id,
-    sessionID: item.sessionID,
-    action: item.action,
-    resources: Array.isArray(item.resources) ? item.resources.map(String) : [],
-    ...(typeof item.message === "string" ? { message: item.message } : {}),
-  }
-}

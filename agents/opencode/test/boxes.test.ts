@@ -7,7 +7,7 @@ import { join } from "node:path"
 import { promisify } from "node:util"
 import { agent37, Agent37Error } from "../src/agent37.ts"
 import type { BoxOptions } from "../src/boxes.ts"
-import { boxStatus, closeBoxes, listBoxRecords, serveBoxes, startBoxWorker, sweepBoxes } from "../src/boxes.ts"
+import { closeBoxes, listBoxRecords, serveBoxes, startBoxWorker, sweepBoxes } from "../src/boxes.ts"
 import { copyEnvFiles, localGit } from "../src/box-git.ts"
 import { serveSubscriptions, subscribe } from "../src/subscription.ts"
 import { workerBackend } from "../src/backend.ts"
@@ -970,7 +970,7 @@ test("close refuses uncollected and uncommitted box work without deleting the bo
 
 test("without capacity the next larger shape is tried, and no shape fails without falling back", async () => {
   const f = await setup({
-    capacity: (body, count) => body.resources.cpu === 4 && body.resources.memory === 8,
+    capacity: (body) => body.resources.cpu === 4 && body.resources.memory === 8,
   })
   const session = await startBoxWorker(f.context.ctx, "ses_o", f.worker, f.boxOptions)
   expect(session).toBe("ses_box_1")
@@ -1022,7 +1022,7 @@ test("a missing template and a missing login are clear, and no login makes no Ag
   g.context.setAgent37(false)
   let calls = 0
   const apiProxy = new Proxy(agent37(SECRET, g.agent.base), {
-    get(target, prop, receiver) {
+    get(target, prop) {
       return (...args: any[]) => {
         calls++
         return (target as any)[prop](...args)

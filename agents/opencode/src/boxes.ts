@@ -9,7 +9,6 @@ import type {
   CollectedWorker,
   FormAnswer,
   WorkerAction,
-  WorkerBackend,
   WorkerState,
   WorkerStatus,
 } from "./backend.ts"
@@ -27,12 +26,14 @@ import {
   localGit,
   prepareBoxRepo,
   pushTargetToBox,
-  shellQuote,
+  redactAll,
 } from "./box-git.ts"
 import { boxClient, type BoxClient } from "./box-http.ts"
+import { summarizeFiles } from "./land.ts"
+import { latestMessages, terminalState } from "./local.ts"
 import { agent37Key } from "./login.ts"
-import { candidateShapes, chooseShape, shapeKey, type BoxShape } from "./shapes.ts"
-import { openTunnel, ssh, sshCommand, sshHost, sshIdentity, type Remote, type Tunnel } from "./ssh.ts"
+import { candidateShapes } from "./shapes.ts"
+import { openTunnel, shellQuote, ssh, sshCommand, sshHost, sshIdentity, type Remote, type Tunnel } from "./ssh.ts"
 import {
   DEFAULT_SETUP_TIMEOUT_MS,
   applyBoxEnvFiles,
@@ -43,7 +44,7 @@ import {
   shapeMinimums,
   withNotice,
   type RepoEnvFile,
-  type WorkerSettingsOptions,
+  type RepoSettingsOptions,
 } from "./repo-settings.ts"
 import { reportWorkerNews } from "./subscription.ts"
 import { settings, templateRecordKey } from "./template.ts"
@@ -54,6 +55,7 @@ import {
   outputReferences,
   type TranscriptOutcome,
 } from "./transcript.ts"
+import { isRecord, isText } from "./values.ts"
 import type { Worker } from "./worker.ts"
 
 const BOX_PREFIX = "agent37/box/"
@@ -112,7 +114,7 @@ interface TranscriptCopy {
   observation?: string
 }
 
-export interface BoxOptions extends WorkerSettingsOptions {
+export interface BoxOptions extends RepoSettingsOptions {
   agent37Api?: Agent37
   baseURL?: string
   /** Gilir origin used to check whether a box's task is done during a sweep. */
@@ -134,7 +136,6 @@ export interface BoxOptions extends WorkerSettingsOptions {
   sweepMs?: number
   scanMs?: number
   locationTimeoutMs?: number
-  localOpenCode?: { baseURL?: string; password?: string }
 }
 
 export interface SweepSummary {
@@ -144,10 +145,6 @@ export interface SweepSummary {
 }
 
 type BoxAuth = { api: Agent37; key: string }
-
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-  typeof value === "object" && value !== null && !Array.isArray(value)
-const isText = (value: unknown): value is string => typeof value === "string" && value.trim() !== ""
 
 const pause = (sleep: BoxOptions["sleep"], ms: number, signal?: AbortSignal) =>
   signal ? (sleep ? sleep(ms, signal) : delay(ms, undefined, { signal }).catch(() => {})) : sleep ? sleep(ms) : delay(ms)
@@ -264,20 +261,15 @@ async function flushOutbox(manager: BoxManager, instance: string): Promise<void>
   })
 }
 
-async function subscriptionUrl(ctx: Plugin.Context, orchestrator: string, options: BoxOptions): Promise<string | undefined> {
+async function subscriptionUrl(ctx: Plugin.Context, orchestrator: string): Promise<string | undefined> {
   const raw = await ctx.storage.get(`subscription/${orchestrator}`)
   return isRecord(raw) && typeof raw.url === "string" ? raw.url : undefined
 }
 
-async function defaultCheckout(worktree: string): Promise<string> {
-  try {
-    const output = await localGit(worktree, ["worktree", "list", "--porcelain"])
-    const first = output.split(/\r?\n/).find((line) => line.startsWith("worktree "))
-    if (first) return first.slice("worktree ".length).trim()
-  } catch {
-    // Fall back to the worktree itself.
-  }
-  return worktree
+async function mainWorktree(worktree: string): Promise<string | undefined> {
+  const output = await localGit(worktree, ["worktree", "list", "--porcelain"])
+  const first = output.split(/\r?\n/).find((line) => line.startsWith("worktree "))
+  return first?.slice("worktree ".length).trim()
 }
 
 async function gitIdentity(worktree: string): Promise<{ name: string; email: string }> {
@@ -295,7 +287,7 @@ async function gitIdentity(worktree: string): Promise<{ name: string; email: str
   }
 }
 
-function parseModelRef(reference: string): { providerID: string; id: string; variant?: string } {
+export function parseModelRef(reference: string): { providerID: string; id: string; variant?: string } {
   const [, providerID, id, variant] = /^([^/#]+)\/([^#]+)(?:#(.+))?$/.exec(reference) ?? []
   if (!providerID || !id) throw new Error(`Not a provider/model#variant reference: ${reference}`)
   return { providerID, id, ...(variant ? { variant } : {}) }
@@ -626,12 +618,6 @@ async function waitForLocation(manager: BoxManager, record: BoxRecord): Promise<
   throw new Error(`Timed out waiting for OpenCode in box ${record.instance}: ${lastError}`)
 }
 
-function redact(text: string, secrets: string[]): string {
-  let result = text
-  for (const secret of secrets) if (secret) result = result.replaceAll(secret, "[redacted]")
-  return result
-}
-
 export async function startBoxWorker(
   ctx: Plugin.Context,
   orchestrator: string,
@@ -665,7 +651,7 @@ export async function startBoxWorker(
     (isRecord(remembered) && typeof remembered.disk === "number" ? remembered.disk : undefined) ??
     0
   const minimum = shapeMinimums(repoSettings)
-  if (!candidateShapes(minimum, templateDisk).length) chooseShape(minimum, { templateDisk })
+  const shapes = candidateShapes(minimum, templateDisk)
   // Fail before buying a box when a settings env path could be committed.
   await assertEnvPathsIgnoredLocal(worker.worktree, repoSettings.envFiles)
 
@@ -680,16 +666,14 @@ export async function startBoxWorker(
 
   const env = envOf(options)
   const home = env.HOME || homedir()
-  const checkout = worker.checkout ?? (await defaultCheckout(worker.worktree))
+  const checkout = worker.checkout ?? (await mainWorktree(worker.worktree).catch(() => undefined)) ?? worker.worktree
   const installation = await ensureInstallation(ctx)
-  const url = await subscriptionUrl(ctx, orchestrator, options)
+  const url = await subscriptionUrl(ctx, orchestrator)
   const password = randomBytes(24).toString("base64url")
 
   let instance: Instance | undefined
-  let shape: BoxShape | undefined
   let capacityError: Agent37Error | undefined
-  const soldOut: string[] = []
-  for (const candidate of candidateShapes(minimum, templateDisk)) {
+  for (const candidate of shapes) {
     const idempotency = randomUUID()
     try {
       instance = await auth.api.createInstance(
@@ -704,23 +688,17 @@ export async function startBoxWorker(
         },
         idempotency,
       )
-      shape = candidate
       break
     } catch (error) {
       if (error instanceof Agent37Error && error.code === "no_capacity") {
         capacityError = error
-        soldOut.push(shapeKey(candidate))
         continue
       }
       throw error
     }
   }
-  if (!instance || !shape) {
-    // Every shape meeting the minimums answered sold out. The caller retries the task later.
-    if (capacityError) throw capacityError
-    chooseShape(minimum, { templateDisk, soldOut })
-    throw new Error("Agent37 did not create a box")
-  }
+  // Every shape meeting the minimums answered sold out. The caller retries the task later.
+  if (!instance) throw capacityError ?? new Error("Agent37 did not create a box")
   manager.markProvisioning(instance.id)
 
   const record: BoxRecord = {
@@ -779,8 +757,6 @@ export async function startBoxWorker(
       remote,
       checkout,
       worktree: worker.worktree,
-      checkoutOnBox: checkout,
-      worktreeOnBox: worker.worktree,
       secrets: boxSecrets,
     })
     const boxEnvFiles = repoSettings.envFiles.filter(
@@ -808,7 +784,7 @@ export async function startBoxWorker(
     try {
       await remote(serverCommand, 60_000)
     } catch (error) {
-      throw new Error(redact((error as Error).message, [password, auth.key]))
+      throw new Error(redactAll((error as Error).message, [password, auth.key]))
     }
 
     const client = await waitForLocation(manager, record)
@@ -829,7 +805,7 @@ export async function startBoxWorker(
     try {
       await client.prompt(session.id, brief)
     } catch (error) {
-      throw new Error(redact((error as Error).message, [brief, password, auth.key]))
+      throw new Error(redactAll((error as Error).message, [brief, password, auth.key]))
     }
     manager.unmarkProvisioning(instance.id)
     manager.ensureWatch(record)
@@ -865,58 +841,6 @@ export async function startBoxWorker(
   }
 }
 
-function terminalState(outcome: unknown): WorkerState | undefined {
-  switch (outcome) {
-    case "succeeded":
-      return "finished"
-    case "failed":
-      return "failed"
-    case "interrupted":
-      return "interrupted"
-    default:
-      return undefined
-  }
-}
-
-function isAssistant(message: Record<string, unknown>): boolean {
-  return message.type === "assistant" || message.role === "assistant"
-}
-
-function timeOf(message: Record<string, unknown>): number {
-  const time = message.time
-  if (isRecord(time) && typeof time.created === "number") return time.created
-  if (typeof message.created === "number") return message.created
-  return 0
-}
-
-function messageText(message: Record<string, unknown>): string | undefined {
-  const content = Array.isArray(message.content) ? message.content : Array.isArray(message.parts) ? message.parts : []
-  const text = content
-    .filter(isRecord)
-    .filter((part) => part.type === "text" && typeof part.text === "string")
-    .map((part) => String(part.text))
-    .join("\n")
-    .trim()
-  if (text) return text
-  return typeof message.text === "string" && message.text.trim() ? message.text.trim() : undefined
-}
-
-function formatError(error: unknown): string | undefined {
-  if (error === undefined || error === null) return undefined
-  if (typeof error === "string") return error.trim() || undefined
-  if (isRecord(error)) {
-    const message = isText(error.message) ? error.message : undefined
-    const kind = isText(error.type) ? error.type : isText(error.name) ? error.name : undefined
-    if (message) return kind && !message.toLowerCase().startsWith(kind.toLowerCase()) ? `${kind}: ${message}` : message
-    try {
-      return JSON.stringify(error)
-    } catch {
-      return String(error)
-    }
-  }
-  return String(error)
-}
-
 const OUT_OF_MEMORY = /out of memory|\boom\b|oom[-_ ]?kill|enomem|cannot allocate memory|allocation failed|heap limit/i
 
 function withMemoryHint(error: string | undefined): string | undefined {
@@ -927,23 +851,6 @@ function withMemoryHint(error: string | undefined): string | undefined {
   )
 }
 
-function messagesOfRemote(raw: any[]): { text?: string; error?: string; errorAt?: number } {
-  const messages = raw.filter(isRecord).slice().sort((a, b) => timeOf(b) - timeOf(a))
-  const assistants = messages.filter(isAssistant)
-  const latest = assistants[0]
-  const error = latest ? formatError(latest.error) : undefined
-  let text: string | undefined
-  for (const message of assistants) {
-    text = messageText(message)
-    if (text) break
-  }
-  return {
-    ...(text ? { text } : {}),
-    ...(error ? { error } : {}),
-    ...(latest ? { errorAt: timeOf(latest) } : {}),
-  }
-}
-
 interface Observation {
   status: WorkerStatus
   busy?: number
@@ -952,11 +859,10 @@ interface Observation {
   error?: string
   unfinished: boolean
   active: boolean
-  messages: { text?: string; error?: string; errorAt?: number }
   signature?: string
 }
 
-async function observeBox(client: BoxClient, record: BoxRecord, options: BoxOptions): Promise<Observation> {
+async function observeBox(client: BoxClient, record: BoxRecord): Promise<Observation> {
   const info = await client.session(record.session)
   if (!info) {
     return {
@@ -971,7 +877,6 @@ async function observeBox(client: BoxClient, record: BoxRecord, options: BoxOpti
       },
       unfinished: false,
       active: false,
-      messages: {},
     }
   }
   const worktree = isText(info.location?.directory) ? info.location.directory : record.worktree
@@ -993,7 +898,7 @@ async function observeBox(client: BoxClient, record: BoxRecord, options: BoxOpti
       }
     }
   }
-  const messages = messagesOfRemote(rawMessages)
+  const messages = latestMessages(rawMessages)
   const busy = typeof info.time?.busy === "number" ? info.time.busy : undefined
   const idle = typeof info.time?.idle === "number" ? info.time.idle : undefined
   const outcome = typeof info.outcome === "string" ? info.outcome : undefined
@@ -1035,7 +940,6 @@ async function observeBox(client: BoxClient, record: BoxRecord, options: BoxOpti
     ...(messages.error === undefined ? {} : { error: messages.error }),
     unfinished,
     active: activeInWorktree,
-    messages,
     signature,
   }
 }
@@ -1057,12 +961,8 @@ async function taskDetail(
   record: BoxRecord,
   options: BoxOptions,
 ): Promise<TaskDetailInfo> {
-  let url = record.url
-  if (!url) {
-    const raw = await ctx.storage.get(`subscription/${record.orchestrator}`)
-    if (isRecord(raw) && typeof raw.url === "string") url = raw.url
-  }
-  url = (url ?? options.gilirUrl ?? envOf(options).GILIR_URL ?? "http://127.0.0.1:44547").replace(/\/+$/, "")
+  const known = record.url || (await subscriptionUrl(ctx, record.orchestrator))
+  const url = (known ?? options.gilirUrl ?? envOf(options).GILIR_URL ?? "http://127.0.0.1:44547").replace(/\/+$/, "")
   let response: Response
   try {
     response = await (options.fetch ?? fetch)(`${url}/api/v1/rpc`, {
@@ -1152,11 +1052,10 @@ async function copyBoxOutputFiles(
 /** Copy a box worker's transcript and subagents into the local OpenCode. */
 async function copyBoxTranscript(
   manager: BoxManager,
-  recordOrInstance: string | BoxRecord,
+  instance: string,
   options: BoxOptions,
   input: { force?: boolean; observation?: string; fallback: TranscriptOutcome },
 ): Promise<void> {
-  const instance = typeof recordOrInstance === "string" ? recordOrInstance : recordOrInstance.instance
   return manager.withCopyLock(instance, async () => {
     const ctx = manager.ctx
     const record = await readRecord(ctx, instance)
@@ -1185,8 +1084,6 @@ async function copyBoxTranscript(
       const local = await localOrchestratorClient({
         env: envOf(options),
         ...(options.fetch ? { fetch: options.fetch } : {}),
-        ...(options.localOpenCode?.baseURL ? { baseURL: options.localOpenCode.baseURL } : {}),
-        ...(options.localOpenCode?.password !== undefined ? { password: options.localOpenCode.password } : {}),
       })
       const client = await manager.client(record)
       const remote = await manager.remote(record, auth.key)
@@ -1218,7 +1115,7 @@ async function copyBoxTranscript(
         }
       })
     } catch (error) {
-      const message = redact(String((error as Error)?.message ?? error), [record.password])
+      const message = redactAll(String((error as Error)?.message ?? error), [record.password])
       await patchRecord(ctx, instance, (fresh) => {
         fresh.transcript = {
           state: "failed",
@@ -1257,13 +1154,13 @@ export async function boxStatus(
 ): Promise<WorkerStatus> {
   const manager = managerFor(ctx, options)
   const client = await manager.client(record)
-  const first = await observeBox(client, record, options)
+  const first = await observeBox(client, record)
   if (first.status.state !== "stopped") {
     await preserveAfterObservation(manager, record, options, first)
     return first.status
   }
   await pause(options.sleep, options.stoppedRecheckMs ?? options.stoppedMs ?? 9000)
-  const second = await observeBox(client, record, options)
+  const second = await observeBox(client, record)
   if (second.status.state !== "stopped") {
     await preserveAfterObservation(manager, record, options, second)
     return second.status
@@ -1284,7 +1181,7 @@ async function look(manager: BoxManager, record: BoxRecord): Promise<void> {
   const options = manager.options
   await flushOutbox(manager, record.instance).catch(() => {})
   const client = await manager.client(record)
-  const observation = await observeBox(client, record, options)
+  const observation = await observeBox(client, record)
   const now = nowOf(options)
   const current = await readRecord(ctx, record.instance)
   if (!current || current.phase === "closing") return
@@ -1488,7 +1385,6 @@ export async function boxCollect(
   const collected = await collectBoxRepo({
     remote,
     worktree: current.worktree,
-    boxWorktree: current.worktree,
     branch: current.branch,
     host,
     key: auth.key,
@@ -1508,17 +1404,12 @@ export async function boxCollect(
   return { worktree: current.worktree, head: collected.head, clean: collected.clean }
 }
 
-function changesMessage(files: string[]): string {
-  const shown = files.slice(0, 5).join(", ") + (files.length > 5 ? `, and ${files.length - 5} more` : "")
-  return shown || "working tree"
-}
-
-async function checkLocalWorktree(ctx: Plugin.Context, record: BoxRecord): Promise<void> {
+async function checkLocalWorktree(record: BoxRecord): Promise<void> {
   const status = await gitStatus(record.worktree).catch(() => undefined)
   if (!status) throw new Error(`Local worktree ${record.worktree} no longer exists`)
   if (!status.clean) {
     throw new Error(
-      `Refusing to close box ${record.instance}: local worktree ${record.worktree} has uncommitted changes (${changesMessage(status.files)})`,
+      `Refusing to close box ${record.instance}: local worktree ${record.worktree} has uncommitted changes (${summarizeFiles(status.files)})`,
     )
   }
   const head = await gitHead(record.worktree)
@@ -1559,9 +1450,7 @@ async function removeLocalWorktree(ctx: Plugin.Context, record: BoxRecord): Prom
       // Fall back to git when the recorded project ID is for another repository.
     }
   }
-  const output = await localGit(record.worktree, ["worktree", "list", "--porcelain"])
-  const first = output.split(/\r?\n/).find((line) => line.startsWith("worktree "))
-  const main = first ? first.slice("worktree ".length).trim() : undefined
+  const main = await mainWorktree(record.worktree)
   if (!main || main === record.worktree) throw new Error(`Cannot find the main repository for worktree ${record.worktree}`)
   await localGit(main, ["worktree", "remove", record.worktree])
 }
@@ -1590,12 +1479,7 @@ export async function boxClose(
   const status = await boxGitStatus(remote, current.worktree)
   if (!status.clean) {
     throw new Error(
-      `Refusing to close box ${current.instance}: it has uncommitted changes (${changesMessage(status.files)})`,
-    )
-  }
-  if (!current.collectedHead) {
-    throw new Error(
-      `Refusing to close box ${current.instance}: it has uncollected work (last commit ${status.head.slice(0, 12)} has not been collected)`,
+      `Refusing to close box ${current.instance}: it has uncommitted changes (${summarizeFiles(status.files)})`,
     )
   }
   if (status.head !== current.collectedHead) {
@@ -1603,7 +1487,7 @@ export async function boxClose(
       `Refusing to close box ${current.instance}: it has uncollected work (last commit ${status.head.slice(0, 12)} has not been collected)`,
     )
   }
-  await checkLocalWorktree(ctx, current)
+  await checkLocalWorktree(current)
   const latest = (await readRecord(ctx, current.instance)) ?? current
   if (latest.transcript?.state === "failed") {
     throw new Error(

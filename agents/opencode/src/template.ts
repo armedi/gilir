@@ -8,7 +8,7 @@ import type { Plugin } from "@opencode/plugin"
 import { agent37, Agent37Error, type Agent37, type Instance } from "./agent37.ts"
 import { setupArchive } from "./archive.ts"
 import { agent37Key } from "./login.ts"
-import { ssh, sshIdentity, type Remote } from "./ssh.ts"
+import { shellQuote, ssh, sshIdentity, type Remote } from "./ssh.ts"
 
 interface BuildOptions {
   baseURL?: string
@@ -19,7 +19,7 @@ interface BuildOptions {
   signal?: AbortSignal
 }
 
-export const TEMPLATE_DISK_GB = 20
+const TEMPLATE_DISK_GB = 20
 export const templateRecordKey = (name: string) => `agent37/template/${name}`
 
 export function settings(value: unknown = {}) {
@@ -56,8 +56,7 @@ opencode --version | grep -Fx -e "opencode v${version}" -e "${version}" -e "v${v
 }
 
 function installPlugins(plugins: readonly string[]): string {
-  const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`
-  const commands = plugins.map((plugin) => `opencode plugin add ${quote(plugin)}`)
+  const commands = plugins.map((plugin) => `opencode plugin add ${shellQuote(plugin)}`)
   return `set -e\ncd /root\n${commands.join("\n")}`
 }
 

@@ -2,8 +2,8 @@ import { stat } from "node:fs/promises"
 import { resolve } from "node:path"
 import { setTimeout as sleep } from "node:timers/promises"
 import type { Plugin } from "@opencode/plugin"
-import { startBoxWorker, type BoxOptions } from "./boxes.ts"
-import { defaultGit, type GitRunner } from "./git.ts"
+import { parseModelRef, startBoxWorker, type BoxOptions } from "./boxes.ts"
+import { defaultGit as git } from "./git.ts"
 import {
   DEFAULT_SETUP_TIMEOUT_MS,
   applyLocalEnvFiles,
@@ -11,7 +11,7 @@ import {
   loadWorkerSettings,
   runLocalSetup,
   withNotice,
-  type WorkerSettingsOptions,
+  type RepoSettingsOptions,
 } from "./repo-settings.ts"
 
 export interface Worker {
@@ -32,7 +32,7 @@ export interface Worker {
 }
 
 /** OpenCode creates worktrees on a detached HEAD, but work is collected and landed by branch. */
-async function ensureBranch(worktree: string, branch: string | undefined, git: GitRunner = defaultGit): Promise<void> {
+async function ensureBranch(worktree: string, branch: string | undefined): Promise<void> {
   if ((await git(worktree, ["branch", "--show-current"])).trim()) return
   // A reused worktree can be detached because a rebase stopped halfway; its branch returns when that ends.
   for (const state of ["rebase-merge", "rebase-apply"]) {
@@ -61,11 +61,11 @@ export async function startWorker(
 }
 
 /** Start a top-level local session in the worktree and return its ID. */
-export async function startLocalWorker(
+async function startLocalWorker(
   ctx: Plugin.Context,
   orchestrator: string,
   worker: Worker,
-  options: WorkerSettingsOptions = {},
+  options: RepoSettingsOptions = {},
 ): Promise<string> {
   const { task, title, worktree, model } = worker
   const { settings, notice } = await loadWorkerSettings(ctx, task, options)
@@ -93,8 +93,7 @@ export async function startLocalWorker(
 
 /** Check the model first: a wrong one otherwise fails only after the session has started. */
 async function resolveModel(ctx: Plugin.Context, directory: string, reference: string) {
-  const [, providerID, id, variant] = /^([^/#]+)\/([^#]+)(?:#(.+))?$/.exec(reference) ?? []
-  if (!providerID || !id) throw new Error(`Not a provider/model#variant reference: ${reference}`)
+  const { providerID, id, variant } = parseModelRef(reference)
   // A location that was just loaded, as a new worktree is, can answer before its providers are ready.
   for (let tries = 5; tries > 0; tries--) {
     const { data } = await ctx.model.list({ location: { directory } })

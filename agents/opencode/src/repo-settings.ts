@@ -4,20 +4,16 @@ import { lstat, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { dirname, isAbsolute, join, relative, resolve } from "node:path"
 import { promisify } from "node:util"
-import { shellQuote } from "./box-git.ts"
+import { tarFiles } from "./box-git.ts"
 import { DEFAULT_MINIMUMS, type ShapeMinimums } from "./shapes.ts"
-import type { Remote } from "./ssh.ts"
+import { shellQuote, type Remote } from "./ssh.ts"
+import { isRecord } from "./values.ts"
 
 const execFileAsync = promisify(execFile) as (
   command: string,
   args: readonly string[],
   options?: Record<string, unknown>,
 ) => Promise<{ stdout: string; stderr: string }>
-const execFileBuffer = promisify(execFile) as (
-  command: string,
-  args: readonly string[],
-  options?: Record<string, unknown>,
-) => Promise<{ stdout: Buffer; stderr: Buffer }>
 
 export const DEFAULT_SETUP_TIMEOUT_MS = 10 * 60 * 1000
 const OUTPUT_TAIL_LIMIT = 512 * 1024
@@ -36,7 +32,7 @@ export interface RepoSettings {
   readonly envFiles: readonly RepoEnvFile[]
 }
 
-export const EMPTY_REPO_SETTINGS: RepoSettings = { setup: "", envFiles: [] }
+const EMPTY_REPO_SETTINGS: RepoSettings = { setup: "", envFiles: [] }
 
 export interface GilirCommandResult {
   readonly code: number
@@ -53,8 +49,6 @@ export interface RepoSettingsOptions {
   readonly setupTimeoutMs?: number
 }
 
-export type WorkerSettingsOptions = RepoSettingsOptions
-
 export interface SetupResult {
   readonly ok: boolean
   readonly output: string
@@ -66,9 +60,6 @@ export const OLD_GILIR_NOTICE =
   "Repository settings were skipped because this gilir has no working `repo settings` command " +
   "(an older gilir, or the command failed); defaults were used."
 
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-  typeof value === "object" && value !== null && !Array.isArray(value)
-const isText = (value: unknown): value is string => typeof value === "string" && value.trim() !== ""
 const positiveNumber = (value: unknown): number | undefined =>
   typeof value === "number" && Number.isFinite(value) && value > 0 ? value : undefined
 
@@ -214,7 +205,7 @@ export function withNotice(brief: string, notice: string | undefined): string {
 }
 
 /** Validate and normalize one repository-relative env path. */
-export function safeEnvPath(path: string): string {
+function safeEnvPath(path: string): string {
   const trimmed = path.trim()
   if (
     !trimmed ||
@@ -394,17 +385,7 @@ export async function applyBoxEnvFiles(input: BoxEnvInput): Promise<number> {
       await mkdir(dirname(target), { recursive: true })
       await writeFile(target, file.content)
     }
-    const flags = process.platform === "darwin" ? ["--no-xattrs"] : []
-    const { stdout: archive } = await execFileBuffer(
-      "tar",
-      [...flags, "-czf", "-", "-C", staging, ...normalized.map((item) => item.path)],
-      {
-        encoding: "buffer",
-        timeout: 60_000,
-        maxBuffer: 64 * 1024 * 1024,
-        env: { PATH: process.env.PATH, COPYFILE_DISABLE: "1" },
-      },
-    )
+    const archive = await tarFiles(staging, normalized.map((item) => item.path))
     const destinations = [...new Set([input.worktree, ...(input.checkout ? [input.checkout] : [])])]
     for (const destination of destinations) {
       const parents = [...new Set(normalized.map(({ path }) => dirname(join(destination, path))))]

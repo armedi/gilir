@@ -54,24 +54,20 @@ test("setup offers a key login without reading credentials; calls follow the act
 })
 
 test("workspace SSH key registration is repeatable and deletion accepts already gone", async () => {
-  const key = { id: "k1", fingerprint: "SHA256:example" }
   const requests: string[] = []
   using server = Bun.serve({
     hostname: "127.0.0.1", port: 0,
     fetch(req) {
       if (req.headers.get("Authorization") !== `Bearer ${secret}`) return new Response(null, { status: 401 })
       requests.push(`${req.method} ${new URL(req.url).pathname}`)
-      if (req.method === "GET") return Response.json({ data: [key] })
       if (req.method === "DELETE") return new Response(null, { status: 404 })
       return Response.json({ error: { code: "ssh_key_exists" } }, { status: 409 })
     },
   })
   const api = agent37(secret, `${server.url}v1`)
   await api.registerKey("ssh-ed25519 example", "gilir")
-  expect(await api.keys()).toEqual([key])
-  await api.deleteKey(key.id)
-  await api.deleteTemplate("old")
-  expect(requests).toEqual(["POST /v1/ssh-keys", "GET /v1/ssh-keys", "DELETE /v1/ssh-keys/k1", "DELETE /v1/templates/old"])
+  await api.deleteInstance("old")
+  expect(requests).toEqual(["POST /v1/ssh-keys", "DELETE /v1/instances/old"])
 })
 
 for (const [status, code, hint] of [

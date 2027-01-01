@@ -1,6 +1,7 @@
 import { readFile } from "node:fs/promises"
 import { homedir } from "node:os"
 import { join } from "node:path"
+import { isRecord, messageOf } from "./values.ts"
 
 export type TranscriptOutcome = "landed" | "blocked" | "given-up"
 
@@ -24,45 +25,30 @@ export interface OrchestratorClient {
 }
 
 export interface LocalOrchestratorOptions {
-  baseURL?: string
-  password?: string
   fetch?: typeof fetch
   env?: NodeJS.ProcessEnv
 }
 
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-  typeof value === "object" && value !== null && !Array.isArray(value)
-
-function messageOf(error: unknown): string {
-  return error instanceof Error ? error.message : String(error)
-}
-
 /** Locate the OpenCode server this plugin runs in or talks to through the background service. */
 export async function localOrchestratorClient(options: LocalOrchestratorOptions = {}): Promise<OrchestratorClient> {
-  let baseURL = options.baseURL
-  let password = options.password
-  if (!baseURL) {
-    const env = options.env ?? process.env
-    const home = env.HOME || homedir()
-    const serviceFile = join(
-      env.XDG_STATE_HOME || join(home, ".local/state"),
-      "opencode",
-      "service.json",
-    )
-    let raw: unknown
-    try {
-      raw = JSON.parse(await readFile(serviceFile, "utf8"))
-    } catch (error) {
-      throw new Error(`Cannot reach the orchestrating OpenCode at ${serviceFile}: ${messageOf(error)}`)
-    }
-    if (!isRecord(raw) || typeof raw.url !== "string" || !raw.url.trim()) {
-      throw new Error(`Cannot reach the orchestrating OpenCode: ${serviceFile} has no server URL`)
-    }
-    baseURL = raw.url.trim().replace(/\/+$/, "")
-    if (password === undefined && typeof raw.password === "string") password = raw.password
-  } else {
-    baseURL = baseURL.replace(/\/+$/, "")
+  const env = options.env ?? process.env
+  const home = env.HOME || homedir()
+  const serviceFile = join(
+    env.XDG_STATE_HOME || join(home, ".local/state"),
+    "opencode",
+    "service.json",
+  )
+  let raw: unknown
+  try {
+    raw = JSON.parse(await readFile(serviceFile, "utf8"))
+  } catch (error) {
+    throw new Error(`Cannot reach the orchestrating OpenCode at ${serviceFile}: ${messageOf(error)}`)
   }
+  if (!isRecord(raw) || typeof raw.url !== "string" || !raw.url.trim()) {
+    throw new Error(`Cannot reach the orchestrating OpenCode: ${serviceFile} has no server URL`)
+  }
+  const baseURL = raw.url.trim().replace(/\/+$/, "")
+  const password = typeof raw.password === "string" ? raw.password : undefined
 
   const doFetch = options.fetch ?? fetch
   const auth = password ? `Basic ${Buffer.from(`opencode:${password}`).toString("base64")}` : undefined

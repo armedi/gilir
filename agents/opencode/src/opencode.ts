@@ -1,13 +1,12 @@
 import { execFile } from "node:child_process"
 import { promisify } from "node:util"
+import { isText } from "./values.ts"
 
 const execFileAsync = promisify(execFile) as (
   command: string,
   args: readonly string[],
   options?: Record<string, unknown>,
 ) => Promise<{ stdout: string; stderr: string }>
-
-const isText = (value: unknown): value is string => typeof value === "string" && value.trim() !== ""
 
 /** Run one `opencode api` command and parse its JSON result (undefined for empty output). */
 export async function openCodeApi(args: string[]): Promise<unknown> {

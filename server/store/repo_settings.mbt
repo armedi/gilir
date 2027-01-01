@@ -34,15 +34,6 @@ fn applied_minimum(
 }
 
 ///|
-fn minimum_changed(current : Double?, next : Double?) -> Bool {
-  match (current, next) {
-    (None, None) => false
-    (Some(left), Some(right)) => left != right
-    _ => true
-  }
-}
-
-///|
 fn Store::load_repo_settings(
   self : Store,
   repo_id : Int64,
@@ -172,13 +163,13 @@ pub fn Store::update_repo_settings(
     if next_setup != current.setup {
       fields.push("setup")
     }
-    if minimum_changed(current.cpu, next_cpu) {
+    if current.cpu != next_cpu {
       fields.push("cpu")
     }
-    if minimum_changed(current.memory, next_memory) {
+    if current.memory != next_memory {
       fields.push("memory")
     }
-    if minimum_changed(current.disk, next_disk) {
+    if current.disk != next_disk {
       fields.push("disk")
     }
     if changed_paths.length() > 0 {

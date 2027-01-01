@@ -4,6 +4,7 @@ import { workerBackend, type FormAnswer, type PermissionDecision, type WorkerAct
 import { land as landBranch } from "./land.ts"
 import { subscribe, unsubscribe, type Subscription } from "./subscription.ts"
 import { buildTemplate } from "./template.ts"
+import { isRecord, isText } from "./values.ts"
 import { startWorker, type Worker } from "./worker.ts"
 
 const TASK_ID = { type: "string", pattern: "^GILIR-[0-9]+$" } as const
@@ -15,11 +16,8 @@ const WORKTREE = { type: "string", pattern: "^/", description: "Absolute path of
 function check(valid: boolean, message: string): void {
   if (!valid) throw new Error(message)
 }
-const isText = (value: unknown) => typeof value === "string" && value.trim() !== ""
 const isTaskId = (value: unknown) => typeof value === "string" && /^GILIR-[0-9]+$/.test(value)
 const isListOf = (value: unknown, valid: (item: unknown) => boolean) => Array.isArray(value) && value.every(valid)
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-  typeof value === "object" && value !== null && !Array.isArray(value)
 const isFormValue = (value: unknown) =>
   isText(value) ||
   (typeof value === "number" && Number.isFinite(value)) ||

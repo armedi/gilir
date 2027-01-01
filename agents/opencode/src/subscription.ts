@@ -2,9 +2,7 @@ import { randomUUID } from "node:crypto"
 import { setTimeout as sleep } from "node:timers/promises"
 import type { Plugin } from "@opencode/plugin"
 import { followFeed, relevance, type Scope } from "./feed.ts"
-
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-  typeof value === "object" && value !== null && !Array.isArray(value)
+import { isRecord } from "./values.ts"
 
 /** What an orchestrator asked for, stored under `subscription/<session-id>`. */
 export interface Subscription extends Scope {
@@ -242,10 +240,10 @@ async function onEvent(ctx: Plugin.Context, subscribers: Map<string, Subscriber>
 
   const session = event.type === "session.created" ? event.data : await ctx.session.get({ sessionID })
   const tag = session.metadata?.gilirRun as
-    | { orchestrator?: unknown; task?: unknown; outcome?: unknown; transcript?: unknown }
+    | { orchestrator?: unknown; task?: unknown; outcome?: unknown }
     | undefined
   // A copied transcript carries the task's ending; it is history, not a live worker.
-  if (!tag || typeof tag.outcome === "string" || tag.transcript === true) return
+  if (!tag || typeof tag.outcome === "string") return
   // Subagents inherit the tag. Their questions count, but only the worker itself can finish.
   const task = String(tag.task)
   const isWorker = !session.parentID

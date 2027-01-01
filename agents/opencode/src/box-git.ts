@@ -3,7 +3,8 @@ import { lstat, mkdtemp, readFile, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path"
 import { promisify } from "node:util"
-import type { Remote } from "./ssh.ts"
+import { summarizeFiles } from "./land.ts"
+import { shellQuote, type Remote } from "./ssh.ts"
 
 const execFileAsync = promisify(execFile) as (
   command: string,
@@ -22,7 +23,7 @@ export interface GitOptions {
   redact?: string[]
 }
 
-function redactAll(text: string, secrets: string[] = []): string {
+export function redactAll(text: string, secrets: string[] = []): string {
   let result = text
   for (const secret of secrets) if (secret) result = result.replaceAll(secret, "[redacted]")
   return result
@@ -46,9 +47,7 @@ export async function localGit(cwd: string, args: readonly string[], options: Gi
   }
 }
 
-export const shellQuote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`
-
-export async function remoteOutput(remote: Remote, command: string, timeoutMs = 60_000): Promise<string> {
+async function remoteOutput(remote: Remote, command: string, timeoutMs = 60_000): Promise<string> {
   return String((await remote(command, timeoutMs)) ?? "")
 }
 
@@ -74,13 +73,17 @@ export async function gitCommonDir(worktree: string): Promise<string> {
   }
 }
 
-export async function gitStatus(cwd: string): Promise<{ clean: boolean; files: string[] }> {
-  const raw = await localGit(cwd, ["status", "--porcelain=v1", "-z", "--untracked-files=all"])
+function parseStatus(raw: string): { clean: boolean; files: string[] } {
   const entries = raw.split("\0").filter(Boolean)
   const files = entries
     .map((line) => line.slice(3).trim())
     .filter(Boolean)
   return { clean: entries.length === 0, files }
+}
+
+export async function gitStatus(cwd: string): Promise<{ clean: boolean; files: string[] }> {
+  const raw = await localGit(cwd, ["status", "--porcelain=v1", "-z", "--untracked-files=all"])
+  return parseStatus(raw)
 }
 
 export async function boxGitStatus(remote: Remote, worktree: string): Promise<{ head: string; clean: boolean; files: string[] }> {
@@ -91,11 +94,7 @@ export async function boxGitStatus(remote: Remote, worktree: string): Promise<{ 
     `git -C ${quoted} status --porcelain=v1 -z --untracked-files=all`,
     30_000,
   )
-  const entries = raw.split("\0").filter(Boolean)
-  const files = entries
-    .map((line) => line.slice(3).trim())
-    .filter(Boolean)
-  return { head, clean: entries.length === 0, files }
+  return { head, ...parseStatus(raw) }
 }
 
 export interface SshGitOptions {
@@ -147,10 +146,10 @@ export interface PrepareBoxRepoInput extends SshGitOptions {
 
 /** Create the box's worktree repository from recent history only and put it on the branch. */
 export async function prepareBoxRepo(input: PrepareBoxRepoInput): Promise<void> {
-  const { commonDir, worktree, branch, commit, remote, host, worktree: boxWorktree } = input
+  const { commonDir, worktree, branch, commit, remote, host } = input
   const { root, thin } = await thinClone(commonDir, branch)
   try {
-    const quoted = shellQuote(boxWorktree)
+    const quoted = shellQuote(worktree)
     const parent = shellQuote(dirname(worktree))
     await remote(`mkdir -p ${parent} && git init -q -b box ${quoted} && git -C ${quoted} config receive.shallowUpdate true`, 60_000)
     await localGit(
@@ -194,7 +193,6 @@ export async function pushTargetToBox(input: PushTargetInput): Promise<{ commit:
 
 export interface CollectBoxInput extends SshGitOptions {
   readonly worktree: string
-  readonly boxWorktree: string
   readonly branch: string
   readonly remote: Remote
 }
@@ -207,17 +205,16 @@ export async function assertCollectable(worktree: string, branch: string): Promi
   }
   const { clean, files } = await gitStatus(worktree)
   if (!clean) {
-    const shown = files.slice(0, 5).join(", ") + (files.length > 5 ? `, and ${files.length - 5} more` : "")
-    throw new Error(`Refusing to collect into ${worktree}: it has uncommitted changes (${shown})`)
+    throw new Error(`Refusing to collect into ${worktree}: it has uncommitted changes (${summarizeFiles(files)})`)
   }
 }
 
 /** Fetch the box branch into the full repository and move the clean local worktree to it. */
 export async function collectBoxRepo(input: CollectBoxInput): Promise<{ head: string; clean: boolean; files: string[] }> {
-  const status = await boxGitStatus(input.remote, input.boxWorktree)
+  const status = await boxGitStatus(input.remote, input.worktree)
   await localGit(
     input.worktree,
-    ["fetch", "-q", boxUrl(input.host, input.boxWorktree), input.branch],
+    ["fetch", "-q", boxUrl(input.host, input.worktree), input.branch],
     { env: gitSshEnv(input), redact: [input.key], timeoutMs: 180_000 },
   )
   const fetched = (await localGit(input.worktree, ["rev-parse", "FETCH_HEAD"])).trim()
@@ -270,6 +267,22 @@ export async function changedFilesFromInput(worktree: string, checkout?: string)
   return paths
 }
 
+/** Pack `files`, relative to `directory`, without macOS metadata. */
+export async function tarFiles(directory: string, files: readonly string[]): Promise<Buffer> {
+  const flags = process.platform === "darwin" ? ["--no-xattrs"] : []
+  const { stdout } = await execFileBuffer(
+    "tar",
+    [...flags, "-czf", "-", "-C", directory, ...files],
+    {
+      encoding: "buffer",
+      timeout: 60_000,
+      maxBuffer: 64 * 1024 * 1024,
+      env: { PATH: process.env.PATH, COPYFILE_DISABLE: "1" },
+    },
+  )
+  return stdout
+}
+
 export interface CopyEnvInput {
   readonly remote: Remote
   readonly checkout: string
@@ -298,17 +311,7 @@ export async function copyEnvFiles(input: CopyEnvInput): Promise<number> {
     files.push(file)
   }
   if (!files.length) return 0
-  const flags = process.platform === "darwin" ? ["--no-xattrs"] : []
-  const { stdout: archive } = await execFileBuffer(
-    "tar",
-    [...flags, "-czf", "-", "-C", source, ...files],
-    {
-      encoding: "buffer",
-      timeout: 60_000,
-      maxBuffer: 64 * 1024 * 1024,
-      env: { PATH: process.env.PATH, COPYFILE_DISABLE: "1" },
-    },
-  )
+  const archive = await tarFiles(source, files)
   const destinations = new Set<string>()
   destinations.add(input.checkoutOnBox ?? source)
   destinations.add(input.worktreeOnBox ?? input.worktree)
