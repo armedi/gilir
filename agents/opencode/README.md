@@ -13,7 +13,6 @@ binary on the `PATH` of the OpenCode server.
 | `gilir` | By itself, when a request mentions gilir or a `GILIR-<n>` task |
 | `gilir:write` | When you mention it: `@gilir:write turn this into tasks` |
 | `gilir:drain` | When you mention it: `@gilir:drain`, `@gilir:drain only payments, 3 workers`, `@gilir:drain stop` |
-| `gilir:launch` | When you mention it: `@gilir:launch <idea>`, with `--land`, `--pr` or `--branch <name>` |
 
 A `gilir` skill installed as a file, for example with `npx skills add`, takes
 precedence over the plugin's. Remove it to use the plugin's version.
@@ -146,89 +145,6 @@ transcript are copied to the same place under the local OpenCode data directory
 already be gone. File snapshots are not copied, so the imported steps cannot be
 undone. Local workers need no copy, and `close_worker` refuses to delete a box
 when the last copy failed.
-
-## Launching from a laptop onto a server
-
-The plugin works on the laptop and on an always-on server. Set the `remote`
-option on the laptop only, naming a host in your SSH config that can reach the
-server without a prompt (for example with a key or the SSH agent):
-
-```jsonc
-{
-  "plugins": [
-    {
-      "package": "opencode-gilir",
-      "options": {
-        "remote": "gilir-server"
-      }
-    }
-  ]
-}
-```
-
-On the laptop, point `GILIR_URL` at the Gilir service on the server (over
-Tailscale or an SSH tunnel), just as you would for the `gilir` CLI. The plugin
-never sets or overrides `GILIR_URL`. The server runs the same plugin without
-`remote`, plus `gilir`, `opencode`, `git`, `jq` and Node.js on the server's
-`PATH` (the plugin also looks in `~/.local/bin` and `~/.opencode/bin`) and an
-adequate Git identity for merges. Only the SSH access you already have is
-used: no new service or port is opened.
-
-- **Matching a repository.** On the first remote operation the plugin lists
-  every repository known to Gilir on the server and its first commit in one
-  SSH call, matches the laptop checkout by first commit, and remembers the
-  match in the plugin's storage. If several server repositories have the same
-  first commit, it lists them and asks which to use. If none match, it offers
-  to create a non-bare repository on the server (suggested at
-  `~/gilir/repos/<name>`, or an absolute `createPath`), pushes the commit and
-  registers it with `gilir repo add`.
-- **Pinning the code.** `gilir:write` first resolves the server repository so
-  `gilir create --repo` uses the server ID, then pushes the current commit to
-  `refs/gilir/<task>/base` for each task it wrote (creating the server branch
-  too if needed). `gilir:launch` pushes the same per-task refs before creating
-  the integration branch. Rewriting a task from a newer commit updates that
-  task's ref; other tasks keep theirs. Unpushed
-  commits arrive over Git SSH; uncommitted changes stay on the laptop. Git LFS
-  objects and submodules are not transferred, and the plugin warns when the
-  checkout uses them.
-- **Starting the drain.** `gilir:launch` creates or joins the integration
-  branch and worktree on the server from that commit and starts the
-  `gilir:drain` session on the server's OpenCode over SSH. Report its session ID
-  and follow it with `ssh -t <host> opencode --session <session-id>`. The
-  laptop can be closed right after the launch starts.
-- **Landing.** `--land` merges the integration branch into the server's copy
-  of the branch the laptop is on, in its own worktree, creating that worktree
-  if the branch is not checked out. The laptop checkout is never touched.
-  Fetch the result later with
-  `git fetch ssh://<host><server-path> <branch>` and merge or inspect
-  `FETCH_HEAD` yourself.
-- **Running tasks written on the laptop.** On the server, when a queued task
-  has a recorded `refs/gilir/<task>/base`, `gilir:drain` checks that the branch
-  it would start from contains that commit. If it does not, the task is
-  blocked with that reason instead of starting a worker on stale code.
-
-Without `remote`, `gilir:write` and `gilir:launch` behave exactly as before and
-no SSH commands are run.
-
-## Launching tasks on an integration branch
-
-`@gilir:launch <idea>` writes the tasks with `gilir:write`, then starts working
-on them at once in a separate drain session on a new integration branch
-`gilir/<short-name>` in its own worktree. The launch starts from the last
-commit and leaves uncommitted changes in your checkout alone.
-
-- `--branch <name>` joins an existing integration branch and its worktree
-  instead of creating a new one. Two drains sharing a branch land one at a time.
-- No finish flag keeps the integration branch when all tasks are done.
-- `--land` merges the integration branch into the branch the launch started
-  from, in that branch's worktree, if it is clean.
-- `--pr` pushes the integration branch and opens one pull request against the
-  branch the launch started from, with `gh` for GitHub or `glab` for GitLab. No
-  remote or no known tool keeps the branch and reports why.
-- If any launch task is blocked, the branch is kept and the report says what is
-  needed.
-
-The launching session is free as soon as the drain session starts.
 
 ## How `gilir:drain` is woken
 

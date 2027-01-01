@@ -3,7 +3,7 @@ import { resolve } from "node:path"
 import { setTimeout as sleep } from "node:timers/promises"
 import type { Plugin } from "@opencode/plugin"
 import { startBoxWorker, type BoxOptions } from "./boxes.ts"
-import { defaultGit, type GitRunner } from "./launch.ts"
+import { defaultGit, type GitRunner } from "./git.ts"
 import {
   DEFAULT_SETUP_TIMEOUT_MS,
   applyLocalEnvFiles,
@@ -31,39 +31,6 @@ export interface Worker {
   readonly local?: boolean
 }
 
-/** Refuse a worker whose branch lacks the commit the task was written against. */
-export async function checkTaskBase(task: string, worktree: string, git: GitRunner = defaultGit): Promise<void> {
-  const ref = `refs/gilir/${task}/base`
-  try {
-    await git(worktree, ["show-ref", "--verify", "--quiet", ref])
-  } catch (error) {
-    const code = (error as { code?: unknown }).code
-    if (code === 1 || code === "1") return
-    throw error
-  }
-  const base = (await git(worktree, ["rev-parse", "--verify", `${ref}^{commit}`])).trim()
-  const head = (await git(worktree, ["rev-parse", "--verify", "HEAD"])).trim()
-  if (await isAncestor(git, worktree, base, head)) return
-  const branch = await git(worktree, ["symbolic-ref", "--quiet", "--short", "HEAD"]).then(
-    (value) => value.trim(),
-    () => "HEAD",
-  )
-  throw new Error(
-    `Task ${task}: branch ${branch} does not contain the task's recorded commit ${base}. Block the task with this reason.`,
-  )
-}
-
-async function isAncestor(git: GitRunner, cwd: string, ancestor: string, descendant: string): Promise<boolean> {
-  try {
-    await git(cwd, ["merge-base", "--is-ancestor", ancestor, descendant])
-    return true
-  } catch (error) {
-    const code = (error as { code?: unknown }).code
-    if (code === 1 || code === "1") return false
-    throw error
-  }
-}
-
 /** OpenCode creates worktrees on a detached HEAD, but work is collected and landed by branch. */
 async function ensureBranch(worktree: string, branch: string | undefined, git: GitRunner = defaultGit): Promise<void> {
   if ((await git(worktree, ["branch", "--show-current"])).trim()) return
@@ -85,7 +52,6 @@ export async function startWorker(
 ): Promise<string> {
   const directory = await stat(worker.worktree).catch(() => undefined)
   if (!directory?.isDirectory()) throw new Error(`Worktree ${worker.worktree} does not exist`)
-  await checkTaskBase(worker.task, worker.worktree)
   await ensureBranch(worker.worktree, worker.branch)
   if (!worker.local) {
     const connection = await ctx.integration?.connection?.active?.("agent37")

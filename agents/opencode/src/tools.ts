@@ -1,8 +1,7 @@
 import { isAbsolute } from "node:path"
 import type { Plugin } from "@opencode/plugin"
 import { workerBackend, type FormAnswer, type PermissionDecision, type WorkerAction } from "./backend.ts"
-import { finishLaunch, land as landBranch, startLaunch, type FinishBlocked, type FinishMode } from "./launch.ts"
-import { prepareRemote, remoteHost, startRemoteLaunch, type RemoteStorage } from "./remote.ts"
+import { land as landBranch } from "./land.ts"
 import { subscribe, unsubscribe, type Subscription } from "./subscription.ts"
 import { buildTemplate } from "./template.ts"
 import { startWorker, type Worker } from "./worker.ts"
@@ -11,7 +10,6 @@ const TASK_ID = { type: "string", pattern: "^GILIR-[0-9]+$" } as const
 const OPTIONS = { namespace: "gilir", codemode: true } as const
 const SESSION = { type: "string", minLength: 1, description: "The worker's session ID" } as const
 const WORKTREE = { type: "string", pattern: "^/", description: "Absolute path of the checkout" } as const
-const FINISH_MODE = { type: "string", enum: ["keep", "land", "pr"], description: "What to do when all launch tasks finish" } as const
 
 // OpenCode shows the input schemas to the agent but does not enforce them.
 function check(valid: boolean, message: string): void {
@@ -37,27 +35,12 @@ const isPermission = (value: unknown): value is { request: string; decision: Per
   isText(value.request) &&
   (value.decision === "once" || value.decision === "always" || value.decision === "reject") &&
   (value.message === undefined || typeof value.message === "string")
-const isRepoSelector = (value: unknown) =>
-  isText(value) || (typeof value === "number" && Number.isInteger(value) && value > 0)
-
-function remoteStorage(ctx: Plugin.Context): RemoteStorage | undefined {
-  const storage = ctx.storage
-  if (!storage) return undefined
-  return {
-    get: async (key) => storage.get(key),
-    set: async (key, value) => {
-      await storage.set(key, value as any)
-    },
-  }
-}
-
 /** Add the tools for the Gilir skills. */
 export async function addTools(ctx: Plugin.Context): Promise<void> {
-  const remote = remoteHost(ctx.options)
   await ctx.tool.transform((editor) => {
     editor.namespace({
       name: "gilir",
-      description: "Workers, launches, wake-ups and Agent37 templates for Gilir skills",
+      description: "Workers, landing, wake-ups and Agent37 templates for Gilir skills",
     })
     editor.add({
       name: "build_template",
@@ -288,159 +271,10 @@ export async function addTools(ctx: Plugin.Context): Promise<void> {
       },
     })
     editor.add({
-      name: "prepare_remote",
-      description:
-        "For the gilir:write and gilir:launch skills. With a remote configured, resolve the server repository for the " +
-        "checkout by its first commit and, once task IDs are given, push the checkout commit to " +
-        "refs/gilir/<task>/base on the server. Returns JSON with kind local, remote, ambiguous or unknown; retry with " +
-        "repository or createPath after asking the user. Without a remote it only returns kind local.",
-      input: {
-        type: "object",
-        properties: {
-          checkout: WORKTREE,
-          repository: {
-            anyOf: [{ type: "string", minLength: 1 }, { type: "integer", minimum: 1 }],
-            description: "Server repository ID or path when the match is ambiguous",
-          },
-          createPath: {
-            type: "string",
-            minLength: 1,
-            description: "Absolute server path to create the repository at, after the user agrees",
-          },
-          tasks: {
-            type: "array",
-            items: TASK_ID,
-            description: "Task IDs whose base commit should be published",
-          },
-          expectedCommit: {
-            type: "string",
-            minLength: 1,
-            description: "The commit captured before the tasks were written",
-          },
-        },
-        required: ["checkout"],
-        additionalProperties: false,
-      },
-      options: OPTIONS,
-      execute: async (input) => {
-        const prep = input as Record<string, unknown>
-        check(isText(prep.checkout) && isAbsolute(prep.checkout as string), "checkout must be an absolute path")
-        check(prep.repository === undefined || isRepoSelector(prep.repository), "repository must be an ID or path")
-        check(prep.createPath === undefined || isText(prep.createPath), "createPath must be non-empty text")
-        check(
-          prep.tasks === undefined || isListOf(prep.tasks, isTaskId),
-          "tasks must be a list of GILIR-<n> IDs",
-        )
-        check(prep.expectedCommit === undefined || isText(prep.expectedCommit), "expectedCommit must be non-empty text")
-        if (!remote) return { content: JSON.stringify({ kind: "local" }, null, 2) }
-        const storage = remoteStorage(ctx)
-        const result = await prepareRemote(
-          {
-            checkout: prep.checkout as string,
-            ...(prep.repository === undefined ? {} : { repository: prep.repository as string | number }),
-            ...(prep.createPath === undefined ? {} : { createPath: prep.createPath as string }),
-            ...(prep.tasks === undefined ? {} : { tasks: prep.tasks as string[] }),
-            ...(prep.expectedCommit === undefined ? {} : { expectedCommit: prep.expectedCommit as string }),
-          },
-          remote,
-          storage ? { storage } : {},
-        )
-        return { content: JSON.stringify(result, null, 2) }
-      },
-    })
-    editor.add({
-      name: "start_launch",
-      description:
-        "For the gilir:launch skill only. Create a new integration branch `gilir/<short-name>` and its worktree from the " +
-        "checkout's last commit, or join an existing integration branch with `branch`, then start a separate top-level session " +
-        "that follows gilir:drain for exactly these task IDs. With a remote plugin option, the branch and drain session are " +
-        "on the server over SSH. Returns its session ID and the branch details as JSON.",
-      input: {
-        type: "object",
-        properties: {
-          checkout: WORKTREE,
-          name: { type: "string", minLength: 1, description: "Short name for a new integration branch" },
-          branch: { type: "string", minLength: 1, description: "Existing integration branch to join instead" },
-          tasks: { type: "array", items: TASK_ID, minItems: 1, description: "The new task IDs to drain" },
-          mode: FINISH_MODE,
-          title: { type: "string", minLength: 1, description: "Launch title, used for the pull request" },
-          instructions: { type: "string", description: "The user's standing instructions" },
-          repository: {
-            anyOf: [{ type: "string", minLength: 1 }, { type: "integer", minimum: 1 }],
-            description: "Server repository ID or path when remote matching is ambiguous",
-          },
-          createPath: {
-            type: "string",
-            minLength: 1,
-            description: "Absolute server path to create the repository at, after the user agrees",
-          },
-          expectedCommit: {
-            type: "string",
-            minLength: 1,
-            description: "The commit captured when the tasks were prepared",
-          },
-        },
-        required: ["checkout", "tasks", "mode"],
-        additionalProperties: false,
-      },
-      options: OPTIONS,
-      execute: async (input, context) => {
-        const launch = input as Record<string, unknown>
-        check(isText(launch.checkout) && isAbsolute(launch.checkout as string), "checkout must be an absolute path")
-        check(
-          launch.name === undefined || isText(launch.name),
-          "name must be non-empty text",
-        )
-        check(launch.branch === undefined || isText(launch.branch), "branch must be non-empty text")
-        check(isText(launch.name) || isText(launch.branch), "name or branch is required")
-        check(
-          isListOf(launch.tasks, isTaskId) && (launch.tasks as unknown[]).length > 0,
-          "tasks must be a non-empty list of GILIR-<n> IDs",
-        )
-        check(
-          launch.mode === "keep" || launch.mode === "land" || launch.mode === "pr",
-          "mode must be keep, land or pr",
-        )
-        check(launch.title === undefined || isText(launch.title), "title must be non-empty text")
-        check(
-          launch.instructions === undefined || typeof launch.instructions === "string",
-          "instructions must be text",
-        )
-        check(launch.repository === undefined || isRepoSelector(launch.repository), "repository must be an ID or path")
-        check(launch.createPath === undefined || isText(launch.createPath), "createPath must be non-empty text")
-        check(launch.expectedCommit === undefined || isText(launch.expectedCommit), "expectedCommit must be non-empty text")
-        const local = {
-          checkout: launch.checkout as string,
-          ...(launch.name === undefined ? {} : { name: launch.name as string }),
-          ...(launch.branch === undefined ? {} : { branch: launch.branch as string }),
-          tasks: launch.tasks as string[],
-          mode: launch.mode as FinishMode,
-          ...(launch.title === undefined ? {} : { title: launch.title as string }),
-          ...(launch.instructions === undefined ? {} : { instructions: launch.instructions as string }),
-        }
-        if (!remote) {
-          const result = await startLaunch(ctx, local)
-          return { content: JSON.stringify(result, null, 2), metadata: { sessionID: result.sessionID } }
-        }
-        const storage = remoteStorage(ctx)
-        const result = await startRemoteLaunch(
-          {
-            ...local,
-            ...(launch.repository === undefined ? {} : { repository: launch.repository as string | number }),
-            ...(launch.createPath === undefined ? {} : { createPath: launch.createPath as string }),
-            ...(launch.expectedCommit === undefined ? {} : { expectedCommit: launch.expectedCommit as string }),
-          },
-          remote,
-          storage ? { storage } : {},
-        )
-        return { content: JSON.stringify(result, null, 2), metadata: { sessionID: result.sessionID } }
-      },
-    })
-    editor.add({
       name: "land",
       description:
         "For the gilir:drain skill only. Merge a worker's branch into the worktree's current branch, serialised by a lock " +
-        "per target branch so two drains sharing an integration branch land one at a time. Returns the new HEAD as JSON.",
+        "per target branch so two drains sharing a branch land one at a time. Returns the new HEAD as JSON.",
       input: {
         type: "object",
         properties: {
@@ -461,55 +295,6 @@ export async function addTools(ctx: Plugin.Context): Promise<void> {
           worktree: merge.worktree as string,
           branch: merge.branch as string,
           ...(merge.title === undefined ? {} : { title: merge.title as string }),
-        })
-        return { content: JSON.stringify(result, null, 2) }
-      },
-    })
-    editor.add({
-      name: "finish_launch",
-      description:
-        "For a gilir:drain session started by gilir:launch, when every launch task is done or blocked. Keep the integration " +
-        "branch (keep), merge it into its source branch (land), or push it and open one pull request (pr); blocked tasks " +
-        "always keep it. Returns what happened as JSON.",
-      input: {
-        type: "object",
-        properties: {
-          worktree: WORKTREE,
-          branch: { type: "string", minLength: 1, description: "Integration branch" },
-          mode: FINISH_MODE,
-          blocked: {
-            type: "array",
-            items: { type: "string" },
-            description: "Blocked tasks as \"<id>: <what it needs>\"",
-          },
-          title: { type: "string", minLength: 1, description: "Pull request title; defaults to the launch title" },
-          body: { type: "string", description: "Pull request body; defaults to the launch tasks" },
-        },
-        required: ["worktree", "branch", "mode"],
-        additionalProperties: false,
-      },
-      options: OPTIONS,
-      execute: async (input) => {
-        const finish = input as Record<string, unknown>
-        check(isText(finish.worktree) && isAbsolute(finish.worktree as string), "worktree must be an absolute path")
-        check(isText(finish.branch), "branch is required")
-        check(
-          finish.mode === "keep" || finish.mode === "land" || finish.mode === "pr",
-          "mode must be keep, land or pr",
-        )
-        check(
-          finish.blocked === undefined || isListOf(finish.blocked, isText),
-          "blocked must be a list of strings",
-        )
-        check(finish.title === undefined || isText(finish.title), "title must be non-empty text")
-        check(finish.body === undefined || typeof finish.body === "string", "body must be text")
-        const result = await finishLaunch({
-          worktree: finish.worktree as string,
-          branch: finish.branch as string,
-          mode: finish.mode as FinishMode,
-          ...(finish.blocked === undefined ? {} : { blocked: finish.blocked as FinishBlocked[] }),
-          ...(finish.title === undefined ? {} : { title: finish.title as string }),
-          ...(finish.body === undefined ? {} : { body: finish.body as string }),
         })
         return { content: JSON.stringify(result, null, 2) }
       },

@@ -46,17 +46,15 @@ Free slots are concurrency minus your `in-progress` tasks. For each free slot, p
 
 ### 3. Finish or wait
 
-- **Wait:** any of your tasks is `in-progress` or `in-review`, a launch task is still **open**, or ready tasks remain in scope. End the turn in one line.
+- **Wait:** any of your tasks is `in-progress` or `in-review`, or ready tasks remain in scope. End the turn in one line.
 - **Otherwise:** Teardown.
-
-A launch task (one named by a launch prompt) is open until it is `done`, `blocked`, or waiting on a dependency that is itself blocked, directly or through other tasks.
 
 ## Start a worker
 
 1. `gilir claim <id> --json`.
 2. **Worktree.**
    - **Recorded on the task:** reuse it. If its directory is gone, `gilir block`; if the task was blocked only for its landing, go to Land.
-   - **None recorded:** if `refs/gilir/<id>/base` exists and is not an ancestor of the active checkout's HEAD, `gilir block <id> --message` naming the branch and the commit it lacks, and move on. Otherwise create one from that HEAD (`from` matters, because the default may start from another branch):
+   - **None recorded:** create one from the active checkout's HEAD (`from` matters, because the default may start from another branch):
 
    ```sh
    opencode api location.get --param 'location[directory]=<active checkout>'   # project.id
@@ -69,7 +67,7 @@ A launch task (one named by a launch prompt) is open until it is `done`, `blocke
    If it fails, remove a worktree you created in step 2 and its branch, since nothing records them yet. Never switch a box worker to local. Then by cause:
    - **No capacity, workspace limit or no balance:** comment the reason, `gilir update <id> --status todo`, and fill no more slots this pass.
    - **Rejected Agent37 key or missing template:** `gilir update <id> --status todo` and go straight to Teardown, whatever is still open; report the error.
-   - **Missing base commit or no VM shape large enough:** `gilir block <id> --message` with the error.
+   - **No VM shape large enough:** `gilir block <id> --message` with the error.
    - **Anything else:** add a `gilir:drain: retry <n>/2` comment and start again from step 2; after 2, `gilir block` with the error.
 4. `gilir session add <id> <sid> --worktree <worktree>` (pass `--url` if known).
 5. Report the task ID, session ID and worktree path.
@@ -97,5 +95,4 @@ Work lands on the active checkout's current branch: the way the standing instruc
 
 1. `await tools.gilir.unsubscribe()`.
 2. Delete the automation named `` `gilir:drain (${sessionID})` ``.
-3. For a launch with no open tasks, call `tools.gilir.finish_launch`, listing in `blocked` both the blocked tasks and those waiting on them. Report what it returns.
-4. Report: landed tasks with their commits, blocked tasks with what each needs from the user, decisions you made for them, workers still running, and tasks in scope you skipped because someone else holds them or a blocker is not done.
+3. Report: landed tasks with their commits, blocked tasks with what each needs from the user, decisions you made for them, workers still running, and tasks in scope you skipped because someone else holds them or a blocker is not done.

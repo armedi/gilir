@@ -98,7 +98,7 @@ opencode plugin add opencode-gilir
 Upgrade it later with `opencode plugin update`, or install
 `opencode-gilir@latest` to have OpenCode update it automatically.
 
-The plugin gives OpenCode four skills and records each agent's `gilir` writes
+The plugin gives OpenCode three skills and records each agent's `gilir` writes
 under its session ID. Mention a skill in a prompt to use it:
 
 - `gilir` loads by itself when a request mentions gilir or a `GILIR-<n>` task,
@@ -109,16 +109,6 @@ under its session ID. Mention a skill in a prompt to use it:
   starts a worker session for each in its own worktree, reviews the result,
   merges it locally and approves the task. By default it takes the current
   repository's tasks, two at a time, and stops when none are left.
-- `@gilir:launch [--land | --pr] [--branch <name>] <idea>` turns an idea into
-  tasks and drains them at once on a new integration branch
-  `gilir/<short-name>` in its own worktree. `--branch <name>` joins an existing
-  integration branch; `--land` merges it into the branch the launch started from
-  when all tasks are done;
-  `--pr` pushes it and opens one pull request instead. Without either flag the
-  branch is kept. A blocked task keeps it and reports what is needed. With the
-  plugin's `remote` option set on a laptop, the branch and drain session are
-  created on that SSH server and the laptop can be closed right after launch;
-  see [`agents/opencode`](agents/opencode/README.md) for the setup.
 
 See [`agents/opencode`](agents/opencode/README.md) for details.
 
