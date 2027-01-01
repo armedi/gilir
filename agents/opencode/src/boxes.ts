@@ -685,6 +685,18 @@ export async function startBoxWorker(
   const logins = await collectLogins(ctx)
   const unusable = logins.skipped.find(({ id }) => id === provider)
   if (unusable) throw new Error(`${unusable.name} cannot be used on an Agent37 box: ${unusable.reason}.`)
+  const signedOut = logins.signedOut.find(({ id }) => id === provider)
+  // Free models and keys in the config need no login, so ask the catalog here. Another project's can be incomplete.
+  if (signedOut && !elsewhere) {
+    const wanted = model ?? fallback
+    const { data } = await ctx.model.list()
+    if (!data.some(({ providerID, id }) => providerID === wanted?.providerID && id === wanted.id)) {
+      throw new Error(
+        `Model ${wanted?.providerID}/${wanted?.id} is not available: ${signedOut.name} is not signed in. ` +
+          `Run opencode auth login and select ${signedOut.name}.`,
+      )
+    }
+  }
   const identity = await manager.identity()
   await auth.api.registerKey(identity.publicKey, "opencode-gilir")
 

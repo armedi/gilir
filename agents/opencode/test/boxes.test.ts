@@ -7,6 +7,7 @@ import { join } from "node:path"
 import { promisify } from "node:util"
 import { agent37, Agent37Error } from "../src/agent37.ts"
 import { boxClient } from "../src/box-http.ts"
+import { collectLogins, pushLogins } from "../src/box-logins.ts"
 import type { BoxOptions } from "../src/boxes.ts"
 import { closeBoxes, listBoxRecords, serveBoxes, startBoxWorker, sweepBoxes } from "../src/boxes.ts"
 import { copyEnvFiles, localGit } from "../src/box-git.ts"
@@ -604,6 +605,9 @@ function fakeContext(
   }
   /** Further logins by integration ID. An Error stands for a login that cannot be renewed. */
   const logins: Record<string, any> = {}
+  /** Integrations listed as they are, such as signed-out ones. */
+  const integrations: any[] = []
+  const localModels: any[] = []
   const localDefault: { data: any } = { data: { providerID: "openai", id: "gpt-test" } }
   const created: any[] = []
   const prompts: any[] = []
@@ -612,13 +616,14 @@ function fakeContext(
     storage,
     options: {},
     location: { directory: options.checkout, project: { id: "proj_1" } },
-    model: { default: async () => localDefault },
+    model: { default: async () => localDefault, list: async () => ({ data: localModels }) },
     integration: {
       list: async () => ({
         data: [
           ...(agent37Login ? [{ id: "agent37", name: "Agent37", connections: [{ id: 1 }] }] : []),
           ...(openai ? [{ id: "openai", name: "OpenAI", connections: [{ id: 2 }] }] : []),
           ...Object.keys(logins).map((id) => ({ id, name: `Name of ${id}`, connections: [{ id }] })),
+          ...integrations,
           { id: "unused", name: "Unused", connections: [] },
         ],
       }),
@@ -669,6 +674,8 @@ function fakeContext(
     ctx,
     openaiLogin,
     logins,
+    integrations,
+    localModels,
     localDefault,
     created,
     prompts,
@@ -877,6 +884,43 @@ test("a box worker runs this machine's default model with a key login and no Ope
   f.box.catalog.default = { providerID: "commandcode", id: "deepseek/flash" }
   const same = await startBoxWorker(f.context.ctx, "ses_o", f.worker, f.boxOptions)
   expect(f.box.sessions.get(same).model).toBeUndefined()
+})
+
+test("a shared sign-in is pushed once, under its identity, and recovers every provider that uses it", async () => {
+  const f = await setup()
+  const shared = (id: string) => ({
+    id,
+    name: id,
+    methods: [{ id: "identity:corp", type: "oauth", label: "Sign in with Corp SSO" }],
+    connections: [{ type: "credential", id: "corp_login", method: "oauth", experimental: { identity: "Corp SSO" } }],
+  })
+  f.context.integrations.push(shared("gateway"), shared("mcp_wiki"))
+  const login = { type: "oauth", methodID: "oidc", access: "corp_1", refresh: "corp_refresh_secret", expires: 0 }
+  // Resolved by connection ID; the integration list must not show it a second time.
+  Object.defineProperty(f.context.logins, "corp_login", { value: login, enumerable: false })
+  const { logins } = await collectLogins(f.context.ctx)
+  const corp = logins.filter(({ integrationID }) => integrationID !== "openai")
+  expect(corp.map(({ integrationID, usedBy }) => [integrationID, usedBy])).toEqual([
+    ["identity:corp", ["gateway", "mcp_wiki"]],
+  ])
+  const sent: any[] = []
+  const client: any = { createCredential: async (body: any) => { sent.push(body) } }
+  expect(await pushLogins(client, corp)).toEqual(["gateway", "mcp_wiki"])
+  expect(sent).toHaveLength(1)
+  expect(sent[0]).toMatchObject({ integrationID: "identity:corp", value: { access: "corp_1", refresh: "held-by-gilir" } })
+})
+
+test("a signed-out provider stops before a box is created, unless its model works without a login", async () => {
+  const f = await setup()
+  f.context.integrations.push({ id: "zen", name: "Zen", methods: [], connections: [] })
+  const worker = { ...f.worker, model: "zen/free" }
+  await expect(startBoxWorker(f.context.ctx, "ses_o", worker, f.boxOptions)).rejects.toThrow("Zen is not signed in")
+  expect(f.agent.createRequests).toHaveLength(0)
+  const model = { providerID: "zen", id: "free" }
+  f.context.localModels.push(model)
+  f.box.catalog.models.push(model)
+  await startBoxWorker(f.context.ctx, "ses_o", worker, f.boxOptions)
+  expect(f.agent.createRequests).toHaveLength(1)
 })
 
 test("a model the box never offers fails the start and deletes the box", async () => {

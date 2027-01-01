@@ -130,11 +130,13 @@ can use them.** OAuth logins get a placeholder refresh token and no expiry, so t
 box never renews them; the real refresh token stays on this machine, except for
 GitHub Copilot and logins that use one token for both. This machine renews a login
 when it is about to expire and sends the new one, so keep OpenCode running here.
+MCP OAuth logins are the exception: OpenCode renews them only while it uses the
+server itself, so a box can lose an MCP server when this machine leaves it idle.
 Logins kept outside OpenCode cannot be sent, apart from Claude Agent
 with the token above. The brief names every login that is missing on the box.
 
 Workers use the default model of the machine that runs Gilir unless you name another. The start fails
-before a box is created when that model's login cannot be sent, and deletes the
+before a box is created when that model's login is missing or cannot be sent, and deletes the
 box when the model does not show up there. Antigravity (`acp-agy/*`) is not
 supported on boxes, as its sign-in stays with `agy`; use `--local` for it.
 
